@@ -549,23 +549,29 @@ impl<H: PoolHandle> BrowserPool<H> {
         LaunchFuture: Future<Output = Result<H, String>> + Send,
     {
         self.reap_idle().await;
-        let slot = {
-            let mut slots = self.slots();
-            match slots.get(session_id) {
-                Some(slot) => slot.clone(),
-                None => {
-                    if slots.len() >= self.max_sessions {
-                        return Err(format!(
-                            "browser_busy: maximum concurrent browser sessions ({}) reached. \
-                             Wait for another session to finish browsing, then retry.",
-                            self.max_sessions
-                        ));
-                    }
+        let mut evicted = false;
+        let slot = loop {
+            {
+                let mut slots = self.slots();
+                if let Some(slot) = slots.get(session_id) {
+                    break slot.clone();
+                }
+                if slots.len() < self.max_sessions {
                     let slot = Arc::new(SessionSlot::new());
                     slots.insert(session_id.to_string(), slot.clone());
-                    slot
+                    break slot;
                 }
             }
+            // Full: give this session the browser of the chat that finished
+            // longest ago, once. Otherwise keep answering `browser_busy`.
+            if evicted || !self.evict_longest_finished().await {
+                return Err(format!(
+                    "browser_busy: maximum concurrent browser sessions ({}) reached. \
+                     Wait for another session to finish browsing, then retry.",
+                    self.max_sessions
+                ));
+            }
+            evicted = true;
         };
         slot.touch();
         let _vacate = VacateEmptySlot {
@@ -596,6 +602,40 @@ impl<H: PoolHandle> BrowserPool<H> {
         had_browser || had_lease
     }
 
+    /// Not while the operator holds the box or the desktop tools are still
+    /// using it: closing would release it.
+    fn may_close(&self, session_id: &str) -> bool {
+        !self.remote.as_ref().is_some_and(|remote| {
+            remote.operator_control(session_id) || remote.desktop_in_use(session_id)
+        })
+    }
+
+    /// Close the browser of the session whose turn ended longest ago, to make
+    /// room for a waiting session. Same safety rules as `reap_idle`: never a
+    /// session with a running turn (no `turn_ended`), a slot another caller is
+    /// using, an operator takeover, or desktop tools in use. Returns whether
+    /// one was closed.
+    async fn evict_longest_finished(&self) -> bool {
+        let victim = {
+            let mut slots = self.slots();
+            let id = slots
+                .iter()
+                .filter(|(id, slot)| Arc::strong_count(slot) == 1 && self.may_close(id))
+                .filter_map(|(id, slot)| slot.turn_ended().map(|ended| (ended, id)))
+                .min_by_key(|(ended, _)| *ended)
+                .map(|(_, id)| id.clone());
+            id.and_then(|id| slots.remove(&id).map(|slot| (id, slot)))
+        };
+        let Some((session_id, slot)) = victim else {
+            return false;
+        };
+        slot.close().await;
+        if let Some(remote) = &self.remote {
+            remote.release(&session_id).await;
+        }
+        true
+    }
+
     /// Close every browser no tool has used for `idle`, and every browser whose
     /// session finished its last turn `after_turn` ago without starting
     /// another. A slot another caller is acquiring right now is never reaped,
@@ -612,11 +652,7 @@ impl<H: PoolHandle> BrowserPool<H> {
                             || slot.turn_ended().is_some_and(|ended| {
                                 now.saturating_duration_since(ended) >= self.after_turn
                             }))
-                        // Not while the operator holds the box or the desktop
-                        // tools are still using it: closing would release it.
-                        && !self.remote.as_ref().is_some_and(|remote| {
-                            remote.operator_control(id) || remote.desktop_in_use(id)
-                        })
+                        && self.may_close(id)
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -1620,6 +1656,39 @@ mod pool_tests {
         h.get("c").await.expect("closing a session frees capacity");
     }
 
+    #[tokio::test]
+    async fn full_pool_gives_the_longest_finished_chat_s_browser_to_a_waiting_one() {
+        let h = Harness::new(2);
+        h.get("a").await.unwrap();
+        h.get("b").await.unwrap();
+        h.get("c").await.err().expect("both working: still busy");
+        h.pool.turn_finished("b");
+        h.pool.turn_finished("a");
+
+        h.get("c")
+            .await
+            .expect("a finished chat's computer is freed");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        // b finished first, so b went; a kept its computer.
+        assert!(h.pool.slots().contains_key("a") && !h.pool.slots().contains_key("b"));
+        assert_eq!(h.sessions(), 2);
+    }
+
+    #[tokio::test]
+    async fn full_pool_of_working_chats_stays_browser_busy() {
+        let h = Harness::new(2);
+        h.get("a").await.unwrap();
+        h.get("b").await.unwrap();
+        h.pool.turn_started("a");
+        h.pool.turn_finished("b");
+        h.pool.turn_started("b");
+
+        let busy = h.get("c").await.err().expect("all working");
+        assert!(busy.starts_with("browser_busy:"), "{busy}");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 0);
+        assert_eq!(h.sessions(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_sessions_are_reaped_and_free_capacity() {
         let h = Harness::new(1);
@@ -2298,6 +2367,27 @@ mod remote_pool_tests {
         h.remote().release_takeover("a");
         h.pool.maintain().await;
         assert!(h.pool.slots().is_empty(), "released once handed back");
+    }
+
+    #[tokio::test]
+    async fn a_taken_over_computer_is_never_given_to_a_waiting_chat() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.max_sessions = 1;
+        h.get("a").await.unwrap();
+        h.pool.turn_finished("a");
+        h.pool.take_over("a", false).unwrap();
+
+        let busy = h.get("b").await.err().expect("the operator's box stays");
+        assert!(busy.starts_with("browser_busy:"), "{busy}");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 0);
+        assert!(h.pool.slots().contains_key("a"));
+        assert!(!pool.calls().iter().any(|call| call.starts_with("DELETE")));
+
+        h.remote().release_takeover("a");
+        h.get("b").await.expect("freed once handed back");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        assert!(pool.calls().iter().any(|call| call == "DELETE /sessions/a"));
     }
 
     #[tokio::test]
