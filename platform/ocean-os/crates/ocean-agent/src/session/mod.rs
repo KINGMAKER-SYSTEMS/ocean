@@ -3,7 +3,13 @@ use ocean_core::{SessionGoal, SessionId};
 use std::io::{Read, Write};
 
 mod goal;
+mod index;
+mod search;
+mod window;
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
+pub(crate) use index::SessionIndex;
+pub(crate) use window::session_window;
+pub use window::SessionWindow;
 
 /// Provenance of [`Session::title`].
 ///
@@ -591,10 +597,9 @@ pub(crate) fn ttl_from_days(days: u64) -> Option<std::time::Duration> {
 ///
 /// Background: the store caps message *count* per session
 /// (`MAX_SESSION_MESSAGES`) but never deleted old session *files*, so a
-/// long-lived daemon accumulated `sessions/<workspace>/*.json` unbounded —
-/// and [`list`] deserializes every one of them on each call, so the dir's
-/// growth slows listing too. This is distinct from OCEAN-182's in-memory
-/// per-session *lock* prune (that's the registry; this is the files).
+/// long-lived daemon accumulated `sessions/<workspace>/*.json` unbounded.
+/// This is distinct from OCEAN-182's in-memory per-session *lock* prune
+/// (that's the registry; this is the files).
 ///
 /// Age signal: file **mtime** via `metadata()`, not the persisted
 /// `updated_ms`. mtime is cheaper (no read + JSON parse per file) and the
@@ -708,55 +713,57 @@ pub fn save(config_dir: &Path, session: &Session) -> anyhow::Result<PathBuf> {
     // `bind_workspace` rebind may have left this session's `<id>.json` in
     // another bucket. Remove every other copy so the loader can never
     // resolve a stale empty stub over this canonical file. Best-effort —
-    // a failed unlink is warned, not fatal.
-    purge_duplicate_session_files(config_dir, session.id, &path);
+    // failed discovery or a failed unlink is warned, not fatal.
+    match session_copies(config_dir, session.id) {
+        Ok(copies) => {
+            remove_other_copies(&copies, &path);
+        }
+        Err(error) => tracing::warn!(
+            session_id = %session.id,
+            error = %format!("{error:#}"),
+            "session: failed to discover orphaned duplicate session files"
+        ),
+    }
 
     Ok(path)
 }
 
-/// Remove every `<id>.json` for `id` except `keep`. Best-effort: discovery
-/// failures and failed unlinks are warned, never fatal. Enforces the
-/// one-id-one-file invariant both on save (clearing the pre-rebind orphan) and as the loader's
-/// self-heal (collapsing duplicates it just resolved).
-fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) {
-    let target = format!("{id}.json");
-    let candidates = match candidate_session_paths(config_dir, &target) {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            tracing::warn!(
-                session_id = %id,
-                error = %error,
-                "session: failed to discover orphaned duplicate session files"
-            );
-            return;
-        }
-    };
+/// Remove every copy of a session except `keep`, and say how many went. Copies
+/// that are only another way to reach `keep` stay: a folder alias must never
+/// unlink the transcript it leads to. A failed unlink is warned, never fatal.
+fn remove_other_copies(copies: &[PathBuf], keep: &Path) -> usize {
+    if copies.len() < 2 {
+        return 0;
+    }
     let Ok(keep) = keep.canonicalize() else {
-        return;
+        return 0;
     };
-    for candidate in candidates {
-        // Directory aliases must never unlink the retained underlying transcript.
-        let Ok(resolved) = candidate.canonicalize() else {
-            continue;
-        };
-        if resolved == keep {
-            continue;
-        }
-        if let Err(e) = std::fs::remove_file(&candidate) {
-            tracing::warn!(
-                path = %candidate.display(),
-                error = %e,
-                "session: failed to remove orphaned duplicate session file"
-            );
+    let mut removed = 0;
+    for copy in copies {
+        if copy.canonicalize().is_ok_and(|resolved| resolved != keep) {
+            match std::fs::remove_file(copy) {
+                Ok(()) => removed += 1,
+                Err(error) => tracing::warn!(
+                    path = %copy.display(),
+                    error = %error,
+                    "session: failed to remove orphaned duplicate session file"
+                ),
+            }
         }
     }
+    removed
 }
 
-/// The one file read behind both the session list and the resume load.
+/// The one file read behind both the session index and the resume load.
 fn read_session_file(path: &Path) -> std::io::Result<String> {
     #[cfg(any(test, feature = "test-observe"))]
     read_observer::record(path);
     std::fs::read_to_string(path)
+}
+
+fn read_session(path: &Path) -> anyhow::Result<Session> {
+    let text = read_session_file(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Test-only counts of [`read_session_file`] calls per resolved path, so a test
@@ -802,639 +809,103 @@ pub fn load(config_dir: &Path, id: SessionId) -> anyhow::Result<Session> {
 /// that could not be read or parsed (Err — must NOT be treated as a fresh
 /// session, or the entire prior transcript is silently discarded mid-chat).
 pub fn load_resumable(config_dir: &Path, id: SessionId) -> anyhow::Result<Option<Session>> {
-    let target = format!("{id}.json");
-    // Finish discovery and existence checks before choosing or deleting any
-    // copy. An inaccessible bucket/candidate must not look like absence, nor
-    // let a readable sibling win while another copy's state is unknown.
-    let candidates = candidate_session_paths(config_dir, &target)
-        .with_context(|| format!("discover session {id}"))?;
-    let mut existing = Vec::new();
-    for path in candidates {
-        if path
-            .try_exists()
-            .with_context(|| format!("stat {}", path.display()))?
-        {
-            let path = path
-                .canonicalize()
-                .with_context(|| format!("resolve {}", path.display()))?;
-            if !existing.contains(&path) {
-                existing.push(path);
+    // Finish discovery before choosing or deleting any copy.
+    let mut copies =
+        session_copies(config_dir, id).with_context(|| format!("discover session {id}"))?;
+    if copies.len() < 2 {
+        return copies.pop().map(|path| read_session(&path)).transpose();
+    }
+
+    // Split-brain: a rebind left more than one file. Parse each distinct one,
+    // keeping the first error so a session whose every copy is corrupt is
+    // never treated as a fresh one.
+    let mut parsed = Vec::<(PathBuf, Session)>::new();
+    let mut failure = None;
+    for copy in &copies {
+        let path = copy
+            .canonicalize()
+            .with_context(|| format!("resolve {}", copy.display()))?;
+        if parsed.iter().any(|(seen, _)| *seen == path) {
+            continue;
+        }
+        match read_session(&path) {
+            Ok(session) => parsed.push((path, session)),
+            Err(error) => {
+                failure.get_or_insert(error);
             }
         }
-    }
-    if existing.is_empty() {
-        return Ok(None);
-    }
-
-    // Parse each copy, partitioning successes from errors so we can both
-    // pick a deterministic winner (split-brain: a rebind left >1 file) and
-    // still honor the corrupt→Err contract below.
-    let mut parsed: Vec<(PathBuf, Session)> = Vec::new();
-    let mut errors: Vec<(PathBuf, anyhow::Error)> = Vec::new();
-    for p in &existing {
-        match read_session_file(p)
-            .with_context(|| format!("read {}", p.display()))
-            .and_then(|text| {
-                serde_json::from_str::<Session>(&text)
-                    .with_context(|| format!("parse {}", p.display()))
-            }) {
-            Ok(s) => parsed.push((p.clone(), s)),
-            Err(e) => errors.push((p.clone(), e)),
-        }
-    }
-
-    if parsed.is_empty() {
-        // At least one file existed but none parsed — propagate the first
-        // error so the daemon resume path never treats a corrupt-on-disk
-        // transcript as a fresh session.
-        let (_, e) = errors
-            .into_iter()
-            .next()
-            .expect("existing non-empty with no parsed copies implies an error");
-        return Err(e);
     }
 
     // Deterministic winner: newest updated_ms, then most messages, then
     // lexicographically largest path — a stable, FS-order-independent
     // tiebreak so even two truly-identical copies resolve to one.
-    parsed.sort_by(|(pa, a), (pb, b)| {
-        b.updated_ms
-            .cmp(&a.updated_ms)
-            .then_with(|| b.messages.len().cmp(&a.messages.len()))
-            .then_with(|| pb.cmp(pa))
+    let winner = parsed.into_iter().max_by(|(path_a, a), (path_b, b)| {
+        (a.updated_ms, a.messages.len(), path_a).cmp(&(b.updated_ms, b.messages.len(), path_b))
     });
-    let (winner_path, winner) = parsed.into_iter().next().expect("parsed non-empty");
+    let Some((path, session)) = winner else {
+        return Err(failure.expect("copies that all failed to parse left an error"));
+    };
 
     // Self-heal: delete every other copy so the next load is deterministic
     // even without a follow-up save. The winner supersedes stale valid
     // copies and any corrupt ones alike.
-    let had_duplicates = existing.len() > 1;
-    purge_duplicate_session_files(config_dir, id, &winner_path);
-    if had_duplicates {
+    if remove_other_copies(&copies, &path) > 0 {
         tracing::warn!(
             session_id = %id,
-            winner = %winner_path.display(),
+            winner = %path.display(),
             "session: multiple files found for one id; loaded the newest and removed the rest"
         );
     }
-
-    Ok(Some(winner))
+    Ok(Some(session))
 }
 
-fn candidate_session_paths(config_dir: &Path, filename: &str) -> std::io::Result<Vec<PathBuf>> {
+/// Every copy of `<id>.json` in the store: at most one per folder, plus a loose
+/// legacy file.
+///
+/// A folder or copy that cannot be examined is an error, never an absence: a
+/// readable copy must not win while the state of another one is unknown. Folder
+/// symlinks are followed.
+fn session_copies(config_dir: &Path, id: SessionId) -> anyhow::Result<Vec<PathBuf>> {
     let root = sessions_dir(config_dir);
-    let mut out = Vec::new();
+    let name = format!("{id}.json");
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", root.display())),
     };
+    let stat =
+        |path: &Path| metadata_if_present(path).with_context(|| format!("stat {}", path.display()));
+    let mut folders = vec![root.clone()];
     for entry in entries {
-        let path = entry?.path();
-        // Follow directory symlinks as before; vanished entries and dangling
-        // symlinks are absence, but all other metadata failures are errors.
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => out.push(path.join(filename)),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    // Final fallback: a loose file in the legacy layout we haven't migrated yet.
-    out.push(root.join(filename));
-    Ok(out)
-}
-
-fn history_search_capacity_error(observed_bytes: u64, max_bytes: u64) -> anyhow::Error {
-    HistorySearchCapacityError {
-        observed_bytes,
-        max_bytes,
-    }
-    .into()
-}
-
-fn enforce_history_search_store_budget(paths: &[PathBuf], max_bytes: u64) -> anyhow::Result<()> {
-    let mut observed_bytes = 0u64;
-    for path in paths {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        observed_bytes = observed_bytes.saturating_add(metadata.len());
-        if observed_bytes > max_bytes {
-            return Err(history_search_capacity_error(observed_bytes, max_bytes));
-        }
-    }
-    Ok(())
-}
-
-fn read_history_file_bounded(
-    path: &Path,
-    observed_bytes: &mut u64,
-    max_bytes: u64,
-) -> anyhow::Result<Option<String>> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let remaining = max_bytes.saturating_sub(*observed_bytes);
-    let mut bytes = Vec::new();
-    if file
-        .take(remaining.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let next_observed = observed_bytes.saturating_add(bytes.len() as u64);
-    if next_observed > max_bytes {
-        return Err(history_search_capacity_error(next_observed, max_bytes));
-    }
-    *observed_bytes = next_observed;
-    Ok(String::from_utf8(bytes).ok())
-}
-
-/// Search persisted display transcript text for user and assistant entries only.
-/// Tool results and non-display content blocks are never considered. The store's
-/// cumulative file size is bounded before any raw session is deserialized.
-pub fn search_history(
-    config_dir: &Path,
-    query: &str,
-    limit: usize,
-) -> anyhow::Result<Vec<HistorySearchHit>> {
-    let root = sessions_dir(config_dir);
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(&root)
-        .with_context(|| format!("read {}", root.display()))?
-        .flatten()
-    {
+        let entry = entry.with_context(|| format!("read {}", root.display()))?;
         let path = entry.path();
-        if path.is_dir() {
-            if let Ok(children) = std::fs::read_dir(&path) {
-                paths.extend(children.flatten().map(|child| child.path()));
-            }
-        } else {
-            paths.push(path);
-        }
-    }
-    paths.retain(|path| path.extension().and_then(|value| value.to_str()) == Some("json"));
-    paths.sort();
-    enforce_history_search_store_budget(&paths, MAX_HISTORY_SEARCH_STORE_BYTES)?;
-
-    // Preserve the one-id-one-session invariant even if a stale duplicate is
-    // present on disk. Selection mirrors the resumable loader, without mutating
-    // files on this read-only path.
-    let mut sessions: HashMap<SessionId, (PathBuf, Session)> = HashMap::new();
-    let mut observed_bytes = 0u64;
-    for path in paths {
-        let Some(text) =
-            read_history_file_bounded(&path, &mut observed_bytes, MAX_HISTORY_SEARCH_STORE_BYTES)?
-        else {
-            continue;
+        // The listing already says what most entries are.
+        let is_folder = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => stat(&path)?.is_some_and(|metadata| metadata.is_dir()),
         };
-        let Ok(candidate) = serde_json::from_str::<Session>(&text) else {
-            continue;
-        };
-        let replace = sessions
-            .get(&candidate.id)
-            .is_none_or(|(winner_path, winner)| {
-                candidate.updated_ms > winner.updated_ms
-                    || (candidate.updated_ms == winner.updated_ms
-                        && (candidate.messages.len() > winner.messages.len()
-                            || (candidate.messages.len() == winner.messages.len()
-                                && path > *winner_path)))
-            });
-        if replace {
-            sessions.insert(candidate.id, (path, candidate));
+        if is_folder {
+            folders.push(path);
         }
     }
-
-    let mut hits = Vec::new();
-    for (_, session) in sessions.into_values() {
-        let title = session_display_title(&session);
-        for (message_index, message) in session.messages.iter().enumerate() {
-            let entry = transcript_entry(message);
-            if !matches!(entry.role.as_str(), "user" | "assistant") || entry.text.trim().is_empty()
-            {
-                continue;
-            }
-            let squashed = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let Some((match_kind, score, match_span)) = score_match(query, &squashed) else {
-                continue;
-            };
-            hits.push(HistorySearchHit {
-                hit_id: format!("{}:{message_index}", session.id),
-                session_id: session.id,
-                session_title: title.clone(),
-                role: entry.role,
-                excerpt: bounded_excerpt(&squashed, match_span),
-                timestamp_ms: entry.timestamp_ms,
-                workspace_root: session.workspace_root.clone(),
-                score,
-                match_kind,
-            });
-            // Keep memory proportional to the requested result bound rather
-            // than the number of matching turns in the complete session store.
-            let prune_at = limit.saturating_mul(4).max(limit.saturating_add(1));
-            if hits.len() >= prune_at {
-                hits.sort_by(compare_history_hits);
-                hits.truncate(limit.saturating_mul(2).max(limit));
-            }
+    let mut copies = Vec::new();
+    for folder in folders {
+        let copy = folder.join(&name);
+        if stat(&copy)?.is_some() {
+            copies.push(copy);
         }
     }
-
-    hits.sort_by(compare_history_hits);
-    hits.truncate(limit);
-    Ok(hits)
+    Ok(copies)
 }
 
-fn compare_history_hits(a: &HistorySearchHit, b: &HistorySearchHit) -> std::cmp::Ordering {
-    match_rank(b.match_kind)
-        .cmp(&match_rank(a.match_kind))
-        .then_with(|| b.score.total_cmp(&a.score))
-        .then_with(|| {
-            b.timestamp_ms
-                .unwrap_or(0)
-                .cmp(&a.timestamp_ms.unwrap_or(0))
-        })
-        .then_with(|| a.hit_id.cmp(&b.hit_id))
-}
-
-fn match_rank(kind: HistoryMatchKind) -> u8 {
-    match kind {
-        HistoryMatchKind::Exact => 3,
-        HistoryMatchKind::Lexical => 2,
-        HistoryMatchKind::Fuzzy => 1,
+/// `None` for a vanished entry or a dangling symlink. Every other failure stays
+/// an error.
+fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-}
-
-fn normalized_phrase(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct MatchSpan {
-    start: usize,
-    end: usize,
-}
-
-fn lexical_tokens(value: &str) -> Vec<(String, MatchSpan)> {
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    let mut start = 0usize;
-    let mut end = 0usize;
-    for (index, character) in value.chars().enumerate() {
-        if character.is_alphanumeric() {
-            if token.is_empty() {
-                start = index;
-            }
-            token.extend(character.to_lowercase());
-            end = index + 1;
-        } else if !token.is_empty() {
-            tokens.push((std::mem::take(&mut token), MatchSpan { start, end }));
-        }
-    }
-    if !token.is_empty() {
-        tokens.push((token, MatchSpan { start, end }));
-    }
-    tokens
-}
-
-fn folded_chars(value: &str, alphanumeric_only: bool) -> (Vec<char>, Vec<usize>) {
-    let mut folded = Vec::new();
-    let mut source_positions = Vec::new();
-    for (source_index, character) in value.chars().enumerate() {
-        if alphanumeric_only && !character.is_alphanumeric() {
-            continue;
-        }
-        for lowercase in character.to_lowercase() {
-            folded.push(lowercase);
-            source_positions.push(source_index);
-        }
-    }
-    (folded, source_positions)
-}
-
-fn score_match(query: &str, text: &str) -> Option<(HistoryMatchKind, f64, MatchSpan)> {
-    let normalized_query = normalized_phrase(query);
-    let (needle_phrase, _) = folded_chars(&normalized_query, false);
-    let (haystack_phrase, phrase_positions) = folded_chars(text, false);
-    if !needle_phrase.is_empty() {
-        if let Some(start) = haystack_phrase
-            .windows(needle_phrase.len())
-            .position(|window| window == needle_phrase)
-        {
-            let end = start + needle_phrase.len() - 1;
-            let ratio = needle_phrase.len() as f64 / haystack_phrase.len().max(1) as f64;
-            return Some((
-                HistoryMatchKind::Exact,
-                3.0 + ratio.min(1.0) * 0.5,
-                MatchSpan {
-                    start: phrase_positions[start],
-                    end: phrase_positions[end] + 1,
-                },
-            ));
-        }
-    }
-
-    let query_tokens = lexical_tokens(query);
-    let text_tokens = lexical_tokens(text);
-    let lexical_spans = query_tokens
-        .iter()
-        .map(|(query_token, _)| {
-            text_tokens
-                .iter()
-                .find(|(text_token, _)| text_token == query_token)
-                .map(|(_, span)| *span)
-        })
-        .collect::<Option<Vec<_>>>();
-    if !query_tokens.is_empty() {
-        if let Some(lexical_spans) = lexical_spans {
-            let ratio = query_tokens.len() as f64 / text_tokens.len().max(1) as f64;
-            return Some((
-                HistoryMatchKind::Lexical,
-                2.0 + ratio.min(1.0) * 0.5,
-                MatchSpan {
-                    start: lexical_spans.iter().map(|span| span.start).min().unwrap(),
-                    end: lexical_spans.iter().map(|span| span.end).max().unwrap(),
-                },
-            ));
-        }
-    }
-
-    let (needle, _) = folded_chars(query, true);
-    let (haystack, positions) = folded_chars(text, true);
-    if needle.is_empty() || haystack.is_empty() {
-        return None;
-    }
-    let mut matched = 0usize;
-    let mut start = 0usize;
-    for (index, character) in haystack.iter().enumerate() {
-        if *character == needle[matched] {
-            if matched == 0 {
-                start = index;
-            }
-            matched += 1;
-            if matched == needle.len() {
-                let span = index - start + 1;
-                let compactness = needle.len() as f64 / span as f64;
-                let coverage = needle.len() as f64 / haystack.len() as f64;
-                return Some((
-                    HistoryMatchKind::Fuzzy,
-                    1.0 + compactness * 0.75 + coverage.min(1.0) * 0.24,
-                    MatchSpan {
-                        start: positions[start],
-                        end: positions[index] + 1,
-                    },
-                ));
-            }
-        }
-    }
-    None
-}
-
-const HISTORY_EXCERPT_CHARS: usize = 240;
-
-fn bounded_excerpt(text: &str, match_span: MatchSpan) -> String {
-    let chars = text.chars().collect::<Vec<_>>();
-    if chars.len() <= HISTORY_EXCERPT_CHARS {
-        return text.to_string();
-    }
-
-    // Reserve room for both ellipses, then center the window on the match span.
-    // This stays Unicode-safe because every boundary is a character index.
-    let content_chars = HISTORY_EXCERPT_CHARS - 2;
-    let center = match_span.start + (match_span.end.saturating_sub(match_span.start) / 2);
-    let start = center
-        .saturating_sub(content_chars / 2)
-        .min(chars.len() - content_chars);
-    let end = start + content_chars;
-    let mut excerpt = String::new();
-    if start > 0 {
-        excerpt.push('…');
-    }
-    excerpt.extend(chars[start..end].iter());
-    if end < chars.len() {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
-/// Resolve authoritative copies in one startup scan. Unlike normal resume,
-/// recovery isolates unreadable buckets; settled winners never enter the write queue.
-pub(crate) fn recovery_candidates(
-    config_dir: &Path,
-) -> anyhow::Result<(Vec<Session>, Vec<anyhow::Error>)> {
-    let (winners, errors) = authoritative_winners(config_dir)?;
-    Ok((
-        winners
-            .into_iter()
-            .filter(|(session, _)| {
-                session.last_turn_status.as_deref() == Some("running")
-                    && session
-                        .durable_turn
-                        .as_ref()
-                        .is_some_and(|turn| turn.finished_ms.is_none())
-            })
-            .map(|(session, _)| session)
-            .collect(),
-        errors,
-    ))
-}
-
-/// Every authoritative session copy that still owes a restart continuation.
-pub(crate) fn pending_continuations(config_dir: &Path) -> anyhow::Result<Vec<Session>> {
-    Ok(authoritative_winners(config_dir)?
-        .0
-        .into_iter()
-        .map(|(session, _)| session)
-        .filter(|session| session.pending_continuation.is_some())
-        .collect())
-}
-
-/// Winning sessions plus the per-file errors met while ranking them.
-type AuthoritativeWinners = (Vec<(Session, ())>, Vec<anyhow::Error>);
-
-/// One authoritative copy per session id, newest-first ranked, settled or not.
-fn authoritative_winners(config_dir: &Path) -> anyhow::Result<AuthoritativeWinners> {
-    let dir = sessions_dir(config_dir);
-    struct Candidate {
-        rank: (i64, usize, PathBuf),
-        session: Option<Session>,
-    }
-    let mut winners: HashMap<SessionId, Candidate> = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut errors = Vec::new();
-    let buckets = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), errors))
-        }
-        Err(error) => anyhow::bail!("reading session directory {}: {error}", dir.display()),
-    };
-    for bucket in buckets {
-        let bucket = match bucket {
-            Ok(value) => value,
-            Err(error) => {
-                errors.push(error.into());
-                continue;
-            }
-        };
-        let path = bucket.path();
-        // Include loose legacy files alongside buckets, following directory
-        // symlinks and treating only vanished entries/dangling links as absent.
-        let entries = match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {
-                std::fs::read_dir(&path).map(|entries| entries.collect::<Vec<_>>())
-            }
-            Ok(_) => Ok(vec![Ok(bucket)]),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => Err(error),
-        };
-        let entries = match entries {
-            Ok(entries) => entries,
-            Err(error) => {
-                errors.push(anyhow::anyhow!(
-                    "reading session bucket {}: {error}",
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(value) => value,
-                Err(error) => {
-                    errors.push(error.into());
-                    continue;
-                }
-            };
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let name = entry.file_name();
-            let resolved = path.canonicalize().and_then(|path| {
-                if !path.metadata()?.is_file() || seen.contains(&path) {
-                    return Ok(None);
-                }
-                let text = std::fs::read_to_string(&path)?;
-                let session =
-                    serde_json::from_str::<Session>(&text).map_err(std::io::Error::other)?;
-                if name != format!("{}.json", session.id).as_str() {
-                    return Ok(None);
-                }
-                seen.insert(path.clone());
-                Ok(Some((path, session)))
-            });
-            match resolved {
-                Ok(Some((path, session))) => {
-                    // Same newest/messages/path ordering as load_resumable,
-                    // including settled copies that supersede stale running ones.
-                    let rank = (session.updated_ms, session.messages.len(), path);
-                    if winners.get(&session.id).is_none_or(|s| rank > s.rank) {
-                        let id = session.id;
-                        winners.insert(
-                            id,
-                            Candidate {
-                                rank,
-                                session: Some(session),
-                            },
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => errors.push(anyhow::anyhow!(
-                    "reading session {}: {error}",
-                    path.display()
-                )),
-            }
-        }
-    }
-    Ok((
-        winners
-            .into_values()
-            .filter_map(|candidate| candidate.session.map(|session| (session, ())))
-            .collect(),
-        errors,
-    ))
-}
-
-/// List sessions, optionally scoped to a single workspace root.
-/// `workspace_root = None` returns every session across every bucket.
-pub fn list(
-    config_dir: &Path,
-    workspace_root: Option<&str>,
-) -> anyhow::Result<Vec<SessionSummary>> {
-    let dir = sessions_dir(config_dir);
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for bucket in std::fs::read_dir(&dir)?.flatten() {
-        let bucket_path = bucket.path();
-        if !bucket_path.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&bucket_path)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = read_session_file(&path) else {
-                continue;
-            };
-            let Ok(session) = serde_json::from_str::<Session>(&text) else {
-                continue;
-            };
-            if let Some(filter) = workspace_root {
-                if session.workspace_root.as_deref() != Some(filter) {
-                    continue;
-                }
-            }
-            let title = session_display_title(&session);
-            let user_messages = count_real_user_messages(&session.messages);
-            out.push(SessionSummary {
-                id: session.id,
-                model: session.model,
-                turns: session.messages.len() as u32,
-                title,
-                workspace_root: session.workspace_root,
-                git_branch: session.git_branch,
-                updated_ms: Some(session.updated_ms),
-                client_type: session.client_type,
-                cwd: session.cwd,
-                user_messages: Some(user_messages),
-            });
-        }
-    }
-    // Newest first by updated_ms; fall back to id ordering when missing.
-    out.sort_by(|a, b| {
-        b.updated_ms
-            .unwrap_or(0)
-            .cmp(&a.updated_ms.unwrap_or(0))
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    // Cluster by workspace_root so a project's sessions stay together in the
-    // rail, while preserving the newest-first recency order WITHIN each
-    // cluster (sort_by is stable). Rootless sessions sort last. Group order
-    // is by root path so the same project always lands in the same place.
-    out.sort_by(|a, b| match (&a.workspace_root, &b.workspace_root) {
-        (Some(x), Some(y)) => x.cmp(y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    Ok(out)
 }
 
 /// Count user messages carrying real operator text: non-empty after the surface
@@ -1809,24 +1280,24 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 }
 
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
-    let title = session_display_title(&session);
-    let transcript = session
-        .messages
-        .iter()
-        .map(transcript_entry)
-        .collect::<Vec<_>>();
-    let tool_context = session
-        .messages
-        .iter()
-        .flat_map(tool_context_entries)
-        .collect::<Vec<_>>();
-    let messages = session
-        .messages
-        .iter()
+    let messages = session.messages.iter();
+    let transcript = messages.clone().map(transcript_entry).collect();
+    let tool_context = messages.clone().flat_map(tool_context_entries).collect();
+    let messages = messages
         .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-        .collect::<Vec<_>>();
-
+        .collect();
     SessionDetail {
+        transcript,
+        tool_context,
+        messages,
+        ..session_head(session)
+    }
+}
+
+/// Everything a session detail says besides the transcript itself.
+fn session_head(session: Session) -> SessionDetail {
+    SessionDetail {
+        title: session_display_title(&session),
         id: session.id,
         created_ms: session.created_ms,
         updated_ms: session.updated_ms,
@@ -1843,7 +1314,6 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         durable_turn: session.durable_turn,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
-        title,
         state: SessionRunState::Stored,
         resumable: true,
         active_requests: Vec::new(),
@@ -1853,9 +1323,12 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         // turns run). Older daemons leave them empty on the wire (#148).
         steering: Vec::new(),
         finished_requests: Vec::new(),
-        transcript,
-        tool_context,
-        messages,
+        transcript_start: None,
+        has_older: false,
+        transcript: Vec::new(),
+        tool_context: Vec::new(),
+        components: Vec::new(),
+        messages: Vec::new(),
         workspace_root: session.workspace_root,
         cwd: session.cwd,
         git_branch: session.git_branch,
@@ -2151,72 +1624,6 @@ mod workspace_slug_tests {
 mod history_search_tests {
     use super::*;
 
-    #[test]
-    fn match_rank_prefers_exact_over_lexical_over_fuzzy() {
-        assert_eq!(match_rank(HistoryMatchKind::Exact), 3);
-        assert_eq!(match_rank(HistoryMatchKind::Lexical), 2);
-        assert_eq!(match_rank(HistoryMatchKind::Fuzzy), 1);
-    }
-
-    #[test]
-    fn compare_history_hits_orders_by_kind_score_timestamp_then_id() {
-        use HistoryMatchKind::{Exact, Fuzzy, Lexical};
-
-        let session_id = SessionId::new_v4();
-        let mut hits: Vec<_> = [
-            ("z-zero", Exact, 1.0, Some(0)),
-            ("fuzzy", Fuzzy, 4.0, Some(400)),
-            ("a-zero", Exact, 1.0, Some(0)),
-            ("lexical", Lexical, 3.0, Some(300)),
-            ("older", Exact, 1.0, Some(100)),
-            ("b-missing", Exact, 1.0, None),
-            ("higher-score", Exact, 2.0, Some(1)),
-            ("newer", Exact, 1.0, Some(200)),
-        ]
-        .into_iter()
-        .map(
-            |(hit_id, match_kind, score, timestamp_ms)| HistorySearchHit {
-                hit_id: hit_id.into(),
-                session_id,
-                session_title: "Recall fixture".into(),
-                role: "user".into(),
-                excerpt: "remember this".into(),
-                timestamp_ms,
-                workspace_root: None,
-                score,
-                match_kind,
-            },
-        )
-        .collect();
-
-        hits.sort_by(compare_history_hits);
-
-        assert_eq!(
-            hits.iter()
-                .map(|hit| hit.hit_id.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "higher-score",
-                "newer",
-                "older",
-                "a-zero",
-                "b-missing",
-                "z-zero",
-                "lexical",
-                "fuzzy",
-            ]
-        );
-    }
-
-    #[test]
-    fn normalized_phrase_trims_collapses_whitespace_and_lowercases() {
-        assert_eq!(
-            normalized_phrase(" \tReCALL  \tThis\n\nPHRASE\t "),
-            "recall this phrase"
-        );
-        assert_eq!(normalized_phrase(" \t\n "), "");
-    }
-
     fn stored_session(messages: Vec<Message>) -> Session {
         Session {
             id: SessionId::new_v4(),
@@ -2286,47 +1693,6 @@ mod history_search_tests {
     }
 
     #[test]
-    fn history_search_store_budget_rejects_before_deserialization() {
-        let tmp = tempfile::tempdir().unwrap();
-        let first = tmp.path().join("first.json");
-        let second = tmp.path().join("second.json");
-        std::fs::write(&first, "123456").unwrap();
-        std::fs::write(&second, "abcdef").unwrap();
-
-        let error = enforce_history_search_store_budget(&[first, second], 10).unwrap_err();
-        let capacity = error
-            .downcast_ref::<HistorySearchCapacityError>()
-            .expect("typed capacity error");
-        assert_eq!(capacity.observed_bytes, 12);
-        assert_eq!(capacity.max_bytes, 10);
-    }
-
-    #[test]
-    fn history_search_bounded_read_catches_growth_after_preflight() {
-        let tmp = tempfile::tempdir().unwrap();
-        let first = tmp.path().join("first.json");
-        let second = tmp.path().join("second.json");
-        std::fs::write(&first, "1234").unwrap();
-        std::fs::write(&second, "abcd").unwrap();
-        let paths = vec![first, second.clone()];
-        enforce_history_search_store_budget(&paths, 10).unwrap();
-
-        // Simulate an atomic replacement or growth between metadata preflight
-        // and the later open/read pass.
-        std::fs::write(&second, "abcdefgh").unwrap();
-        let mut observed = 0;
-        assert!(read_history_file_bounded(&paths[0], &mut observed, 10)
-            .unwrap()
-            .is_some());
-        let error = read_history_file_bounded(&paths[1], &mut observed, 10).unwrap_err();
-        let capacity = error
-            .downcast_ref::<HistorySearchCapacityError>()
-            .expect("typed capacity error");
-        assert_eq!(capacity.observed_bytes, 11);
-        assert_eq!(capacity.max_bytes, 10);
-    }
-
-    #[test]
     fn history_search_ranks_display_text_and_excludes_tool_payloads() {
         let tmp = tempfile::tempdir().unwrap();
         let mut lexical = Message::user_text("Ocean is calm today; the blue horizon is clear.");
@@ -2353,7 +1719,9 @@ mod history_search_tests {
         ]);
         save(tmp.path(), &session).unwrap();
 
-        let hits = search_history(tmp.path(), "blue ocean", 20).unwrap();
+        let hits = SessionIndex::new(tmp.path())
+            .search("blue ocean", 20)
+            .unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].match_kind, HistoryMatchKind::Exact);
         assert_eq!(hits[0].role, "assistant");
@@ -2365,7 +1733,8 @@ mod history_search_tests {
             .iter()
             .all(|hit| hit.hit_id.starts_with(&session.id.to_string())));
         assert!(
-            search_history(tmp.path(), "private reasoning sentinel", 20)
+            SessionIndex::new(tmp.path())
+                .search("private reasoning sentinel", 20)
                 .unwrap()
                 .is_empty(),
             "provider thinking must not enter history search"
@@ -2404,12 +1773,12 @@ mod history_search_tests {
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("malformed.json"), "not json").unwrap();
 
-        let first = search_history(tmp.path(), "blnch", 1).unwrap();
-        let second = search_history(tmp.path(), "blnch", 1).unwrap();
+        let first = SessionIndex::new(tmp.path()).search("blnch", 1).unwrap();
+        let second = SessionIndex::new(tmp.path()).search("blnch", 1).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].match_kind, HistoryMatchKind::Fuzzy);
-        assert!(first[0].excerpt.chars().count() <= HISTORY_EXCERPT_CHARS);
+        assert!(first[0].excerpt.chars().count() <= 240);
         assert!(first[0].excerpt.contains("blazing nightly cargo h"));
         assert!(first[0].excerpt.starts_with('…'));
         assert!(first[0].excerpt.ends_with('…'));

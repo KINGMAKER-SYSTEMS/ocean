@@ -1185,9 +1185,7 @@ impl App {
         session: crate::shell::sessions::Session,
     ) -> anyhow::Result<()> {
         let id = AgentSessionId(uuid::Uuid::parse_str(&session.id)?);
-        self.chat
-            .load_history(crate::shell::sessions::load_transcript(&session.path));
-        self.bind_session_with(id, false);
+        self.show_session(id);
         if self.compacting_session != Some(id) && !self.sessions_requiring_sync.contains(&id) {
             self.spawn_session_activity_probe(id, self.session_binding_generation, 0, false, false);
         }
@@ -1197,8 +1195,7 @@ impl App {
         // `--session` startup path reports the correct `resume` source to Herdr.
         let resume = Action::ResumeSession {
             id,
-            path: session.path.clone(),
-            cwd: session.cwd.clone(),
+            cwd: session.cwd,
         };
         let _ = self.tray.update(&resume);
         self.herdr.observe(&resume, self.session_id);
@@ -1206,6 +1203,15 @@ impl App {
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
+    }
+
+    /// Load what session `id` holds and follow it from there. Without its file
+    /// on this machine, the daemon replays the events it still has.
+    fn show_session(&mut self, id: AgentSessionId) {
+        let file = crate::shell::sessions::find_session_path(&id.to_string());
+        let history = file.as_deref().map(crate::shell::sessions::load_transcript);
+        self.chat.load_history(history.unwrap_or_default());
+        self.bind_session_with(id, file.is_none());
     }
 
     fn sync_resume(&mut self) {
@@ -3850,6 +3856,7 @@ impl App {
                     }
                 }
             }
+            Action::RefreshRailSessions => self.request_rail_sessions(),
             Action::RailSessionsLoaded {
                 generation,
                 title_epoch,
@@ -3865,7 +3872,7 @@ impl App {
                     }
                 }
             }
-            Action::ResumeSession { id, path, cwd } => {
+            Action::ResumeSession { id, cwd } => {
                 self.pending_interrupt_send = None;
                 if self
                     .pending_new_session
@@ -3880,15 +3887,7 @@ impl App {
                 if !self.set_active_project(cwd.clone()) {
                     return;
                 }
-                let local_path = crate::shell::sessions::find_session_path(&id.0.to_string());
-                let baseline_path = if local_path.as_os_str().is_empty() {
-                    path
-                } else {
-                    &local_path
-                };
-                self.chat
-                    .load_history(crate::shell::sessions::load_transcript(baseline_path));
-                self.bind_session_with(*id, baseline_path.as_os_str().is_empty());
+                self.show_session(*id);
                 self.rail.live_id = Some(id.0.to_string());
                 if self.compacting_session != Some(*id)
                     && !self.sessions_requiring_sync.contains(id)
@@ -5007,12 +5006,8 @@ impl App {
                 session.title = title.to_string();
             }
         }
-        if !self.rail.set_session_title(&id, title) {
-            if self.show_sessions {
-                self.request_rail_sessions();
-            } else {
-                self.rail_dirty = true;
-            }
+        if !self.rail.set_session_title(&id, title) && self.show_sessions {
+            self.request_rail_sessions();
         }
     }
 
@@ -5038,7 +5033,7 @@ impl App {
 
     fn set_sessions_visible(&mut self, visible: bool) {
         self.show_sessions = visible;
-        if visible && self.rail_dirty {
+        if visible {
             self.request_rail_sessions();
         }
     }
@@ -5049,7 +5044,6 @@ impl App {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.rail_dirty = true;
             return;
         };
         self.rail_loading = true;
@@ -5058,13 +5052,18 @@ impl App {
         let generation = self.rail_refresh_generation;
         let title_epoch = self.session_title_epoch;
         let root = self.rail.root().to_path_buf();
+        let client = self.client.clone();
         let tx = self.actions_tx.clone();
-        handle.spawn_blocking(move || {
-            let sessions = crate::shell::sessions::discover(&root);
+        handle.spawn(async move {
+            let found = crate::shell::sessions::discover_for_resume(&client, &root, false).await;
             let _ = tx.send(Action::RailSessionsLoaded {
                 generation,
                 title_epoch,
-                sessions,
+                sessions: if found.fell_back_global {
+                    Vec::new()
+                } else {
+                    found.sessions
+                },
             });
         });
     }
@@ -5810,50 +5809,18 @@ impl App {
         self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
         let title_epoch = self.session_title_epoch;
-        let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
         let client = self.client.clone();
         tokio::spawn(async move {
-            let remote = client.resume_sessions(&workspace_root, show_all).await;
-            let mut hidden = crate::shell::sessions::HiddenCounts::default();
-            let (sessions, fell_back_global) = match remote {
-                Ok(sessions) => {
-                    let scoped = sessions
-                        .iter()
-                        .any(|s| !s.cwd.as_os_str().is_empty() && s.cwd.starts_with(&root));
-                    if scoped {
-                        (
-                            sessions
-                                .into_iter()
-                                .filter(|s| s.cwd.starts_with(&root))
-                                .collect(),
-                            false,
-                        )
-                    } else {
-                        (sessions, true)
-                    }
-                }
-                Err(_) => {
-                    let found = tokio::task::spawn_blocking(move || {
-                        crate::shell::sessions::discover_for_resume(&root, show_all)
-                    })
-                    .await;
-                    match found {
-                        Ok(found) => {
-                            hidden = found.hidden;
-                            (found.sessions, found.fell_back_global)
-                        }
-                        Err(_) => (Vec::new(), false),
-                    }
-                }
-            };
+            let root = Path::new(&workspace_root);
+            let found = crate::shell::sessions::discover_for_resume(&client, root, show_all).await;
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all: show_all,
                 title_epoch,
-                fell_back_global,
-                hidden,
-                sessions,
+                fell_back_global: found.fell_back_global,
+                hidden: found.hidden,
+                sessions: found.sessions,
             });
         });
     }
@@ -5950,7 +5917,6 @@ impl App {
         self.launch_open = false;
         self.dispatch(Action::ResumeSession {
             id: AgentSessionId(id),
-            path: session.path,
             cwd: session.cwd,
         });
     }
@@ -7792,7 +7758,7 @@ impl App {
                                     &session.cwd,
                                     Some(home.as_path()),
                                 )),
-                                sanitize_line(&crate::shell::sessions::ago(session.mtime)),
+                                sanitize_line(&crate::shell::sessions::ago(session.updated_ms)),
                             )
                         })
                         .collect()
@@ -11853,7 +11819,6 @@ mod tests {
         let cwd = PathBuf::from(app.workspace_root.clone());
         app.dispatch(Action::ResumeSession {
             id: resume_session,
-            path: PathBuf::from("/not-read-while-pending-new"),
             cwd,
         });
 
@@ -11907,13 +11872,12 @@ mod tests {
         crate::shell::sessions::Session {
             id: uuid::Uuid::from_u128(index + 1).to_string(),
             title: title.into(),
-            cwd: root.clone(),
+            cwd: root,
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
             user_messages: 2,
-            mtime: index as u64,
-            path: root.join("session.json"),
+            updated_ms: index as u64,
         }
     }
 
@@ -12307,9 +12271,8 @@ mod tests {
         app.launch_apply();
         assert!(app.resume_open && app.resume_loading);
 
-        // Discovery scans the operator's real `~/.config/ocean-rs/sessions`
-        // archive (spawn_blocking + serde over every record; 700+ files / 55MB
-        // on a long-lived box). The assertion is about the action-channel
+        // No daemon answers this client, so discovery reads the operator's real
+        // session files. The assertion is about the action-channel
         // plumbing — discovery RETURNS through the channel — not its latency,
         // so the bound is generous to stay honest on large archives and busy
         // machines.
@@ -12385,10 +12348,10 @@ mod tests {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs();
+            .as_millis() as u64;
         let mut session = resumable_session(4, "alpha\t\u{1b}beta");
         session.cwd = App::home_dir().join("ocean-resume-row\t\u{1b}name");
-        session.mtime = now;
+        session.updated_ms = now;
         app.resume_sessions = vec![session];
 
         let screen = render_app_to_string(&mut app, 96, 24);
@@ -14066,7 +14029,6 @@ mod tests {
                 )))),
                 _ => app.dispatch(Action::ResumeSession {
                     id: session_id,
-                    path: PathBuf::from(&app.workspace_root).join("absent.json"),
                     cwd: PathBuf::from(&app.workspace_root),
                 }),
             }

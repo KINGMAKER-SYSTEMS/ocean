@@ -35,7 +35,7 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    Session as StoredSession, SessionGoalError, TitleSource, SESSION_GOAL_MAX_BYTES,
+    Session as StoredSession, SessionGoalError, SessionWindow, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -208,29 +208,8 @@ pub const MAX_LIST_LIMIT: usize = 1000;
 /// Default and maximum result counts for transcript history search.
 pub const DEFAULT_HISTORY_SEARCH_LIMIT: usize = 20;
 pub const MAX_HISTORY_SEARCH_LIMIT: usize = 50;
-/// Bound request work before any transcript files are opened.
+/// Bound request work before any transcript text is read.
 pub const MAX_HISTORY_SEARCH_QUERY_CHARS: usize = 512;
-/// Maximum cumulative size of persisted session files searched by one request.
-pub const MAX_HISTORY_SEARCH_STORE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Search-capacity error returned before raw session files are deserialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistorySearchCapacityError {
-    pub observed_bytes: u64,
-    pub max_bytes: u64,
-}
-
-impl std::fmt::Display for HistorySearchCapacityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "transcript history store is {} bytes; search budget is {} bytes",
-            self.observed_bytes, self.max_bytes
-        )
-    }
-}
-
-impl std::error::Error for HistorySearchCapacityError {}
 
 /// Persisted session-model configuration used by daemon selection and config
 /// projection. `config_revision > 0` proves at least one explicit config RPC
@@ -297,8 +276,8 @@ impl SessionModelConfig {
     }
 }
 
-/// Classification of a deterministic transcript-text match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Classification of a deterministic transcript-text match, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryMatchKind {
     Exact,
@@ -375,7 +354,7 @@ fn sort_projects_newest_first(projects: &mut [Project]) {
 /// This is the in-memory counterpart to the store's SQL `LIMIT + 1` sentinel:
 /// the file-backed session/project stores load their (already bounded by the
 /// filesystem) set and slice it here, so a single response is still capped.
-fn paginate_by_id<T>(
+pub fn paginate_by_id<T>(
     items: Vec<T>,
     after: Option<&str>,
     limit: Option<usize>,
@@ -661,6 +640,8 @@ impl OwnedPlugins {
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
+    /// Answers for the whole session store without reading every file.
+    session_index: Arc<session::SessionIndex>,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -784,6 +765,7 @@ impl AgentRuntime {
         let daemon_config = config::DaemonConfig::load(&config_dir).unwrap_or_default();
         let runtime = Self {
             config_dir: config_dir.clone(),
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(
                 BuiltinProvider::with_artifact_state(&config_dir),
@@ -2242,10 +2224,22 @@ impl AgentRuntime {
         &self,
         workspace_root: Option<&str>,
     ) -> anyhow::Result<Vec<SessionSummary>> {
-        session::list(&self.config_dir, workspace_root)
+        self.session_index.list(workspace_root, None)
     }
 
-    /// Test-only observation: how often the session list and the resume load
+    /// The whole list for the page after `cursor`, a session id. A later page gets
+    /// it as the page before it did, so that reading a long list looks through the
+    /// store once.
+    pub fn list_sessions_for_page(
+        &self,
+        workspace_root: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        let after = cursor.and_then(|cursor| SessionId::parse_str(cursor).ok());
+        self.session_index.list(workspace_root, after)
+    }
+
+    /// Test-only observation: how often the session index and the resume load
     /// have read each session file in this runtime's store. Compiled only for
     /// this crate's own tests or under the `test-observe` feature, which
     /// production builds never enable.
@@ -2266,31 +2260,12 @@ impl AgentRuntime {
             query.chars().count() <= MAX_HISTORY_SEARCH_QUERY_CHARS,
             "history search query exceeds {MAX_HISTORY_SEARCH_QUERY_CHARS} characters",
         );
-        session::search_history(
-            &self.config_dir,
+        self.session_index.search(
             query,
             limit
                 .unwrap_or(DEFAULT_HISTORY_SEARCH_LIMIT)
                 .clamp(1, MAX_HISTORY_SEARCH_LIMIT),
         )
-    }
-
-    /// One bounded page of sessions (OCEAN-250), optionally scoped to a workspace.
-    ///
-    /// Sessions come back newest-first (`updated_ms DESC, id DESC`) exactly as
-    /// [`Self::list_sessions`] orders them; this slices that order by the `after`
-    /// cursor (a session id) and caps the page via [`clamp_list_limit`]. The
-    /// returned [`Page`] carries `next_cursor` (the last returned session's id, to
-    /// replay as the next `after`) and `has_more`. Page to the end by repeating
-    /// with `after = next_cursor` until `has_more` is false.
-    pub fn list_sessions_page(
-        &self,
-        workspace_root: Option<&str>,
-        after: Option<&str>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Page<SessionSummary>> {
-        let all = session::list(&self.config_dir, workspace_root)?;
-        Ok(paginate_by_id(all, after, limit, |s| s.id.to_string()))
     }
 
     /// Resolve the workspace root for an arbitrary cwd. Exposed so callers
@@ -2525,6 +2500,18 @@ impl AgentRuntime {
     pub fn session_detail_optional(&self, id: SessionId) -> anyhow::Result<Option<SessionDetail>> {
         session::load_resumable(&self.config_dir, id)
             .map(|session| session.map(session::session_detail))
+    }
+
+    /// Part of a session: what a client needs to open one of any length at its
+    /// newest messages and scroll back. Unlike the whole detail it leaves out
+    /// the raw persisted messages.
+    pub fn session_window(
+        &self,
+        id: SessionId,
+        window: SessionWindow,
+    ) -> anyhow::Result<Option<SessionDetail>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| session::session_window(session, window)))
     }
 
     /// Read the persisted model/provider and explicit-pin provenance in one
@@ -2867,7 +2854,8 @@ impl AgentRuntime {
     /// persisted identity from here, then still runs the sweep. An unreadable
     /// store yields nothing here and is reported by the sweep.
     pub fn interrupted_turn_sessions(&self) -> Vec<session::Session> {
-        session::recovery_candidates(&self.config_dir)
+        self.session_index
+            .unfinished()
             .map(|(sessions, _)| sessions)
             .unwrap_or_default()
     }
@@ -2877,7 +2865,7 @@ impl AgentRuntime {
     /// failure for one session is returned in the error list without stopping
     /// recovery of later sessions.
     pub fn interrupt_unfinished_turns(&self) -> Vec<anyhow::Error> {
-        let (sessions, mut errors) = match session::recovery_candidates(&self.config_dir) {
+        let (sessions, mut errors) = match self.session_index.unfinished() {
             Ok(result) => result,
             Err(error) => return vec![error],
         };
@@ -2962,8 +2950,9 @@ impl AgentRuntime {
     /// Startup only, read-only: every authoritative session copy the last
     /// sweep left owing a restart continuation.
     pub fn pending_continuations(&self) -> Vec<(SessionId, PendingContinuation)> {
-        session::pending_continuations(&self.config_dir)
-            .map(|sessions| {
+        self.session_index
+            .owing_continuation()
+            .map(|(sessions, _)| {
                 sessions
                     .into_iter()
                     .filter_map(|session| {
@@ -12490,6 +12479,7 @@ done
     ) -> AgentRuntime {
         let state = state_from_provider_config(provider_config).unwrap();
         AgentRuntime {
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
@@ -17459,55 +17449,6 @@ done
     }
 
     #[test]
-    fn list_sessions_page_is_bounded_and_pageable() {
-        let config_dir = temp_config_dir("list-sessions-page");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-
-        // Three sessions in the same workspace (the default cwd ".").
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let (id, _, _) = runtime.create_session(".", None).unwrap();
-            ids.push(id);
-        }
-
-        // Page of 2 then the rest via the cursor; union is all three, no dupes.
-        // (scope = None ⇒ all workspaces.)
-        let page1 = runtime.list_sessions_page(None, None, Some(2)).unwrap();
-        assert_eq!(page1.items.len(), 2);
-        assert!(page1.has_more);
-        let cursor = page1.next_cursor.clone().expect("more ⇒ cursor");
-
-        let page2 = runtime
-            .list_sessions_page(None, Some(&cursor), Some(2))
-            .unwrap();
-        assert_eq!(
-            page2.items.len(),
-            1,
-            "one session left after the first page"
-        );
-        assert!(!page2.has_more);
-        assert_eq!(page2.next_cursor, None);
-
-        let mut seen: Vec<SessionId> = page1.items.iter().map(|s| s.id).collect();
-        seen.extend(page2.items.iter().map(|s| s.id));
-        seen.sort();
-        let mut expected = ids.clone();
-        expected.sort();
-        assert_eq!(seen, expected, "paging covers every session exactly once");
-
-        // Default cap is bounded (not unbounded): with 3 sessions and no limit,
-        // the first default page holds all three and reports no more.
-        let page_default = runtime.list_sessions_page(None, None, None).unwrap();
-        assert_eq!(page_default.items.len(), 3);
-        assert!(!page_default.has_more);
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
     fn list_sessions_carries_client_type_cwd_and_user_count() {
         let config_dir = temp_config_dir("list-sessions-summary-fields");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
@@ -17528,7 +17469,9 @@ done
         legacy.updated_ms = s.updated_ms - 1;
         session::save(&config_dir, &legacy).unwrap();
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let got = listed.iter().find(|x| x.id == s.id).unwrap();
         assert_eq!(got.client_type.as_deref(), Some("tui"));
         assert_eq!(got.cwd.as_deref(), Some("/tmp/project-a/app"));
@@ -17571,7 +17514,9 @@ done
             session::save(&config_dir, session).unwrap();
         }
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let roots: Vec<&str> = listed
             .iter()
             .map(|session| session.workspace_root.as_deref().unwrap_or(""))

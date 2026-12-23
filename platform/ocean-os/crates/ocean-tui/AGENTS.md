@@ -135,39 +135,35 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the PTY is left alone because it may hold a live shell.
 - The `shell/` workbench is the sole TUI. Do not reintroduce `--legacy`, nested TUI session resume, Track-0 room tabs, the mesh parity subcommand, or room-scoped `AgentTurnRequest` fields.
 - Do not introduce agent/session logic into the TUI; session state lives in the daemon via `ocean-agent`.
-- Session discovery and `--session` resolve (`shell/sessions.rs`) read the
-  daemon's own store: `sessions_dir()` is the daemon config dir
-  (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
-  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::default_config_dir`
-  and its injected-value twin `config_dir_from`) plus `sessions`. Never join
-  `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
-  would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `latest_interactive`
-  returns the newest record whose `client_type` is exactly `tui` and whose
-  `workspace_root` (or `cwd`) falls under the project root, otherwise the
-  newest TUI session in the store. Any other `client_type`, including a
-  missing field, stays out of that selection. `ocean --continue` / `-c`
-  (conflicting with `--session` / `OCEAN_SESSION`) calls `latest_interactive`
-  from `shell::run`, resumes the match via `resume_initial_session`, or falls
+- The resume picker, the session rail and `--continue` find sessions through
+  one function, `discover_for_resume` (`shell/sessions.rs`). It asks the daemon,
+  which lists them without opening a session file; never walk the store while a
+  daemon answers. Only when none does are the files on this machine read. Either
+  way it offers the sessions that ran in the project root or beneath it, newest
+  first, else those of every other workspace with `fell_back_global: true`.
+  Unless `include_all` is set they are chats by the shared
+  `ocean_core::is_interactive_session` rule (a record without a `client_type`
+  needs 2+ real user messages; any cwd under `*/factory/worktrees/*` is headless
+  whatever its client), and the others are counted by kind (`HiddenCounts`).
+- `--session` (`resolve`) matches an id or its prefix against the names of the
+  session files and reads only the files that match.
+- Those files are the daemon's own store: `sessions_dir()` is the daemon config
+  dir (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
+  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::config_dir_from`) plus
+  `sessions`. Never join `$HOME/.config/ocean-rs` directly — with a config-dir
+  override set the TUI would report "session not found" or list another
+  profile's sessions, and with no `HOME` it fell back to a relative path.
+- `ocean --continue` / `-c` (conflicting with `--session` / `OCEAN_SESSION`)
+  resumes the first session of that list via `resume_initial_session`, or falls
   back to the normal startup chooser (`launch_open = true`) with an ephemeral
   bottom-row notice (`"no previous interactive session found"`) set after the
-  splash via `App::set_notice`. `CLIENT_TAGS` mirrors every
-  flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
-  desktop-app turns); add a tag there when the taxonomy grows, or rail titles
-  and resumed history leak the raw tag. `discover` filters through
-  `is_interactive_client`, keeping that interactive `surface_flag` client set
-  (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
-  `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
-  `None` records, and hiding every other client. `discover_for_resume` (and its
-  injected-store twin `discover_for_resume_in`) shares the same
-  `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
-  applies `is_interactive_client` unless `include_all` is set, returns
-  in-root matches newest-first with `fell_back_global: false`, and falls back
-  to matching sessions from other workspaces newest-first with
-  `fell_back_global: true` when the current root has no matching sessions.
-  The resume picker calls `discover_for_resume` off the input thread.
-  `/resume` opens this picker (`Action::OpenResume`); `/sessions` still
-  focuses the session rail. Typing filters rows by title, cwd, or an id
+  splash via `App::set_notice`.
+- `CLIENT_TAGS` mirrors every flag `ocean-agent`'s `surface_flag` emits
+  (including `TAURI` for desktop-app turns); add a tag there when the taxonomy
+  grows, or titles read from files and resumed history leak the raw tag.
+- `/resume` opens the resume picker (`Action::OpenResume`); `/sessions` focuses
+  the session rail, which lists its sessions when it is shown and on `r`. In the
+  picker, typing filters rows by title, cwd, or an id
   prefix (`matches_resume_query`); Backspace widens the list, and Esc
   clears a non-empty query before it closes the picker. `Ctrl+a` toggles
   `include_all` (`^a all` / `^a interactive`); `Ctrl+r` refreshes.
@@ -175,17 +171,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   completion whose workspace or `include_all` does not match the open
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
-  or a global fallback is active, and an empty fallback does not claim
-  a session. The default view also appends hidden counts from the disk scan
-  (`13 foreman threads, 2,187 factory runs hidden`; `HiddenCounts` in
-  `ResumeDiscovery`, empty for the daemon list, which cannot count them).
+  or a global fallback is active, and an empty fallback does not claim that
+  the sessions are missing from this workspace. The default view also appends the
+  hidden counts (`13 foreman threads, 2,187 factory runs hidden`).
   Show-all orders rows chats, foreman, factory (by `owner/repo`), headless via
   `ocean_core::classify_session` (`group_sessions`) and tags each row
-  (`[factory owner/repo]`). Display only. `latest_interactive` classifies through
-  `ocean_core::is_interactive_session` with `Session.user_messages`
-  (legacy `None` records need 2+ real user messages; any cwd under
-  `*/factory/worktrees/*` is headless regardless of client type).
-  the sessions are missing from this workspace. A non-empty session list
+  (`[factory owner/repo]`). Display only. A non-empty session list
   with no filter hits shows `no matching sessions`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.

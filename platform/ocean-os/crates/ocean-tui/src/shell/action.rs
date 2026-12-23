@@ -495,7 +495,7 @@ pub enum Action {
         generation: u64,
         status: crate::shell::git::Status,
     },
-    /// Blocking session discovery for the startup resume picker completed.
+    /// Session discovery for the startup resume picker completed.
     /// `workspace_root` and `include_all` discard a late result from an
     /// earlier root or show-all toggle; `title_epoch` reconciles titles
     /// confirmed after the scan started. `fell_back_global` is set when the
@@ -505,23 +505,24 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
-        /// Non-interactive sessions the default view omits; empty when the
-        /// source cannot count them (daemon list) or show-all is on.
+        /// Non-interactive sessions the default view omits; empty when
+        /// show-all is on.
         hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
-    /// Blocking session discovery for the left session rail completed.
+    /// List the sessions of the left rail again.
+    RefreshRailSessions,
+    /// Session discovery for the left session rail completed.
     RailSessionsLoaded {
         generation: u64,
         title_epoch: u64,
         sessions: Vec<crate::shell::sessions::Session>,
     },
-    /// Resume a session natively in the chat: load its transcript from `path`,
-    /// bind future turns to `id`, and re-root the workbench to `cwd` (the dir
-    /// the session ran in) so files/graph/turns follow the session.
+    /// Resume a session natively in the chat: load its transcript, bind future
+    /// turns to `id`, and re-root the workbench to `cwd` (the dir the session
+    /// ran in) so files/graph/turns follow the session.
     ResumeSession {
         id: AgentSessionId,
-        path: PathBuf,
         cwd: PathBuf,
     },
     /// A global `/v1/events` envelope (permission requests/decisions ride here).

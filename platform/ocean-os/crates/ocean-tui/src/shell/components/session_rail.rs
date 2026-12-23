@@ -8,7 +8,8 @@
 //! cyan accent bar on the selected row, and a live `●` dot on the session currently open in the chat/PTY.
 //!
 //! Enter on a header toggles the node; Enter on a session resumes it natively
-//! into the chat; `t` opens the session in the embedded terminal; `r` rescans.
+//! into the chat; `t` opens the session in the embedded terminal; `r` lists the
+//! sessions again.
 //!
 //! (The old per-row `OC` badge was a CTRL remnant from when the rail organized
 //! by harness — Ocean only serves itself now, so it's gone.)
@@ -32,7 +33,7 @@ use crate::shell::{
     component::Component,
     panel,
     rail::{self, RowState},
-    sessions::{ago, discover, Session},
+    sessions::{ago, Session},
     theme::{self, g},
 };
 
@@ -91,6 +92,8 @@ const PLUS_ZONE: u16 = 8;
 
 pub struct SessionRailComponent {
     root: PathBuf,
+    /// Whether the sessions have been listed yet.
+    loaded: bool,
     groups: Vec<DirGroup>,
     selected: usize,
     scroll: usize,
@@ -103,10 +106,10 @@ pub struct SessionRailComponent {
 
 impl SessionRailComponent {
     pub fn new(root: PathBuf) -> Self {
-        let groups = build_groups(&root, discover(&root));
         Self {
             root,
-            groups,
+            loaded: false,
+            groups: Vec::new(),
             selected: 0,
             scroll: 0,
             live_id: None,
@@ -178,11 +181,9 @@ impl SessionRailComponent {
         found
     }
 
-    pub fn refresh(&mut self) {
-        self.replace_sessions(discover(&self.root));
-    }
-
     pub fn replace_sessions(&mut self, sessions: Vec<Session>) {
+        self.loaded = true;
+        let selected = self.selected_row().map(|row| self.row_key(row));
         // Preserve expansion across a rescan: dir keys, and dir+branch
         // composite keys (a NUL join — neither side can contain one).
         let had_groups = !self.groups.is_empty();
@@ -212,14 +213,29 @@ impl SessionRailComponent {
                 }
             }
         }
-        let n = self.rows().len();
-        if self.selected >= n {
-            self.selected = n.saturating_sub(1);
-        }
+        // The selection stays on its row when others appear above it.
+        let rows = self.rows();
+        self.selected = selected
+            .and_then(|key| rows.iter().position(|row| self.row_key(*row) == key))
+            .unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
     }
 
     fn selected_row(&self) -> Option<Row> {
         self.rows().get(self.selected).copied()
+    }
+
+    /// What a row shows, whatever its position: directory, branch, session.
+    fn row_key(&self, row: Row) -> (String, Option<String>, Option<String>) {
+        let (di, bi) = match row {
+            Row::Dir(di) => (di, None),
+            Row::Branch(di, bi) | Row::Session(di, bi, _) => (di, Some(bi)),
+        };
+        let dir = &self.groups[di];
+        (
+            dir.key.clone(),
+            bi.map(|bi| dir.branches[bi].key.clone()),
+            self.session_at(row).map(|session| session.id.clone()),
+        )
     }
 
     /// Enter: toggle a header, or resume a session.
@@ -254,7 +270,6 @@ impl SessionRailComponent {
         let uuid = uuid::Uuid::parse_str(&s.id).ok()?;
         Some(Action::ResumeSession {
             id: AgentSessionId(uuid),
-            path: s.path.clone(),
             cwd: s.cwd.clone(),
         })
     }
@@ -298,10 +313,7 @@ impl Component for SessionRailComponent {
                 self.move_sel(1);
                 None
             }
-            KeyCode::Char('r') => {
-                self.refresh();
-                None
-            }
+            KeyCode::Char('r') => Some(Action::RefreshRailSessions),
             KeyCode::Enter => self.activate(),
             // `n` (or `+`): new session in the selected row's dir/branch.
             KeyCode::Char('n') | KeyCode::Char('+') => {
@@ -356,7 +368,12 @@ impl Component for SessionRailComponent {
         self.body_rect = body;
 
         if self.groups.is_empty() {
-            rail::draw_empty(frame, body, "No sessions in this workspace");
+            let text = if self.loaded {
+                "No sessions in this workspace"
+            } else {
+                "Loading sessions"
+            };
+            rail::draw_empty(frame, body, text);
             panel::footer(frame, area, " n  new session");
             return;
         }
@@ -442,7 +459,7 @@ impl Component for SessionRailComponent {
                 Row::Session(di, bi, si) => {
                     let s = &self.groups[di].branches[bi].sessions[si];
                     let live = self.live_id.as_deref() == Some(s.id.as_str());
-                    let ago_s = ago(s.mtime);
+                    let ago_s = ago(s.updated_ms);
                     // two levels of indent + a live-dot slot, matching the
                     // tree's "  " depth step.
                     let dot = if live { g("● ", "* ") } else { "  " };
@@ -512,7 +529,7 @@ fn build_groups(root: &std::path::Path, sessions: Vec<Session>) -> Vec<DirGroup>
             let mut branches: Vec<BranchGroup> = by_branch
                 .into_iter()
                 .map(|(bkey, mut sessions)| {
-                    sessions.sort_by_key(|s| std::cmp::Reverse(s.mtime));
+                    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
                     // `+ new` roots where this branch's latest session actually
                     // ran — the branch's live checkout — not a path guessed
                     // from the label.
@@ -531,8 +548,8 @@ fn build_groups(root: &std::path::Path, sessions: Vec<Session>) -> Vec<DirGroup>
                 .collect();
             // Most-recently-active branch first (by its newest session).
             branches.sort_by(|a, b| {
-                let am = a.sessions.first().map(|s| s.mtime).unwrap_or(0);
-                let bm = b.sessions.first().map(|s| s.mtime).unwrap_or(0);
+                let am = a.sessions.first().map(|s| s.updated_ms).unwrap_or(0);
+                let bm = b.sessions.first().map(|s| s.updated_ms).unwrap_or(0);
                 bm.cmp(&am).then_with(|| a.label.cmp(&b.label))
             });
             // The worktree key IS the cwd's path relative to root ("main" ==
@@ -566,7 +583,7 @@ fn build_groups(root: &std::path::Path, sessions: Vec<Session>) -> Vec<DirGroup>
     let newest = |d: &DirGroup| {
         d.branches
             .iter()
-            .filter_map(|b| b.sessions.first().map(|s| s.mtime))
+            .filter_map(|b| b.sessions.first().map(|s| s.updated_ms))
             .max()
             .unwrap_or(0)
     };
@@ -599,7 +616,7 @@ fn display_worktree(worktree: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn sess(id: &str, branch: Option<&str>, worktree: &str, cwd: &str, mtime: u64) -> Session {
+    fn sess(id: &str, branch: Option<&str>, worktree: &str, cwd: &str, updated_ms: u64) -> Session {
         Session {
             id: id.into(),
             title: format!("session {id}"),
@@ -608,22 +625,14 @@ mod tests {
             branch: branch.map(str::to_string),
             client_type: None,
             user_messages: 2,
-            mtime,
-            path: PathBuf::from(format!("/tmp/{id}.json")),
+            updated_ms,
         }
     }
 
     fn component(sessions: Vec<Session>) -> SessionRailComponent {
-        let root = PathBuf::from("/repo");
-        SessionRailComponent {
-            groups: build_groups(&root, sessions),
-            root,
-            selected: 0,
-            scroll: 0,
-            live_id: None,
-            focused: true,
-            body_rect: Rect::default(),
-        }
+        let mut rail = SessionRailComponent::new(PathBuf::from("/repo"));
+        rail.replace_sessions(sessions);
+        rail
     }
 
     fn render(rail: &mut SessionRailComponent, width: u16, height: u16) -> String {
@@ -869,6 +878,41 @@ mod tests {
         assert!(old.branches[0].expanded);
         assert!(!new.expanded);
         assert!(new.branches.iter().all(|b| !b.expanded));
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_session_when_the_list_is_loaded_again() {
+        let session = |id, updated_ms| sess(id, Some("main"), "main", "/repo", updated_ms);
+        let mut rail = component(vec![session("a", 100), session("b", 200)]);
+        rail.selected = 3;
+        let id = |rail: &SessionRailComponent| {
+            let row = rail.selected_row().unwrap();
+            rail.session_at(row).map(|s| s.id.clone())
+        };
+        assert_eq!(id(&rail).as_deref(), Some("a"));
+
+        rail.replace_sessions(vec![
+            session("a", 100),
+            session("b", 200),
+            session("c", 300),
+        ]);
+        assert_eq!(id(&rail).as_deref(), Some("a"));
+        rail.replace_sessions(vec![session("c", 300)]);
+        assert_eq!(id(&rail).as_deref(), Some("c"), "clamped to the last row");
+        rail.replace_sessions(Vec::new());
+        assert!(rail.selected_row().is_none());
+    }
+
+    #[test]
+    fn an_empty_rail_says_whether_it_is_still_loading() {
+        let mut rail = SessionRailComponent::new(PathBuf::from("/repo"));
+        assert!(render(&mut rail, 40, 8).contains("Loading sessions"));
+        rail.replace_sessions(Vec::new());
+        assert!(render(&mut rail, 40, 8).contains("No sessions in this workspace"));
+
+        let key = KeyEvent::new(KeyCode::Char('r'), crossterm::event::KeyModifiers::NONE);
+        let action = rail.handle_key(key);
+        assert!(matches!(action, Some(Action::RefreshRailSessions)));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease};
+use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease, SessionWindow};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -3648,6 +3648,10 @@ struct SessionListQuery {
     workspace: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    /// Only sessions that ran in this folder or beneath it, whichever
+    /// workspace each belongs to. Applied on top of the filters above.
+    #[serde(default)]
+    under: Option<String>,
     /// `?all=1` short-circuits the filter and returns every bucket.
     #[serde(default)]
     all: Option<String>,
@@ -3683,6 +3687,32 @@ impl SessionListQuery {
             );
         }
         None
+    }
+
+    /// Every session in scope, and the workspace root the scope names.
+    fn sessions(
+        &self,
+        runtime: &AgentRuntime,
+    ) -> anyhow::Result<(Option<String>, Vec<ocean_core::SessionSummary>)> {
+        let scope = self.workspace_filter(runtime);
+        let mut sessions =
+            runtime.list_sessions_for_page(scope.as_deref(), self.cursor.as_deref())?;
+        if let Some(folder) = self.under.as_deref() {
+            sessions.retain(|summary| {
+                let ran_in = summary.workspace_root.as_ref().or(summary.cwd.as_ref());
+                ran_in.is_some_and(|path| std::path::Path::new(path).starts_with(folder))
+            });
+        }
+        Ok((scope, sessions))
+    }
+
+    fn page(
+        &self,
+        sessions: Vec<ocean_core::SessionSummary>,
+    ) -> ocean_agent::Page<ocean_core::SessionSummary> {
+        ocean_agent::paginate_by_id(sessions, self.cursor.as_deref(), self.limit, |summary| {
+            summary.id.to_string()
+        })
     }
 }
 
@@ -3793,44 +3823,21 @@ fn hidden_session_counts(sessions: &[ocean_core::SessionSummary]) -> HiddenSessi
     hidden
 }
 
-fn paginate_sessions(
-    items: Vec<ocean_core::SessionSummary>,
-    cursor: Option<&str>,
-    limit: Option<usize>,
-) -> ocean_agent::Page<ocean_core::SessionSummary> {
-    let effective_limit = ocean_agent::clamp_list_limit(limit);
-    let start = cursor
-        .and_then(|cursor| items.iter().position(|item| item.id.to_string() == cursor))
-        .map_or(0, |index| index + 1);
-    let take = effective_limit.min(items.len().saturating_sub(start));
-    let has_more = items.len().saturating_sub(start) > take;
-    let page_items = items.into_iter().skip(start).take(take).collect::<Vec<_>>();
-    let next_cursor = has_more
-        .then(|| page_items.last().map(|item| item.id.to_string()))
-        .flatten();
-    ocean_agent::Page {
-        items: page_items,
-        next_cursor,
-        has_more,
-    }
-}
-
 async fn sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionListQuery>,
 ) -> Json<serde_json::Value> {
     let runtime = state.runtime.clone();
-    // The listing reads every session file, so it stays off the async workers.
+    // The listing walks the session store, so it stays off the async workers.
     let listing = tokio::task::spawn_blocking(move || {
-        let scope = q.workspace_filter(&runtime);
         // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
         // sessions no longer pours every one into a multi-MB response per poll. The
         // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
         // One pass supplies both the page and the hidden counts: the counts
         // describe the FULL in-scope list, not just this page, so a picker
         // paging through the daemon sees stable totals per query, and the
-        // store is still read exactly once per request.
-        runtime.list_sessions(scope.as_deref()).map(|all| {
+        // store is still walked exactly once per request.
+        q.sessions(&runtime).map(|(scope, all)| {
             let hidden = hidden_session_counts(&all);
             let page = if q.interactive == Some(true) {
                 // The summary carries every field the rule needs. Never load the
@@ -3844,9 +3851,9 @@ async fn sessions(
                         summary.cwd.as_deref().unwrap_or_default(),
                     )
                 });
-                paginate_sessions(sessions, q.cursor.as_deref(), q.limit)
+                q.page(sessions)
             } else {
-                let mut page = paginate_sessions(all, q.cursor.as_deref(), q.limit);
+                let mut page = q.page(all);
                 // The summary list is computed from the same persisted records
                 // the detail path reads, so `client_type` is already present;
                 // keep the field explicit even when a legacy record omits it
@@ -5386,9 +5393,18 @@ fn titles_db_path() -> std::path::PathBuf {
 async fn session(
     State(state): State<AppState>,
     Path(session_id): Path<SessionId>,
+    Query(window): Query<SessionWindow>,
 ) -> (StatusCode, Json<SessionResponse>) {
-    match state.runtime.session_detail(session_id) {
-        Ok(mut session) => {
+    let runtime = state.runtime.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        if window == SessionWindow::default() {
+            runtime.session_detail_optional(session_id)
+        } else {
+            runtime.session_window(session_id, window)
+        }
+    });
+    match read.await.unwrap_or_else(|error| Err(error.into())) {
+        Ok(Some(mut session)) => {
             enrich_session_detail(&state, &mut session).await;
             (
                 StatusCode::OK,
@@ -5399,7 +5415,7 @@ async fn session(
                 }),
             )
         }
-        Err(error) if is_not_found(&error) => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(SessionResponse {
                 ok: false,
@@ -5639,7 +5655,9 @@ async fn session_sync(
     let fence = state
         .agent_events
         .emit_session_fence(AgentSessionId(session_id));
-    match state.runtime.sync_session_with_lease(&lease) {
+    let runtime = state.runtime.clone();
+    let read = tokio::task::spawn_blocking(move || runtime.sync_session_with_lease(&lease));
+    match read.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(Some(snapshot)) => (
             StatusCode::OK,
             Json(ocean_core::SessionSyncResponse {
@@ -5708,14 +5726,6 @@ fn active_request_for_session(
                 session_run_state(status.state),
             )
         })
-}
-
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
 }
 
 async fn permissions(State(state): State<AppState>) -> Json<PermissionsResponse> {
@@ -6785,27 +6795,6 @@ async fn agent_voice(
         exact_model: false,
     };
     agent_turn(State(state), turn.into()).await
-}
-
-/// Look up the workspace binding (`cwd`, `workspace_root`) of an existing
-/// session, if it exists on disk and carries a recorded workspace. Returns
-/// `None` for an unknown session (the strict resume-vs-create check downstream
-/// in the agent loop turns that into the canonical "session not found" error)
-/// or a legacy session with no bound workspace.
-fn session_workspace_binding(
-    runtime: &AgentRuntime,
-    session_id: AgentSessionId,
-) -> Option<(String, String)> {
-    let detail = runtime.session_detail(core_sid(session_id)).ok()?;
-    match (detail.cwd, detail.workspace_root) {
-        (Some(cwd), Some(root)) => Some((cwd, root)),
-        // Defensive: workspace_root and cwd are bound together, but if only one
-        // is present, fall back to whichever we have for both fields so the
-        // binding check still has a boundary to enforce.
-        (Some(cwd), None) => Some((cwd.clone(), cwd)),
-        (None, Some(root)) => Some((root.clone(), root)),
-        (None, None) => None,
-    }
 }
 
 /// Capture the named profile once at admission. Strict callers never substitute
@@ -8827,8 +8816,7 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        let scope = q.workspace_filter(&runtime);
-        runtime.list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
+        q.sessions(&runtime).map(|(_, sessions)| q.page(sessions))
     })
     .await
     .ok()
@@ -9101,7 +9089,9 @@ async fn agent_session(
     Query(q): Query<SessionDetailQuery>,
 ) -> (StatusCode, Json<AgentSessionResponse>) {
     let core_id = core_sid(session_id);
-    match state.runtime.session_detail_optional(core_id) {
+    let runtime = state.runtime.clone();
+    let read = tokio::task::spawn_blocking(move || runtime.session_detail_optional(core_id));
+    match read.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(Some(session)) => {
             // Real cwd path: prefer the recorded cwd, fall back to the bound
             // workspace root; empty only for legacy pre-binding sessions.
@@ -9120,11 +9110,8 @@ async fn agent_session(
             // turn path's 400 shape. A scopeless read, or a legacy session with
             // no bound workspace, falls through unchanged (backward compatible).
             let requested_ws = q.requested_workspace(&state.runtime);
-            let session_ws =
-                session_workspace_binding(&state.runtime, session_id).map(|(_cwd, root)| root);
-            if let Err(err) =
-                session_detail_scope_check(requested_ws.as_deref(), session_ws.as_deref())
-            {
+            let session_ws = session.workspace_root.as_deref().or(session.cwd.as_deref());
+            if let Err(err) = session_detail_scope_check(requested_ws.as_deref(), session_ws) {
                 tracing::warn!(
                     %session_id,
                     error = %err.message(),
@@ -14855,6 +14842,8 @@ mod tests {
             pending_permissions: vec![],
             steering: vec![],
             finished_requests: vec![],
+            transcript_start: None,
+            has_older: false,
             transcript: vec![
                 transcript_entry("user", "first ask", 1_000),
                 transcript_entry("assistant", "working on it", 2_000),
@@ -14862,6 +14851,7 @@ mod tests {
                 transcript_entry("assistant", "done", 4_000),
             ],
             tool_context: vec![],
+            components: vec![],
             messages: vec![],
             workspace_root: Some("/work/repo".into()),
             cwd: Some("/work/repo/sub".into()),
@@ -16691,7 +16681,7 @@ mod tests {
         let start = source.find("async fn spawn_room_agent_turn(").unwrap();
         let turn = &source[start
             ..source[start..]
-                .find("\n}\n\n#[derive(serde::Deserialize)]")
+                .find("\n}\n\n/// Which page of a room's transcript to read.")
                 .unwrap()
                 + start];
         let registration = turn.find("register_room_agent_request_checked(").unwrap();
@@ -16980,6 +16970,7 @@ mod tests {
                 "transcript",
                 "has_more",
                 "next_seq",
+                "prev_seq",
             ],
         );
         assert_eq!(detail["aliases"], json!([]));
@@ -17071,6 +17062,7 @@ mod tests {
                 "transcript",
                 "has_more",
                 "next_seq",
+                "prev_seq",
             ],
         );
         assert_eq!(detail["aliases"], json!([]));
@@ -17104,7 +17096,14 @@ mod tests {
         let page = persistent_room_http_json(&raw);
         assert_json_object_keys(
             &page,
-            &["ok", "closed", "transcript", "next_seq", "has_more"],
+            &[
+                "ok",
+                "closed",
+                "transcript",
+                "next_seq",
+                "prev_seq",
+                "has_more",
+            ],
         );
         assert_eq!(page["ok"], true);
         assert_eq!(page["closed"], false);
@@ -22421,6 +22420,62 @@ esac
         assert_eq!(std::fs::read_dir(&bucket).unwrap().count(), 2);
         assert!(state.requests.read().await.is_empty());
         assert!(state.agent_events.history.lock().unwrap().is_empty());
+    }
+
+    /// A client opens a session at its newest messages and reads back from
+    /// there. Without a window the answer is the whole record.
+    #[tokio::test]
+    async fn session_detail_http_opens_at_the_newest_messages_on_request() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let (id, _, _) = state.runtime.create_session("/tmp/window", None).unwrap();
+        for text in ["one", "two", "three", "four", "five"] {
+            let appended = state.runtime.append_session_message(id, text.into());
+            assert!(appended.await.unwrap());
+        }
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let read = |window: String| {
+            let path = format!("/v1/sessions/{id}{window}");
+            session_config_http_request(app.clone(), Method::GET, path, None)
+        };
+        let texts = |session: &Value| {
+            let shown = session["transcript"].as_array().unwrap().iter();
+            let shown = shown.map(|entry| entry["text"].as_str().unwrap());
+            shown.collect::<Vec<_>>().join(" ")
+        };
+        let mut window = "?limit=2".to_string();
+        for (shown, has_older) in [("four five", true), ("two three", true), ("one", false)] {
+            let (status, raw) = read(window).await;
+            assert_eq!(status, StatusCode::OK);
+            let session = &session_config_response_json(&raw)["session"];
+            assert_eq!(texts(session), shown);
+            assert_eq!(session["turns"], 5);
+            assert_eq!(session["messages"], json!([]));
+            assert_eq!(session["has_older"].as_bool().unwrap_or(false), has_older);
+            let start = session["transcript_start"].as_str().unwrap();
+            let (_, again) = read(format!("?limit=1&from={start}")).await;
+            let again = &session_config_response_json(&again)["session"];
+            assert_eq!(again["transcript_start"], start);
+            assert!(texts(again).starts_with(shown) && texts(again).ends_with("five"));
+            window = format!("?limit=2&before={start}");
+        }
+        let (_, raw) = read(String::new()).await;
+        let session = &session_config_response_json(&raw)["session"];
+        assert_eq!(texts(session), "one two three four five");
+        assert_eq!(session["messages"].as_array().unwrap().len(), 5);
+        assert!(session.get("transcript_start").is_none());
+        for refused in ["?before=3", "?from=newest", "?limit=few"] {
+            assert_eq!(read(refused.into()).await.0, StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
@@ -28266,10 +28321,7 @@ esac
         let (status, Json(snap)) = room_snapshot(
             State(state.clone()),
             Path("hydrate-me".to_string()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -28311,10 +28363,7 @@ esac
         let (status, _) = room_snapshot(
             State(state.clone()),
             Path("no-such-room".to_string()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -28394,8 +28443,8 @@ esac
             State(state.clone()),
             Path("pageable".to_string()),
             Query(TranscriptQuery {
-                after_seq: None,
                 limit: Some(10),
+                ..Default::default()
             }),
         )
         .await;
@@ -28427,6 +28476,7 @@ esac
                 Query(TranscriptQuery {
                     after_seq: after,
                     limit: Some(10),
+                    ..Default::default()
                 }),
             )
             .await;
@@ -28450,10 +28500,7 @@ esac
         let (status, Json(all)) = room_transcript(
             State(state.clone()),
             Path("pageable".to_string()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -28462,6 +28509,89 @@ esac
         assert!(all["next_seq"].is_null());
 
         std::env::remove_var("OCEAN_YOLO");
+    }
+
+    /// A long room opens at its newest rows and reads back to its first one, and
+    /// every read of a room answers the same query the same way.
+    #[tokio::test]
+    async fn a_room_opens_at_its_newest_rows_and_reads_back_to_the_first() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let key = RoomKey::new("long");
+        with_rooms(&state, |store| {
+            store.create(key.clone(), "Long", None, Utc::now())?;
+            for n in 0..12 {
+                store.append_message_threaded(
+                    &key,
+                    "amy",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    &format!("line {n}"),
+                    Utc::now(),
+                    matches!(n, 4 | 11).then_some(1),
+                    None,
+                )?;
+            }
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
+        let app = room_routes().with_state(state.clone());
+        let read = |path: String| {
+            let app = app.clone();
+            async move {
+                let uri = format!("/v1/rooms/persistent/long{path}");
+                let get = axum::http::Method::GET;
+                let (status, _, raw) =
+                    persistent_room_http_request(app, get, &uri, None, false).await;
+                (status, persistent_room_http_json(&raw))
+            }
+        };
+        let seqs = |page: &Value| -> Vec<u64> {
+            let rows = page["transcript"].as_array().unwrap().iter();
+            rows.map(|row| row["seq"].as_u64().unwrap()).collect()
+        };
+
+        for path in ["", "/transcript", "/snapshot"] {
+            let (status, page) = read(format!("{path}?tail=true&limit=5")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(seqs(&page), [7, 8, 9, 10, 11], "{path}");
+            assert_eq!(page["prev_seq"], 7);
+            assert_eq!(page["has_more"], true);
+            assert!(page["next_seq"].is_null(), "nothing is newer");
+            for both in ["tail=true&after_seq=3", "before_seq=9&thread=1"] {
+                let (status, body) = read(format!("{path}?{both}")).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}?{both}");
+                assert_eq!(body["ok"], false);
+            }
+        }
+        let (_, older) = read("/transcript?before_seq=7&limit=5".into()).await;
+        assert_eq!(seqs(&older), [2, 3, 4, 5, 6]);
+        assert_eq!(older["prev_seq"], 2);
+        let (_, first) = read("/transcript?before_seq=2&limit=5".into()).await;
+        assert_eq!(seqs(&first), [0, 1]);
+        assert!(first["prev_seq"].is_null());
+        assert_eq!(first["has_more"], false);
+
+        // A thread is read by itself, however far apart its rows are.
+        let (_, thread) = read("/transcript?thread=1&limit=2".into()).await;
+        assert_eq!(seqs(&thread), [1, 4]);
+        assert_eq!(thread["next_seq"], 4);
+        let (_, thread) = read("/transcript?thread=1&after_seq=4".into()).await;
+        assert_eq!(seqs(&thread), [11]);
+        assert_eq!(thread["has_more"], false);
+
+        let (_, whole) = read(String::new()).await;
+        assert_eq!(seqs(&whole), (0..12).collect::<Vec<_>>());
+        assert_eq!(whole["room"]["name"], "Long");
+
+        with_rooms(&state, |store| store.close(&key)).unwrap();
+        let (status, frozen) = read("/snapshot?tail=true&limit=2".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(frozen["closed"], true);
+        assert_eq!(seqs(&frozen), [10, 11]);
+        assert_eq!(frozen["last_seq"], 11);
     }
 
     /// Soft close intentionally creates an HTTP asymmetry: ordinary list/detail
@@ -28546,7 +28676,14 @@ esac
         let first_page = persistent_room_http_json(&raw);
         assert_json_object_keys(
             &first_page,
-            &["ok", "closed", "transcript", "next_seq", "has_more"],
+            &[
+                "ok",
+                "closed",
+                "transcript",
+                "next_seq",
+                "prev_seq",
+                "has_more",
+            ],
         );
         assert_eq!(first_page["ok"], true);
         assert_eq!(first_page["closed"], true);
@@ -28568,7 +28705,14 @@ esac
         let remainder = persistent_room_http_json(&raw);
         assert_json_object_keys(
             &remainder,
-            &["ok", "closed", "transcript", "next_seq", "has_more"],
+            &[
+                "ok",
+                "closed",
+                "transcript",
+                "next_seq",
+                "prev_seq",
+                "has_more",
+            ],
         );
         assert_eq!(remainder["ok"], true);
         assert_eq!(remainder["closed"], true);
@@ -28619,6 +28763,7 @@ esac
                 "transcript",
                 "last_seq",
                 "next_seq",
+                "prev_seq",
                 "has_more",
             ],
         );
@@ -28942,11 +29087,11 @@ esac
         );
     }
 
-    /// However many workspace folders the store has, one `GET /v1/sessions`
-    /// reads each session file once, filtered or not, and an unreadable file
-    /// only drops out of the list.
+    /// However many workspace folders the store has, `GET /v1/sessions` reads a
+    /// session file again only after it changed, filtered or not, and an
+    /// unreadable file only drops out of the list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sessions_list_reads_each_file_once_per_request() {
+    async fn sessions_list_reads_a_file_again_only_after_it_changed() {
         const SESSIONS: usize = 300;
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
@@ -29001,11 +29146,39 @@ esac
         }
         let unreadable = format!("bucket-000/{}.json", SessionId::new_v4());
         std::fs::write(store.join(unreadable), "not a session").unwrap();
+        // A change made this moment could still be followed by one that carries
+        // the same time, so date the whole store back.
+        let last_changed = |path: &std::path::Path, minutes: u64| {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * minutes);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for n in 0..SESSIONS {
+            let bucket = store.join(format!("bucket-{n:03}"));
+            for file in std::fs::read_dir(&bucket).unwrap() {
+                last_changed(&file.unwrap().path(), 60);
+            }
+            last_changed(&bucket, 60);
+        }
 
-        for (request, (filter, expected)) in [(None, all), (Some(true), interactive)]
-            .into_iter()
-            .enumerate()
+        let changed_id = all[7].clone();
+        let changed = store.join(format!("bucket-007/{changed_id}.json"));
+        for (request, (filter, expected)) in [
+            (None, all.clone()),
+            (Some(true), interactive.clone()),
+            (None, all),
+            (Some(true), interactive),
+        ]
+        .into_iter()
+        .enumerate()
         {
+            if request == 2 {
+                let text = std::fs::read_to_string(&changed).unwrap();
+                std::fs::write(&changed, text.replace("fake-ok", "fake-tool")).unwrap();
+                last_changed(&changed, 30);
+            }
             let Json(listed) = sessions(
                 State(state.clone()),
                 Query(SessionListQuery {
@@ -29022,18 +29195,17 @@ esac
                 .map(|summary| summary["id"].as_str().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(ids, expected, "interactive={filter:?}");
+            let row = ids.iter().position(|id| *id == changed_id).unwrap();
+            let model = if request < 2 { "fake-ok" } else { "fake-tool" };
+            assert_eq!(listed["sessions"][row]["model"], model);
             let reads = state.runtime.session_file_reads();
             assert_eq!(reads.len(), SESSIONS + 1);
-            let most = reads.values().max().unwrap();
-            assert_eq!(
-                *most,
-                request + 1,
-                "interactive={filter:?} read a file twice"
-            );
+            let again = reads.values().filter(|count| **count > 1).sum::<usize>();
+            assert_eq!(again, if request < 2 { 0 } else { 2 }, "request {request}");
         }
     }
 
-    /// The listing reads the whole store, so it must wait for a blocking
+    /// The listing walks the whole store, so it must wait for a blocking
     /// thread rather than hold the async worker that polls it.
     #[test]
     fn sessions_list_runs_on_a_blocking_thread() {
@@ -29103,6 +29275,10 @@ esac
             .expect("has_more ⇒ cursor")
             .to_string();
 
+        // The pages to come continue this list, so that a walk of many pages
+        // looks through the store once. A session at its end waits for the next.
+        state.runtime.create_session("/zz", None).unwrap();
+
         // Walk to the end; collect ids, assert each appears once.
         let mut seen: Vec<String> = first["sessions"]
             .as_array()
@@ -29142,13 +29318,51 @@ esac
             "paging covers every session exactly once"
         );
 
-        // No limit ⇒ default cap; 5 < 100 so all in one page, no more.
+        // No limit ⇒ default cap; 6 < 100 so all in one page, no more.
         let Json(all) = sessions(State(state.clone()), Query(SessionListQuery::default())).await;
-        assert_eq!(all["sessions"].as_array().unwrap().len(), total);
+        assert_eq!(all["sessions"].as_array().unwrap().len(), total + 1);
         assert_eq!(all["has_more"], json!(false));
         assert!(all["next_cursor"].is_null());
 
         std::env::remove_var("OCEAN_YOLO");
+    }
+
+    /// A project's picker asks for the sessions of a folder and of everything
+    /// beneath it, and counts only what is hidden there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_lists_can_be_scoped_to_a_folder() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let ids = ["/w/app", "/w/app/trees/x", "/w/app-other", "/w"].map(|cwd| {
+            let (id, _, _) = state.runtime.create_session(cwd, None).unwrap();
+            id.to_string()
+        });
+
+        let query = || SessionListQuery {
+            under: Some("/w/app".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut listed = Vec::new();
+        let mut cursor = None;
+        loop {
+            let q = SessionListQuery {
+                cursor: cursor.take(),
+                ..query()
+            };
+            let Json(page) = sessions(State(state.clone()), Query(q)).await;
+            listed.push(page["sessions"][0]["id"].as_str().unwrap().to_owned());
+            assert_eq!(page["hidden"]["headless"], 2);
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(listed, ids[..2]);
+        let Json(page) = agent_sessions(State(state), Query(query())).await;
+        assert_eq!(page.sessions[0].id.to_string(), ids[0]);
+        assert!(page.has_more);
     }
 
     // ---- Tool-result metadata forwarding (OCEAN-203) -----------------------

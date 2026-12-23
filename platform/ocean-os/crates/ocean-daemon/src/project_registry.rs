@@ -513,17 +513,22 @@ pub(super) async fn project_get(
     State(state): State<AppState>,
     Path(id): Path<ProjectId>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match state.runtime.find_project(id) {
-        Ok(Some(project)) => {
-            let sessions = state
-                .runtime
-                .list_sessions(Some(&project.workspace_root))
-                .unwrap_or_default();
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "project": project, "sessions": sessions })),
-            )
-        }
+    let runtime = state.runtime.clone();
+    // The listing walks the session store, so it stays off the async workers.
+    let found = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let Some(project) = runtime.find_project(id)? else {
+            return Ok(None);
+        };
+        let sessions = runtime
+            .list_sessions(Some(&project.workspace_root))
+            .unwrap_or_default();
+        Ok(Some((project, sessions)))
+    });
+    match found.await.unwrap_or_else(|error| Err(error.into())) {
+        Ok(Some((project, sessions))) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "project": project, "sessions": sessions })),
+        ),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": format!("unknown project {id}") })),

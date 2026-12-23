@@ -11,7 +11,10 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures::StreamExt;
 use ocean_agent_sdk::{
@@ -30,6 +33,7 @@ use ocean_observatory::{
 use tokio::sync::mpsc;
 
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
+use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
 pub(super) struct DaemonHealth {
@@ -636,96 +640,83 @@ impl DaemonClient {
         }
     }
 
+    /// The sessions to offer for `root`: those that ran in it or beneath it,
+    /// else those of every other workspace.
     pub async fn resume_sessions(
         &self,
-        workspace: &str,
+        root: &Path,
         include_all: bool,
-    ) -> Result<Vec<crate::shell::sessions::Session>, String> {
-        let interactive = !include_all;
+    ) -> Result<ResumeDiscovery, String> {
+        let mut found = self.list_sessions(Some(root), include_all).await?;
+        // A daemon that does not know `under` lists every session.
+        found
+            .sessions
+            .retain(|session| session.cwd.starts_with(root));
+        if found.sessions.is_empty() {
+            found = self.list_sessions(None, include_all).await?;
+            found.fell_back_global = true;
+        }
+        found.sessions = resume_order(root, found.sessions);
+        Ok(found)
+    }
+
+    async fn list_sessions(
+        &self,
+        under: Option<&Path>,
+        include_all: bool,
+    ) -> Result<ResumeDiscovery, String> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            sessions: Vec<ocean_core::SessionSummary>,
+            next_cursor: Option<String>,
+            #[serde(default)]
+            hidden: HiddenCounts,
+        }
+        let mut found = ResumeDiscovery::default();
+        let mut seen = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
-        let mut seen_cursors = std::collections::HashSet::new();
-        let mut sessions = Vec::new();
         loop {
             let mut request = self
                 .http
                 .get(format!("{}/v1/sessions", self.base))
                 .timeout(Duration::from_secs(5))
-                .query(&[("all", "true")]);
-            if interactive {
+                .query(&[("limit", "1000")]);
+            if !include_all {
                 request = request.query(&[("interactive", "true")]);
             }
-            if let Some(ref after) = cursor {
+            if let Some(folder) = under {
+                request = request.query(&[("under", folder.to_string_lossy())]);
+            }
+            if let Some(after) = &cursor {
                 request = request.query(&[("cursor", after)]);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|_| "daemon session list unavailable".to_string())?;
-            let value = response
-                .error_for_status()
-                .map_err(|_| "daemon session list unavailable".to_string())?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|_| "invalid daemon session list".to_string())?;
-            let summaries = value
-                .get("sessions")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| "invalid daemon session list".to_string())?;
-            for item in summaries {
-                let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let cwd = item
-                    .get("workspace_root")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| item.get("cwd").and_then(serde_json::Value::as_str))
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                let title = item
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Ocean session")
-                    .to_string();
-                let mtime = item
-                    .get("updated_ms")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or_default()
-                    .max(0) as u64
-                    / 1000;
-                sessions.push(crate::shell::sessions::Session {
-                    worktree: cwd
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "main".into()),
-                    cwd,
-                    id: id.to_string(),
-                    title,
-                    mtime,
-                    branch: None,
-                    client_type: item
-                        .get("client_type")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    user_messages: 0,
-                    path: crate::shell::sessions::find_session_path(id),
-                });
+            let page = async {
+                request
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Page>()
+                    .await
             }
-            cursor = value
-                .get("next_cursor")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            if cursor
-                .as_ref()
-                .is_none_or(|next| !seen_cursors.insert(next.clone()))
-            {
-                break;
+            .await
+            .map_err(|error| format!("daemon session list unavailable: {error}"))?;
+            let known = seen.len();
+            for summary in page.sessions {
+                if seen.insert(summary.id) {
+                    found.sessions.extend(Session::from_summary(summary));
+                }
+            }
+            if !include_all {
+                found.hidden = page.hidden;
+            }
+            // A cursor whose session is gone starts the list again.
+            cursor = page.next_cursor.filter(|_| seen.len() > known);
+            if cursor.is_none() {
+                return Ok(found);
             }
         }
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.mtime));
-        Ok(sessions)
     }
 
-    /// Reload a synchronized
     /// Reload a synchronized, identity-checked session baseline. This is the
     /// only recovery path after a compact outcome or replay anchor is uncertain.
     pub async fn refresh_compacted_session(
@@ -3642,6 +3633,77 @@ pub(crate) mod tests {
             body => serde_json::from_slice(body).expect("valid JSON request body"),
         };
         (request_line, body)
+    }
+
+    /// The daemon's list alone fills the picker: a page of rows for one project,
+    /// else for every other one, with what it left out.
+    #[tokio::test]
+    async fn resume_sessions_lists_one_project_or_else_every_other() {
+        use tokio::io::AsyncWriteExt;
+
+        let id = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let row = |n: u128, root: &str, updated_ms: u64| {
+            serde_json::json!({
+                "id": id(n), "model": "fake-ok", "turns": 4, "title": format!("chat {n}"),
+                "workspace_root": root, "git_branch": "main", "updated_ms": updated_ms,
+                "client_type": "tui", "user_messages": 2,
+            })
+        };
+        let page = |rows: &[serde_json::Value], next_cursor: Option<&str>| {
+            serde_json::json!({
+                "ok": true, "sessions": rows, "next_cursor": next_cursor,
+                "hidden": {"foreman": 1, "factory": 20, "headless": 0},
+            })
+            .to_string()
+        };
+        let replies = [
+            page(&[row(1, "/w/app", 10)], Some("first")),
+            page(&[row(2, "/w/app/trees/x", 30)], None),
+            page(&[], None),
+            page(&[row(3, "/elsewhere", 5)], None),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for body in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_http_request(&mut socket).await.0);
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                let reply = format!("{head} {}\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        let found = client.resume_sessions(Path::new("/w/app"), false).await;
+        let found = found.unwrap();
+        assert!(!found.fell_back_global);
+        assert_eq!((found.hidden.foreman, found.hidden.factory), (1, 20));
+        let rows = found.sessions.iter();
+        let rows: Vec<_> = rows.map(|s| (s.id.clone(), s.worktree.as_str())).collect();
+        assert_eq!(rows, [(id(2), "trees/x"), (id(1), "main")]);
+        assert_eq!(found.sessions[0].branch.as_deref(), Some("main"));
+        assert_eq!(found.sessions[0].user_messages, 2);
+
+        let found = client.resume_sessions(Path::new("/w/empty"), true).await;
+        let found = found.unwrap();
+        assert!(found.fell_back_global);
+        assert_eq!(found.hidden.summary(), None, "show-all hides nothing");
+        assert_eq!(found.sessions[0].id, id(3));
+
+        let sent = server.await.unwrap();
+        let sent: Vec<_> = sent.iter().map(|line| line.split(' ').nth(1)).collect();
+        assert_eq!(
+            sent,
+            [
+                Some("/v1/sessions?limit=1000&interactive=true&under=%2Fw%2Fapp"),
+                Some("/v1/sessions?limit=1000&interactive=true&under=%2Fw%2Fapp&cursor=first"),
+                Some("/v1/sessions?limit=1000&under=%2Fw%2Fempty"),
+                Some("/v1/sessions?limit=1000"),
+            ]
+        );
     }
 
     #[test]

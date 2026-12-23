@@ -27,9 +27,11 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 - Room inspection composes snapshot, bindings, resource metadata and slot status
   from their actual read routes. The migration `/inspect` route is not an agent
   execution summary. Missing reads must not become "no authorized agents".
-- Transcript reads use supported forward `after_seq`/`next_seq` pagination.
-  Reject the older bridge's unsupported `before_seq`; do not label a prefix as
-  the newest messages. Preserve thread/session links and room/session cursors.
+- A room read without a cursor holds the newest messages (`tail=true`);
+  `before_seq`/`prev_seq` page back and `after_seq`/`next_seq` forward, never both
+  at once. An older daemon ignores the backward reads and sends no `prev_seq`:
+  refuse that answer, do not label a prefix as the newest messages. Preserve
+  thread/session links and room/session cursors.
 - Project stdio uses a clean child environment and an explicit project cwd.
   The turn lease cancels I/O and waits for the direct child to be reaped.
   Verify with `cargo test --locked -p ocean-mcp --lib project_stdio`.

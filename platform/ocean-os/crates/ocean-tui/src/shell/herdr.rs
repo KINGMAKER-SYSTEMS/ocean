@@ -782,7 +782,6 @@ mod tests {
         reporter.observe(
             &Action::ResumeSession {
                 id: sid,
-                path: std::path::PathBuf::from("/tmp/fake"),
                 cwd: std::path::PathBuf::from("/tmp/fake"),
             },
             Some(sid),

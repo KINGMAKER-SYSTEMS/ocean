@@ -70,27 +70,23 @@ pub fn run(
     requested_session: Option<&str>,
     continue_latest: bool,
 ) -> anyhow::Result<()> {
-    let requested_session = requested_session
+    let mut initial_session = requested_session
         .map(sessions::resolve)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let mut startup_notice: Option<String> = None;
-    let initial_session = if let Some(session) = requested_session {
-        Some(session)
-    } else if continue_latest {
-        match sessions::latest_interactive(std::path::Path::new(&workspace_root)) {
-            Some(session) => Some(session),
-            None => {
-                startup_notice = Some("no previous interactive session found".into());
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let client = DaemonClient::new(url)?;
     let rt = tokio::runtime::Runtime::new()?;
+    let mut startup_notice: Option<String> = None;
+    if initial_session.is_none() && continue_latest {
+        let root = std::path::Path::new(&workspace_root);
+        let found = rt.block_on(sessions::discover_for_resume(&client, root, false));
+        initial_session = found.sessions.into_iter().next();
+        if initial_session.is_none() {
+            startup_notice = Some("no previous interactive session found".into());
+        }
+    }
     rt.block_on(run_workbench(
-        url,
+        client,
         workspace_root,
         initial_session,
         startup_notice,
@@ -98,7 +94,7 @@ pub fn run(
 }
 
 async fn run_workbench(
-    url: &str,
+    client: DaemonClient,
     workspace_root: String,
     initial_session: Option<sessions::Session>,
     mut startup_notice: Option<String>,
@@ -106,8 +102,7 @@ async fn run_workbench(
     let mut allow_exec = true;
     let mut reinit_argv: Option<Vec<String>> = None;
     loop {
-        let client = DaemonClient::new(url)?;
-        let mut app = App::new(client, workspace_root.clone());
+        let mut app = App::new(client.clone(), workspace_root.clone());
         if let Some(session) = initial_session.clone() {
             app.resume_initial_session(session)?;
         }

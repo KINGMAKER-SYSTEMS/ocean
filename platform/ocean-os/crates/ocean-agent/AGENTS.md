@@ -11,7 +11,7 @@ transcripts by session id.
 
 - **Scope:** `crates/ocean-agent/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
+- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
   `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
   opaque admitted tools and interfaces for daemon-owned authority. They do not
@@ -103,8 +103,9 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
-  Recovery ranks ID-named regular bucket/loose copies by resume ordering,
-  deduplicating symlink aliases and preserving settled winners. Legacy migration
+  Recovery takes its candidates from the session index, which ranks ID-named
+  regular bucket/loose copies by resume ordering, and checks each in its file, so
+  symlink aliases count once and settled winners are preserved. Legacy migration
   never replaces collisions. Nonregular/misnamed copies and dangling links are
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request
@@ -420,7 +421,27 @@ transcripts by session id.
 - Track-0 room prompt guidance is retired; prompt assembly must not infer a closed room role from agent-turn input.
 - Desktop Surface guidance is exclusively `surface-tauri` and uses the shared
   Leptos component contract; do not add parallel desktop prompt families.
-- Persisted history search reads only display-projected user/assistant transcript text; it must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Preflight cumulative raw session-file size against the 64 MiB request budget, then enforce the same cumulative bound while reading so concurrent replacement/growth cannot bypass it.
+- `src/session/index.rs` answers every question about all sessions at once from
+  `<config_dir>/session-index.db`: the list, history search, unfinished turns and
+  owed continuations. It is derived. The session files stay the only authority,
+  and saving, resuming, healing and GC never read it. Every read first walks the
+  store and parses again only files whose time or size moved, so another writer,
+  a restored backup or a deleted folder needs no notice, and a lost, damaged or
+  foreign index is built again. Only the later pages of a list skip that walk:
+  they continue what the first page found. Do not write to it from a save, and do
+  not walk the session files elsewhere to answer such a question. Raise its
+  `VERSION` when a column changes or a rule that fills one. It repeats what
+  sessions say, so it is readable by its owner only and drops text with the file
+  it came from. Verify with
+  `cargo test --locked -p ocean-agent --lib session::index`.
+- Persisted history search ranks the display-projected user/assistant text in that index, whatever the size of the session files. It must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Verify with `cargo test --locked -p ocean-agent --lib session::search`.
+- A client that shows a session reads a `SessionWindow` of it
+  (`src/session/window.rs`): the newest messages, bounded in number and bytes,
+  then the ones before by cursor. An ordinary session drops its oldest messages
+  on save, so rows move. A `TranscriptCursor` therefore names a message by row and
+  time, and clients send it back unread. Windows that meet repeat nothing, miss
+  nothing, and agree on which components are on screen. Verify with
+  `cargo test --locked -p ocean-agent --lib session::window`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.
