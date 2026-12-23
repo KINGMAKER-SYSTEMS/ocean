@@ -86,8 +86,10 @@ mod advisor;
 /// Browser-screencast backend — with the default-off `legacy-chromium` feature
 /// this streams the agent's live Chrome (JPEG frames + input forwarding) for
 /// Ocean Desktop's Browser tab over `/v1/browser/screencast` (SSE) and
-/// `/v1/browser/input`, attaching as a SECOND CDP client to the same Chrome the
-/// agent already drives. Without the feature a stub module serves the same
+/// `/v1/browser/input`. An optional `session_id` attaches as a SECOND CDP
+/// client to that session's Chrome only; omitting it follows the active
+/// session, or the shared profile while agents still use it. Without the
+/// feature a stub module serves the same
 /// frozen client contract (`no-browser` status / error) with no CDP and no
 /// chromiumoxide; routes stay registered in both modes.
 #[cfg(feature = "legacy-chromium")]
@@ -1429,6 +1431,32 @@ async fn main() -> anyhow::Result<()> {
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
+
+    // Per-session browsers stay up after the turn that opened them. Reap idle
+    // ones until shutdown so a quiet session does not keep Chrome or its temp
+    // profile. Every 30s, or every `idle_secs` when that is shorter.
+    {
+        let runtime = state.runtime.clone();
+        let cancel = state.shutdown.clone();
+        tokio::spawn(async move {
+            let idle_secs = runtime.browser_idle_secs().max(1);
+            let every = std::time::Duration::from_secs(idle_secs.min(30));
+            let mut ticker = tokio::time::interval(every);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let closed = runtime.reap_idle_browsers().await;
+                        if closed > 0 {
+                            tracing::info!(closed, "reaped idle session browsers");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Scheduled wakes of bound room agents (#501): each wake is admitted by
     // the ordinary binding gate and runs exactly like a convened turn. The
