@@ -739,6 +739,8 @@ pub struct App {
     actions_rx: mpsc::UnboundedReceiver<Action>,
     /// Hold-Space is enabled only when the terminal reports real key releases.
     hold_to_dictate: bool,
+    /// Finished-transcript submit policy from `OCEAN_VOICE_SEND`.
+    voice_send: dictation::VoiceSend,
     space_hold: Option<SpaceHold>,
     next_dictation_id: u64,
     active_dictation_id: Option<u64>,
@@ -1045,6 +1047,7 @@ impl App {
             actions_tx,
             actions_rx,
             hold_to_dictate: false,
+            voice_send: dictation::VoiceSend::from_env(),
             space_hold: None,
             next_dictation_id: 0,
             active_dictation_id: None,
@@ -3682,7 +3685,13 @@ impl App {
                                 self.set_notice("didn't catch that".into());
                                 follow_up = Some(Action::DictationCancel { id: *id });
                             } else {
-                                follow_up = Some(Action::DictationInsert { id: *id, text });
+                                let toggle = self.chat.dictation_is_toggle();
+                                let send = self.voice_send.sends(toggle);
+                                follow_up = Some(Action::DictationInsert {
+                                    id: *id,
+                                    text,
+                                    send,
+                                });
                             }
                         }
                         Err(error) => {
@@ -9882,6 +9891,65 @@ mod tests {
         assert!(app.active_dictation_id.is_none());
         assert!(!app.chat.dictation_transcribing());
         assert_eq!(app.chat.composer_text(), "a你 hello world b");
+    }
+
+    #[test]
+    fn voice_send_toggle_transcript_is_inserted_but_not_sent_by_default() {
+        let mut app = offline_app();
+        assert_eq!(app.voice_send, dictation::VoiceSend::Hold);
+        app.active_dictation_id = Some(21);
+        app.chat.update(&Action::DictationStart {
+            id: 21,
+            toggle: true,
+        });
+        app.chat.update(&Action::DictationStop { id: 21 });
+        assert!(app.chat.dictation_is_toggle());
+        app.dispatch(Action::DictationTranscribed {
+            id: 21,
+            transcript: Ok("toggle stays".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "toggle stays");
+        assert!(!app.chat.is_busy());
+        assert!(!app.chat.dictation_is_toggle());
+        assert!(app.active_dictation_id.is_none());
+    }
+
+    #[test]
+    fn voice_send_never_keeps_a_hold_transcript_in_the_composer() {
+        let mut app = offline_app();
+        app.voice_send = dictation::VoiceSend::Never;
+        app.active_dictation_id = Some(22);
+        app.chat.update(&Action::DictationStart {
+            id: 22,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationStop { id: 22 });
+        assert!(!app.chat.dictation_is_toggle());
+        app.dispatch(Action::DictationTranscribed {
+            id: 22,
+            transcript: Ok("hold stays".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "hold stays");
+        assert!(!app.chat.is_busy());
+    }
+
+    #[tokio::test]
+    async fn voice_send_hold_sends_a_hold_transcript_on_arrival() {
+        let mut app = offline_app();
+        assert_eq!(app.voice_send, dictation::VoiceSend::Hold);
+        app.active_dictation_id = Some(23);
+        app.chat.update(&Action::DictationStart {
+            id: 23,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationStop { id: 23 });
+        app.dispatch(Action::DictationTranscribed {
+            id: 23,
+            transcript: Ok("send on arrival".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "");
+        assert!(app.chat.is_busy());
+        assert!(app.active_dictation_id.is_none());
     }
 
     #[test]
