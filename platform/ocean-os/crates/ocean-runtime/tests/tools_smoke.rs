@@ -705,18 +705,36 @@ async fn bash_timeout_returns_the_output_so_far() {
     .await;
 }
 
-/// `cmd | tail` prints only at the end, so the filter must outlive the command.
+/// `cmd | tail` prints only at the end, so the filter must outlive the command,
+/// also when they are not in the process group of the shell.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_timeout_lets_a_pipe_filter_print() {
-    let command = "i=0; while :; do i=$((i+1)); echo \"line $i\"; sleep 0.05; done | tail -n 3";
-    let rest = time_out(&scratch_dir(), command, |rest| rest.lines().count() == 4).await;
-    let numbers: Vec<u32> = rest
-        .lines()
-        .skip(1)
-        .map(|line| line.strip_prefix("line ").expect(line).parse().unwrap())
-        .collect();
-    assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
+    for job_control in ["", "set -m; "] {
+        let command = format!(
+            "{job_control}i=0; \
+             while :; do i=$((i+1)); echo \"line $i\"; sleep 0.05; done | tail -n 3"
+        );
+        let rest = time_out(&scratch_dir(), &command, |rest| rest.lines().count() == 4).await;
+        let numbers: Vec<u32> = rest
+            .lines()
+            .skip(1)
+            .map(|line| line.strip_prefix("line ").expect(line).parse().unwrap())
+            .collect();
+        assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
+    }
+}
+
+/// `tail -f` never ends by itself. Waiting for it like for a filter would lose
+/// what the real one has to print.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_does_not_wait_for_the_start_of_a_pipeline() {
+    let command = "printf 'error 1\\nfine\\nerror 2\\n' > log; tail -f log | grep error";
+    time_out(&scratch_dir(), command, |rest| {
+        rest == "\nerror 1\nerror 2\n"
+    })
+    .await;
 }
 
 /// A filter can start a process after the command is stopped. That process must
@@ -751,15 +769,17 @@ async fn bash_timeout_does_not_run_the_rest_of_the_command() {
     }
 }
 
-/// Nothing survives, also when it ignores signals or does not hold the command's
-/// output open.
+/// Nothing survives, also when it ignores signals, does not hold the command's
+/// output open, has a process group of its own or has lost its parent.
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_timeout_kills_processes_that_ignore_sigterm() {
+async fn bash_timeout_leaves_nothing_behind() {
     for command in [
         "trap '' HUP TERM; sleep 60 & echo $! > child; echo $$ > parent; wait",
         "(trap '' HUP TERM; exec sleep 60) > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
         "tail -f /dev/null > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
+        "set -m; sleep 60 > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
+        "set -m; (sleep 60 > /dev/null 2>&1 & echo $! > child); echo $$ > parent; sleep 60",
     ] {
         let dir = scratch_dir();
         let parent_file = dir.join("parent");
@@ -855,6 +875,49 @@ async fn bash_halt_kills_descendant_process_tree_by_pid() {
         "bash descendant {child_pid} survived Halt cancellation"
     );
     cleanup.disarm();
+}
+
+/// Halt also reaches a process group that the command made, as `timeout` does,
+/// and processes that it was starting at that moment.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_halt_leaves_nothing_behind() {
+    let own_group = "set -m; sleep 60 & echo $! > group; wait";
+    let busy = "echo $$ > group; for i in 1 2 3 4 5 6 7 8; do \
+        while :; do sleep 60 & kill -9 $!; wait $!; done > /dev/null 2>&1 & done; wait";
+    for command in [own_group, busy, busy, busy, busy, busy] {
+        let dir = scratch_dir();
+        let group_file = dir.join("group");
+        let mut task = AbortTaskOnDrop::new(tokio::spawn(async move {
+            bash::BashTool::for_cwd(dir)
+                .execute("halt-all", json!({ "command": command }))
+                .await
+        }));
+        let process_group = wait_for_pid(&group_file).await;
+        let mut cleanup = PidCleanup {
+            process_group,
+            pids: Vec::new(),
+            armed: true,
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        task.abort();
+        let join = task
+            .join()
+            .await
+            .expect_err("aborted tool future must not complete");
+        assert!(join.is_cancelled());
+        // SAFETY: signal 0 only asks whether the group has a process.
+        let is_empty = || unsafe { libc::kill(-process_group, 0) } != 0;
+        for _ in 0..100 {
+            if is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(is_empty(), "`{command}` survived Halt cancellation");
+        cleanup.disarm();
+    }
 }
 
 /// stdin is closed, not inherited: a command that reads stdin terminates
