@@ -14,8 +14,10 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
   `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder
   and canary package that tests outside `transaction.rs` share.
 - Parent contracts are `../../AGENTS.md` and the root-to-crate devlog chain.
-- No HTTP/CLI, AppState, live supervisor binding, Git acquisition, package
-  execution or new dependency belongs here. Startup calls `recover` only.
+- No HTTP/CLI, AppState, Git acquisition, package execution or new dependency
+  belongs here. Startup calls `recover` only. The live supervisor in
+  `../extension_service.rs` implements `ServiceActivity`; that is the only
+  binding between the two.
 
 ## Local Contracts
 
@@ -50,9 +52,11 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
   publication retains its complete committed root on a failed parent barrier;
   recovery must prove that barrier too.
 - Install grants no trust/enablement; update revokes all package trust and
-  service grants. Update/remove require fully disabled state and opaque trusted
-  stopped-package input. Implement every section 12.4 retention transition;
-  delayed removal cleanup never deletes a subsequent install's state.
+  service grants. Update/remove require fully disabled state, a stopped package
+  and no running supervisor pass. Ask for the last two once, as one
+  `ServiceActivity` snapshot under the exclusive lock; two readings could miss a
+  pass that starts the package in between. Implement every section 12.4 retention
+  transition; delayed removal cleanup never deletes a subsequent install's state.
 - Confirmation binds id, digest, current revision, canonical added/removed grants
   and the exact native authority notice. References only, never secret values.
 - Writer support is Unix-only: reviewed no-replace rename primitives on macOS

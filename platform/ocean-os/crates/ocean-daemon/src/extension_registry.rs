@@ -60,8 +60,8 @@ use uuid::Uuid;
 use super::{extension_service::RuntimeStatus, AppState};
 
 /// Internal Stage A3a authority; shares this reader's schema and descriptor rules.
-/// Startup only recovers it; routes and live supervisor composition belong to
-/// later slices.
+/// Startup only recovers it, and the live supervisor answers its
+/// `ServiceActivity`; routes belong to a later slice.
 #[cfg(all(unix, any(test, not(feature = "registry-portability-check"))))]
 pub(crate) mod transaction;
 
@@ -1999,23 +1999,35 @@ pub(crate) fn read_unsupported_service_activations(
     ))
 }
 
-/// Read one coherent generation and derive only exact-grant, currently effective
-/// native service activations. No package code or secret value is touched.
+#[cfg(test)]
 pub(crate) fn read_service_activations(
     config_dir: &FsPath,
     registered_projects: &HashSet<Uuid>,
 ) -> Result<Vec<ServiceActivation>, StateError> {
+    read_service_activation_generation(config_dir, registered_projects)
+        .map(|(_, activations)| activations)
+}
+
+/// Read one coherent generation and derive only exact-grant, currently effective
+/// native service activations. No package code or secret value is touched.
+/// The generation's revision comes with them, also when none is effective.
+pub(crate) fn read_service_activation_generation(
+    config_dir: &FsPath,
+    registered_projects: &HashSet<Uuid>,
+) -> Result<(u64, Vec<ServiceActivation>), StateError> {
+    let state = read_locked_state(config_dir)?;
+    let revision = state.snapshot.revision;
+
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (config_dir, registered_projects);
-        return Ok(Vec::new());
+        let _ = registered_projects;
+        return Ok((revision, Vec::new()));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let state = read_locked_state(config_dir)?;
         let Some(root) = state.root.as_ref() else {
-            return Ok(Vec::new());
+            return Ok((revision, Vec::new()));
         };
         let canonical_config =
             fs::canonicalize(config_dir).map_err(|_| StateError::Read("config directory"))?;
@@ -2146,7 +2158,7 @@ pub(crate) fn read_service_activations(
                     package_version: install.version.clone(),
                     package_digest: install.digest.clone(),
                     service_id: service.id.clone(),
-                    activation_revision: state.snapshot.revision,
+                    activation_revision: revision,
                     config_dir: canonical_config.clone(),
                     package_path: package_path.clone(),
                     package_directory,
@@ -2162,7 +2174,7 @@ pub(crate) fn read_service_activations(
                 });
             }
         }
-        Ok(activations)
+        Ok((revision, activations))
     }
 }
 

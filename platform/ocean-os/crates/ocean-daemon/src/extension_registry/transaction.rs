@@ -155,6 +155,9 @@ impl MutationError {
             "extension_not_installed" => "extension is not installed",
             "extension_not_found" => "extension has no registry state",
             "extension_active" => "extension must be fully disabled and stopped",
+            "reconciliation_in_progress" => {
+                "extension services are being reconciled; retry shortly"
+            }
             "digest_mismatch" => "digest does not match the installed artifact",
             "artifact_unavailable" => "installed artifact is missing or does not verify",
             "artifact_store_conflict" => "stored payload for this digest does not verify",
@@ -217,10 +220,20 @@ pub(crate) enum EnablementScope {
     Project(Uuid),
 }
 
-/// Supervisor projection consumed by update/remove. A3b binds the real
-/// supervisor; a package is stopped when no process/temp root it owns remains.
+/// What update and remove ask the live supervisor about their package.
 pub(crate) trait ServiceActivity {
-    fn package_stopped(&self, package_id: &str) -> bool;
+    /// Both facts from one instant. Between two separate readings a pass could
+    /// start the package and end, and each reading would say "go".
+    fn snapshot(&self, package_id: &str) -> ActivitySnapshot;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActivitySnapshot {
+    /// No process or temp root that the package owns remains.
+    pub(crate) stopped: bool,
+    /// A pass is running that may still start services from the registry it read
+    /// before this writer took the lock.
+    pub(crate) reconciling: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1575,8 +1588,15 @@ fn require_disabled_and_stopped(
     id: &str,
     activity: &dyn ServiceActivity,
 ) -> Step<()> {
-    if !fully_disabled(snapshot, id) || !activity.package_stopped(id) {
+    let ActivitySnapshot {
+        stopped,
+        reconciling,
+    } = activity.snapshot(id);
+    if !fully_disabled(snapshot, id) || !stopped {
         return Err(Fail::Reject("extension_active"));
+    }
+    if reconciling {
+        return Err(Fail::Reject("reconciliation_in_progress"));
     }
     Ok(())
 }
@@ -3117,15 +3137,31 @@ mod tests {
 
     struct Stopped;
     impl ServiceActivity for Stopped {
-        fn package_stopped(&self, _: &str) -> bool {
-            true
+        fn snapshot(&self, _: &str) -> ActivitySnapshot {
+            ActivitySnapshot {
+                stopped: true,
+                reconciling: false,
+            }
         }
     }
 
     struct Running;
     impl ServiceActivity for Running {
-        fn package_stopped(&self, _: &str) -> bool {
-            false
+        fn snapshot(&self, _: &str) -> ActivitySnapshot {
+            ActivitySnapshot {
+                stopped: false,
+                reconciling: false,
+            }
+        }
+    }
+
+    struct Reconciling;
+    impl ServiceActivity for Reconciling {
+        fn snapshot(&self, _: &str) -> ActivitySnapshot {
+            ActivitySnapshot {
+                stopped: true,
+                reconciling: true,
+            }
         }
     }
 
@@ -4831,6 +4867,19 @@ mod tests {
         assert_eq!(
             code(h.writer.remove(ID, 4, true, &Running)),
             "extension_active"
+        );
+
+        // Stopped, but a running pass could still start it.
+        assert_eq!(
+            code(h.writer.update(ID, 4, h.acquire(&v2), &Reconciling)),
+            "reconciliation_in_progress"
+        );
+        let refused = h.writer.remove(ID, 4, true, &Reconciling).unwrap_err();
+        assert_eq!(refused.code, "reconciliation_in_progress");
+        assert_eq!(refused.committed, Some(false));
+        assert_eq!(
+            refused.message(),
+            "extension services are being reconciled; retry shortly"
         );
 
         // A leftover connection temp root means reap is not proven.
