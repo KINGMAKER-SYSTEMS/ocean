@@ -76,6 +76,9 @@ impl Capture for FakeCapture {
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.clone()
     }
+    fn frame_size(&self, _display: u32, _plan: &CapturePlan) -> Option<[u32; 2]> {
+        Some(FIXTURE_SIZE)
+    }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.get() += 1;
         // The fixture stands in for whatever the plan allows; Private-mode

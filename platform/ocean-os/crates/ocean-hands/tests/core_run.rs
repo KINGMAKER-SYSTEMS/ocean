@@ -181,6 +181,30 @@ fn no_yes_means_no_frame_and_an_old_look_cannot_be_used() {
 }
 
 #[test]
+fn a_glance_takes_no_picture_and_keeps_every_other_check() {
+    let (mut hands, fakes) = hands(Mode::Drive, one_app());
+    fakes.tree.get().push(button("Save"));
+    let look = hands.look().unwrap();
+    assert_eq!(*fakes.grabs.get(), 1);
+    let glance = hands.glance().unwrap();
+    assert_eq!(*fakes.grabs.get(), 1, "no picture was taken");
+    assert!(glance.frame.jpeg.is_empty());
+    let size = |l: &ocean_hands::core::Look| [l.frame.width, l.frame.height];
+    assert_eq!(size(&glance), size(&look));
+    let lines = |l: ocean_hands::core::Look| l.elements.unwrap().lines("pixels", 10);
+    assert_eq!(lines(glance), lines(look));
+
+    // The app quit: a glance refuses, and it stays refused.
+    fakes.alive.get().clear();
+    assert!(hands.glance().is_err());
+    assert!(hands.look().is_err());
+
+    let (mut all, fakes) = self::hands(Mode::Drive, full_screen());
+    assert!(!all.glance().unwrap().frame.jpeg.is_empty());
+    assert_eq!(*fakes.grabs.get(), 1, "a full screen has only its picture");
+}
+
+#[test]
 fn modes_that_may_not_act_refuse() {
     let (mut guide, _) = hands(Mode::Guide, one_app());
     assert!(error(&act(&mut guide, "move 5 5")[0]).contains("guide mode never acts"));

@@ -77,7 +77,7 @@ request occupies at most three seats:
 | Seat | Check name | Runner | Timeout | Runs |
 | --- | --- | --- | --- | --- |
 | Scope | `Build scope` | `ubuntu-latest` | 5 min | `build-scope.py` selects changed components. |
-| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers` and `ocean-surface-ui` test suites. |
+| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers`, `ocean-hands` and `ocean-surface-ui` test suites. |
 | Surface | `Build Surface` | `macos-latest` | 60 min | Trunk web bundle, proxy, Tauri shell and VSCode extension builds, and the `ocean-surface-ui` and `ocean-surface-proxy` test suites. |
 
 Contract:

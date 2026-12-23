@@ -74,3 +74,5 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 [[bench]]
 name = "steps"
 harness = false
+# `cargo test` runs it too, with a limit on the time.
+test = true
