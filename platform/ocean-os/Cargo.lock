@@ -3598,6 +3598,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocean-hands"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex 0.16.2",
+ "serde_json",
+]
+
+[[package]]
 name = "ocean-hashline"
 version = "0.1.0"
 dependencies = [
