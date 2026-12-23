@@ -572,7 +572,7 @@ calls `POST {pool_url}/sessions/{session_id}/phone` with
 | `phone_launch` | `package`: string matching `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$` (required) | `"ok"` | yes |
 | `phone_install_apk` | `path`: string, a file under the pool's APK root (required) | `{"installed": true}` | yes |
 | `phone_list_packages` | `third_party`: boolean | `{"packages": [...]}` | no |
-| `phone_screenshot` | none | an image content block (PNG) | no |
+| `phone_screenshot` | none | an image content block (PNG, or JPEG when the PNG is too big) | no |
 | `phone_ui_dump` | none | UI XML as text (already capped at 4 MiB by the pool; the tool may trim further for context) | no |
 | `phone_screen_size` | none | `{"width", "height"}` | no |
 
