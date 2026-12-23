@@ -1,4 +1,5 @@
-//! Sole read-only authority for the daemon-owned extension registry.
+//! Sole authority for the daemon-owned extension registry. This file only reads
+//! it; `transaction` writes it and `mutation` is the routes that ask for that.
 //!
 //! The accepted Phase 1 install/trust/enable schemas remain unchanged. Stage A2a
 //! adds the strict `service-grants.json` companion, with the one ratified upgrade
@@ -7,7 +8,7 @@
 //! publication marker and refuses a marked snapshot without its companion.
 //! State and package traversal remain descriptor-relative under one shared lock;
 //! this module is also the only source of supervised activation records consumed
-//! by `extension_service`. It publishes no registry state or marker.
+//! by `extension_service`.
 
 #![cfg_attr(
     all(feature = "registry-portability-check", not(test)),
@@ -59,16 +60,17 @@ use uuid::Uuid;
 #[cfg(any(test, not(feature = "registry-portability-check")))]
 use super::{extension_service::RuntimeStatus, AppState};
 
-/// Internal Stage A3a authority; shares this reader's schema and descriptor rules.
-/// Startup only recovers it, and the live supervisor answers its
-/// `ServiceActivity`; routes belong to a later slice.
-#[cfg(all(unix, any(test, not(feature = "registry-portability-check"))))]
+/// The routes that change the registry.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+pub(crate) mod mutation;
+/// The only writer. It shares this reader's schema and descriptor rules.
+#[cfg(unix)]
 pub(crate) mod transaction;
 
 #[cfg(all(test, unix))]
 mod startup_tests;
 #[cfg(all(test, unix))]
-mod test_fixture;
+pub(crate) mod test_fixture;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const PUBLICATION_MARKER: &str = "stage-a-publication.json";
@@ -2840,6 +2842,14 @@ pub(super) async fn doctor() {}
 
 #[cfg(all(feature = "registry-portability-check", not(test)))]
 pub(crate) async fn recover_at_startup(_config_dir: PathBuf) {}
+
+#[cfg(all(feature = "registry-portability-check", not(test)))]
+pub(crate) mod mutation {
+    pub(crate) async fn install() {}
+    pub(crate) async fn trust() {}
+    pub(crate) async fn enable() {}
+    pub(crate) async fn disable() {}
+}
 
 #[cfg(test)]
 mod tests {

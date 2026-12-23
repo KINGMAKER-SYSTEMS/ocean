@@ -577,6 +577,10 @@ before exiting, in two stages, instead of dropping it mid-stream:
    running. After connections drain, the daemon waits for these registered turn
    tasks to finish before exiting (it does **not** abort them).
 
+Extension services are stopped between the two stages. A new extension change is
+refused from the signal on; one that is already being saved finishes, and the
+daemon waits up to 10s for it while it stops the services.
+
 The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
@@ -610,6 +614,51 @@ until it finishes, disconnects, or the grace budget elapses.
 cargo run -p ocean-cli -- sessions
 curl http://127.0.0.1:4780/v1/sessions
 ```
+
+### Changing extensions
+
+Only a terminal on the daemon's own machine can install, trust, enable or disable
+an extension. A change has to reach the daemon at its loopback address and carry
+the key from `operator.key`. The web client, other machines, and a front that
+relays under its own name, such as `tailscale serve`, are refused. A daemon that
+listens only on another address therefore takes no changes. There is no
+`ocean-rs` command for changes yet, and no way to update or remove an extension.
+
+```bash
+KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
+change() {
+  curl -s -X POST "http://127.0.0.1:4780/v1/extensions/$1" \
+    -H "X-Ocean-Operator: $KEY" -H 'content-type: application/json' -d "$2"
+}
+
+# Copy a folder and record it. This grants nothing and runs nothing.
+change install '{"expected_state_revision":0,"source":{"kind":"local-path","path":"/absolute/folder"}}'
+
+# Show what a grant would change, and save nothing. The digest is in the answer
+# to the install.
+change example.noop/trust '{"expected_state_revision":1,"digest":"sha256:<hex>","service_grants":[{"service_id":"lifecycle","native_process_ack":true,"secret_bindings":[]}]}'
+# To grant it, send the same body with "confirm_grant_diff":"<preview.confirmation>".
+
+# Run it everywhere, or in one project with {"kind":"project","project_id":"<uuid>"}.
+change example.noop/enable '{"expected_state_revision":2,"scope":{"kind":"global"}}'
+change example.noop/disable '{"expected_state_revision":3,"scope":{"kind":"global"}}'
+```
+
+A service that you acknowledge runs with every right of the daemon's user; what
+its package declares does not confine it. Where the package is already enabled, a
+confirmed trust takes effect at once: services start, restart or stop.
+
+Each change names the `state_revision` it expects, from the previous answer or
+from `GET /v1/extensions`. After any other change it is refused with
+`state_revision_conflict`. The answer says what became of it:
+
+- `200`: it is saved and done. A service that you disabled is gone.
+- `202`: it is saved, but a service still has to start or stop. Do not send it
+  again; `GET /v1/extensions/{id}/status` shows the rest.
+- An error: `mutation.committed` is `false` if nothing was saved, and `true` if
+  the change was saved but not finished (`registry_recovery_required`); the next
+  change or start of the daemon finishes it. `null` means that this is not known,
+  also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
 
 ### TUI steering client
 
@@ -780,11 +829,15 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (read-only; never executes package code; `runtime` and `services` are the supervisor's cached status)
+# Extensions (`runtime` and `services` are the supervisor's cached status; a POST needs the operator key and the loopback address, see "Changing extensions")
 GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
 GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached
+POST   /v1/extensions/install             copy a local folder and record it {expected_state_revision, source:{kind:"local-path", path}}; runs nothing
+POST   /v1/extensions/{id}/trust          show what a grant changes, or apply it with the confirm_grant_diff of that preview
+POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope:{kind:"global"} or {kind:"project", project_id}}
+POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request

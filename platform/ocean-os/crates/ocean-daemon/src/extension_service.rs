@@ -616,7 +616,6 @@ pub(crate) enum ActivationReset {
     /// The package was disabled or removed.
     Disabled,
     /// Its trust changed, or it was updated.
-    #[allow(dead_code)] // For the change routes, which are not mounted yet.
     Reconfigured,
 }
 
@@ -690,7 +689,6 @@ impl ExtensionSupervisor {
 
     /// The registry revision that the last pass with a report read. `None`
     /// before the first one.
-    #[allow(dead_code)] // For the change routes, which are not mounted yet.
     pub(crate) fn reconciled_revision(&self) -> Option<u64> {
         *self
             .reconciled_revision
@@ -701,7 +699,6 @@ impl ExtensionSupervisor {
     /// Bring the running services to a committed registry revision and answer
     /// for `package_id`. `reset` says that the change ended the package's
     /// current activation.
-    #[allow(dead_code)] // For the change routes, which are not mounted yet.
     pub(crate) async fn reconcile_registry(
         &self,
         committed_revision: u64,
@@ -4001,19 +3998,7 @@ mod tests {
             let mut grants = Vec::new();
             let mut enabled = Vec::new();
             let mut service_grants = Vec::new();
-            let script = r#"#!/bin/sh
-printf '%s\n' $$ >> "$HOME/starts"
-IFS= read -r hello || exit 10
-printf '%s\n' '{"protocol":"ocean.extension.service","version":1,"frame":"service_hello","subscriptions":[],"resume":null}'
-IFS= read -r ready || exit 11
-printf ready > "$HOME/ready"
-while IFS= read -r frame; do
- case "$frame" in
-  *'"frame":"ping"'*) nonce=${frame#*\"nonce\":\"}; nonce=${nonce%%\"*}; printf '{"protocol":"ocean.extension.service","version":1,"frame":"pong","nonce":"%s"}\n' "$nonce" ;;
-  *'"frame":"shutdown"'*) printf '%s\n' "$frame" >> "$HOME/stops"; printf '%s\n' '{"protocol":"ocean.extension.service","version":1,"frame":"shutdown_complete"}'; exit 0 ;;
- esac
-done
-"#;
+            let script = crate::extension_registry::test_fixture::SERVICE;
             for suffix in ["a", "b", "c"] {
                 let id = format!("example.{suffix}");
                 let id_root = root.join("store").join(&id);

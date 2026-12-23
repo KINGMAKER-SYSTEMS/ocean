@@ -18,13 +18,9 @@
 //!   missing or corrupt after the commit point;
 //! - the exact §12.4 retention transitions and §14 grant preview/apply.
 //!
-//! It exposes no HTTP/CLI route, performs no supervisor reconciliation, and
-//! acquires no Git source; those belong to A3b and A4. Nothing here executes
-//! package code: acquisition copies and hashes bytes only.
-
-// Startup recovery is the only production caller. A3b composes the mutations
-// into routes, so outside tests nothing calls those yet.
-#![cfg_attr(not(test), allow(dead_code))]
+//! The routes over it, and what the supervisor does after a change, are in
+//! [`mutation`](super::mutation). Git sources belong to A4. Nothing here
+//! executes package code: acquisition copies and hashes bytes only.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -32,6 +28,8 @@ use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Condvar, Mutex};
+
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 
@@ -77,6 +75,8 @@ pub(crate) static TEST_GATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// checkpoint is a no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CrashPoint {
+    /// Before each entry, and each block of a file, that an acquisition copies.
+    DuringCopy,
     BeforeJournal,
     AfterJournal,
     AfterStorePublish,
@@ -91,11 +91,50 @@ pub(crate) enum CrashPoint {
     AfterRootPublish,
 }
 
+/// A change that a test holds at one checkpoint.
+#[cfg(test)]
+struct Pause {
+    point: CrashPoint,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Keyed by config folder: a route makes its own writer, and unrelated tests
+/// change their own registries at the same time.
+#[cfg(test)]
+static PAUSES: Mutex<BTreeMap<PathBuf, Pause>> = Mutex::new(BTreeMap::new());
+
+/// Holds the next change in this config folder that gets to `point`. The
+/// receiver answers once it is there; the sender lets it go on.
+#[cfg(test)]
+pub(crate) fn pause_at(
+    config_dir: &FsPath,
+    point: CrashPoint,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, arrival) = tokio::sync::oneshot::channel();
+    let (go_on, release) = tokio::sync::oneshot::channel();
+    let pause = Pause {
+        point,
+        reached,
+        release,
+    };
+    let key = fs::canonicalize(config_dir).unwrap();
+    assert!(PAUSES.lock().unwrap().insert(key, pause).is_none());
+    (arrival, go_on)
+}
+
 #[derive(Debug)]
 enum Fail {
     Reject(&'static str),
     /// Test-only simulated process death: skip every in-process cleanup,
     /// rollback, and roll-forward, exactly as a crash would.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only a test checkpoint interrupts a change")
+    )]
     Crash,
 }
 
@@ -137,58 +176,8 @@ pub(crate) struct MutationError {
     pub(crate) code: &'static str,
 }
 
-impl MutationError {
-    /// Fixed safe text. Never contains a path, value, or package byte.
-    pub(crate) fn message(&self) -> &'static str {
-        match self.code {
-            "invalid_extension_id" => "extension id is invalid",
-            "invalid_source" => {
-                "install source must be an absolute lexically canonical local directory"
-            }
-            PACKAGE_INVALID => {
-                "package tree is unsafe, over acquisition limits, or has an invalid manifest"
-            }
-            "package_identity_mismatch" => "package manifest id does not match the extension",
-            "acquisition_capacity" => "extension acquisition capacity is exhausted",
-            REVISION_CONFLICT => "extension registry revision changed; inspect and retry",
-            "already_installed" => "extension is already installed",
-            "extension_not_installed" => "extension is not installed",
-            "extension_not_found" => "extension has no registry state",
-            "extension_active" => "extension must be fully disabled and stopped",
-            "reconciliation_in_progress" => {
-                "extension services are being reconciled; retry shortly"
-            }
-            "digest_mismatch" => "digest does not match the installed artifact",
-            "artifact_unavailable" => "installed artifact is missing or does not verify",
-            "artifact_store_conflict" => "stored payload for this digest does not verify",
-            "grant_widens_manifest" => "requested grant exceeds the package manifest request",
-            "declaration_policy_rejected" => {
-                "network and filesystem service declarations cannot be granted or enabled in Stage A"
-            }
-            "native_process_ack_required" => {
-                "every native service grant requires an explicit acknowledgement"
-            }
-            "invalid_secret_binding" => "secret binding is invalid or not requested",
-            "unknown_service" => "service is not declared by the installed package",
-            "invalid_capability_grant" => "capability grant is malformed",
-            "grant_confirmation_mismatch" => {
-                "grant confirmation does not match the current preview"
-            }
-            "trust_required" => "installed digest has no trust grant",
-            "service_grant_required" => "a native service has no acknowledged service grant",
-            "unresolved_bindings" => "a native service has unresolved grants or bindings",
-            "host_incompatible" => "extension requires a newer Ocean version",
-            "unsupported_platform" => "native services are unsupported on this platform",
-            "project_not_found" => "project is not registered",
-            RECOVERY_REQUIRED => "extension registry recovery is required",
-            "simulated_crash" => "simulated crash",
-            _ => "daemon-owned extension state is unavailable or incoherent",
-        }
-    }
-}
-
-/// The post-commit envelope fields A3b serializes (§15).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// What a committed change reports (§15).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MutationOutcome {
     pub(crate) operation_id: Uuid,
     pub(crate) committed: bool,
@@ -358,10 +347,12 @@ struct Failure {
 }
 
 impl Failure {
-    fn pre(revision: u64) -> impl Fn(Fail) -> Self {
+    /// Refused before the commit point. `revision` is the one still in effect,
+    /// or `None` when this attempt did not get to read it.
+    fn pre(revision: Option<u64>) -> impl Fn(Fail) -> Self {
         move |fail| Self {
             committed: Some(false),
-            revision: (revision != 0).then_some(revision),
+            revision,
             operation_id: None,
             fail,
         }
@@ -582,6 +573,7 @@ pub(crate) struct AcquisitionLease {
 }
 
 impl AcquisitionLease {
+    #[cfg(test)]
     pub(crate) fn operation_id(&self) -> Uuid {
         self.operation_id
     }
@@ -612,6 +604,11 @@ pub(crate) struct VerifiedQuarantine {
 }
 
 impl VerifiedQuarantine {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[cfg(test)]
     pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
@@ -619,9 +616,8 @@ impl VerifiedQuarantine {
 
 /// The daemon-owned registry writer.
 ///
-/// Intended as one instance per daemon (A3b holds it in `AppState`), but the
-/// invariants do not depend on that: `.state.lock` serializes publication
-/// across instances and processes. All instances share four process-wide
+/// Every change makes its own: `.state.lock` serializes publication across
+/// instances and processes, and all instances share four process-wide
 /// acquisition permits and canonical-root cleanup custody.
 pub(crate) struct RegistryWriter {
     config_dir: PathBuf,
@@ -630,6 +626,8 @@ pub(crate) struct RegistryWriter {
     /// (a transient canonicalize failure between the two would otherwise
     /// split them onto different keys).
     gate_key: PathBuf,
+    /// The daemon is stopping. See [`Self::admit`].
+    shutdown: CancellationToken,
     #[cfg(test)]
     crash_at: Mutex<Option<CrashPoint>>,
 }
@@ -640,9 +638,25 @@ impl RegistryWriter {
         Self {
             config_dir,
             gate_key,
+            shutdown: CancellationToken::new(),
             #[cfg(test)]
             crash_at: Mutex::new(None),
         }
+    }
+
+    /// Stop with the daemon that owns this token.
+    pub(crate) fn with_shutdown(self, shutdown: CancellationToken) -> Self {
+        Self { shutdown, ..self }
+    }
+
+    /// Refuses once the daemon is stopping. Asked until the journal is written,
+    /// or until a first install is renamed into place. After that a change
+    /// always finishes.
+    fn admit(&self) -> Step<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(StateError::LockBusy.into());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -660,11 +674,25 @@ impl RegistryWriter {
             }
         });
         #[cfg(test)]
+        self.pause(point);
+        #[cfg(test)]
         if *self.crash_at.lock().unwrap() == Some(point) {
             return Err(Fail::Crash);
         }
         let _ = point;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn pause(&self, point: CrashPoint) {
+        let mut pauses = PAUSES.lock().unwrap();
+        if pauses.get(&self.gate_key).map(|pause| pause.point) != Some(point) {
+            return;
+        }
+        let pause = pauses.remove(&self.gate_key).expect("just seen");
+        drop(pauses);
+        let _ = pause.reached.send(());
+        let _ = pause.release.blocking_recv();
     }
 
     fn error(&self, operation_id: Uuid, failure: Failure) -> MutationError {
@@ -731,20 +759,14 @@ impl RegistryWriter {
     /// `.state.lock`, so registry readers and the writer stay available.
     pub(crate) fn begin_acquisition(&self) -> Result<AcquisitionLease, MutationError> {
         let operation_id = Uuid::new_v4();
-        require_atomic_publication()
-            .map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))?;
-        let permit = self
-            .try_permit()
-            .map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))?;
-        self.begin_acquisition_inner(operation_id, permit)
-            .map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))
+        self.begin_acquisition_inner(operation_id)
+            .map_err(|fail| self.error(operation_id, Failure::pre(None)(fail)))
     }
 
-    fn begin_acquisition_inner(
-        &self,
-        operation_id: Uuid,
-        permit: AcquisitionPermit,
-    ) -> Step<AcquisitionLease> {
+    fn begin_acquisition_inner(&self, operation_id: Uuid) -> Step<AcquisitionLease> {
+        require_atomic_publication()?;
+        self.admit()?;
+        let permit = self.try_permit()?;
         let config = self.open_config()?;
         // Must precede every bootstrap/quarantine mkdir, including the absent
         // registry case. A process-local gate alone cannot authorize a sweep.
@@ -816,7 +838,7 @@ impl RegistryWriter {
     ) -> Result<(), MutationError> {
         let operation_id = lease.operation_id;
         self.fill_local_inner(lease, path)
-            .map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))
+            .map_err(|fail| self.error(operation_id, Failure::pre(None)(fail)))
     }
 
     fn fill_local_inner(&self, lease: &mut AcquisitionLease, path: &str) -> Step<()> {
@@ -844,7 +866,10 @@ impl RegistryWriter {
             Err(_) => return Err(Fail::Reject(PACKAGE_INVALID)),
         };
         let mut budget = CopyBudget::default();
-        copy_tree(&root, &lease.artifact, 0, &mut budget)?;
+        copy_tree(&root, &lease.artifact, 0, &mut budget, &|| {
+            self.checkpoint(CrashPoint::DuringCopy)?;
+            self.admit()
+        })?;
         fsync_dir(&lease.artifact).map_err(unavailable)?;
         fsync_dir(&lease.quarantine).map_err(unavailable)?;
         lease._custody.validate()?;
@@ -859,7 +884,7 @@ impl RegistryWriter {
         lease: AcquisitionLease,
     ) -> Result<VerifiedQuarantine, MutationError> {
         let operation_id = lease.operation_id;
-        seal_inner(lease).map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))
+        seal_inner(lease).map_err(|fail| self.error(operation_id, Failure::pre(None)(fail)))
     }
 
     /// Convenience: permit, quarantine, copy, and seal one local directory.
@@ -915,6 +940,7 @@ impl RegistryWriter {
         )
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
     pub(crate) fn update(
         &self,
         id: &str,
@@ -978,27 +1004,22 @@ impl RegistryWriter {
         if validate_extension_id(id).is_err() {
             return Err(self.error(
                 operation_id,
-                Failure::pre(0)(Fail::Reject("invalid_extension_id")),
+                Failure::pre(None)(Fail::Reject("invalid_extension_id")),
             ));
         }
         let Some(confirmation) = request.confirm_grant_diff.clone() else {
             let state = read_locked_state(&self.config_dir)
-                .map_err(|error| self.error(operation_id, Failure::pre(0)(error.into())))?;
+                .map_err(|error| self.error(operation_id, Failure::pre(None)(error.into())))?;
             let revision = state.snapshot.revision;
+            let refuse = |fail| self.error(operation_id, Failure::pre(Some(revision))(fail));
             if revision != request.expected_state_revision {
-                return Err(self.error(
-                    operation_id,
-                    Failure::pre(revision)(Fail::Reject(REVISION_CONFLICT)),
-                ));
+                return Err(refuse(Fail::Reject(REVISION_CONFLICT)));
             }
-            let root = state.root.as_ref().ok_or_else(|| {
-                self.error(
-                    operation_id,
-                    Failure::pre(revision)(Fail::Reject("extension_not_installed")),
-                )
-            })?;
-            let (preview, _) = plan_trust(root, &state.snapshot, id, &request)
-                .map_err(|fail| self.error(operation_id, Failure::pre(revision)(fail)))?;
+            let root = state
+                .root
+                .as_ref()
+                .ok_or_else(|| refuse(Fail::Reject("extension_not_installed")))?;
+            let (preview, _) = plan_trust(root, &state.snapshot, id, &request).map_err(refuse)?;
             return Ok(TrustResult::Preview {
                 state_revision: revision,
                 preview: Box::new(preview),
@@ -1119,6 +1140,7 @@ impl RegistryWriter {
     /// acknowledgement, bindings, and enablement; post-commit it deletes every
     /// unreferenced payload for the id, `cache/`, `tmp/`, and with
     /// `purge_state` also `data/`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
     pub(crate) fn remove(
         &self,
         id: &str,
@@ -1257,11 +1279,11 @@ impl RegistryWriter {
         plan: impl FnOnce(&File, &StateSnapshot) -> Step<Plan>,
     ) -> Result<MutationOutcome, MutationError> {
         require_atomic_publication()
-            .map_err(|fail| self.error(operation_id, Failure::pre(0)(fail)))?;
+            .map_err(|fail| self.error(operation_id, Failure::pre(None)(fail)))?;
         if validate_extension_id(id).is_err() {
             return Err(self.error(
                 operation_id,
-                Failure::pre(0)(Fail::Reject("invalid_extension_id")),
+                Failure::pre(None)(Fail::Reject("invalid_extension_id")),
             ));
         }
         self.transact(operation_id, operation, id, expected, quarantine, plan)
@@ -1277,32 +1299,34 @@ impl RegistryWriter {
         quarantine: Option<VerifiedQuarantine>,
         plan: impl FnOnce(&File, &StateSnapshot) -> Step<Plan>,
     ) -> Result<MutationOutcome, Failure> {
-        let config = self.open_config().map_err(Failure::pre(0))?;
+        let unread = Failure::pre(None);
+        let config = self.open_config().map_err(&unread)?;
         let root = match open_dir_at(&config, OsStr::new("extensions"), "extensions/") {
             Ok(root) => root,
+            // No registry yet is revision 0.
             Err(StateError::MissingComponent(_)) => {
+                let empty = Failure::pre(Some(0));
                 if expected != 0 {
-                    return Err(Failure::pre(0)(Fail::Reject(REVISION_CONFLICT)));
+                    return Err(empty(Fail::Reject(REVISION_CONFLICT)));
                 }
                 return match (operation, quarantine) {
                     (OperationKind::Install, Some(quarantine)) => {
                         self.bootstrap_install(config, quarantine, plan)
                     }
-                    _ => Err(Failure::pre(0)(Fail::Reject("extension_not_installed"))),
+                    _ => Err(empty(Fail::Reject("extension_not_installed"))),
                 };
             }
-            Err(error) => return Err(Failure::pre(0)(error.into())),
+            Err(error) => return Err(unread(error.into())),
         };
 
         // Step 2: exclusive lock, prior-journal recovery, precondition recheck.
         let lock = open_regular_file_at(&root, OsStr::new(".state.lock"), ".state.lock")
-            .map_err(|error| Failure::pre(0)(error.into()))?;
-        acquire_exclusive_lock(&lock).map_err(|error| Failure::pre(0)(error.into()))?;
+            .map_err(|error| unread(error.into()))?;
+        acquire_exclusive_lock(&lock).map_err(|error| unread(error.into()))?;
         recover_locked(&root)?;
-        let (current, _) =
-            read_coherent_generation(&root).map_err(|error| Failure::pre(0)(error.into()))?;
+        let (current, _) = read_coherent_generation(&root).map_err(|error| unread(error.into()))?;
         let old_revision = current.revision;
-        let pre = Failure::pre(old_revision);
+        let pre = Failure::pre(Some(old_revision));
         if old_revision != expected {
             return Err(pre(Fail::Reject(REVISION_CONFLICT)));
         }
@@ -1310,33 +1334,30 @@ impl RegistryWriter {
             mut next,
             digest,
             cleanup,
-        } = match plan(&root, &current) {
-            Ok(plan) => plan,
-            Err(fail) => return Err(Failure::pre(old_revision)(fail)),
-        };
+        } = plan(&root, &current).map_err(&pre)?;
         let new_revision = old_revision
             .checked_add(1)
             .ok_or(Fail::Reject(STATE_UNAVAILABLE))
-            .map_err(Failure::pre(old_revision))?;
+            .map_err(&pre)?;
         next.revision = new_revision;
 
         // Step 3: adopt quarantine, construct and validate all four files.
-        let rendered = validate_and_render(&root, &next).map_err(Failure::pre(old_revision))?;
-        let staging_root = mkdir_open(&root, c"staging", 0o700, true)
-            .map_err(|error| Failure::pre(old_revision)(unavailable(error)))?;
+        let rendered = validate_and_render(&root, &next).map_err(&pre)?;
+        let staging_root =
+            mkdir_open(&root, c"staging", 0o700, true).map_err(|error| pre(unavailable(error)))?;
         let operation_name = CString::new(operation_id.to_string()).expect("uuid has no NUL");
         let source = quarantine
             .as_ref()
             .and_then(|quarantine| quarantine.lease.source.clone());
         let (staging, artifact) = match quarantine {
             Some(quarantine) => {
-                let (staging, artifact) = adopt(&root, &staging_root, id, quarantine)
-                    .map_err(Failure::pre(old_revision))?;
+                let (staging, artifact) =
+                    adopt(&root, &staging_root, id, quarantine).map_err(&pre)?;
                 (staging, Some(artifact))
             }
             None => (
                 mkdir_open(&staging_root, &operation_name, 0o700, false)
-                    .map_err(|error| Failure::pre(old_revision)(unavailable(error)))?,
+                    .map_err(|error| pre(unavailable(error)))?,
                 None,
             ),
         };
@@ -1345,14 +1366,21 @@ impl RegistryWriter {
         // that names them.
         if let Err(error) = fsync_dir(&staging_root).and_then(|()| fsync_dir(&root)) {
             let _ = remove_tree_at(&staging_root, &operation_name, 0);
-            return Err(Failure::pre(old_revision)(unavailable(error)));
+            return Err(pre(unavailable(error)));
         }
         durability_trace("staging-root-synced");
-        let files = match write_staged_files(&staging, &rendered) {
+        let staged = write_staged_files(&staging, &rendered).and_then(|files| {
+            self.checkpoint(CrashPoint::BeforeJournal)?;
+            self.admit()?;
+            Ok(files)
+        });
+        let files = match staged {
             Ok(files) => files,
             Err(fail) => {
-                let _ = remove_tree_at(&staging_root, &operation_name, 0);
-                return Err(Failure::pre(old_revision)(fail));
+                if !matches!(fail, Fail::Crash) {
+                    let _ = remove_tree_at(&staging_root, &operation_name, 0);
+                }
+                return Err(pre(fail));
             }
         };
         let journal = TransactionJournal {
@@ -1374,10 +1402,8 @@ impl RegistryWriter {
                 // the next recovery.
                 let _ = rollback(&root, &journal);
             }
-            Failure::pre(old_revision)(fail)
+            pre(fail)
         };
-        self.checkpoint(CrashPoint::BeforeJournal)
-            .map_err(|fail| Failure::pre(old_revision)(fail))?;
 
         // Step 4: prepared journal.
         write_journal(&root, &journal).map_err(pre_commit)?;
@@ -1410,7 +1436,7 @@ impl RegistryWriter {
                 if !committed {
                     // The first rename itself failed: still pre-commit.
                     let _ = rollback(&root, &journal);
-                    return Err(Failure::pre(old_revision)(fail));
+                    return Err(pre(fail));
                 }
                 // Past the commit point: one more journal-proven attempt
                 // before responding (§12.3), else committed recovery error.
@@ -1443,27 +1469,29 @@ impl RegistryWriter {
         quarantine: VerifiedQuarantine,
         plan: impl FnOnce(&File, &StateSnapshot) -> Step<Plan>,
     ) -> Result<MutationOutcome, Failure> {
-        let pre = Failure::pre(0);
         let _guard = BOOTSTRAP_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // Somebody published first, at a revision that this attempt never read.
+        let overtaken = || Failure::pre(None)(Fail::Reject(REVISION_CONFLICT));
         if open_dir_at(&config, OsStr::new("extensions"), "extensions/").is_ok() {
-            return Err(pre(Fail::Reject(REVISION_CONFLICT)));
+            return Err(overtaken());
         }
+        let pre = Failure::pre(Some(0));
         let VerifiedQuarantine {
             mut lease,
             digest,
             id,
             ..
         } = quarantine;
-        lease._custody.validate().map_err(Failure::pre(0))?;
+        lease._custody.validate().map_err(&pre)?;
         let QuarantineHome::Bootstrap {
             config: _,
             name,
             directory,
         } = &lease.home
         else {
-            return Err(Failure::pre(0)(Fail::Reject(STATE_UNAVAILABLE)));
+            return Err(pre(Fail::Reject(STATE_UNAVAILABLE)));
         };
         let empty = StateSnapshot {
             revision: 0,
@@ -1476,7 +1504,7 @@ impl RegistryWriter {
             mut next,
             digest: outcome_digest,
             ..
-        } = plan(directory, &empty).map_err(Failure::pre(0))?;
+        } = plan(directory, &empty).map_err(&pre)?;
         next.revision = 1;
         // From here the bootstrap directory, not the lease, owns the bytes; a
         // simulated crash must leave it behind exactly as a real one would.
@@ -1507,7 +1535,8 @@ impl RegistryWriter {
             if snapshot.revision != 1 {
                 return Err(Fail::Reject(STATE_UNAVAILABLE));
             }
-            Ok(())
+            self.checkpoint(CrashPoint::BeforeRootPublish)?;
+            self.admit()
         })();
         if let Err(fail) = result {
             if !matches!(fail, Fail::Crash) {
@@ -1515,14 +1544,12 @@ impl RegistryWriter {
             }
             return Err(pre(fail));
         }
-        self.checkpoint(CrashPoint::BeforeRootPublish)
-            .map_err(&pre)?;
         if let Err(error) = renameat_noreplace(&config, name, &config, c"extensions") {
             let _ = remove_tree_at(&config, name, 0);
-            return Err(pre(match error.raw_os_error() {
-                Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Fail::Reject(REVISION_CONFLICT),
-                _ => Fail::Reject(STATE_UNAVAILABLE),
-            }));
+            return Err(match error.raw_os_error() {
+                Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => overtaken(),
+                _ => pre(Fail::Reject(STATE_UNAVAILABLE)),
+            });
         }
         let committed = |fail: Fail| Failure {
             committed: Some(true),
@@ -1530,7 +1557,7 @@ impl RegistryWriter {
             operation_id: None,
             fail,
         };
-        fsync_dir(&config).map_err(|error| committed(unavailable(error)))?;
+        fsync_dir(&config).map_err(|_| committed(Fail::Reject(RECOVERY_REQUIRED)))?;
         self.checkpoint(CrashPoint::AfterRootPublish)
             .map_err(committed)?;
         Ok(MutationOutcome {
@@ -2004,13 +2031,22 @@ struct CopyBudget {
     bytes: u64,
 }
 
-fn copy_tree(source: &File, target: &File, depth: usize, budget: &mut CopyBudget) -> Step<()> {
+/// `go_on` is asked before every entry and every block, so that a long copy
+/// ends when it refuses.
+fn copy_tree(
+    source: &File,
+    target: &File,
+    depth: usize,
+    budget: &mut CopyBudget,
+    go_on: &dyn Fn() -> Step<()>,
+) -> Step<()> {
     if depth > MAX_PACKAGE_DEPTH {
         return Err(Fail::Reject(PACKAGE_INVALID));
     }
     let remaining = MAX_PACKAGE_ENTRIES.saturating_sub(budget.entries);
     let names = directory_names(source, remaining).map_err(invalid_package)?;
     for name in names {
+        go_on()?;
         budget.entries += 1;
         if budget.entries > MAX_PACKAGE_ENTRIES {
             return Err(Fail::Reject(PACKAGE_INVALID));
@@ -2023,7 +2059,7 @@ fn copy_tree(source: &File, target: &File, depth: usize, budget: &mut CopyBudget
         let target_name = CString::new(name.as_str()).map_err(invalid_package)?;
         if before.is_dir() {
             let child = mkdir_open(target, &target_name, 0o755, false).map_err(unavailable)?;
-            copy_tree(&entry, &child, depth + 1, budget)?;
+            copy_tree(&entry, &child, depth + 1, budget, go_on)?;
             let after = entry.metadata().map_err(invalid_package)?;
             if metadata_changed(&before, &after) {
                 return Err(Fail::Reject(PACKAGE_INVALID));
@@ -2059,6 +2095,7 @@ fn copy_tree(source: &File, target: &File, depth: usize, budget: &mut CopyBudget
         // array per frame would overflow a 2 MiB thread stack.
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
+            go_on()?;
             let count = entry.read(&mut buffer).map_err(invalid_package)?;
             if count == 0 {
                 break;
@@ -4173,7 +4210,7 @@ mod tests {
                 Some(CrashPoint::BeforeRootPublish),
             );
             let error = h.writer.install(0, quarantine).unwrap_err();
-            assert_eq!(error.code, STATE_UNAVAILABLE);
+            assert_eq!(error.code, RECOVERY_REQUIRED);
             assert_eq!(
                 (error.committed, error.state_revision),
                 (Some(true), Some(1))
@@ -4728,7 +4765,6 @@ mod tests {
         let operation_id = Uuid::parse_str(&staging[0]).unwrap();
         let error = h.writer.recover().unwrap_err();
         assert_eq!(error.code, RECOVERY_REQUIRED);
-        assert_eq!(error.message(), "extension registry recovery is required");
         assert_eq!(
             (error.operation_id, error.committed, error.state_revision),
             (operation_id, Some(true), Some(2))
@@ -4877,10 +4913,6 @@ mod tests {
         let refused = h.writer.remove(ID, 4, true, &Reconciling).unwrap_err();
         assert_eq!(refused.code, "reconciliation_in_progress");
         assert_eq!(refused.committed, Some(false));
-        assert_eq!(
-            refused.message(),
-            "extension services are being reconciled; retry shortly"
-        );
 
         // A leftover connection temp root means reap is not proven.
         h.seed_state_roots();

@@ -1,29 +1,53 @@
-# Internal Extension Registry Transactions
+# Extension Registry Changes
 
 ## Purpose
 
-Own the Stage A3a internal local registry engine beneath the sole registry
-schema, digest and descriptor authority in `../extension_registry.rs`.
+Own everything that changes extensions: the registry writer, and the routes that
+ask it for a change. `../extension_registry.rs` stays the sole registry schema,
+digest and descriptor authority.
 
 ## Ownership
 
 - `transaction.rs` owns local quarantine, typed mutations, four-file publication,
   journal recovery, retention and exact grant preview/confirmation, including
   its synthetic in-file fixtures.
+- `mutation.rs` owns who may change extensions, and every refusal with its
+  status and fixed text. `mutation/apply.rs` owns the work: request bodies, the
+  writer call, the supervisor's part and the answer. `mutation/tests.rs` drives
+  both through the daemon's router.
 - `startup_tests.rs` covers `recover_at_startup` in the parent reader and
-  `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder
-  and canary package that tests outside `transaction.rs` share.
+  `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder,
+  the canary package and the service script that tests outside `transaction.rs`
+  share.
 - Parent contracts are `../../AGENTS.md` and the root-to-crate devlog chain.
-- No HTTP/CLI, AppState, Git acquisition, package execution or new dependency
-  belongs here. Startup calls `recover` only. The live supervisor in
-  `../extension_service.rs` implements `ServiceActivity`; that is the only
-  binding between the two.
+- No CLI, Git acquisition, package execution or new dependency belongs here.
+  The writer never starts or stops a service. It reads the live supervisor in
+  `../extension_service.rs` through `ServiceActivity`, and `mutation/apply.rs`
+  calls that supervisor after a commit.
 
 ## Local Contracts
 
-- The accepted Stage A manifest sections 5, 6, 12, 13.1, 14, 17, 18, 19.4 and
-  21 govern this engine. Source input is the bounded earlier A3a `7804b39f`;
-  later A3b/A4/A5 behavior is excluded.
+- The accepted Stage A manifest sections 5, 6, 10.1, 12, 13.1, 14–18, 19.4 and
+  21 govern this module, with the operator rulings of 2026-12-15 that they carry.
+  The writer's source input is the bounded earlier A3a `7804b39f`; A4 and A5
+  behavior is excluded.
+- Only a terminal on the daemon's own machine may change extensions. `authorize`
+  checks a loopback peer, loopback hosts, the operator key and the content type,
+  in that order, before anything reads the path or the body (at most 1 MiB).
+  Every change route and the trust preview go through it. Never add a change that
+  a browser, the web client or another machine can make.
+- An answer states proven facts only. `null` means unproven and never becomes
+  `false` or 0; an unproven commit, or a commit at an unproven revision, is 503.
+  Codes and texts are closed: a new writer code needs its row in `describe`, and
+  a test scans the sources for codes without one.
+- After a commit the supervisor reconciles that revision before the answer goes
+  out. A refusal is followed the same way when it shows a revision that no pass
+  has read, because the writer first finishes what an earlier change left behind.
+  The answer stays the refusal.
+- A change is a task in `AppState::extension_changes` that its handler only waits
+  for, and the writer runs on the blocking pool. Once shutdown begins, a change is
+  refused up to its commit point, which is its journal or the first publication
+  of the root. Nothing cancels it after that point.
 - Four acquisition permits are process-wide across writer instances and config
   roots. Canonical aliases share cleanup custody; idle root accounting is
   removed. Local sweep admission waits at most 250 ms before a typed busy
@@ -60,8 +84,9 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
 - Confirmation binds id, digest, current revision, canonical added/removed grants
   and the exact native authority notice. References only, never secret values.
 - Writer support is Unix-only: reviewed no-replace rename primitives on macOS
-  and Linux, fail-closed elsewhere. Preserve the actual-source Windows reader
-  and unsupported supervisor behavior. This engine alone does not accept A3a,
+  and Linux, fail-closed elsewhere, where every change route answers
+  `unsupported_platform`. Preserve the actual-source Windows reader and
+  unsupported supervisor behavior. This module alone does not accept A3a or A3b,
   authorize later stages, or release the live migration hold.
 - Startup recovery runs once, awaited, before the supervisor exists. It returns
   early unless `recovery_needed` finds `extensions/` or an unpublished bootstrap
@@ -73,9 +98,7 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
 
 ## Work Guidance
 
-- Issue #52's exact base is main51 `d1220f53fccbef0dc5902ec1732e93db526ea439`.
-  Scope is this file, `transaction.rs`, the parent reader and Daemon contract,
-  plus the crates ownership cell. Keep public/API and dependency fanout absent.
+- The writer's `update` and `remove` are complete, but no route calls them yet.
 - Preserve all existing reader fixtures and the 22 original A3a fixture groups.
   Add process-wide/canonical-alias capacity, strict journal and truthful
   committed-recovery assertions using disposable files and no-execution canaries.
@@ -90,8 +113,11 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
 
 - `cargo test -p ocean-daemon extension_registry::transaction::tests::a3a_ --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon extension_registry:: --locked -- --nocapture --test-threads=1`
+- `cargo test -p ocean-daemon extension_registry::mutation:: --locked` covers the
+  change routes with a real supervisor and real child processes.
 - `cargo test -p ocean-daemon --test extension_startup --locked` starts the real
-  daemon with a malformed journal and without any extension.
+  daemon with a malformed journal, without any extension, and for a complete
+  local install.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
   existing actual-source Windows reader check remain parent-owned checks.
 
