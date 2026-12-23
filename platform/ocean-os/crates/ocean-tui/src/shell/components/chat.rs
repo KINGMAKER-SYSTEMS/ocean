@@ -45,7 +45,7 @@ use crate::shell::{
 /// live-streamed output so one huge result never floods the transcript. This
 /// is a per-drawer tail; ⌃O remains the global open-all override.
 /// Component kinds the operator answers through `/v1/component/event`.
-const ANSWERABLE_KINDS: &[&str] = &["confirm"];
+const ANSWERABLE_KINDS: &[&str] = &["confirm", "choice"];
 
 const DRAWER_BODY_ROWS: usize = 40;
 
@@ -631,6 +631,10 @@ pub struct ChatComponent {
     /// `[Y]`, `false` for `[N]`. Absent means the default `[Y]` focus; a new
     /// mount resets it.
     confirm_focus: HashMap<String, bool>,
+    /// Cursor for an unresolved choice card: component id -> highlighted row
+    /// and toggled option indexes. Absent means row 0 and nothing toggled; a
+    /// new mount resets it. The trailing `other` row is `options.len()`.
+    choice_cursor: HashMap<String, ChoiceCursor>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -778,21 +782,78 @@ pub(crate) fn sanitize_line(s: &str) -> String {
     out
 }
 
+/// Row cursor for a pending `choice` card. `row` is the highlighted option
+/// (the trailing `other` row is `options.len()`). `toggled` holds indexes of
+/// checked options when `multi` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ChoiceCursor {
+    row: usize,
+    toggled: std::collections::BTreeSet<usize>,
+}
+
+/// Which control is focused on the newest unresolved answerable card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CardFocus {
+    Confirm(bool),
+    Choice(ChoiceCursor),
+}
+
+/// `(id, label, description)` for each `choice` option with a non-empty id
+/// and label. Entries missing either are skipped. Description is empty when
+/// the field is absent.
+fn choice_options(props: &serde_json::Value) -> Vec<(String, String, String)> {
+    let Some(options) = props.get("options").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for option in options {
+        let id = option
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let label = option
+            .get("label")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if id.is_empty() || label.is_empty() {
+            continue;
+        }
+        let description = option
+            .get("description")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push((id.to_string(), label.to_string(), description));
+    }
+    out
+}
+
+/// Boolean `choice` prop. Missing or non-boolean values are false.
+fn choice_flag(props: &serde_json::Value, flag: &str) -> bool {
+    props
+        .get(flag)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 /// Project the portable `component_render` contract into a compact terminal
 /// artifact. This is intentionally a pure local projection: the JSON is not
 /// added to model context and no terminal layout data crosses the daemon.
 ///
-/// `confirm_focus` is the focused button of an answerable confirm (`true` for
-/// `[Y]`); it is highlighted. `None` renders both buttons plainly.
+/// `focus` is the cursor of this card when it is the newest unresolved
+/// answerable component. `CardFocus::Confirm` reverses that button (`true`
+/// for `[Y]`). `CardFocus::Choice` reverses `cursor.row` and supplies
+/// multi-select marks. `None` renders the card with no cursor highlight.
 fn component_lines(
     kind: &str,
     props: &serde_json::Value,
     width: usize,
-    confirm_focus: Option<bool>,
+    focus: Option<&CardFocus>,
 ) -> Vec<Line<'static>> {
     let title = props
         .get("title")
         .or_else(|| props.get("label"))
+        .or_else(|| props.get("question"))
         .and_then(|v| v.as_str())
         .unwrap_or(kind);
     let inner = width.saturating_sub(6).clamp(8, 48);
@@ -940,7 +1001,58 @@ fn component_lines(
                 }
                 None => ("[Y] confirm".to_string(), "[N] cancel".to_string()),
             };
+            let confirm_focus = match focus {
+                Some(CardFocus::Confirm(yes)) => Some(*yes),
+                _ => None,
+            };
             lines.push(confirm_buttons_line(&yes, &no, confirm_focus, inner));
+        }
+        "choice" => {
+            let options = choice_options(props);
+            let multi = choice_flag(props, "multi");
+            let cursor = match focus {
+                Some(CardFocus::Choice(cursor)) => Some(cursor),
+                _ => None,
+            };
+            let mut rows: Vec<(String, bool)> = Vec::with_capacity(options.len() + 1);
+            for (index, (_id, label, description)) in options.iter().enumerate() {
+                let key = if index < 9 {
+                    (index + 1).to_string()
+                } else {
+                    " ".to_string()
+                };
+                let mut text = format!("{key} ");
+                if multi {
+                    let checked = cursor.is_some_and(|cursor| cursor.toggled.contains(&index));
+                    text.push_str(if checked { "[x] " } else { "[ ] " });
+                }
+                text.push_str(label);
+                if !description.is_empty() {
+                    text.push_str(" — ");
+                    text.push_str(description);
+                }
+                rows.push((text, cursor.is_some_and(|cursor| cursor.row == index)));
+            }
+            if choice_flag(props, "allow_other") {
+                let other = options.len();
+                rows.push((
+                    "o other".to_string(),
+                    cursor.is_some_and(|cursor| cursor.row == other),
+                ));
+            }
+            for (text, highlighted) in rows {
+                let clipped = truncate_to_width(&sanitize_line(&text), inner);
+                let mut gutter = Style::default().fg(theme::EDGE);
+                let mut text_style = Style::default().fg(theme::FG);
+                if highlighted {
+                    gutter = gutter.add_modifier(Modifier::REVERSED);
+                    text_style = text_style.add_modifier(Modifier::REVERSED);
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("  │ ", gutter),
+                    Span::styled(clipped, text_style),
+                ]));
+            }
         }
         "table" => {
             let columns = props
@@ -1162,9 +1274,9 @@ fn component_projection(
     props: &serde_json::Value,
     width: usize,
     image_base: &Path,
-    confirm_focus: Option<bool>,
+    focus: Option<&CardFocus>,
 ) -> (Vec<Line<'static>>, Vec<LogicalImage>) {
-    let base = component_lines(kind, props, width, confirm_focus);
+    let base = component_lines(kind, props, width, focus);
     if kind != "gallery" {
         return (base, Vec::new());
     }
@@ -3420,12 +3532,14 @@ impl ChatComponent {
         self.answer_mounts.remove(component_id);
         self.answer_in_flight.remove(component_id);
         self.confirm_focus.remove(component_id);
+        self.choice_cursor.remove(component_id);
     }
 
     fn clear_answer_tracking(&mut self) {
         self.answer_mounts.clear();
         self.answer_in_flight.clear();
         self.confirm_focus.clear();
+        self.choice_cursor.clear();
     }
 
     /// Drop answer tracking for ids no longer shown inline or pinned.
@@ -3442,6 +3556,7 @@ impl ChatComponent {
         self.answer_mounts.retain(|id, _| live.contains(id));
         self.answer_in_flight.retain(|id, _| live.contains(id));
         self.confirm_focus.retain(|id, _| live.contains(id));
+        self.choice_cursor.retain(|id, _| live.contains(id));
     }
 
     /// The confirm that answer keys target and its focused button (`true`
@@ -3450,6 +3565,17 @@ impl ChatComponent {
         let (id, _, _) = self.newest_pending(Some("confirm"))?;
         let focus = self.confirm_focus.get(id).copied().unwrap_or(true);
         Some((id.clone(), focus))
+    }
+
+    /// The newest unresolved card when it is a `choice`, with its stored or
+    /// default cursor, for highlighting.
+    fn focused_choice(&self) -> Option<(String, ChoiceCursor)> {
+        let (id, kind, _) = self.newest_pending(None)?;
+        if kind != "choice" {
+            return None;
+        }
+        let cursor = self.choice_cursor.get(id).cloned().unwrap_or_default();
+        Some((id.clone(), cursor))
     }
 
     /// Mark an answer in flight for its current mount and ask App to post it.
@@ -5080,9 +5206,10 @@ impl Component for ChatComponent {
                     }
                     if ANSWERABLE_KINDS.contains(&kind.as_str()) {
                         // A new mount must not be settled by the previous
-                        // mount's answer.
+                        // mount's answer, and a re-render resets cursor focus.
                         self.answer_in_flight.remove(component_id);
                         self.confirm_focus.remove(component_id);
+                        self.choice_cursor.remove(component_id);
                         self.stamp_answer(component_id);
                     } else {
                         self.forget_answer(component_id);
@@ -5274,12 +5401,24 @@ impl Component for ChatComponent {
 
         // ── pinned component (between transcript and composer) ───────────────
         let focused_confirm = self.focused_confirm();
-        let confirm_focus_of = |id: &str, kind: &str, resolved: &Option<ComponentAnswer>| {
-            focused_confirm
-                .as_ref()
-                .filter(|(fid, _)| fid == id && kind == "confirm" && resolved.is_none())
-                .map(|(_, focus)| *focus)
-        };
+        let focused_choice = self.focused_choice();
+        let card_focus_of =
+            |id: &str, kind: &str, resolved: &Option<ComponentAnswer>| -> Option<CardFocus> {
+                if resolved.is_some() {
+                    return None;
+                }
+                match kind {
+                    "confirm" => focused_confirm
+                        .as_ref()
+                        .filter(|(fid, _)| fid == id)
+                        .map(|(_, yes)| CardFocus::Confirm(*yes)),
+                    "choice" => focused_choice
+                        .as_ref()
+                        .filter(|(fid, _)| fid == id)
+                        .map(|(_, cursor)| CardFocus::Choice(cursor.clone())),
+                    _ => None,
+                }
+            };
         if let Some(Turn::Component {
             id,
             kind,
@@ -5289,12 +5428,9 @@ impl Component for ChatComponent {
         {
             if pinned_lines > 0 {
                 let pinned_area = chunks[1];
-                let pinned_rows = component_lines(
-                    kind,
-                    props,
-                    pinned_area.width as usize,
-                    confirm_focus_of(id, kind, resolved),
-                );
+                let focus = card_focus_of(id, kind, resolved);
+                let pinned_rows =
+                    component_lines(kind, props, pinned_area.width as usize, focus.as_ref());
                 let max_rows = (pinned_lines as usize).saturating_sub(1).max(1);
                 let trimmed: Vec<Line> = if pinned_rows.len() > max_rows {
                     let mut t = pinned_rows[..max_rows].to_vec();
@@ -5531,12 +5667,13 @@ impl Component for ChatComponent {
                             Style::default().fg(theme::EDGE),
                         )));
                     } else {
+                        let focus = card_focus_of(id, kind, resolved);
                         let (component_lines, mut component_images) = component_projection(
                             kind,
                             props,
                             body.width as usize,
                             image_base,
-                            confirm_focus_of(id, kind, resolved),
+                            focus.as_ref(),
                         );
                         let line_base = lines.len();
                         for image in &mut component_images {
@@ -11677,22 +11814,23 @@ mod tests {
     #[test]
     fn confirm_focus_highlights_only_the_focused_button() {
         let props = json!({ "body": "ship it", "confirm_label": "ship", "cancel_label": "hold" });
-        let button_style = |focus: Option<bool>, label: &str| {
-            component_lines("confirm", &props, 60, focus)
+        let button_style = |focus: Option<CardFocus>, label: &str| {
+            component_lines("confirm", &props, 60, focus.as_ref())
                 .iter()
                 .flat_map(|line| line.spans.iter())
                 .find(|span| span.content.contains(label))
                 .map(|span| span.style.add_modifier.contains(Modifier::REVERSED))
                 .expect("button span")
         };
-        assert!(button_style(Some(true), "[Y] ship"));
-        assert!(!button_style(Some(true), "[N] hold"));
-        assert!(!button_style(Some(false), "[Y] ship"));
-        assert!(button_style(Some(false), "[N] hold"));
+        assert!(button_style(Some(CardFocus::Confirm(true)), "[Y] ship"));
+        assert!(!button_style(Some(CardFocus::Confirm(true)), "[N] hold"));
+        assert!(!button_style(Some(CardFocus::Confirm(false)), "[Y] ship"));
+        assert!(button_style(Some(CardFocus::Confirm(false)), "[N] hold"));
         assert!(!button_style(None, "[Y] ship"));
         assert!(!button_style(None, "[N] hold"));
 
-        let row = component_lines("confirm", &props, 60, Some(true))
+        let yes = CardFocus::Confirm(true);
+        let row = component_lines("confirm", &props, 60, Some(&yes))
             .into_iter()
             .find(|line| line.to_string().contains("[Y]"))
             .expect("button row");
@@ -11704,6 +11842,289 @@ mod tests {
         chat.handle_key(key(KeyCode::Right));
         chat.update(&confirm_render("c1", "second", false));
         assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    // ── choice cards (#2363) ────────────────────────────────────────────────
+
+    fn choice_lines(props: serde_json::Value, focus: Option<&CardFocus>) -> Vec<Line<'static>> {
+        component_lines("choice", &props, 60, focus)
+    }
+
+    fn choice_row_text(lines: &[Line], needle: &str) -> String {
+        lines
+            .iter()
+            .find(|line| line.to_string().contains(needle))
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .find(|span| span.content.contains(needle))
+                    .map(|span| span.content.to_string())
+                    .unwrap_or_else(|| line.to_string())
+            })
+            .unwrap_or_else(|| panic!("missing {needle} in {lines:?}"))
+    }
+
+    fn choice_row_reversed(lines: &[Line], needle: &str) -> bool {
+        lines
+            .iter()
+            .find(|line| line.to_string().contains(needle))
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            })
+            .unwrap_or(false)
+    }
+
+    fn choice_render(id: &str, label: &str, pinned: bool) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ComponentRender {
+            session_id: AgentSessionId(Uuid::from_u128(0x2363)),
+            component_id: id.into(),
+            kind: "choice".into(),
+            props: json!({
+                "question": label,
+                "pinned": pinned,
+                "options": [{
+                    "id": "a",
+                    "label": label,
+                    "description": "detail"
+                }]
+            }),
+            replace: true,
+        }))
+    }
+
+    /// Whether the cells that draw `needle` are reverse-video. `None` when
+    /// the label is not on screen.
+    fn choice_needle_reversed(chat: &mut ChatComponent, needle: &str) -> Option<bool> {
+        let backend = ratatui::backend::TestBackend::new(80, 36);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| chat.draw(frame, frame.area()))
+            .expect("draw chat");
+        let buf = terminal.backend().buffer();
+        for y in buf.area.top()..buf.area.bottom() {
+            let cells: Vec<_> = (buf.area.left()..buf.area.right())
+                .filter_map(|x| buf.cell((x, y)))
+                .collect();
+            let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+            if let Some(start) = row.find(needle) {
+                let start_cells = row[..start].chars().count();
+                let needle_cells = needle.chars().count();
+                return Some(
+                    cells[start_cells..start_cells + needle_cells]
+                        .iter()
+                        .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
+                );
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn choice_single_renders_numbered_rows_with_description() {
+        let props = json!({
+            "question": "Ship?",
+            "options": [
+                {"id": "ship", "label": "Ship it", "description": "deploy"},
+                {"id": "hold", "label": "Hold", "description": ""},
+                {"id": "", "label": "skip empty id"},
+                {"id": "blank", "label": ""},
+                {"id": "plain", "label": "Plain"},
+                {"id": "bad", "label": "Bad\u{1b}label", "description": "x\ty"}
+            ]
+        });
+        let lines = choice_lines(props, None);
+        let header = lines[0].to_string();
+        assert!(header.contains("Ship?"), "{header}");
+        assert_eq!(choice_row_text(&lines, "Ship it"), "1 Ship it — deploy");
+        assert_eq!(choice_row_text(&lines, "Hold"), "2 Hold");
+        assert_eq!(choice_row_text(&lines, "Plain"), "3 Plain");
+        assert_eq!(choice_row_text(&lines, "Bad"), "4 Badlabel — x    y");
+        assert!(!lines
+            .iter()
+            .any(|line| line.to_string().contains("skip empty id")));
+        assert!(!lines.iter().any(|line| line.to_string().contains("blank")));
+        assert!(!choice_row_reversed(&lines, "1 Ship it"));
+    }
+
+    #[test]
+    fn choice_multi_renders_checked_and_unchecked_boxes() {
+        let mut toggled = std::collections::BTreeSet::new();
+        toggled.insert(0);
+        toggled.insert(2);
+        let focus = CardFocus::Choice(ChoiceCursor { row: 2, toggled });
+        let props = json!({
+            "question": "Pick",
+            "multi": true,
+            "options": [
+                {"id": "a", "label": "Alpha", "description": "first"},
+                {"id": "b", "label": "Beta"},
+                {"id": "c", "label": "Gamma"}
+            ]
+        });
+        let lines = choice_lines(props, Some(&focus));
+        assert_eq!(choice_row_text(&lines, "Alpha"), "1 [x] Alpha — first");
+        assert_eq!(choice_row_text(&lines, "Beta"), "2 [ ] Beta");
+        assert_eq!(choice_row_text(&lines, "Gamma"), "3 [x] Gamma");
+        assert!(!choice_row_reversed(&lines, "Alpha"));
+        assert!(!choice_row_reversed(&lines, "Beta"));
+        assert!(choice_row_reversed(&lines, "Gamma"));
+    }
+
+    #[test]
+    fn choice_allow_other_renders_o_other_row() {
+        let focus = CardFocus::Choice(ChoiceCursor {
+            row: 2,
+            ..ChoiceCursor::default()
+        });
+        let props = json!({
+            "question": "Pick",
+            "multi": true,
+            "allow_other": true,
+            "options": [
+                {"id": "a", "label": "Alpha"},
+                {"id": "b", "label": "Beta"}
+            ]
+        });
+        let lines = choice_lines(props, Some(&focus));
+        assert_eq!(choice_row_text(&lines, "Alpha"), "1 [ ] Alpha");
+        assert_eq!(choice_row_text(&lines, "Beta"), "2 [ ] Beta");
+        assert_eq!(choice_row_text(&lines, "other"), "o other");
+        assert!(choice_row_reversed(&lines, "o other"));
+        assert!(!choice_row_reversed(&lines, "Alpha"));
+        let other = choice_row_text(&lines, "other");
+        assert!(!other.contains('['), "{other}");
+    }
+
+    #[test]
+    fn choice_options_past_nine_omit_the_digit_key() {
+        let options: Vec<_> = (1..=11)
+            .map(|index| json!({"id": format!("id{index}"), "label": format!("Opt{index}")}))
+            .collect();
+        let props = json!({ "question": "Many", "options": options });
+        let lines = choice_lines(props, None);
+        let joined = lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("1 Opt1"), "{joined}");
+        assert!(joined.contains("9 Opt9"), "{joined}");
+        assert!(joined.contains("  Opt10"), "{joined}");
+        assert!(joined.contains("  Opt11"), "{joined}");
+        assert!(!joined.contains("10 Opt10"), "{joined}");
+        assert!(!joined.contains("11 Opt11"), "{joined}");
+        assert!(!lines.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))));
+    }
+
+    #[test]
+    fn choice_reversed_highlight_follows_cursor_row() {
+        let props = json!({
+            "title": "Title wins",
+            "question": "Question loses",
+            "options": [
+                {"id": "a", "label": "Alpha"},
+                {"id": "b", "label": "Beta", "description": "second"}
+            ]
+        });
+        let focus = CardFocus::Choice(ChoiceCursor {
+            row: 1,
+            ..ChoiceCursor::default()
+        });
+        let lines = choice_lines(props, Some(&focus));
+        let header = lines[0].to_string();
+        assert!(header.contains("Title wins"), "{header}");
+        assert!(!header.contains("Question loses"), "{header}");
+        assert_eq!(choice_row_text(&lines, "Alpha"), "1 Alpha");
+        assert_eq!(choice_row_text(&lines, "Beta"), "2 Beta — second");
+        assert!(!choice_row_reversed(&lines, "Alpha"));
+        assert!(choice_row_reversed(&lines, "Beta"));
+
+        let confirm = CardFocus::Confirm(true);
+        let plain = choice_lines(
+            json!({
+                "question": "Pick",
+                "options": [{"id": "a", "label": "Alpha"}, {"id": "b", "label": "Beta"}]
+            }),
+            Some(&confirm),
+        );
+        assert!(!plain.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))));
+    }
+
+    #[test]
+    fn choice_focus_tracks_newest_inline_and_pinned_card() {
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_render("older", "Older", false));
+        chat.choice_cursor.insert(
+            "older".into(),
+            ChoiceCursor {
+                row: 1,
+                ..ChoiceCursor::default()
+            },
+        );
+        assert_eq!(
+            chat.focused_choice(),
+            Some((
+                "older".into(),
+                ChoiceCursor {
+                    row: 1,
+                    ..ChoiceCursor::default()
+                }
+            ))
+        );
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Older"), Some(false));
+
+        chat.update(&choice_render("pin", "Pinned", true));
+        assert_eq!(
+            chat.focused_choice(),
+            Some(("pin".into(), ChoiceCursor::default()))
+        );
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Older"), Some(false));
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Pinned"), Some(true));
+
+        chat.update(&choice_render("latest", "Latest", false));
+        assert_eq!(
+            chat.focused_choice(),
+            Some(("latest".into(), ChoiceCursor::default()))
+        );
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Pinned"), Some(false));
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Latest"), Some(true));
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Older"), Some(false));
+
+        chat.choice_cursor.insert(
+            "latest".into(),
+            ChoiceCursor {
+                row: 1,
+                ..ChoiceCursor::default()
+            },
+        );
+        chat.update(&choice_render("latest", "Latest", false));
+        assert_eq!(
+            chat.focused_choice(),
+            Some(("latest".into(), ChoiceCursor::default()))
+        );
+        assert!(!chat.choice_cursor.contains_key("latest"));
+
+        chat.update(&confirm_render("c-new", "really?", false));
+        assert_eq!(chat.focused_choice(), None);
+        assert_eq!(chat.focused_confirm(), Some(("c-new".into(), true)));
+        assert_eq!(choice_needle_reversed(&mut chat, "1 Latest"), Some(false));
+
+        chat.update(&Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentUnmount {
+                session_id: AgentSessionId(Uuid::from_u128(0x2363)),
+                component_id: "older".into(),
+            },
+        )));
+        assert!(!chat.choice_cursor.contains_key("older"));
+        assert!(chat.focused_choice().is_none());
     }
 
     #[test]
