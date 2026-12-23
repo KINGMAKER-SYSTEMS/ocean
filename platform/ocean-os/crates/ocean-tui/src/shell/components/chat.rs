@@ -836,6 +836,35 @@ fn choice_flag(props: &serde_json::Value, flag: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `"→ "` plus selected labels (or the id) and `other`, joined by `", "`.
+fn choice_summary(props: &serde_json::Value, selected: &[String], other: Option<&str>) -> String {
+    let options = choice_options(props);
+    let mut parts: Vec<String> = selected
+        .iter()
+        .map(|id| {
+            options
+                .iter()
+                .find(|(option_id, _, _)| option_id == id)
+                .map(|(_, label, _)| label.clone())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    if let Some(other) = other {
+        parts.push(other.to_string());
+    }
+    format!("→ {}", parts.join(", "))
+}
+
+fn choice_toggled_ids(
+    options: &[(String, String, String)],
+    toggled: &std::collections::BTreeSet<usize>,
+) -> Vec<String> {
+    toggled
+        .iter()
+        .filter_map(|index| options.get(*index).map(|(id, _, _)| id.clone()))
+        .collect()
+}
+
 /// Project the portable `component_render` contract into a compact terminal
 /// artifact. This is intentionally a pure local projection: the JSON is not
 /// added to model context and no terminal layout data crosses the daemon.
@@ -3578,6 +3607,145 @@ impl ChatComponent {
         Some((id.clone(), cursor))
     }
 
+    /// `None` leaves the key to the composer. `Some(None)` consumes it.
+    /// `Some(Some(action))` submits the newest pending `choice`.
+    fn choice_key(&mut self, key: KeyEvent) -> Option<Option<Action>> {
+        if self.dictation.replaces_composer() {
+            return None;
+        }
+        let (component_id, props) = {
+            let (id, kind, props) = self.newest_pending(None)?;
+            if kind != "choice" {
+                return None;
+            }
+            (id.clone(), props.clone())
+        };
+        if self.answer_in_flight.contains_key(&component_id) {
+            return None;
+        }
+        let options = choice_options(&props);
+        let multi = choice_flag(&props, "multi");
+        let allow_other = choice_flag(&props, "allow_other");
+        let rows = options.len() + usize::from(allow_other);
+        if rows == 0 {
+            return None;
+        }
+        let mut cursor = self
+            .choice_cursor
+            .get(&component_id)
+            .cloned()
+            .unwrap_or_default();
+        let typing_other = allow_other && cursor.row == options.len();
+        if !self.input.is_empty() && !typing_other {
+            return None;
+        }
+        if typing_other && !self.input.is_empty() {
+            let plain_enter = key.modifiers.is_empty() && key.code == KeyCode::Enter;
+            if !plain_enter {
+                return None;
+            }
+            let other = self.input.trim().to_string();
+            if other.is_empty() {
+                return None;
+            }
+            self.input.clear();
+            self.cursor = None;
+            let selected = if multi {
+                choice_toggled_ids(&options, &cursor.toggled)
+            } else {
+                Vec::new()
+            };
+            return Some(Some(self.submit_answer(
+                component_id,
+                ComponentAnswer::Choice {
+                    selected,
+                    other: Some(other),
+                },
+            )));
+        }
+
+        let plain = key.modifiers.is_empty();
+        let plain_or_shift = plain || key.modifiers == KeyModifiers::SHIFT;
+        let last = rows - 1;
+        match key.code {
+            KeyCode::Up if plain => {
+                cursor.row = cursor.row.min(last).saturating_sub(1);
+                self.choice_cursor.insert(component_id, cursor);
+                Some(None)
+            }
+            KeyCode::Down if plain => {
+                cursor.row = cursor.row.min(last).saturating_add(1).min(last);
+                self.choice_cursor.insert(component_id, cursor);
+                Some(None)
+            }
+            KeyCode::Char('o') if plain && !typing_other && allow_other => {
+                cursor.row = options.len();
+                self.choice_cursor.insert(component_id, cursor);
+                Some(None)
+            }
+            KeyCode::Char(digit @ '1'..='9') if plain_or_shift && !typing_other => {
+                let index = (digit as u8 - b'1') as usize;
+                if index >= options.len() {
+                    return None;
+                }
+                cursor.row = index;
+                if !multi {
+                    let id = options[index].0.clone();
+                    self.choice_cursor.insert(component_id.clone(), cursor);
+                    return Some(Some(self.submit_answer(
+                        component_id,
+                        ComponentAnswer::Choice {
+                            selected: vec![id],
+                            other: None,
+                        },
+                    )));
+                }
+                if !cursor.toggled.remove(&index) {
+                    cursor.toggled.insert(index);
+                }
+                self.choice_cursor.insert(component_id, cursor);
+                Some(None)
+            }
+            KeyCode::Char(' ') if plain_or_shift && multi && !typing_other => {
+                if cursor.row >= options.len() {
+                    return None;
+                }
+                let index = cursor.row;
+                if !cursor.toggled.remove(&index) {
+                    cursor.toggled.insert(index);
+                }
+                self.choice_cursor.insert(component_id, cursor);
+                Some(None)
+            }
+            KeyCode::Enter if plain => {
+                let selected = choice_toggled_ids(&options, &cursor.toggled);
+                if !selected.is_empty() {
+                    return Some(Some(self.submit_answer(
+                        component_id,
+                        ComponentAnswer::Choice {
+                            selected,
+                            other: None,
+                        },
+                    )));
+                }
+                if !typing_other {
+                    if let Some((id, _, _)) = options.get(cursor.row) {
+                        return Some(Some(self.submit_answer(
+                            component_id,
+                            ComponentAnswer::Choice {
+                                selected: vec![id.clone()],
+                                other: None,
+                            },
+                        )));
+                    }
+                    return None;
+                }
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
     /// Mark an answer in flight for its current mount and ask App to post it.
     /// The card settles only on `ComponentAnswerResult` `Ok`.
     fn submit_answer(&mut self, component_id: String, answer: ComponentAnswer) -> Action {
@@ -4264,6 +4432,9 @@ impl Component for ChatComponent {
                 }
             }
         }
+        if let Some(action) = self.choice_key(key) {
+            return action;
+        }
         // Confirm buttons: with an idle, empty composer, unmodified ←/→ move
         // focus between [Y] and [N] on the newest unresolved confirm and Enter
         // submits the focused choice through the same in-flight path. Once
@@ -4696,6 +4867,14 @@ impl Component for ChatComponent {
                 // Only the mount that submitted the answer may settle; a
                 // replacement card stays answerable. Errors leave the card
                 // unresolved so the operator can answer again.
+                if result.is_err() && self.input.is_empty() {
+                    if let ComponentAnswer::Choice {
+                        other: Some(text), ..
+                    } = answer
+                    {
+                        self.input = text.clone();
+                    }
+                }
                 if result.is_ok()
                     && submitted.is_some()
                     && submitted == self.answer_mounts.get(component_id).copied()
@@ -5661,6 +5840,32 @@ impl Component for ChatComponent {
                                 ),
                                 Style::default().fg(color),
                             ),
+                        ]));
+                        lines.push(Line::from(Span::styled(
+                            format!("  ╰{}", "─".repeat(inner + 3)),
+                            Style::default().fg(theme::EDGE),
+                        )));
+                    } else if let Some(ComponentAnswer::Choice { selected, other }) = resolved {
+                        let question = props
+                            .get("question")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("");
+                        let inner = (body.width as usize).saturating_sub(6).clamp(8, 48);
+                        let summary = truncate_to_width(
+                            &sanitize_line(&choice_summary(props, selected, other.as_deref())),
+                            inner,
+                        );
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "  ╭─ {} {}",
+                                truncate_to_width(&sanitize_line(question), inner / 2),
+                                "─".repeat(inner)
+                            ),
+                            Style::default().fg(theme::EDGE),
+                        )));
+                        lines.push(Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme::EDGE)),
+                            Span::styled(summary, Style::default().fg(theme::GREEN)),
                         ]));
                         lines.push(Line::from(Span::styled(
                             format!("  ╰{}", "─".repeat(inner + 3)),
@@ -12160,5 +12365,243 @@ mod tests {
         assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
         assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
         assert_eq!(answer_state(&chat, "c1"), None);
+    }
+
+    // ── choice answers (#2364) ──────────────────────────────────────────────
+
+    fn choice_card(id: &str, props: serde_json::Value) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ComponentRender {
+            session_id: AgentSessionId(Uuid::from_u128(0x2364)),
+            component_id: id.into(),
+            kind: "choice".into(),
+            props,
+            replace: true,
+        }))
+    }
+
+    fn choice_props(
+        question: &str,
+        rows: &[(&str, &str)],
+        multi: bool,
+        allow_other: bool,
+    ) -> serde_json::Value {
+        let options: Vec<_> = rows
+            .iter()
+            .map(|(id, label)| json!({"id": id, "label": label}))
+            .collect();
+        json!({
+            "question": question,
+            "options": options,
+            "multi": multi,
+            "allow_other": allow_other
+        })
+    }
+
+    fn choice_result(
+        id: &str,
+        selected: &[&str],
+        other: Option<&str>,
+        result: Result<(), String>,
+    ) -> Action {
+        Action::ComponentAnswerResult {
+            component_id: id.into(),
+            answer: ComponentAnswer::Choice {
+                selected: selected.iter().map(|id| (*id).to_string()).collect(),
+                other: other.map(str::to_string),
+            },
+            result,
+        }
+    }
+
+    fn is_choice(
+        action: &Option<Action>,
+        id: &str,
+        selected: &[&str],
+        other: Option<&str>,
+    ) -> bool {
+        let Some(Action::ComponentAnswer {
+            component_id,
+            answer,
+        }) = action
+        else {
+            return false;
+        };
+        let ComponentAnswer::Choice {
+            selected: got,
+            other: got_other,
+        } = answer
+        else {
+            return false;
+        };
+        component_id == id
+            && got.iter().map(String::as_str).eq(selected.iter().copied())
+            && got_other.as_deref() == other
+    }
+
+    #[test]
+    fn choice_digit_pick_dedupes_in_flight_and_settles_to_label() {
+        let props = choice_props(
+            "Deploy where?",
+            &[("prod", "Production"), ("stage", "Staging")],
+            false,
+            false,
+        );
+        assert_eq!(
+            choice_summary(&props, &["nope".into(), "prod".into()], Some("x")),
+            "→ nope, Production, x"
+        );
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_card("env", props));
+        let first = chat.handle_key(key(KeyCode::Char('1')));
+        assert!(is_choice(&first, "env", &["prod"], None), "{first:?}");
+        let repeat = chat.handle_key(key(KeyCode::Char('1')));
+        assert!(
+            !matches!(repeat, Some(Action::ComponentAnswer { .. })),
+            "{repeat:?}"
+        );
+        assert_eq!(chat.input, "1");
+        assert_eq!(answer_state(&chat, "env"), None);
+        chat.scroll_back = 6;
+        chat.update(&choice_result("env", &["prod"], None, Ok(())));
+        assert_eq!(chat.scroll_back, 0);
+        let screen = render_chat_to_string(&mut chat, 80, 24);
+        assert!(
+            screen.contains("→ Production")
+                && screen.contains("Deploy where?")
+                && !screen.contains("Staging"),
+            "{screen}"
+        );
+        assert!(render_chat_row_colors(&mut chat, 80, 24, "→ Production").contains(&theme::GREEN));
+    }
+
+    #[test]
+    fn choice_arrows_move_row_and_enter_submits_it() {
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_card(
+            "env",
+            choice_props(
+                "Pick",
+                &[("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")],
+                false,
+                false,
+            ),
+        ));
+        assert!(chat.handle_key(key(KeyCode::Down)).is_none());
+        assert!(chat.handle_key(key(KeyCode::Down)).is_none());
+        assert!(chat.handle_key(key(KeyCode::Up)).is_none());
+        assert_eq!(chat.focused_choice().unwrap().1.row, 1);
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_choice(&enter, "env", &["b"], None), "{enter:?}");
+        assert!(chat.handle_key(key(KeyCode::Enter)).is_none());
+        assert_eq!(answer_state(&chat, "env"), None);
+    }
+
+    #[test]
+    fn choice_multi_digit_and_space_toggle_until_enter() {
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_card(
+            "pick",
+            choice_props(
+                "Pick any",
+                &[("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")],
+                true,
+                false,
+            ),
+        ));
+        assert!(chat.handle_key(key(KeyCode::Char('1'))).is_none());
+        assert!(chat
+            .handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::SHIFT))
+            .is_none());
+        assert!(chat
+            .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT))
+            .is_none());
+        assert_eq!(
+            chat.focused_choice()
+                .unwrap()
+                .1
+                .toggled
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(chat.handle_key(key(KeyCode::Char('3'))).is_none());
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_choice(&enter, "pick", &["a", "c"], None), "{enter:?}");
+    }
+
+    #[test]
+    fn choice_other_submits_trimmed_text_restores_draft_and_settles() {
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_card(
+            "where",
+            choice_props("Where?", &[("a", "Alpha")], false, true),
+        ));
+        assert!(chat.handle_key(key(KeyCode::Char('o'))).is_none());
+        assert_eq!(chat.focused_choice().unwrap().1.row, 1);
+        assert!(chat.handle_key(key(KeyCode::Enter)).is_none());
+        chat.input = "   ".into();
+        assert!(chat.choice_key(key(KeyCode::Enter)).is_none());
+        assert_eq!(chat.input, "   ");
+        chat.input.clear();
+        type_chars(&mut chat, "  lab bench  ");
+        let submit = chat.handle_key(key(KeyCode::Enter));
+        assert!(
+            is_choice(&submit, "where", &[], Some("lab bench")),
+            "{submit:?}"
+        );
+        assert!(chat.input.is_empty(), "{:?}", chat.input);
+        chat.scroll_back = 4;
+        chat.update(&choice_result(
+            "where",
+            &[],
+            Some("lab bench"),
+            Err("HTTP 500".into()),
+        ));
+        assert_eq!(answer_state(&chat, "where"), None);
+        assert_eq!(chat.scroll_back, 4);
+        assert_eq!(chat.input, "lab bench");
+        let retry = chat.handle_key(key(KeyCode::Enter));
+        assert!(
+            is_choice(&retry, "where", &[], Some("lab bench")),
+            "{retry:?}"
+        );
+        chat.update(&choice_result("where", &[], Some("lab bench"), Ok(())));
+        assert_eq!(chat.scroll_back, 0);
+        let screen = render_chat_to_string(&mut chat, 80, 24);
+        assert!(
+            screen.contains("→ lab bench") && screen.contains("Where?"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn choice_keys_keep_composer_behavior_when_draft_is_present() {
+        let mut chat = ChatComponent::default();
+        chat.update(&choice_card(
+            "env",
+            choice_props(
+                "Deploy where?",
+                &[("prod", "Production"), ("stage", "Staging")],
+                false,
+                false,
+            ),
+        ));
+        chat.input = "note".into();
+        assert!(chat.handle_key(key(KeyCode::Char('1'))).is_none());
+        assert_eq!(chat.input, "note1");
+        assert!(chat.handle_key(key(KeyCode::Up)).is_none());
+        assert!(chat.handle_key(key(KeyCode::Down)).is_none());
+        assert_eq!(chat.focused_choice().unwrap().1.row, 0);
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(
+            !matches!(enter, Some(Action::ComponentAnswer { .. })),
+            "{enter:?}"
+        );
+        assert_eq!(answer_state(&chat, "env"), None);
+        chat.dictation.phase = DictationPhase::Recording;
+        chat.input.clear();
+        assert!(chat.choice_key(key(KeyCode::Char('1'))).is_none());
+        assert_eq!(answer_state(&chat, "env"), None);
     }
 }

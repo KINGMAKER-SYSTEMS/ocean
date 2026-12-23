@@ -16803,4 +16803,91 @@ mod tests {
             other => panic!("expected Err on actions_rx, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn choice_digit_posts_selected_ids_and_settles_card() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind choice answer server");
+        let address = listener.local_addr().expect("choice answer address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2364));
+        let component_id = "cmp-choice-answer".to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept choice");
+            let captured = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("200 OK", r#"{"status":"delivered"}"#).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.clone(),
+                kind: "choice".into(),
+                props: serde_json::json!({
+                    "question": "Which environment?",
+                    "options": [
+                        {"id": "prod", "label": "Production"},
+                        {"id": "stage", "label": "Staging"}
+                    ]
+                }),
+                replace: true,
+            },
+        )));
+
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('1'),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("1 answers the choice");
+        assert!(
+            matches!(
+                &action,
+                Action::ComponentAnswer {
+                    component_id: id,
+                    answer: ComponentAnswer::Choice { selected, other: None },
+                } if *id == component_id && selected == &vec!["prod".to_string()]
+            ),
+            "{action:?}"
+        );
+        app.dispatch(action);
+
+        let (request_line, body) = server.await.expect("choice server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::component_answer_event_body(
+                session_id,
+                &component_id,
+                &ComponentAnswer::Choice {
+                    selected: vec!["prod".into()],
+                    other: None,
+                }
+            )
+        );
+
+        let result = recv_confirm(&mut app).await;
+        assert!(
+            matches!(
+                &result,
+                Action::ComponentAnswerResult { result: Ok(()), .. }
+            ),
+            "{result:?}"
+        );
+        app.dispatch(result);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("→ Production"), "{screen}");
+    }
 }
