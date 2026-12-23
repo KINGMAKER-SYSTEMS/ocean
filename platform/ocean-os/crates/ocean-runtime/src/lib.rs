@@ -20,7 +20,9 @@ mod tool_hints;
 pub mod tools;
 pub mod types;
 
-pub use agent_loop::{run_agent, run_agent_with_history, AgentRun};
+pub use agent_loop::{
+    estimate_with_images, image_tokens, run_agent, run_agent_with_history, AgentRun,
+};
 pub use artifacts::{Artifact, ArtifactLease, ArtifactStore, PinBudget, SharedArtifacts};
 pub use capability::{
     BuiltinProvider, CapabilityProvider, CapabilityRegistry, ProviderHealth, SessionContext,

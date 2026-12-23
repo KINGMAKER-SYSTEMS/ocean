@@ -10,6 +10,23 @@ agent, TUI, capability, profile, tool-schema, or session wiring.
 - `search_path` / `search_path_with_heartbeat` search one file or directory over
   `ocean-walker` with cache disabled, `FollowLinks::Never`, `.git` skipped,
   explicit hidden/gitignore policy, and donor-compatible `node_modules` pruning.
+- `visit_path_matches` runs the same search and passes every match to a callback
+  in path order. `FileDone` ends each file that has a match with their exact
+  number, or with 1 in files mode. The offset and the limits on results are
+  ignored. A file with more matches or text than one window may keep for it is
+  opened a second time through the same checks, and its matches are passed on
+  one at a time.
+- Four options select the line, ignore and root rules of the agent's `grep`
+  tool; their defaults keep the behavior described here. `LineRule::RustLines`
+  tests the lines of `str::lines()`, `ignore_rules` takes the walker's
+  `IgnoreRules::Git`, `skip_node_modules: false` leaves `node_modules` to the
+  ignore rules, and `resolve_root` resolves the root once, so that a linked root
+  is searched under the rules of its real folder. Links below the root are never
+  followed.
+- `SkipCounters` also counts folders that could not be read
+  (`directory_errors`) and links to files that the filters accept
+  (`linked_files`). A root that is gone or closed to the reader is counted too;
+  any other error on the root ends the search.
 - `PatternMode::{Regex,Literal,RegexOrLiteral}` uses Rust's linear-time regex
   implementation only. Multiline is explicit. Fallback provenance is returned.
 - `OutputMode` selects real typed `Content`, `Count`, or `FilesWithMatches`
@@ -22,10 +39,11 @@ agent, TUI, capability, profile, tool-schema, or session wiring.
 - Strict OR globs normalize basename-only patterns to recursive `**/pattern`.
   `NativeTypeFilter` compares owned native extensions/basenames without path
   reconstruction from lossy text.
-- Every candidate is freshly opened once. Unix leaf opens use no-follow and
-  nonblocking flags followed by opened-handle regular-file validation. Windows
-  uses the reparse-point open flag and rejects reparse metadata on a best-effort
-  basis. Fixed chunks are read through that one handle.
+- Every candidate is freshly opened once, or twice as described above. Unix leaf
+  opens use no-follow and nonblocking flags followed by opened-handle
+  regular-file validation. Windows uses the reparse-point open flag and rejects
+  reparse metadata on a best-effort basis. Fixed chunks are read through the
+  handle that was checked.
 - NUL classification is centralized before all modes. Files above the validated
   per-file byte cap (4 MiB default) are skipped and counted; no prefix is
   searched. Returned text alone may use lossy UTF-8 and is byte-bounded with
@@ -38,14 +56,17 @@ agent, TUI, capability, profile, tool-schema, or session wiring.
   traversal policies apply below directory roots, not to an explicit file root.
 
 All allocation-related request controls are finite and cross-validated against
-hard engine ceilings; `max_global_items` bounds accepted candidates, and the
-result-text budget also bounds text staged by a path window. Heartbeats run
-before validation and around traversal, open, read chunks, search callbacks,
-commit, and successful return. A blocking native filesystem syscall, candidate
-sort, regex compilation, or one matcher invocation already in progress cannot
-be preempted; cancellation remains cooperative. Non-multiline matching retains
-the donor's LF line-terminator behavior; returned CRLF records trim the ending,
-but regex `$` is not promoted to a separate CRLF-aware dialect.
+hard engine ceilings; `max_candidates` bounds accepted candidates, or
+`max_global_items` when it is unset, and the result-text budget also bounds text
+staged by a path window. Heartbeats run before validation and around traversal,
+open, read chunks, search callbacks, commit, and successful return. A blocking
+native filesystem syscall, candidate sort, regex compilation, or one matcher
+invocation already in progress cannot be preempted; cancellation remains
+cooperative. Non-multiline matching retains the donor's LF line-terminator
+behavior by default; returned CRLF records trim the ending, but regex `$` is not
+promoted to a separate CRLF-aware dialect.
+`LineRule::RustLines` searches a copy in which each CRLF is a plain LF, and match
+positions refer to that copy.
 
 ## Security boundary
 

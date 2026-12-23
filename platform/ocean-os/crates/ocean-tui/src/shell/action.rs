@@ -12,6 +12,12 @@ use ocean_core::{RequestId, SessionGoal, SessionGoalUpdate};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentAnswer {
     Confirm(bool),
+    /// `selected` is option ids. `other` is free text from an `allow_other`
+    /// row; it is omitted from the payload when absent.
+    Choice {
+        selected: Vec<String>,
+        other: Option<String>,
+    },
 }
 
 impl ComponentAnswer {
@@ -19,6 +25,7 @@ impl ComponentAnswer {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Confirm(_) => "confirm",
+            Self::Choice { .. } => "choice",
         }
     }
 
@@ -29,6 +36,16 @@ impl ComponentAnswer {
                 "type": "confirm_response",
                 "payload": { "confirmed": confirmed },
             }),
+            Self::Choice { selected, other } => {
+                let mut event = serde_json::json!({
+                    "type": "choice_response",
+                    "payload": { "selected": selected },
+                });
+                if let Some(other) = other {
+                    event["payload"]["other"] = serde_json::Value::String(other.clone());
+                }
+                event
+            }
         }
     }
 }
@@ -463,6 +480,8 @@ pub enum Action {
     DictationInsert {
         id: u64,
         text: String,
+        /// When set, submit the inserted transcript through the Enter path.
+        send: bool,
     },
     DictationCancel {
         id: u64,

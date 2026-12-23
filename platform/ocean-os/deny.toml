@@ -66,6 +66,11 @@ name = "ring"
 # ring is ISC + OpenSSL + SSLeay; the combined work is MIT-compatible.
 allow = ["ISC", "OpenSSL"]
 
+[[licenses.exceptions]]
+name = "jpeg-encoder"
+# (MIT OR Apache-2.0) AND IJG; IJG is permissive.
+allow = ["MIT", "Apache-2.0", "IJG"]
+
 [bans]
 # Duplicate crate versions warn (not fail) to start — a large tokio/axum tree
 # always carries a few (syn, windows-sys, hashbrown). Tighten to "deny" once

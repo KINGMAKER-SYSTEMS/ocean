@@ -28,12 +28,12 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    is_interactive_session, CompactResponse, EventEnvelope, HealthResponse, OceanEvent,
-    PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
+    classify_session, is_interactive_session, CompactResponse, EventEnvelope, HealthResponse,
+    OceanEvent, PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
     PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
     ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
     RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
-    SessionDetail, SessionId, SessionResponse, SessionRunState, SteeringOutcome,
+    SessionDetail, SessionId, SessionKind, SessionResponse, SessionRunState, SteeringOutcome,
     SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
@@ -86,8 +86,10 @@ mod advisor;
 /// Browser-screencast backend — with the default-off `legacy-chromium` feature
 /// this streams the agent's live Chrome (JPEG frames + input forwarding) for
 /// Ocean Desktop's Browser tab over `/v1/browser/screencast` (SSE) and
-/// `/v1/browser/input`, attaching as a SECOND CDP client to the same Chrome the
-/// agent already drives. Without the feature a stub module serves the same
+/// `/v1/browser/input`. An optional `session_id` attaches as a SECOND CDP
+/// client to that session's Chrome only; omitting it follows the active
+/// session, or the shared profile while agents still use it. Without the
+/// feature a stub module serves the same
 /// frozen client contract (`no-browser` status / error) with no CDP and no
 /// chromiumoxide; routes stay registered in both modes.
 #[cfg(feature = "legacy-chromium")]
@@ -828,6 +830,7 @@ fn app_router(
         .route("/v1/observatory/snapshot", get(observatory::snapshot))
         .route("/v1/observatory/events", get(observatory::events))
         .route("/v1/observatory/replay", get(observatory::replay))
+        .route("/v1/extensions", get(extension_registry::list))
         .route(
             "/v1/extensions/{id}/inspect",
             get(extension_registry::inspect),
@@ -835,6 +838,10 @@ fn app_router(
         .route(
             "/v1/extensions/{id}/doctor",
             get(extension_registry::doctor),
+        )
+        .route(
+            "/v1/extensions/{id}/status",
+            get(extension_registry::status),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -937,7 +944,12 @@ fn app_router(
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
         // like the login surface below.
-        .route("/v1/hub/model-stream", post(hub_relay::model_stream))
+        .route(
+            "/v1/hub/model-stream",
+            post(hub_relay::model_stream).layer(axum::extract::DefaultBodyLimit::max(
+                hub_relay::MAX_BODY_BYTES,
+            )),
+        )
         // Operator-authenticated coding-plan login surface (web identity M3).
         .route("/v1/auth/providers", get(provider_auth::list))
         .route(
@@ -1254,8 +1266,8 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing; A2b adds no public status
-    // route or registry mutation surface.
+    // Cache inspection is truthful and non-probing. The extension read routes
+    // serve this same cache; no route changes the registry.
     let extension_status_cache = extension_supervisor.status_cache();
     let _ = extension_status_cache.snapshot();
 
@@ -1419,6 +1431,32 @@ async fn main() -> anyhow::Result<()> {
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
+
+    // Per-session browsers stay up after the turn that opened them. Reap idle
+    // ones until shutdown so a quiet session does not keep Chrome or its temp
+    // profile. Every 30s, or every `idle_secs` when that is shorter.
+    {
+        let runtime = state.runtime.clone();
+        let cancel = state.shutdown.clone();
+        tokio::spawn(async move {
+            let idle_secs = runtime.browser_idle_secs().max(1);
+            let every = std::time::Duration::from_secs(idle_secs.min(30));
+            let mut ticker = tokio::time::interval(every);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let closed = runtime.reap_idle_browsers().await;
+                        if closed > 0 {
+                            tracing::info!(closed, "reaped idle session browsers");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Scheduled wakes of bound room agents (#501): each wake is admitted by
     // the ordinary binding gate and runs exactly like a convened turn. The
@@ -1963,8 +2001,10 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/observatory/snapshot",
         "GET /v1/observatory/events",
         "GET /v1/observatory/replay",
+        "GET /v1/extensions",
         "GET /v1/extensions/{id}/inspect",
         "GET /v1/extensions/{id}/doctor",
+        "GET /v1/extensions/{id}/status",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2141,8 +2181,10 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/observatory/snapshot",
             "GET /v1/observatory/events",
             "GET /v1/observatory/replay",
+            "GET /v1/extensions",
             "GET /v1/extensions/{id}/inspect",
             "GET /v1/extensions/{id}/doctor",
+            "GET /v1/extensions/{id}/status",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -3704,6 +3746,53 @@ impl SessionDetailQuery {
     }
 }
 
+/// Non-interactive sessions in scope, by display kind
+/// (`ocean_core::SessionKind`): the same grouping the TUI resume picker shows
+/// as "hidden" counts. `GET /v1/sessions` returns this additively as `hidden`
+/// so a picker reading the daemon can group and count hidden sessions without
+/// the disk scan or paging the whole list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct HiddenSessionCounts {
+    foreman: usize,
+    factory: usize,
+    headless: usize,
+}
+
+impl HiddenSessionCounts {
+    fn add(&mut self, kind: SessionKind) {
+        match kind {
+            SessionKind::Chat => {}
+            SessionKind::Foreman => self.foreman += 1,
+            SessionKind::Factory => self.factory += 1,
+            SessionKind::Headless => self.headless += 1,
+        }
+    }
+}
+
+/// Count the non-interactive sessions among summaries, classified exactly the
+/// way the resume picker classifies them (`ocean_core::classify_session`).
+/// Summaries already carry `client_type`/`cwd`/`user_messages`, so this needs
+/// no per-session detail read.
+fn hidden_session_counts(sessions: &[ocean_core::SessionSummary]) -> HiddenSessionCounts {
+    let mut hidden = HiddenSessionCounts::default();
+    for summary in sessions {
+        let cwd = summary
+            .cwd
+            .as_deref()
+            .or(summary.workspace_root.as_deref())
+            .unwrap_or_default();
+        let grouping = classify_session(
+            summary.client_type.as_deref(),
+            summary.user_messages.unwrap_or(0),
+            cwd,
+        );
+        if grouping.kind != SessionKind::Chat {
+            hidden.add(grouping.kind);
+        }
+    }
+    hidden
+}
+
 fn paginate_sessions(
     items: Vec<ocean_core::SessionSummary>,
     cursor: Option<&str>,
@@ -3737,11 +3826,17 @@ async fn sessions(
         // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
         // sessions no longer pours every one into a multi-MB response per poll. The
         // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-        let page = if q.interactive == Some(true) {
-            runtime.list_sessions(scope.as_deref()).map(|mut sessions| {
+        // One pass supplies both the page and the hidden counts: the counts
+        // describe the FULL in-scope list, not just this page, so a picker
+        // paging through the daemon sees stable totals per query, and the
+        // store is still read exactly once per request.
+        runtime.list_sessions(scope.as_deref()).map(|all| {
+            let hidden = hidden_session_counts(&all);
+            let page = if q.interactive == Some(true) {
                 // The summary carries every field the rule needs. Never load the
                 // session again here: that rereads the file and searches every
                 // workspace folder, once per session.
+                let mut sessions = all;
                 sessions.retain(|summary| {
                     is_interactive_session(
                         summary.client_type.as_deref(),
@@ -3750,20 +3845,44 @@ async fn sessions(
                     )
                 });
                 paginate_sessions(sessions, q.cursor.as_deref(), q.limit)
-            })
-        } else {
-            runtime.list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-        };
-        page.map(|page| (scope, page))
-    })
-    .await;
+            } else {
+                let mut page = paginate_sessions(all, q.cursor.as_deref(), q.limit);
+                // The summary list is computed from the same persisted records
+                // the detail path reads, so `client_type` is already present;
+                // keep the field explicit even when a legacy record omits it
+                // (null), rather than relying on skip_serializing_if.
+                page.items.iter_mut().for_each(|summary| {
+                    if summary.client_type.is_none() {
+                        summary.user_messages.get_or_insert(0);
+                    }
+                });
+                page
+            };
+            (scope, hidden, page)
+        })
+    });
+    let listing = listing.await;
     match listing {
-        Ok(Ok((scope, page))) => Json(json!({
+        Ok(Ok((scope, hidden, page))) => Json(json!({
             "ok": true,
-            "sessions": page.items,
+            "sessions": page
+                .items
+                .into_iter()
+                .map(|summary| {
+                    let mut value = serde_json::to_value(&summary)
+                        .unwrap_or_else(|_| json!({"id": summary.id.to_string()}));
+                    value["client_type"] = summary
+                        .client_type
+                        .as_ref()
+                        .map(|client| json!(client))
+                        .unwrap_or(Value::Null);
+                    value
+                })
+                .collect::<Vec<_>>(),
             "workspace": scope,
             "next_cursor": page.next_cursor,
             "has_more": page.has_more,
+            "hidden": hidden,
         })),
         Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
         Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
@@ -7345,52 +7464,23 @@ pub(crate) async fn agent_turn_admission(
     // Mint one request-scoped atomic terminal authority and distribute clones
     // to normal completion and the orphan/panic guard. No terminal lifecycle
     // API exists without this exact authority. Capacity is normally impossible
-    // because the turn limiter is clamped below the authority cap; still reject
-    // fail-closed if bookkeeping cannot be minted rather than admitting a turn
-    // that can never publish its required terminal lifecycle fact.
-    let Some(lifecycle_terminal_authority) =
-        state.extension_lifecycle.register_request(lifecycle_scope)
-    else {
-        let message = session_messages::LIFECYCLE_UNAVAILABLE_MESSAGE;
-        let failure = turn_failure(
-            request_id,
-            core_sid(session_id),
-            session_messages::LIFECYCLE_UNAVAILABLE,
+    // because the turn limiter is clamped below the authority cap. A turn that
+    // gets no authority still runs, but publishes no turn-scoped fact, so an
+    // observer never sees a turn that starts and never ends.
+    let lifecycle_authority = state.extension_lifecycle.register_request(lifecycle_scope);
+    let lifecycle_observed = lifecycle_authority.is_some();
+    if !lifecycle_observed {
+        tracing::warn!(
+            %turn_id,
+            %request_id,
+            %session_id,
+            reason = "lifecycle_unavailable",
+            "agent_turn: no lifecycle bookkeeping slot; running without extension lifecycle events"
         );
-        durable.finish(&session_lease, &failure);
-        durable.finish_message(&failure).await;
-        let _ = update_request_finished(
-            &state.requests,
-            request_id,
-            Some(core_sid(session_id)),
-            RequestState::Errored,
-            message.into(),
-            |_| {},
-        )
-        .await;
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(AgentTurnResponse {
-                ok: false,
-                turn_id,
-                session_id,
-                status: AgentTurnStatus::Failed,
-                event_id_prefix: event_prefix,
-                error: Some(message.into()),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-                wall_ms: None,
-                message_id,
-                repeated: false,
-            }),
-        );
-    };
-    let lifecycle_terminal = Some(LifecycleTerminalContext {
+    }
+    let lifecycle_terminal = lifecycle_authority.map(|authority| LifecycleTerminalContext {
         dispatcher: Arc::clone(&state.extension_lifecycle),
-        authority: lifecycle_terminal_authority,
+        authority,
         project_id: lifecycle_project_id,
         session_id: session_id.inner(),
         turn_id: turn_id.inner(),
@@ -7410,17 +7500,37 @@ pub(crate) async fn agent_turn_admission(
     );
     let mut turn_guard = turn_guard;
     turn_guard.durable = Some(durable);
-    state
-        .extension_lifecycle
-        .publish(LifecycleSource::OrdinaryTurnAdmission {
-            admitted: true,
-            new_session: is_new_session,
-            scope: lifecycle_scope,
-            session_stamp: lifecycle_stamp(),
-            turn_stamp: lifecycle_stamp(),
-            title: prompt.chars().take(60).collect(),
-            cwd: prompt_req.cwd.clone(),
-        });
+    if lifecycle_observed {
+        state
+            .extension_lifecycle
+            .publish(LifecycleSource::OrdinaryTurnAdmission {
+                admitted: true,
+                new_session: is_new_session,
+                scope: lifecycle_scope,
+                session_stamp: lifecycle_stamp(),
+                turn_stamp: lifecycle_stamp(),
+                title: prompt.chars().take(60).collect(),
+                cwd: prompt_req.cwd.clone(),
+            });
+    } else if is_new_session {
+        // The session outlives this turn. Announce it without the turn's ids.
+        let session_scope = state.extension_lifecycle.source_scope(
+            lifecycle_project_id,
+            Some(session_id.inner()),
+            None,
+            None,
+            None,
+        );
+        state
+            .extension_lifecycle
+            .publish(LifecycleSource::ExplicitSessionCreated {
+                succeeded: true,
+                scope: session_scope,
+                stamp: lifecycle_stamp(),
+                title: prompt.chars().take(60).collect(),
+                cwd: prompt_req.cwd.clone(),
+            });
+    }
     if is_new_session {
         emit_agent(
             &state.events,
@@ -7590,9 +7700,10 @@ pub(crate) async fn agent_turn_admission(
                 } => {
                     let call_id = ToolCallId(Uuid::new_v4());
                     tool_call_ids.insert(tool_call_id.clone(), call_id.clone());
-                    if let Ok(lifecycle_tool_name) =
-                        ocean_agent_sdk::extension_lifecycle::ToolName::new(tool_name.clone())
-                    {
+                    if let (true, Ok(lifecycle_tool_name)) = (
+                        lifecycle_observed,
+                        ocean_agent_sdk::extension_lifecycle::ToolName::new(tool_name.clone()),
+                    ) {
                         let scope = bridge_lifecycle.source_scope(
                             bridge_project_id,
                             Some(bridge_session_id.inner()),
@@ -7631,29 +7742,31 @@ pub(crate) async fn agent_turn_admission(
                 } => {
                     let call_id = tool_call_ids.remove(&tool_call_id);
                     let output = render_tool_output(&content);
-                    let scope = bridge_lifecycle.source_scope(
-                        bridge_project_id,
-                        Some(bridge_session_id.inner()),
-                        Some(bridge_turn_id.inner()),
-                        Some(request_id),
-                        None,
-                    );
-                    bridge_lifecycle.publish(LifecycleSource::ToolExecutionEnd {
-                        scope,
-                        runtime_tool_call_id: tool_call_id,
-                        is_error,
-                        rendered_output: output.as_bytes().to_vec(),
-                        details: LifecycleToolEndDetails {
-                            cancelled: details
-                                .get("cancelled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            private: details.clone(),
-                        },
-                        ended_at_ms: u64::try_from(Utc::now().timestamp_millis())
-                            .unwrap_or_default(),
-                        stamp: lifecycle_stamp(),
-                    });
+                    if lifecycle_observed {
+                        let scope = bridge_lifecycle.source_scope(
+                            bridge_project_id,
+                            Some(bridge_session_id.inner()),
+                            Some(bridge_turn_id.inner()),
+                            Some(request_id),
+                            None,
+                        );
+                        bridge_lifecycle.publish(LifecycleSource::ToolExecutionEnd {
+                            scope,
+                            runtime_tool_call_id: tool_call_id,
+                            is_error,
+                            rendered_output: output.as_bytes().to_vec(),
+                            details: LifecycleToolEndDetails {
+                                cancelled: details
+                                    .get("cancelled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                private: details.clone(),
+                            },
+                            ended_at_ms: u64::try_from(Utc::now().timestamp_millis())
+                                .unwrap_or_default(),
+                            stamp: lifecycle_stamp(),
+                        });
+                    }
                     let call_id = call_id.unwrap_or_else(|| ToolCallId(Uuid::new_v4()));
                     bridge_bus.emit(AgentTurnEvent::ToolCallFinished {
                         session_id: bridge_session_id,
@@ -7674,10 +7787,12 @@ pub(crate) async fn agent_turn_admission(
                 AgentEvent::PermissionDenied {
                     tool_name, reason, ..
                 } => {
-                    bridge_lifecycle.publish(LifecycleSource::CompatibilityPermissionDenied {
-                        tool_name: tool_name.clone(),
-                        reason: reason.clone(),
-                    });
+                    if lifecycle_observed {
+                        bridge_lifecycle.publish(LifecycleSource::CompatibilityPermissionDenied {
+                            tool_name: tool_name.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
                     // OCEAN-317: emit a paired Started→Finished so clients can
                     // correlate the denial with the tool call that triggered it.
                     // A lone Finished (no Started) leaves TUI blocks in a
@@ -7878,7 +7993,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        Some(LifecyclePermissionContext {
+        lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
             session_id: Some(session_id.inner()),
@@ -20275,6 +20390,228 @@ esac
         .expect("turn lifecycle did not converge");
     }
 
+    /// Take every lifecycle bookkeeping slot, so that no turn gets one until
+    /// the returned owners are dropped.
+    pub(super) fn fill_lifecycle_bookkeeping(state: &AppState) -> Vec<LifecycleTerminalAuthority> {
+        let lifecycle = &state.extension_lifecycle;
+        let id = || Some(Uuid::new_v4());
+        let held: Vec<_> = std::iter::from_fn(|| {
+            lifecycle.register_request(lifecycle.source_scope(None, id(), id(), id(), None))
+        })
+        .collect();
+        assert_eq!(
+            held.len(),
+            extension_lifecycle::MAX_ACTIVE_TERMINAL_AUTHORITIES
+        );
+        held
+    }
+
+    /// The turn task gives its session up last, after its terminal records.
+    async fn wait_for_turn_end(state: &AppState, session: AgentSessionId) {
+        let lane = state.runtime.session_operation(core_sid(session));
+        tokio::time::timeout(std::time::Duration::from_secs(20), lane)
+            .await
+            .expect("turn finishes");
+    }
+
+    const UNOBSERVED_TURN_ENV: &[&str] = &[
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+    ];
+
+    #[tokio::test]
+    async fn a_turn_without_lifecycle_bookkeeping_runs_and_announces_only_its_session() {
+        use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind;
+
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(UNOBSERVED_TURN_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        let mut held = fill_lifecycle_bookkeeping(&state);
+
+        // A new session, the same session again, and once more with free slots.
+        for round in 0..3 {
+            if round == 2 {
+                held.clear();
+            }
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{round}: {:?}", ack.error);
+            assert!(ack.ok);
+            wait_for_turn_end(&state, ack.session_id).await;
+            let detail = state
+                .runtime
+                .session_detail(core_sid(ack.session_id))
+                .unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+            assert_eq!(
+                state.requests.read().await[&ack.turn_id.0].status.state,
+                RequestState::Completed
+            );
+
+            let facts = state.extension_lifecycle.attach().retained;
+            assert_eq!(facts[0].kind, LifecycleEventKind::SessionStarted);
+            assert_eq!(facts[0].scope.session_id, Some(ack.session_id.inner()));
+            assert_eq!(facts[0].scope.turn_id, None);
+            assert_eq!(facts[0].scope.request_id, None);
+            let later: Vec<_> = facts[1..].iter().map(|fact| fact.kind).collect();
+            if round < 2 {
+                assert_eq!(later, [], "{round}");
+            } else {
+                assert_eq!(
+                    later,
+                    [
+                        LifecycleEventKind::TurnStarted,
+                        LifecycleEventKind::TurnFinished
+                    ]
+                );
+            }
+            turn.session_id = Some(ack.session_id);
+        }
+    }
+
+    /// A model that asks once to write this file and then says it is done.
+    struct WritesOnce(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl ocean_protocol::Provider for WritesOnce {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            context: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            use ocean_protocol::{
+                AssistantMessage, AssistantMessageEvent, Content, Message, StopReason,
+            };
+            let answered = context
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::ToolResult(_)));
+            let (content, reason) = if answered {
+                (Content::text("done"), StopReason::Stop)
+            } else {
+                let call = Content::ToolCall {
+                    id: "write-1".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": self.0, "content": "ok"}),
+                    thought_signature: None,
+                };
+                (call, StopReason::ToolUse)
+            };
+            let message = AssistantMessage {
+                content: vec![content],
+                api: "fake".into(),
+                provider: "fake".into(),
+                model: ocean_runtime::FAKE_TOOL_MODEL.into(),
+                usage: Default::default(),
+                stop_reason: reason,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                AssistantMessageEvent::Done { reason, message },
+            )])))
+        }
+    }
+
+    /// Run one new-session turn that waits for a permission, answer it, and
+    /// return what its client and what an observer saw.
+    async fn gated_write_turn(
+        decision: &str,
+        bookkeeping_full: bool,
+    ) -> (
+        Vec<(Value, Value)>,
+        Vec<ocean_agent_sdk::extension_lifecycle::LifecycleEventKind>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_YOLO", "0");
+        let file = tmp.path().join("written.txt");
+        Arc::get_mut(&mut state.runtime)
+            .expect("runtime not yet shared")
+            .set_test_turn_provider(Arc::new(WritesOnce(file.clone())));
+        let _held = bookkeeping_full.then(|| fill_lifecycle_bookkeeping(&state));
+
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+        let (status, ack) = agent_turn(State(state.clone()), turn.into()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{:?}", ack.error);
+        let permission_id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Some(id) = state.permissions.read().await.keys().next().copied() {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write waits for a permission");
+        if decision == "cancel" {
+            let Json(cancelled) = cancel_request(State(state.clone()), Path(ack.turn_id.0)).await;
+            assert!(cancelled.ok, "{}", cancelled.message);
+        } else {
+            let answer = json!({"permission_id": permission_id, "decision": decision});
+            let answer = Json(serde_json::from_value(answer).unwrap());
+            let (status, _) =
+                permission_decision(State(state.clone()), Path(permission_id), answer).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        wait_for_turn_end(&state, ack.session_id).await;
+        assert_eq!(file.exists(), decision == "allow");
+
+        let (events, _) = state.agent_events.subscribe_with_full_replay();
+        let client = events
+            .iter()
+            .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+            .map(|event| (event["type"].clone(), event["status"].clone()))
+            .collect();
+        let facts = state.extension_lifecycle.attach().retained;
+        (client, facts.iter().map(|fact| fact.kind).collect())
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_lifecycle_bookkeeping_keeps_tool_and_permission_facts_back() {
+        use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind::{
+            PermissionRequested, PermissionResolved, SessionStarted, ToolFinished, ToolStarted,
+            TurnFinished, TurnStarted,
+        };
+
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(UNOBSERVED_TURN_ENV);
+        for (decision, ended, tool_facts) in [
+            ("allow", "completed", &[ToolStarted, ToolFinished][..]),
+            ("deny", "completed", &[]),
+            ("cancel", "cancelled", &[]),
+        ] {
+            // The same turn with a free slot shows what is being kept back.
+            let (observed_client, observed) = gated_write_turn(decision, false).await;
+            let mut expected = vec![
+                SessionStarted,
+                TurnStarted,
+                PermissionRequested,
+                PermissionResolved,
+            ];
+            expected.extend(tool_facts);
+            expected.push(TurnFinished);
+            assert_eq!(observed, expected, "{decision}");
+
+            let (client, facts) = gated_write_turn(decision, true).await;
+            assert_eq!(facts, [SessionStarted], "{decision}");
+            assert_eq!(client, observed_client, "{decision}");
+            let last = (json!("turn_finished"), json!(ended));
+            assert_eq!(client.last(), Some(&last), "{decision}");
+        }
+    }
+
     /// A finished turn releases its permit: after a turn runs to completion on the
     /// fake-ok runtime, the slot is back and a later turn is admitted (202).
     #[tokio::test]
@@ -28562,6 +28899,22 @@ esac
         .0;
         assert_eq!(unfiltered["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(unfiltered["has_more"], json!(true));
+        // Rows carry the client_type the picker groups by, on visible and
+        // hidden sessions alike.
+        let kinds: Vec<Option<&str>> = unfiltered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["client_type"].as_str())
+            .collect();
+        assert_eq!(
+            kinds.len(),
+            2,
+            "each row exposes client_type (null for legacy records)"
+        );
+        assert!(kinds
+            .iter()
+            .all(|k| matches!(*k, Some("factory") | Some("headless") | Some("tui"))));
         let filtered = sessions(
             State(state),
             Query(SessionListQuery {
@@ -28575,6 +28928,18 @@ esac
         assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
         assert_eq!(filtered["has_more"], json!(false));
+
+        // Every response classifies the in-scope sessions under the picker's
+        // kinds: the factory worker and headless sessions are hidden, the tui
+        // chat is not. Additive fields; unfiltered responses include them too.
+        assert_eq!(
+            filtered["hidden"],
+            json!({"foreman": 0, "factory": 1, "headless": 1})
+        );
+        assert_eq!(
+            unfiltered["hidden"],
+            json!({"foreman": 0, "factory": 1, "headless": 1})
+        );
     }
 
     /// However many workspace folders the store has, one `GET /v1/sessions`
@@ -34028,12 +34393,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 162 = 158 (through local background Ollama preloading, #1026) plus
-        // the three browser-box watch and take-over routes and
-        // POST /v1/voice/realtime/session (#1760).
+        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // the three browser-box watch and take-over routes,
+        // POST /v1/voice/realtime/session (#1760) and the extension list and
+        // status reads.
         assert_eq!(
             banner.len(),
-            162,
+            164,
             "route baseline changed; review the manifest"
         );
 

@@ -25,6 +25,11 @@ use tokio_util::sync::CancellationToken;
 use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
 use crate::AppState;
 
+/// Room for a chat that fills a 1,000,000-token window, twice over: the agent's
+/// trim counts four bytes of these JSON messages as one token. Axum's default
+/// is 2 MiB.
+pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 
@@ -568,6 +573,21 @@ mod tests {
             upstream.authorization.await.unwrap().as_deref(),
             Some("Bearer hub-deepseek-key")
         );
+    }
+
+    /// Axum's default limit is 2 MiB. A chat that fills a 1,000,000-token
+    /// window is larger, for example when DeepSeek gets its reasoning back.
+    #[tokio::test]
+    async fn hub_stream_accepts_a_chat_that_fills_a_large_context_window() {
+        let upstream = stub(format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
+        let mut body = payload("deepseek", "openai-completions", &upstream.origin);
+        body["context"]["messages"] = json!([
+            Message::user_text("x".repeat(4_000_000)),
+            Message::user_text("hello"),
+        ]);
+        let (status, _, text) = send(app(Some(DEEPSEEK_AUTH)), Some(KEY), true, &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains(r#""type":"done""#), "{text}");
     }
 
     #[tokio::test]

@@ -441,7 +441,7 @@ The result includes the interaction event. This lets the agent do:
 
 - Projects supported render/unmount events into bounded terminal cells and maintains shell-owned component state.
 - The current session component tray derives todo projections from correlated tool events and is separate from the file tree.
-- Posting `/v1/component/event` from TUI interactions remains a future phase. The current TUI does not enter a general component-interaction mode.
+- `confirm` and `choice` cards are answered from the keyboard and posted to `/v1/component/event`, settling only once the daemon accepts the answer. Other kinds remain display-only.
 
 ### CLI
 

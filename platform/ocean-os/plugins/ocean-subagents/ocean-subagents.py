@@ -838,9 +838,8 @@ class DaemonClient:
             if response.get("error"):
                 raise PluginError("subagent turn response carried an error")
         elif status in (429, 400, 409) and response.get("ok") is False:
-            # The daemon refuses before it registers a request on exactly these
-            # branches, so nothing is running. 503 comes after registration and
-            # stays an unknown outcome.
+            # The daemon gives these refusals before it registers a request, so
+            # nothing is running. Any other status stays an unknown outcome.
             raise DispatchRefused(
                 str(response.get("error") or "subagent turn was rejected")[:1000], status=status
             )

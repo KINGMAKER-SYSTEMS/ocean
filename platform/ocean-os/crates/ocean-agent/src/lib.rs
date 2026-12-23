@@ -25,9 +25,9 @@ pub use ocean_providers::{
     known_models, known_models_with_readiness, KnownModel, ProviderEnv, ReadyModel,
 };
 use ocean_runtime::{
-    run_agent_with_history, AgentConfig, AgentError, AgentEvent, BuiltinProvider,
-    CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy, SessionContext,
-    SharedTool,
+    estimate_with_images, run_agent_with_history, AgentConfig, AgentError, AgentEvent,
+    BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
+    SessionContext, SharedTool,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -3138,12 +3138,13 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let active_history = session
-            .context_history
-            .as_ref()
-            .map(|history| history.project(&session.messages));
-        let active_messages = active_history.as_deref().unwrap_or(&session.messages);
-        let split = compact_protected_split(active_messages, model.context_window);
+        let mut active_messages = match &session.context_history {
+            Some(history) => history.project(&session.messages),
+            None => session.messages.clone(),
+        };
+        let selection = &snapshot.provider_config.selection;
+        strip_unsent_thinking(&selection.provider, None, &mut active_messages);
+        let split = compact_protected_split(&active_messages, model.context_window);
         if split == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
@@ -3168,10 +3169,12 @@ impl AgentRuntime {
         // not see it replayed (provider encoders drop cross-provider thinking,
         // this keeps the request minimal), then end on an explicit user
         // instruction so providers that require a trailing user message accept
-        // the request.
-        let mut summarize_messages = active_messages.to_vec();
-        let selection = &snapshot.provider_config.selection;
-        if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+        // the request. DeepSeek ignores reasoning in a request without tools, so
+        // there it must not use up the summary budget either.
+        let mut summarize_messages = active_messages;
+        if should_strip_assistant_thinking(&selection.provider, &selection.model)
+            || selection.provider == ProviderId::DeepSeek
+        {
             strip_assistant_thinking_content(&mut summarize_messages);
         }
         summarize_messages.push(Message::user_text(
@@ -3842,11 +3845,12 @@ impl AgentRuntime {
         // projection out of local transcripts: a temporary metadata failure
         // can shrink the replay window for one turn.
         let mut history = session.messages.clone();
+        let selection = &snapshot.provider_config.selection;
+        strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
         let elided = compact_history(&mut history, snapshot.model.context_window);
         if elided > 0 {
             tracing::info!(%session_id, elided, "elided old tool results in provider context");
         }
-        let selection = &snapshot.provider_config.selection;
         if should_strip_assistant_thinking(&selection.provider, &selection.model) {
             strip_assistant_thinking_content(&mut history);
         }
@@ -3865,7 +3869,19 @@ impl AgentRuntime {
             if preserve_original {
                 session.messages.clone()
             } else {
-                history.clone()
+                // The strip above is for this request only: the chat keeps the
+                // reasoning for the next turn that sends it back.
+                let to_deepseek = selection.provider == ProviderId::DeepSeek;
+                let mut saved = history.clone();
+                for (row, original) in saved.iter_mut().zip(&session.messages) {
+                    let Message::Assistant(answer) = original else {
+                        continue;
+                    };
+                    if to_deepseek || answer.provider == "deepseek" {
+                        *row = original.clone();
+                    }
+                }
+                saved
             }
         });
         // Keep the checkpoint in uncapped coordinates while streaming; each
@@ -6738,14 +6754,34 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
     // cross-provider privacy drop still holds on that route.
     matches!(
         provider,
-        ProviderId::DeepSeek
-            | ProviderId::OpenAiCompatible
+        ProviderId::OpenAiCompatible
             | ProviderId::MiniMax
             | ProviderId::Ollama
             | ProviderId::LlamaCpp
             | ProviderId::Mesh
     ) || (*provider == ProviderId::OpenAi && !ocean_providers::openai_uses_responses(model))
         || (*provider == ProviderId::Kimi && model != "kimi-k3")
+}
+
+/// Drop stored reasoning that the encoders never send, so that it does not
+/// count against the context window. DeepSeek's goes only to DeepSeek and only
+/// with thinking on, and DeepSeek never receives another provider's.
+fn strip_unsent_thinking(
+    provider: &ProviderId,
+    level: Option<ocean_protocol::ThinkingLevel>,
+    messages: &mut [Message],
+) {
+    let to_deepseek = *provider == ProviderId::DeepSeek;
+    let thinking_off = level == Some(ocean_protocol::ThinkingLevel::Off);
+    for message in messages {
+        let Message::Assistant(row) = &*message else {
+            continue;
+        };
+        let from_deepseek = row.provider == "deepseek";
+        if from_deepseek != to_deepseek || (to_deepseek && thinking_off) {
+            strip_assistant_thinking_content(std::slice::from_mut(message));
+        }
+    }
 }
 
 fn strip_assistant_thinking_content(messages: &mut [Message]) {
@@ -6800,7 +6836,7 @@ fn compact_protected_split(messages: &[Message], context_window: u32) -> usize {
         if messages.len() - idx > COMPACT_PROTECT_MAX_MESSAGES {
             break;
         }
-        let cost = estimate_tokens(msg);
+        let cost = estimate_message_tokens(msg);
         let is_last = idx == messages.len() - 1;
         if !is_last && kept_tokens + cost > protect_tokens {
             break;
@@ -6822,10 +6858,18 @@ const COMPACTION_MARKER: &str =
     "[old tool output elided to keep this session inside its token budget; \
      re-run the tool if you need it]";
 
-/// Rough token estimate: serialized JSON length / 4 — the same heuristic the
-/// runtime's request trim uses, so the two layers agree about sizes.
+/// Rough token estimate for a plain value: serialized JSON length / 4. It has
+/// no picture rule, so history messages use [`estimate_message_tokens`].
+#[cfg(test)]
 fn estimate_tokens<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map(|s| s.len()).unwrap_or(0) / 4
+}
+
+/// Token estimate for one history message. Each picture counts at what it
+/// really costs (the runtime's `image_tokens` rule), not its base64 length;
+/// assistant thinking still counts as the JSON count does.
+fn estimate_message_tokens(message: &Message) -> usize {
+    estimate_with_images(message, true, true)
 }
 
 /// Threshold-based, cache-stable compaction of stored session history.
@@ -6852,7 +6896,7 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
     let trigger = window / 2;
     let protect = window / 5;
 
-    let total: usize = messages.iter().map(estimate_tokens).sum();
+    let total: usize = messages.iter().map(estimate_message_tokens).sum();
     if total <= trigger {
         return 0;
     }
@@ -6863,7 +6907,7 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
     let mut kept = 0usize;
     let mut boundary = 0usize;
     for (idx, msg) in messages.iter().enumerate().rev() {
-        kept += estimate_tokens(msg);
+        kept += estimate_message_tokens(msg);
         if kept > protect {
             boundary = idx + 1;
             break;
@@ -10277,6 +10321,54 @@ mod tests {
         assert_eq!(again, 0, "second pass must not churn bytes");
     }
 
+    /// A user turn carrying `base64` as a screenshot, shaped as the prompt builder sends it.
+    fn screenshot_user(base64: String) -> Message {
+        Message::User {
+            content: vec![
+                Content::text("look at this"),
+                Content::Image {
+                    data: base64,
+                    mime_type: "image/png".into(),
+                },
+            ],
+            timestamp: 0,
+        }
+    }
+
+    /// A 100 KB screenshot costs about 1,600 tokens, not its ~25,600-token base64
+    /// length. Counted fairly, these tool rounds plus the picture fit under the
+    /// trigger, so the older tool results must stay verbatim.
+    #[test]
+    fn compact_history_counts_image_at_real_cost_and_keeps_old_results() {
+        // Window 40K -> trigger 20K, protect 8K. Fair total ~ 3 x 2K + 1.6K.
+        let mut msgs: Vec<Message> = (0..3)
+            .flat_map(|i| tool_round(&format!("c{i}"), 8))
+            .collect();
+        msgs.push(screenshot_user("x".repeat(100 * 1024)));
+        let elided = compact_history(&mut msgs, 40_000);
+        assert_eq!(elided, 0, "a fairly counted picture must not force elision");
+        let Message::ToolResult(oldest) = &msgs[1] else {
+            panic!()
+        };
+        assert_ne!(oldest.content[0].as_text(), Some(COMPACTION_MARKER));
+    }
+
+    /// A chat that is really too long is still shortened when it also holds a picture.
+    #[test]
+    fn compact_history_still_shortens_a_really_long_chat_with_an_image() {
+        // Window 40K -> trigger 20K. Ten 20 KB rounds are ~50K tokens on their own.
+        let mut msgs: Vec<Message> = (0..10)
+            .flat_map(|i| tool_round(&format!("c{i}"), 20))
+            .collect();
+        msgs.push(screenshot_user("x".repeat(100 * 1024)));
+        let elided = compact_history(&mut msgs, 40_000);
+        assert!(elided >= 5, "old results must be elided, got {elided}");
+        let Message::ToolResult(oldest) = &msgs[1] else {
+            panic!()
+        };
+        assert_eq!(oldest.content[0].as_text(), Some(COMPACTION_MARKER));
+    }
+
     // --- operator compaction: compact_protected_split ------------------------
 
     fn big_user(chars: usize) -> Message {
@@ -10923,7 +11015,7 @@ mod tests {
             .messages
             .iter()
             .any(|m| matches!(m, Message::ToolResult(_))));
-        let tokens: usize = ctx.messages.iter().map(estimate_tokens).sum();
+        let tokens: usize = ctx.messages.iter().map(estimate_message_tokens).sum();
         assert!(
             tokens + estimate_tokens(&ctx.system_prompt.as_deref().unwrap()) + 200 + 100 <= 2_000
         );
@@ -10937,6 +11029,172 @@ mod tests {
             serde_json::to_value(&original[split..]).unwrap()
         );
         let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    /// A row of `provider` with much more reasoning than text.
+    fn reasoned_answer(provider: &str, text: &str, reasoning_chars: usize) -> Message {
+        let mut answer = scripted_assistant(text);
+        answer.provider = provider.into();
+        answer.content.insert(
+            0,
+            Content::Thinking {
+                thinking: "r".repeat(reasoning_chars),
+                thinking_signature: None,
+            },
+        );
+        Message::Assistant(answer)
+    }
+
+    #[tokio::test]
+    async fn compact_session_leaves_deepseek_reasoning_out_of_its_budget() {
+        for (provider_id, model) in [
+            (ProviderId::DeepSeek, "deepseek-flash"),
+            (ProviderId::Glm, "glm-5.2"),
+        ] {
+            let (mut rt, _) = compact_runtime("compact-deepseek-reasoning", Vec::new());
+            {
+                let mut state = rt.state.write().unwrap();
+                state.provider_config = provider_config(provider_id, model, true);
+                state.model.context_window = 2_000;
+                state.model.max_tokens = 800;
+            }
+            let provider = Arc::new(CapturingCompactProvider::default());
+            rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+            let mut original = vec![
+                Message::user_text("old ask"),
+                reasoned_answer("deepseek", "old answer", 40_000),
+            ];
+            original.extend((0..4).map(|_| big_user(600)));
+            let (id, _) = seeded_session(&rt, original);
+
+            let res = rt.compact_session(id).await.unwrap();
+            assert!(res.ok, "{model}: {}", res.stderr);
+            let request = provider.request.lock().unwrap();
+            let (_, ctx, _) = request.as_ref().expect("provider called");
+            let Message::Assistant(sent) = &ctx.messages[1] else {
+                panic!("the old answer must be summarized");
+            };
+            assert_eq!(sent.content, vec![Content::text("old answer")]);
+            let _ = std::fs::remove_dir_all(&rt.config_dir);
+        }
+    }
+
+    /// Reasoning that the selected model never receives must not push recent
+    /// rows out of the part that a compaction keeps word for word.
+    #[tokio::test]
+    async fn compact_session_keeps_recent_reasoned_rows_after_a_model_switch() {
+        for (rows_from, provider_id, model) in [
+            ("deepseek", ProviderId::Glm, "glm-5.2"),
+            ("anthropic", ProviderId::DeepSeek, "deepseek-flash"),
+        ] {
+            let (mut rt, _) = compact_runtime("compact-after-switch", Vec::new());
+            {
+                let mut state = rt.state.write().unwrap();
+                state.provider_config = provider_config(provider_id, model, true);
+                state.model.context_window = 2_000;
+                state.model.max_tokens = 800;
+            }
+            let provider = Arc::new(CapturingCompactProvider::default());
+            rt.test_compact_provider = Some(TestCompactProvider(provider));
+            let recent = [
+                reasoned_answer(rows_from, "recent answer", 40_000),
+                Message::user_text("recent ask"),
+            ];
+            let mut original: Vec<_> = (0..4).map(|_| big_user(1_300)).collect();
+            original.extend(recent.clone());
+            let (id, _) = seeded_session(&rt, original);
+
+            let res = rt.compact_session(id).await.unwrap();
+            assert!(res.ok, "{model}: {}", res.stderr);
+            assert_eq!(res.elided_messages, 4, "{model}");
+            // The saved rows keep the reasoning for their own provider.
+            let saved = session::load(&rt.config_dir, id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&saved.messages[2..]).unwrap(),
+                serde_json::to_value(recent).unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&rt.config_dir);
+        }
+    }
+
+    /// Stored reasoning that a request does not carry must not cost the chat
+    /// its old messages or tool results: DeepSeek's at another provider, another
+    /// provider's at DeepSeek, and DeepSeek's own with thinking off. The saved
+    /// chat keeps it for the next turn that sends it back.
+    #[tokio::test]
+    async fn unsent_reasoning_does_not_count_against_the_context_window() {
+        let deepseek = || provider_config(ProviderId::DeepSeek, "deepseek-flash", true);
+        let anthropic = || provider_config(ProviderId::Anthropic, "claude-haiku-4-5", true);
+        let off = Some(ocean_protocol::ThinkingLevel::Off);
+        // The last case is the opposite: DeepSeek gets its own reasoning back.
+        // All of it fits there, so nothing may be dropped either.
+        for (rows_from, route, level, window, reasoning_sent) in [
+            ("deepseek", anthropic(), None, 200_000, false),
+            ("anthropic", deepseek(), None, 200_000, false),
+            ("deepseek", deepseek(), off, 200_000, false),
+            ("deepseek", deepseek(), None, 1_000_000, true),
+        ] {
+            for client_type in [None, Some("tui".to_string())] {
+                let case = format!(
+                    "{rows_from} rows to {}, {level:?}, {client_type:?}",
+                    route.selection.model
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let mut rt =
+                    runtime_with_env(dir.path().into(), route.clone(), Some(provider_env(&[])));
+                rt.state.write().unwrap().model.context_window = window;
+                let provider = Arc::new(CapturingCompactProvider::default());
+                rt.test_turn_provider = Some(TestCompactProvider(provider.clone()));
+
+                let mut call = scripted_assistant("");
+                call.provider = rows_from.into();
+                call.content = vec![Content::ToolCall {
+                    id: "old-call".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    thought_signature: None,
+                }];
+                let tool_output = "old tool output ".repeat(100);
+                let mut original = vec![
+                    Message::user_text("fact 0"),
+                    Message::Assistant(call),
+                    Message::ToolResult(ocean_protocol::ToolResultMessage {
+                        tool_call_id: "old-call".into(),
+                        tool_name: "read".into(),
+                        content: vec![Content::text(&tool_output)],
+                        is_error: false,
+                        timestamp: 0,
+                    }),
+                ];
+                for turn in 1..=4 {
+                    original.push(reasoned_answer(rows_from, "noted", 200_000));
+                    original.push(Message::user_text(format!("fact {turn}")));
+                }
+                original.push(reasoned_answer(rows_from, "noted", 200_000));
+                let (id, _) = seeded_session(&rt, original.clone());
+
+                let mut req = prompt_req("which facts?", Some(id));
+                req.cwd = dir.path().display().to_string();
+                req.client_type = client_type.clone();
+                let control = PromptControl::yolo(false).with_thinking_level(level);
+                let res = rt.prompt(req, control).await;
+                assert!(res.ok, "{case}: {}", res.stderr);
+
+                let request = provider.request.lock().unwrap();
+                let (_, ctx, _) = request.as_ref().expect("provider called");
+                let sent = serde_json::to_string(&ctx.messages).unwrap();
+                assert_eq!(ctx.messages.len(), original.len() + 1, "{case}");
+                assert!(sent.contains(&tool_output), "{case}");
+                assert_eq!(sent.contains("rrrr"), reasoning_sent, "{case}");
+
+                let saved = session::load(&rt.config_dir, id).unwrap();
+                assert!(
+                    serde_json::to_value(&saved.messages[..original.len()]).unwrap()
+                        == serde_json::to_value(&original).unwrap(),
+                    "{case}: the saved chat changed"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -12964,7 +13222,19 @@ done
     }
 
     #[test]
-    fn strips_assistant_thinking_for_deepseek_reasoner_history_replay() {
+    fn strips_assistant_thinking_for_openai_compatible_history_replay() {
+        assert!(should_strip_assistant_thinking(
+            &ProviderId::OpenAiCompatible,
+            "example-reasoner"
+        ));
+        // DeepSeek wants the reasoning of earlier turns back.
+        for model in ["deepseek-flash", "deepseek-v4-pro"] {
+            assert!(!should_strip_assistant_thinking(
+                &ProviderId::DeepSeek,
+                model
+            ));
+        }
+
         let mut messages = vec![Message::Assistant(AssistantMessage {
             content: vec![
                 Content::Thinking {
@@ -12974,8 +13244,8 @@ done
                 Content::text("visible answer"),
             ],
             api: "chat".into(),
-            provider: "deepseek".into(),
-            model: "deepseek-reasoner".into(),
+            provider: "openai-compatible".into(),
+            model: "example-reasoner".into(),
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,

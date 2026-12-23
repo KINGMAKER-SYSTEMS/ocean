@@ -30,7 +30,7 @@ Ocean OS is the Cargo workspace at `platform/ocean-os/` (Rust pin `1.97.0` in
 | Built and tested by CI | `ocean-daemon`, `ocean-tui` | `cargo build` plus their full test suites in `Build Ocean`. |
 | Built by CI | `ocean-cli`, `ocean-acp`, `ocean-mcp`, and their transitive dependencies | Includes `ocean-core`, `ocean-protocol`, `ocean-runtime`, `ocean-providers`, `ocean-store`, `ocean-longhouse`, `ocean-call` and the rest of the default members. |
 | Other default members | `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
-| Standalone, not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `xtask` | Compile under workspace commands only. Name them with `-p`. |
+| Standalone, not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `ocean-hands`, `xtask` | Compile under workspace commands only. Name them with `-p`. |
 
 Surface is the workspace at `apps/ocean-surface/`:
 
@@ -77,7 +77,7 @@ request occupies at most three seats:
 | Seat | Check name | Runner | Timeout | Runs |
 | --- | --- | --- | --- | --- |
 | Scope | `Build scope` | `ubuntu-latest` | 5 min | `build-scope.py` selects changed components. |
-| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers` and `ocean-surface-ui` test suites. |
+| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers`, `ocean-hands` and `ocean-surface-ui` test suites. |
 | Surface | `Build Surface` | `macos-latest` | 60 min | Trunk web bundle, proxy, Tauri shell and VSCode extension builds, and the `ocean-surface-ui` and `ocean-surface-proxy` test suites. |
 
 Contract:

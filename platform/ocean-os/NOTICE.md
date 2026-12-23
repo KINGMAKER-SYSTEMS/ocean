@@ -24,6 +24,17 @@ architecture substantially. The upstream MIT terms remain applicable to the
 upstream-derived portions; Ocean's original changes are © 2026 Rising Tides
 under the project license.
 
+## Freefall
+
+`ocean-hands` copies the command-line grammar, its tests, and the Python text
+rules it depends on from the MIT-licensed Freefall project:
+
+- Upstream: <https://github.com/walidboulanouar/freefall>
+- Revision: `67d3757`
+- Copyright (c) 2026 Freefall contributors
+
+The full terms are in [`crates/ocean-hands/LICENSE`](crates/ocean-hands/LICENSE).
+
 ## Oh My Pi
 
 Ocean contains ports, reimplementations, adapted tests, or source-informed
@@ -158,3 +169,9 @@ Poppins fonts.
 
 Third-party names and marks belong to their respective owners. Inclusion here
 does not imply endorsement of Ocean OS or Rising Tides.
+
+## JPEG encoder
+
+`ocean-runtime` uses the `jpeg-encoder` crate (<https://crates.io/crates/jpeg-encoder>,
+MIT OR Apache-2.0, with parts under the IJG license). This software is based in
+part on the work of the Independent JPEG Group.

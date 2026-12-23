@@ -63,6 +63,13 @@ pub(crate) struct RuntimeStatus {
     reason: Option<RuntimeReason>,
 }
 
+impl RuntimeStatus {
+    #[cfg(any(test, not(feature = "registry-portability-check")))]
+    pub(crate) fn package_id(&self) -> &str {
+        &self.package_id
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeStatusCache {
     inner: Arc<RwLock<BTreeMap<ServiceKey, RuntimeStatus>>>,

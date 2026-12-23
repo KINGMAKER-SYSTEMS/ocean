@@ -64,11 +64,22 @@ fn stub_channel() -> mpsc::Receiver<Result<Event, Infallible>> {
 /// SSE comment keep-alives until the client disconnects or the daemon shuts down.
 pub async fn screencast_stream(
     axum::extract::State(app): axum::extract::State<crate::AppState>,
+    axum::extract::Query(query): axum::extract::Query<ScreencastQuery>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    // No engine in this build: every session, named or not, is `no-browser`.
+    let _ = query;
     Sse::new(crate::sse_until_shutdown(
         ReceiverStream::new(stub_channel()),
         app.shutdown.clone(),
     ))
+}
+
+/// Query string for `GET /v1/browser/screencast`. `session_id` is optional so
+/// the route contract matches the legacy-chromium backend.
+#[derive(Debug, Default, Deserialize)]
+pub struct ScreencastQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// `POST /v1/browser/input`. Frozen no-browser response: `200
@@ -90,6 +101,10 @@ pub struct BrowserInputRequest {
     pub delta_y: Option<f64>,
     pub key: Option<String>,
     pub text: Option<String>,
+    /// Accepted for wire compatibility with the legacy backend. The stub has
+    /// no Chrome to route it to.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -128,6 +143,55 @@ mod tests {
             delta_y: None,
             key: None,
             text: None,
+            session_id: None,
+        }))
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, json!({ "error": "no-browser" }));
+    }
+
+    #[tokio::test]
+    async fn screencast_query_and_input_accept_optional_session_id() {
+        use axum::extract::FromRequestParts;
+        let request = axum::http::Request::builder()
+            .uri("/v1/browser/screencast?session_id=session-a")
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = request.into_parts();
+        let axum::extract::Query(query) =
+            axum::extract::Query::<ScreencastQuery>::from_request_parts(&mut parts, &())
+                .await
+                .expect("session_id query parses");
+        assert_eq!(query.session_id.as_deref(), Some("session-a"));
+
+        let request = axum::http::Request::builder()
+            .uri("/v1/browser/screencast")
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = request.into_parts();
+        let axum::extract::Query(query) =
+            axum::extract::Query::<ScreencastQuery>::from_request_parts(&mut parts, &())
+                .await
+                .expect("omitted session_id parses");
+        assert!(query.session_id.is_none());
+
+        let with_id: BrowserInputRequest =
+            serde_json::from_str(r#"{"kind":"click","session_id":"missing"}"#).unwrap();
+        assert_eq!(with_id.session_id.as_deref(), Some("missing"));
+        let without_id: BrowserInputRequest = serde_json::from_str(r#"{"kind":"click"}"#).unwrap();
+        assert!(without_id.session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_session_id_yields_no_browser() {
+        let (code, Json(body)) = input(Json(BrowserInputRequest {
+            kind: "click".into(),
+            x: Some(1.0),
+            y: Some(2.0),
+            delta_y: None,
+            key: None,
+            text: None,
+            session_id: Some("not-a-live-session".into()),
         }))
         .await;
         assert_eq!(code, StatusCode::OK);

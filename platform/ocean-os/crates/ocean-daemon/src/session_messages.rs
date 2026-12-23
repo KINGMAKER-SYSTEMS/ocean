@@ -45,12 +45,6 @@ use super::RequestRegistry;
 /// this daemon honours `message_id`.
 pub(crate) const VERSION: u32 = 1;
 
-/// Reason of a turn refused after its session file had recorded it. The id is
-/// spent, so a repeat gets the same refusal.
-pub(crate) const LIFECYCLE_UNAVAILABLE: &str = "lifecycle_unavailable";
-pub(crate) const LIFECYCLE_UNAVAILABLE_MESSAGE: &str =
-    "lifecycle terminal bookkeeping unavailable; turn was not admitted";
-
 /// The id could not be saved, so nothing ran.
 const NOT_SAVED: &str = "message_not_saved";
 /// The id could not be looked up, so its turn may have run.
@@ -366,11 +360,6 @@ impl Claim {
         let id = AgentTurnId(row.id);
         let turn_id = AgentTurnId(row.turn_id);
         let session_id = AgentSessionId(row.to_session.unwrap_or_default());
-        if row.reason.as_deref() == Some(LIFECYCLE_UNAVAILABLE) {
-            let mut response = refusal(id, session_id, LIFECYCLE_UNAVAILABLE_MESSAGE);
-            response.repeated = true;
-            return Self::Answered(StatusCode::SERVICE_UNAVAILABLE, Box::new(response));
-        }
         let response = AgentTurnResponse {
             ok: true,
             turn_id,
@@ -510,8 +499,8 @@ mod tests {
     use crate::{
         agent_turn, agent_turn_admission, health,
         tests::{
-            canonical_test_workspace, isolated_room_fixture_state, process_env_guard_async,
-            TestEnvRestore,
+            canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
+            process_env_guard_async, TestEnvRestore,
         },
         turn_failure, AppState,
     };
@@ -890,41 +879,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_the_session_file_recorded_is_repeated() {
+    async fn a_turn_without_lifecycle_bookkeeping_settles_its_row() {
         let fixture = Fixture::new().await;
-        let lifecycle = &fixture.state.extension_lifecycle;
-        let mut held = Vec::new();
-        while let Some(authority) = lifecycle.register_request(lifecycle.source_scope(
-            None,
-            Some(Uuid::new_v4()),
-            Some(Uuid::new_v4()),
-            Some(Uuid::new_v4()),
-            None,
-        )) {
-            held.push(authority);
-        }
+        let _held = fill_lifecycle_bookkeeping(&fixture.state);
         let id = Uuid::new_v4();
         let (status, first) = fixture.post(&fixture.body(id)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(first.error.as_deref(), Some(LIFECYCLE_UNAVAILABLE_MESSAGE));
-        assert!(!first.repeated);
-        let row = fixture.row(id).await.unwrap();
-        assert_eq!(row.state, SessionMessageState::Failed);
-        assert_eq!(row.reason.as_deref(), Some(LIFECYCLE_UNAVAILABLE));
+        assert_eq!(status, StatusCode::ACCEPTED, "{first:?}");
+        let row = fixture.ended_row(id).await;
+        assert_eq!((row.state, row.reason), (SessionMessageState::Done, None));
 
-        drop(held);
         let (status, repeat) = fixture.post(&fixture.body(id)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(repeat.repeated);
-        assert_eq!(
-            serde_json::to_value(AgentTurnResponse {
-                repeated: false,
-                ..repeat
-            })
-            .unwrap(),
-            serde_json::to_value(first).unwrap()
-        );
-        assert_eq!(fixture.turns_started(), 0);
+        assert_eq!((status, repeat.repeated), (StatusCode::OK, true));
+        assert_eq!(repeat.session_id, first.session_id);
+        assert_eq!(repeat.status, AgentTurnStatus::Completed);
+        assert_eq!(fixture.turns_started(), 1);
     }
 
     #[tokio::test]
