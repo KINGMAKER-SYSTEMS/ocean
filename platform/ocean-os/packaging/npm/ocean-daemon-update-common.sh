@@ -273,6 +273,29 @@ restart_selected() {
   wait_unloaded && flip "$1" && bootstrap_retry
 }
 
+# Wait until the delete guard of a newly started version works, for at most $1
+# seconds. Bash refuses every command while it does not. Use this only after a
+# new version starts: a guard that breaks later must not restart the daemon.
+wait_guard() {
+  local deadline=$((SECONDS + $1)) remaining state
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    (( remaining <= 3 )) || remaining=3
+    # Versions without a delete guard do not report one.
+    state="$(curl --noproxy '*' -fsS -m "$remaining" "http://$BIND/health" 2>/dev/null |
+      python3 -c '
+import json, sys
+guard = json.load(sys.stdin).get("delete_guard")
+print(guard["state"] if guard else "absent")
+' 2>/dev/null)" || state=unknown
+    case "$state" in
+      absent|active|off|unsupported) return 0 ;;
+      broken) return 1 ;;
+    esac
+    sleep 1
+  done
+  return 1
+}
+
 restore_previous() {
   local previous_bin="$1" previous_rev="$2" failed=0
   if ! service_enabled || ! restart_selected "$previous_bin"; then

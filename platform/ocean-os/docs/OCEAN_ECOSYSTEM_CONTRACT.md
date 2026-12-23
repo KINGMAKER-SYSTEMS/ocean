@@ -103,6 +103,8 @@ POST /v1/agent/turns
     "thinking_level": "high",             # optional ThinkingLevel; per-turn reasoning-effort
                                           #   override, applied to this turn only (does not
                                           #   mutate the runtime's global thinking_level)
+    "message_id": "<uuid>",               # optional; the caller's own id for this turn,
+                                          #   so a repeated request never runs twice
     "model_id": "claude-opus-4-7" }       # optional; per-turn / per-session model override
                                           #   (OCEAN-36). Drives this turn only, leaving the
                                           #   runtime's global model selection untouched, so
@@ -115,6 +117,33 @@ Every field except `prompt` and `cwd` is optional. `thinking_level` and
 is what lets two ACP/surface windows run different models or reasoning efforts
 against the same daemon concurrently. (`model_id` is OCEAN-36; source of truth
 `crates/ocean-agent-sdk/src/lib.rs`, `AgentTurnRequest::model_id`.)
+
+### Sending a turn again after a lost reply
+
+A caller that gets no reply cannot tell whether the turn started. With its own
+`message_id` (a random UUID, new for every turn) it can send the same request
+again, also after a daemon restart:
+
+- Send it only when `GET /health` reports `session_messages` of `1` or more.
+  An older daemon ignores the field. The reply echoes `message_id` when it was
+  honoured, and the id is also the turn's `turn_id`.
+- The same request again answers `200` with `"repeated": true` and the first
+  `turn_id` and `session_id`. `status` is the state that turn has reached since.
+  A repeat needs no free turn slot, and it waits while the first copy is still
+  being admitted.
+- The same id with a different request answers `409` `message_id_conflict`, and
+  so does the id of a recent turn that was sent without a `message_id`. Key
+  order, null fields, `decision_token` and `client_context` do not count as a
+  difference. The first `decision_token` stays in force.
+- A refused turn leaves its id unused, so the same request can be sent again.
+- `503` `message_not_saved` means that Ocean could not save the id. Nothing ran.
+- `503` `message_lookup_failed` means that Ocean could not look the id up, so it
+  does not know whether the turn has run. Send the same request with the same id
+  again, never under a new one. `status` and `session_id` say nothing here.
+
+A turn that a restart cut off is reported as `failed`. Ocean may still continue
+that work once by itself, as a new turn with an id of its own, so check the
+session before sending the work again under a new id.
 
 ### Events of note
 

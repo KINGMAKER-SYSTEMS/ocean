@@ -1,0 +1,140 @@
+//! `ocean-rs extension`: local subprocess tool plugin authoring, plus reads of
+//! daemon-owned extension state. This file only sends GET requests; it never
+//! touches the daemon's extension files.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Subcommand;
+
+use crate::{extension_author, urlencoding};
+
+/// Attempts while the daemon answers that a writer holds the registry.
+const BUSY_READ_ATTEMPTS: u32 = 5;
+const BUSY_READ_DELAY: Duration = Duration::from_millis(300);
+
+/// Tool plugin authoring (`plugin.toml`) and read-only extension state
+/// (`ocean-extension.toml` packages).
+#[derive(Debug, Subcommand)]
+pub(crate) enum ExtensionCmd {
+    /// Scaffold a stdio tool plugin in a new directory without running a build.
+    ///
+    /// This writes a `plugin.toml` tool plugin. An installable extension
+    /// package is a different thing: a folder with an `ocean-extension.toml`.
+    Init {
+        /// Plugin name (lowercase letters, digits and hyphens, starting with a letter).
+        name: String,
+        /// New project directory (defaults to NAME).
+        path: Option<PathBuf>,
+    },
+    /// Check a local tool plugin's plugin.toml and its entry without running project code.
+    ///
+    /// It does not check installable extension packages, which have an
+    /// `ocean-extension.toml` instead.
+    Validate {
+        /// Plugin directory containing plugin.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// List every extension the daemon knows, with its cached runtime status.
+    List {
+        #[arg(long)]
+        project_id: Option<uuid::Uuid>,
+    },
+    /// Inspect installed/trusted/enabled state without executing package code.
+    Inspect {
+        id: String,
+        #[arg(long)]
+        project_id: Option<uuid::Uuid>,
+    },
+    /// Run static state, digest, manifest, trust, and enablement diagnostics.
+    Doctor {
+        id: String,
+        #[arg(long)]
+        project_id: Option<uuid::Uuid>,
+    },
+    /// Show the daemon's cached runtime status without starting or probing anything.
+    Status { id: String },
+}
+
+pub(crate) async fn run(
+    client: &reqwest::Client,
+    base: &str,
+    command: ExtensionCmd,
+) -> anyhow::Result<()> {
+    let (path, project_id) = match command {
+        ExtensionCmd::Init { name, path } => return extension_author::init(&name, path),
+        ExtensionCmd::Validate { path } => return extension_author::validate(&path),
+        ExtensionCmd::List { project_id } => (String::new(), project_id),
+        ExtensionCmd::Inspect { id, project_id } => {
+            (format!("/{}/inspect", urlencoding(&id)), project_id)
+        }
+        ExtensionCmd::Doctor { id, project_id } => {
+            (format!("/{}/doctor", urlencoding(&id)), project_id)
+        }
+        ExtensionCmd::Status { id } => (format!("/{}/status", urlencoding(&id)), None),
+    };
+    let mut url = format!("{base}/v1/extensions{path}");
+    if let Some(project_id) = project_id {
+        url.push_str("?project_id=");
+        url.push_str(&project_id.to_string());
+    }
+    let (status, body) = read(client, &url).await?;
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    check_response(status, &body)
+}
+
+/// GET with bounded retries while a writer holds the registry.
+async fn read(
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let mut attempt = 1;
+    loop {
+        let response = client.get(url).send().await?;
+        let status = response.status();
+        let text = response.text().await.context("read extension response")?;
+        let body: serde_json::Value =
+            serde_json::from_str(&text).context("decode extension response")?;
+        let busy = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && body["error"] == "extension_state_busy";
+        if !busy || attempt == BUSY_READ_ATTEMPTS {
+            return Ok((status, body));
+        }
+        attempt += 1;
+        tokio::time::sleep(BUSY_READ_DELAY).await;
+    }
+}
+
+fn check_response(status: reqwest::StatusCode, body: &serde_json::Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        status.is_success(),
+        "extension request failed with {status}"
+    );
+    anyhow::ensure!(
+        body.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        "extension diagnostics reported a failure"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_response_exit_semantics_fail_on_http_or_doctor_error() {
+        assert!(check_response(reqwest::StatusCode::OK, &serde_json::json!({"ok": true})).is_ok());
+        assert!(check_response(
+            reqwest::StatusCode::NOT_FOUND,
+            &serde_json::json!({"ok": false, "error": "extension_not_found"})
+        )
+        .is_err());
+        assert!(check_response(
+            reqwest::StatusCode::OK,
+            &serde_json::json!({"ok": false, "diagnostics": []})
+        )
+        .is_err());
+    }
+}

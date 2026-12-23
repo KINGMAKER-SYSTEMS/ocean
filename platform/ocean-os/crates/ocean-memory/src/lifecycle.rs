@@ -241,30 +241,7 @@ fn validate_text(text: &str) -> Result<&str> {
     });
     let credential_token = text
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
-        .any(|token| {
-            let token = token.trim_matches('.');
-            token.len() >= 12
-                && [
-                    "sk-",
-                    "ghp_",
-                    "gho_",
-                    "ghu_",
-                    "ghs_",
-                    "ghr_",
-                    "github_pat_",
-                    "xoxb-",
-                    "xoxp-",
-                    "AIza",
-                ]
-                .iter()
-                .any(|prefix| token.starts_with(prefix))
-                || (token.len() == 20
-                    && (token.starts_with("AKIA") || token.starts_with("ASIA"))
-                    && token
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-                || (token.starts_with("eyJ") && token.split('.').count() == 3)
-        });
+        .any(ocean_core::speech::looks_like_secret_token);
     let url_credentials = lower.split("://").skip(1).any(|tail| {
         let authority = tail
             .split(|c: char| c == '/' || c.is_whitespace())

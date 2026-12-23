@@ -1,6 +1,6 @@
-//! `search_bytes` request validation: pattern, context and offset rejections.
+//! `search_bytes` request validation: pattern, line rule, context and offset rejections.
 
-use ocean_search::{search_bytes, OutputMode, SearchError, SearchOptions};
+use ocean_search::{search_bytes, LineRule, OutputMode, SearchError, SearchOptions};
 
 fn assert_invalid(options: &SearchOptions, expected: &str) {
     match search_bytes(b"alpha\nbeta\n", options) {
@@ -23,6 +23,14 @@ fn rejects_pattern_longer_than_limit() {
     let mut options = base();
     options.pattern = "a".repeat(options.limits.max_pattern_bytes + 1);
     assert_invalid(&options, "pattern byte limit exceeded");
+}
+
+#[test]
+fn rejects_rust_lines_with_multiline() {
+    let mut options = base();
+    options.line_rule = LineRule::RustLines;
+    options.multiline = true;
+    assert_invalid(&options, "multiline");
 }
 
 #[test]

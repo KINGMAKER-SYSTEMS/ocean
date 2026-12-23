@@ -1177,6 +1177,20 @@ impl Harness {
         }
     }
 
+    /// Post one turn request as written; returns the status and the answer.
+    pub async fn post_turn(&self, body: &Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}/v1/agent/turns", self.base))
+            .timeout(Duration::from_secs(10))
+            .json(body)
+            .send()
+            .await
+            .expect("turn submission");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("turn answer JSON"))
+    }
+
     /// Submit a turn; returns its id and the text a healthy stub answers with.
     async fn submit_turn(&mut self) -> Result<Expect, String> {
         self.turns += 1;

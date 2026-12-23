@@ -101,13 +101,15 @@ keep their current timeouts and retries.
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
-When the main login is refused with HTTP 429 (a spent plan or a rate limit),
-the same request moves to the next login for that provider with the same model
-and context, at any round of a turn. The refused login rests until the reset
-the provider gave (30 minutes when it gave none, 60 seconds for a plain rate
-limit), and every later request tries the main login first again, so work
-returns to it on its own. Only when every login is refused does the turn fall
-through to cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
+When the main login is refused for a rate limit, a spent plan or an empty
+balance (HTTP 429 or 402), the same request moves to the next login for that
+provider with the same model and context, at any round of a turn. The refused
+login rests until the reset the provider gave (30 minutes when it gave none, 60
+seconds for a plain rate limit), and every later request tries the main login
+first again, so work returns to it on its own. A login whose plan does not
+include the model is passed over the same way, but only for that model and that
+turn. Only when every login is refused does the turn fall through to
+cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
 
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
@@ -125,6 +127,23 @@ llama.cpp, a mesh peer or an `openai-compatible` server on a loopback URL are
 ignored. A loopback `openai-compatible` route counts as local: it never falls
 back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
 entries, and such a server can itself be listed there.
+
+To give one kind of work its own local model, name it in `[roles]` and list the
+other engine as its backup. For computer control the role is `hands` (reserved:
+nothing in Ocean reads it yet):
+
+```toml
+[roles]
+hands = "ollama/qwen4:35b"
+```
+
+```sh
+OCEAN_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+OCEAN_LLAMA_CPP_BASE_URL=http://127.0.0.1:8110/v1
+OCEAN_LOCAL_FALLBACK=llama-cpp/deepseek-flash
+```
+
+Either engine can come first. Use the model names your own servers report.
 
 A mesh peer gets one request per model at a time, so a second turn on the same
 model waits on this daemon until the first request ends. A batching server
@@ -243,6 +262,227 @@ Mutating tools are gated unless the operator explicitly enables a trusted mode.
 The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
 to make an automation stop prompting.
+
+### Delete guard
+
+One mistaken `rm`, `mv`, `find` or `rsync` can erase logins, settings and
+tools. In `skip_all` mode nobody is asked first. The delete guard sits below
+the permission check, so it applies in `manual`, `automatic` and `skip_all`
+alike.
+
+**It guards against mistakes. It is not a sandbox or a security boundary.** See
+[What it does not do](#what-it-does-not-do).
+
+The bash tool puts a private folder first on the command search path. It holds
+guard programs named `rm`, `unlink`, `mv`, `find` and `rsync`, which are the
+daemon's own executable. Each one checks its targets after the shell has
+expanded them, then refuses or runs the real program. No setting or approval
+is needed.
+
+#### What is protected
+
+- **Home** is the account's home folder and the daemon's own `HOME`. A `HOME`
+  set inside a command changes nothing. On macOS the same folders count under
+  `/System/Volumes/Data`, where the system shows that disk a second time.
+- **Kept** items cannot be deleted or moved away themselves: `/` and everything
+  directly in it, the parents of the home folder, the home folder, every folder
+  directly in it, every item directly in it whose name starts with a dot, on
+  macOS everything directly in `~/Library`, each `keep_children` folder with
+  everything directly in it, and the root folder of a mounted disk with the
+  folders that hold it. On macOS everything directly in `/Volumes` counts as a
+  disk, and on Linux every mount point in `/mnt`, `/media` or `/run/media`.
+- **Sealed** folders are `~/.config`, `~/.local`, `XDG_CONFIG_HOME` and
+  `XDG_STATE_HOME` when the daemon has them, and on macOS
+  `~/Library/Application Support`.
+- **Locked** folders are `~/.ssh`, Ocean's config and state folders, the folders
+  in `protect`, and on macOS `~/Library/Keychains`.
+- The **level** is how many names a path is below a sealed folder.
+  `~/.config/gh` is level 1 and `~/.config/gh/hosts.yml` is level 2.
+
+The first line that matches decides, for each target of `rm` and `unlink` and
+each source of `mv`:
+
+| Target | Result |
+|---|---|
+| Does not exist | the real program runs |
+| `/`, a home folder, a parent of one, or a folder that holds a sealed or locked folder | refused |
+| A locked folder or anything in it | refused |
+| A sealed folder itself | refused |
+| In a sealed folder and in the turn's working folder, when that is at level 3 or deeper | allowed |
+| In a sealed folder, created since this bash call began | allowed |
+| In a sealed folder, level 1 | refused |
+| In a sealed folder, level 5 or deeper | allowed |
+| In a sealed folder, a folder at levels 2 to 4 | refused |
+| In a sealed folder, a file or link at levels 2 to 4 | one per bash call |
+| Kept | refused, except a visible folder in the home folder created since this bash call began |
+| Anything else | allowed |
+
+All targets are checked first, so one refused target means that nothing is
+deleted. A command must not empty a main folder either. It is refused when it
+names two or more items that together are everything visible in one of these:
+
+- a folder directly in the home folder, unless that is the working folder or was
+  created since this bash call began
+- the working folder, when that is inside a sealed folder
+- the root folder of a mounted disk
+
+This also applies to a `find` without a filter and to an `rsync` with
+`--remove-source-files`, for example when the shell has expanded `folder/*` into
+their paths. A clean-up that happens to pick everything visible is refused as
+well when it goes through `rm`, as in `find ~/Downloads -mtime +30 -exec rm {} +`.
+With `-delete` the filter decides.
+
+On macOS, setting an item's date back also sets back the time it was created.
+So a folder that was unpacked or copied with older dates, for example with
+`tar`, `cp -p` or `rsync -a`, does not count as created since the call began.
+
+- `mv` may rename a file in its own folder, move an item at level 2 or deeper
+  within its sealed folder, and put a file into a protected folder or over an
+  existing file. It is refused when an empty file would replace a protected
+  file that has content.
+- `find` is checked when it deletes with `-delete`, or with `-exec` and its
+  variants running `rm`, `unlink` or `mv`. A kept folder needs a filter that
+  picks out what to delete, such as a name, an age or a size, before every
+  action that deletes. A test after `!` and `-prune` only leave something out,
+  so they are no filter. An age is a filter in both forms, so
+  `! -newermt 2026-11-01` counts.
+- `rsync` is checked with a `--delete` option or `--remove-source-files`, as a
+  `find` without a filter. With `--delete`, a local source without a slash at
+  the end, as in `rsync -a --delete ~/Documents /Volumes/Backup/`, is checked as
+  `/Volumes/Backup/Documents`, because rsync deletes only there. The destination
+  itself is checked for a source with a slash at the end, for a remote source,
+  and with `--relative`, `--files-from`, `--delete-missing-args` or an option
+  that the guard does not know. Remote paths are not checked.
+
+#### What the agent sees
+
+```text
+ocean: refused: this rm would delete /home/me/.config/gh, which Ocean protects. This rm deleted nothing. Leave it in place and tell the owner. If it must go, the owner can run the command in their own terminal.
+```
+
+The refused program exits with 1. The bash result starts with the refusals and
+is a tool error, even when the last command of the call succeeded. A command
+that clears its environment and also runs in a process group of its own, as
+`sudo` can do, is refused as well, but only the program's error output, the
+record, `/health` and the daemon log show it.
+
+There is no approval that an agent can ask for. To delete a protected item, run
+the command in your own terminal. The guard applies to commands that Ocean
+starts, and to a shell that uses a search path saved from an Ocean shell; see
+[Effects on scripts](#effects-on-scripts).
+
+#### Settings
+
+Both lists in the daemon's `<config_dir>/ocean.toml` can only add protection.
+They are read when the daemon starts.
+
+```toml
+[delete_guard]
+protect = ["~/important"]      # locked: nothing in it can be deleted
+keep_children = ["~/projects"] # every item directly in it is kept
+```
+
+Use absolute paths or paths that start with `~/`. An entry that is neither is
+ignored and mentioned in the health reason. When the file cannot be read, the
+built-in protection applies and the reason says so.
+
+To turn the guard off, start the daemon with `OCEAN_DELETE_GUARD=off`. The
+daemon logs a warning, and `/health` reports `off`. Setting it inside a command
+does nothing.
+
+#### Health and record
+
+```bash
+curl -s http://127.0.0.1:4780/health | jq .delete_guard
+# {"state":"active","reason":null,"refusals_since_start":0,"last_refusal_at":null}
+```
+
+| State | Meaning |
+|---|---|
+| `starting` | the self-test has not finished |
+| `active` | the guard works |
+| `off` | it was turned off at startup |
+| `unsupported` | this system has no guard (Windows); bash is unchanged |
+| `broken` | bash refuses every command |
+
+Every refusal, and every file allowed as the one of its call, is a line in
+`delete-guard.jsonl` in Ocean's state folder, `$XDG_STATE_HOME/ocean` or
+`~/.local/state/ocean`. A line has the time, the result, the program, up to 20
+paths, the reason, the working folder, the process group, and the session and
+tool call ids. It never has the command text. The daemon also logs refusals as
+warnings. It creates the file when it starts. When `sudo` runs a guard program
+as root, the program only adds lines to that file and creates nothing in the
+state folder.
+
+#### When it is `broken`
+
+The daemon tests the guard at startup by asking it to delete a test folder of
+its own. If that fails, or the guard's files cannot be created, bash answers
+every command with this:
+
+```text
+ocean: bash is paused because the delete guard is not working: REASON. Other tools still work. Tell the owner to fix this, or to restart the daemon with OCEAN_DELETE_GUARD=off.
+```
+
+1. Read `delete_guard.reason` in `/health` and the daemon log.
+2. Check that Ocean's state folder exists, that the daemon can write to it, and
+   that programs may run from there. If the self-test did not finish, look for a
+   wrapper named `rm` in the folders that your login files add to `PATH`.
+3. Run any bash command. The daemon repairs the files and tests again, at most
+   once a minute.
+4. If bash has to work before you find the cause, restart the daemon with
+   `OCEAN_DELETE_GUARD=off`.
+
+A damaged guard folder is repaired before the next bash call without any of
+this. On macOS the first bash call after a restart can wait a few seconds while
+the system checks the new program files.
+
+Do not share Ocean's state folder between a Mac and a container. Each daemon
+would put its own guard programs in the place of the other's, and commands then
+fail with `cannot execute binary file`.
+
+#### Effects on scripts
+
+- Bash also gets functions named `rm`, `unlink` and `mv` that call the guard. A
+  function of yours with one of these names is kept.
+- `bash -x` shows a second line for each of these three commands, with the path
+  of the guard program.
+- After `rm ... &`, `kill $!` stops the shell that waits for `rm`, not `rm`
+  itself. The same is true for `unlink` and `mv`.
+- `command -v rm` prints `rm` instead of a path, so `[ -x "$(command -v rm)" ]`
+  fails. Use `type -P rm` to get a path. The same is true for `unlink` and `mv`.
+- When one of these three fails, `$BASH_COMMAND` in an ERR trap is `return $?`.
+- A wrapper of yours that runs the next `rm` on the search path works when it
+  leaves out its own file or its own folder. The guard checks the command, runs
+  the wrapper, checks what the wrapper runs, and then skips the wrapper. A bash
+  wrapper that expects to be first on the search path, and for example runs the
+  second match, starts itself again without end, because every new bash puts the
+  guard first.
+- A `find` or `rsync` can also run below another one, so the guard skips these
+  only after 64 rounds. A script that nests its own calls deeper than that gets
+  the next `find` on the search path instead of the first.
+- Tools such as CMake and Autoconf save the paths of the programs they find. In
+  an Ocean shell that is a path in `delete-guard/bin` in Ocean's state folder,
+  which stays the same when the daemon restarts or is updated. The guard then
+  also checks these commands when you run the build in your own terminal. To
+  save the system's paths, configure the build outside Ocean.
+- A search path that was saved in an Ocean shell, for example in a shell profile
+  or a scheduled job, keeps the guard for whatever uses it. Remove the
+  `delete-guard/bin` entry to undo that. `ocean-update` leaves the entry out of
+  its own schedule.
+
+#### What it does not do
+
+- It checks five standard programs when a command or script calls them. It does
+  not stop a program that deletes files itself.
+- It does not stop a file from being overwritten or edited.
+- It allows some deletes in sealed folders: one named file per bash call, and
+  anything at level 5 or deeper.
+- It covers Ocean's bash tool. It does not cover other programs that Ocean
+  starts, or other machines.
+- It does not stop an agent that sets out to get around it. That needs a
+  sandbox.
+- It does not replace backups.
 
 ## Project instructions
 

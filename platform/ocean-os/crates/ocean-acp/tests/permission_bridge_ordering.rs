@@ -171,6 +171,8 @@ async fn agent_turn(
                 tokens_per_second: None,
                 context_usage: None,
                 wall_ms: None,
+                message_id: None,
+                repeated: false,
             });
         }
     };
@@ -205,6 +207,8 @@ async fn agent_turn(
         tokens_per_second: None,
         context_usage: None,
         wall_ms: None,
+        message_id: None,
+        repeated: false,
     })
 }
 

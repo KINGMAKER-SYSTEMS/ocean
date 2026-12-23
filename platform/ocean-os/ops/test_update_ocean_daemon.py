@@ -197,7 +197,15 @@ elif name == "curl":
         endpoint = url.rsplit("/", 1)[-1]
         if mode == "stale-" + endpoint:
             rev = "3" * 12
-        print(json.dumps({"ok": mode != endpoint, "rev": rev}), end="\n200\n" if "-w" in args else "\n")
+        body = {"ok": mode != endpoint, "rev": rev}
+        guard = fixture["guard"]
+        if endpoint == "health" and guard:
+            # One state per answer; the last one stays.
+            seen = home / "guard-answers"
+            count = int(seen.read_text()) if seen.exists() else 0
+            seen.write_text(str(count + 1))
+            body["delete_guard"] = {"state": guard[min(count, len(guard) - 1)]}
+        print(json.dumps(body), end="\n200\n" if "-w" in args else "\n")
     else:
         sys.exit(98)
 else:
@@ -211,7 +219,7 @@ class UpdaterFixture(unittest.TestCase):
                 activity=None, idle_wait=5, unload="absent", override="false",
                 supersede_at_promotion=False, repo_mode=False, kernel="Darwin",
                 unit="ocean-rs.service", unit_state="enabled", dead=False,
-                on_main=False, managed=True, job_state=None, running_rev=None):
+                on_main=False, managed=True, job_state=None, running_rev=None, guard=None):
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
             libexec = home / ".local/libexec/ocean-daemon"
@@ -246,7 +254,7 @@ class UpdaterFixture(unittest.TestCase):
                 "managed": managed, "allow_prelock_health": on_main or dead,
                 "checks": checks, "promotion": promotion, "recovery": recovery,
                 "activity": activity or {},
-                "unload": unload, "override": override,
+                "unload": unload, "override": override, "guard": guard,
                 "supersede_at_promotion": supersede_at_promotion,
             }))
             mocks = home / ".cargo/bin"
@@ -264,6 +272,7 @@ class UpdaterFixture(unittest.TestCase):
             env["OCEAN_UPDATE_FIXTURE_HOME"] = str(home)
             env["XDG_CONFIG_HOME"] = str(home / ".config")
             env["OCEAN_UPDATE_HEALTH_TIMEOUT"] = "2"
+            env["OCEAN_UPDATE_GUARD_TIMEOUT"] = "4"
             env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = str(idle_wait)
             env["OCEAN_UPDATE_UNLOAD_TIMEOUT"] = "3"
             env["OCEAN_UPDATE_BOOTSTRAP_TIMEOUT"] = "3"
@@ -329,6 +338,31 @@ class UpdaterFixture(unittest.TestCase):
                 self.assertEqual(self.selected, f"ocean-daemon-{TARGET}")
                 self.assertEqual(len(self.launch_calls("bootstrap")), 1)
                 self.assertEqual([call[1] for call in self.launch_calls("bootout")], [PREVIOUS])
+
+    def test_new_version_needs_a_working_delete_guard(self):
+        for guard in (["broken"], ["starting", "starting", "broken"], ["starting"]):
+            with self.subTest(guard=guard):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], guard=guard)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(self.status["reason"], "delete-guard-not-working")
+                self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                self.assertEqual(self.running, PREVIOUS[:12])
+                self.assertTrue(self.rejected)
+
+    def test_other_delete_guard_states_allow_promotion(self):
+        # An older version sends no state, which every other test covers.
+        for guard in (["starting", "starting", "active"], ["off"], ["unsupported"]):
+            with self.subTest(guard=guard):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], guard=guard)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.status["result"], "installed")
+                self.assertEqual(self.running, TARGET[:12])
+
+    def test_broken_delete_guard_on_the_current_version_does_not_restart(self):
+        result = self.run_update([], on_main=True, guard=["broken"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], "main-equals-installed")
+        self.assertFalse(self.launch_calls("bootout"))
 
     def test_transient_bootstrap_failure_is_retried(self):
         result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], promotion="transient", override="enabled")

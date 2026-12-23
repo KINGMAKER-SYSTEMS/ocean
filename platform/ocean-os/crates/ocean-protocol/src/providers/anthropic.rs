@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::in_stream_error;
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -312,19 +313,6 @@ struct ErrorBody {
     message: String,
 }
 
-// Anthropic can report availability failures inside an HTTP-200 SSE stream.
-// Preserve their status class for clean-round retries and pre-output failover.
-// Caller/content and unknown errors remain terminal message events.
-fn transient_sse_status(kind: &str) -> Option<u16> {
-    match kind {
-        "rate_limit_error" => Some(429),
-        "api_error" => Some(500),
-        "timeout_error" => Some(504),
-        "overloaded_error" => Some(529),
-        _ => None,
-    }
-}
-
 pub struct AnthropicProvider {
     client: reqwest::Client,
 }
@@ -513,20 +501,19 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
         "stream": true,
     });
 
-    // OCEAN-159: emit Anthropic prompt-caching breakpoints on the stable prefix.
+    // OCEAN-159: emit Anthropic prompt-caching breakpoints.
     //
     // Anthropic reads the cache prefix in a fixed order — tools, then system,
     // then messages — and a `cache_control` marker caches everything up to and
     // including the block it sits on. The API allows at most 4 breakpoints. We
-    // place at most 3, on the *last* block of each stable region so the whole
-    // region caches:
+    // place at most 3, on the *last* block of each region so the whole region
+    // caches:
     //   1. last tool definition  -> caches every tool schema
     //   2. last system block     -> caches the system prompt
-    //   3. a rolling breakpoint near the end of history -> caches the stable
-    //      conversation prefix while leaving the newest turn(s) fresh
-    // This turns each agent-loop turn from "re-bill the full prompt" into
-    // "re-bill only the new tail", and is what makes usage.cache_read non-zero
-    // on Anthropic at all.
+    //   3. the newest message    -> caches the whole conversation so far
+    // Each round then writes only what it added and the next round reads it
+    // back, instead of re-billing the full prompt. This is what makes
+    // usage.cache_read non-zero on Anthropic at all.
 
     // OAuth-bearer (Claude Code plan) requests must LOOK like Claude Code:
     // Anthropic validates that oat01-token requests open their system prompt
@@ -681,33 +668,38 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
         body["tools"] = json!(tools);
     }
 
-    // Rolling message breakpoint: mark the last content block of the last
-    // *stable* message so the conversation prefix caches and only the freshest
-    // turn is re-billed. We treat everything except the final message as the
-    // stable prefix; with >=2 messages that means a breakpoint on the
-    // second-to-last message. With a single message there is no stable history
-    // yet, so we skip it (the system + tools breakpoints still cache the prefix).
-    if cache {
-        if let Some(arr) = body["messages"].as_array_mut() {
-            let n = arr.len();
-            if n >= 2 {
-                let target = n - 2;
-                if let Some(content) = arr[target].get_mut("content").and_then(Value::as_array_mut)
-                {
-                    // cache_control may not sit on thinking blocks, so anchor
-                    // the breakpoint on the last block that can carry it.
-                    if let Some(block) = content.iter_mut().rev().find(|b| {
-                        !matches!(
-                            b.get("type").and_then(Value::as_str),
-                            Some("thinking") | Some("redacted_thinking")
-                        )
-                    }) {
-                        if let Some(obj) = block.as_object_mut() {
-                            obj.insert("cache_control".into(), cache_control());
-                        }
-                    }
-                }
-            }
+    // Rolling message breakpoint: mark the last cacheable block of the newest
+    // message, so this request writes its own tail and the next one reads it.
+    // Marking an older message bills the newest one at the full input price
+    // now and as a cache write one round later. The entry the previous request
+    // wrote is found by Anthropic's look-back from this marker (20 positions; a
+    // run of tool calls or of tool results counts as one), so a second message
+    // marker is not needed.
+    //
+    // cache_control may not sit on thinking blocks, and empty text never gets
+    // past `convert_messages`. A message that holds only thinking has nothing
+    // to mark, so the search continues into the message before it.
+    //
+    // A lone message without a session is a one-shot request. No later request
+    // repeats it, so a marker would only bill it at the cache-write price.
+    let one_shot =
+        options.session_id.is_none() && body["messages"].as_array().is_some_and(|m| m.len() == 1);
+    if cache && !one_shot {
+        let newest_cacheable = body["messages"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|message| message.get_mut("content").and_then(Value::as_array_mut))
+            .flat_map(|content| content.iter_mut().rev())
+            .find(|block| {
+                !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking") | Some("redacted_thinking")
+                )
+            });
+        if let Some(block) = newest_cacheable {
+            block["cache_control"] = cache_control();
         }
     }
 
@@ -1083,12 +1075,15 @@ impl Provider for AnthropicProvider {
                         saw_terminal = true;
                     }
                     SseEvent::Error { error } => {
-                        let status = transient_sse_status(&error.kind);
-                        let err_msg = format!("{}: {}", error.kind, error.message);
-                        if let Some(status) = status {
-                            yield Err(Error::ProviderError { status, body: err_msg });
+                        // Anthropic can report availability failures inside
+                        // an HTTP-200 SSE stream. Caller/content and unknown
+                        // errors remain terminal message events.
+                        let sent = json!({"type": error.kind, "message": error.message});
+                        if let Some(error) = in_stream_error(&sent) {
+                            yield Err(error);
                             return;
                         }
+                        let err_msg = format!("{}: {}", error.kind, error.message);
                         usage.total_tokens = total_tokens(&usage);
                         let am = AssistantMessage {
                             content: vec![],
@@ -1174,21 +1169,6 @@ mod tests {
 
     fn anthropic_model() -> Model {
         Model::anthropic_claude_sonnet_4_6()
-    }
-
-    #[test]
-    fn transient_sse_status_maps_retryable_kinds_and_leaves_others_terminal() {
-        for (kind, expected) in [
-            ("rate_limit_error", Some(429)),
-            ("api_error", Some(500)),
-            ("timeout_error", Some(504)),
-            ("overloaded_error", Some(529)),
-            ("invalid_request_error", None),
-            ("authentication_error", None),
-            ("", None),
-        ] {
-            assert_eq!(transient_sse_status(kind), expected, "kind {kind:?}");
-        }
     }
 
     #[test]
@@ -1548,6 +1528,42 @@ mod tests {
         }
     }
 
+    /// Options of a request that belongs to an agent session.
+    fn session_options() -> StreamOptions {
+        StreamOptions {
+            session_id: Some("session-1".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Every message block that carries a cache marker, as
+    /// `(message index, block index)`.
+    fn marked_message_blocks(body: &Value) -> Vec<(usize, usize)> {
+        let mut marked = Vec::new();
+        for (m, message) in body["messages"].as_array().unwrap().iter().enumerate() {
+            for (b, block) in message["content"].as_array().unwrap().iter().enumerate() {
+                if block.get("cache_control").is_some() {
+                    assert_eq!(block["cache_control"], json!({"type": "ephemeral"}));
+                    marked.push((m, b));
+                }
+            }
+        }
+        marked
+    }
+
+    fn claude_reply(content: Vec<Content>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-5".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        })
+    }
+
     #[test]
     fn assistant_unsigned_thinking_is_dropped_before_anthropic_replay() {
         let messages = vec![Message::Assistant(AssistantMessage {
@@ -1701,31 +1717,24 @@ mod tests {
     }
 
     // The rolling cache breakpoint must never land on an empty or thinking
-    // block: with two messages, the breakpoint targets the first (stable)
-    // message, whose trailing empty text block is filtered out — so
-    // cache_control lands on the surviving non-empty block.
+    // block: the trailing empty text block of the newest message is filtered
+    // out and its thinking blocks are passed over, so cache_control lands on
+    // the surviving text block.
     #[test]
     fn cache_breakpoint_skips_filtered_empty_and_thinking_blocks() {
         let mut ctx = ctx_with_history();
+        let signed = |signature: &str| Content::Thinking {
+            thinking: "signed reasoning".into(),
+            thinking_signature: Some(signature.into()),
+        };
         ctx.messages = vec![
-            Message::Assistant(AssistantMessage {
-                content: vec![
-                    Content::Thinking {
-                        thinking: "signed reasoning".into(),
-                        thinking_signature: Some("sig-1".into()),
-                    },
-                    Content::text("stable answer"),
-                    Content::text(""),
-                ],
-                api: "anthropic-messages".into(),
-                provider: "anthropic".into(),
-                model: "claude-opus-5".into(),
-                usage: Usage::default(),
-                stop_reason: StopReason::Stop,
-                error_message: None,
-                timestamp: now_ms(),
-            }),
-            Message::user_text("newest turn"),
+            Message::user_text("earlier turn"),
+            claude_reply(vec![
+                signed("sig-1"),
+                Content::text("newest answer"),
+                Content::text(""),
+                signed("sig-2"),
+            ]),
         ];
 
         let body = build_body(
@@ -1733,14 +1742,13 @@ mod tests {
             &ctx,
             &StreamOptions::default(),
         );
-        let stable = body["messages"][0]["content"].as_array().unwrap();
-        // Thinking block survives (signed) but must not carry the breakpoint.
-        assert!(
-            stable[0].get("cache_control").is_none(),
-            "cache_control must not sit on a thinking block: {body}"
-        );
+        let newest = body["messages"][1]["content"].as_array().unwrap();
+        // Both thinking blocks survive (signed) but must not carry the marker.
+        let kinds: Vec<&str> = newest.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["thinking", "text", "thinking"], "{body}");
         assert_eq!(
-            stable[1]["cache_control"]["type"], "ephemeral",
+            marked_message_blocks(&body),
+            [(1, 1)],
             "breakpoint must land on the last cacheable block: {body}"
         );
         let serialized = serde_json::to_string(&body).unwrap();
@@ -1748,6 +1756,29 @@ mod tests {
             !serialized.contains(r#""text":"""#),
             "no empty text block may reach Anthropic: {body}"
         );
+    }
+
+    // Newest messages with nothing that can carry a marker hand it to the
+    // closest earlier message that has a cacheable block.
+    #[test]
+    fn cache_breakpoint_walks_back_past_messages_without_a_cacheable_block() {
+        let mut ctx = ctx_with_history();
+        let thinking_only = |signature: &str| {
+            claude_reply(vec![Content::Thinking {
+                thinking: "signed reasoning".into(),
+                thinking_signature: Some(signature.into()),
+            }])
+        };
+        ctx.messages = vec![
+            Message::user_text("earlier turn"),
+            Message::user_text("closest cacheable turn"),
+            thinking_only("sig-1"),
+            thinking_only("sig-2"),
+        ];
+
+        let body = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        assert_eq!(body["messages"].as_array().unwrap().len(), 4, "{body}");
+        assert_eq!(marked_message_blocks(&body), [(1, 0)], "{body}");
     }
 
     #[test]
@@ -1915,8 +1946,8 @@ mod tests {
 
     // OCEAN-159: on the Anthropic family, build_body must attach an ephemeral
     // cache_control breakpoint on (1) the last tool definition, (2) the system
-    // block, and (3) a rolling message near the end of history — so the stable
-    // prefix caches and only the freshest turn is re-billed.
+    // block, and (3) the newest message — so the next request reads everything
+    // this one sent from the cache.
     #[test]
     fn anthropic_build_body_emits_cache_control_at_intended_positions() {
         let body = build_body(
@@ -1948,30 +1979,91 @@ mod tests {
             "system block must carry an ephemeral cache breakpoint: {body}"
         );
 
-        // (3) Rolling message breakpoint on the second-to-last message; the
-        // newest turn stays fresh (uncached).
-        let msgs = body["messages"].as_array().expect("messages array");
-        let n = msgs.len();
-        let stable = &msgs[n - 2]["content"];
-        let stable_last = stable.as_array().expect("content array").last().unwrap();
+        // (3) The one message breakpoint sits on the newest message.
         assert_eq!(
-            stable_last["cache_control"]["type"], "ephemeral",
-            "the stable (second-to-last) message must carry the rolling breakpoint: {body}"
-        );
-        let newest = &msgs[n - 1]["content"];
-        let newest_last = newest.as_array().expect("content array").last().unwrap();
-        assert!(
-            newest_last.get("cache_control").is_none(),
-            "the newest turn must NOT be cached (stays fresh): {body}"
+            marked_message_blocks(&body),
+            [(2, 0)],
+            "only the newest message must carry the rolling breakpoint: {body}"
         );
 
-        // Never exceed Anthropic's 4-breakpoint limit.
         let serialized = serde_json::to_string(&body).unwrap();
         let count = serialized.matches("\"cache_control\"").count();
-        assert!(
-            count <= 4,
-            "must not exceed 4 cache breakpoints, found {count}: {body}"
+        assert_eq!(count, 3, "tools, system and newest message: {body}");
+    }
+
+    // Two rounds of one tool loop: each request marks its own newest message,
+    // and the second still sends the first one's messages unchanged apart from
+    // the marker, so the entry the first request wrote is a prefix of it.
+    #[test]
+    fn consecutive_requests_each_mark_their_newest_message() {
+        let mut ctx = ctx_with_history();
+        ctx.messages = vec![Message::user_text("read both files")];
+        let first = build_body(&anthropic_model(), &ctx, &session_options());
+        assert_eq!(marked_message_blocks(&first), [(0, 0)], "{first}");
+
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: json!({"path": id}),
+            thought_signature: None,
+        };
+        let result = |id: &str| {
+            Message::ToolResult(crate::types::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "read_file".into(),
+                content: vec![Content::text("contents")],
+                is_error: false,
+                timestamp: now_ms(),
+            })
+        };
+        ctx.messages.extend([
+            claude_reply(vec![call("toolu_1"), call("toolu_2")]),
+            result("toolu_1"),
+            result("toolu_2"),
+        ]);
+        let second = build_body(&anthropic_model(), &ctx, &session_options());
+        assert_eq!(marked_message_blocks(&second), [(3, 0)], "{second}");
+        assert_eq!(
+            second["messages"][3]["content"][0]["tool_use_id"], "toolu_2",
+            "{second}"
         );
+
+        let mut sent_first = first["messages"][0].clone();
+        sent_first["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+        assert_eq!(second["messages"][0], sent_first);
+        assert_eq!(second["system"], first["system"]);
+        assert_eq!(second["tools"], first["tools"]);
+    }
+
+    // Anthropic rejects a request with more than 4 cache markers, however long
+    // the history, whichever auth method shapes the system blocks.
+    #[test]
+    fn anthropic_body_never_exceeds_four_cache_breakpoints() {
+        for auth in [AuthMethod::ApiKey, AuthMethod::Bearer] {
+            for system_prompt in [None, Some("sys".to_string())] {
+                for turns in [0, 1, 2, 3, 40] {
+                    let mut ctx = ctx_with_history();
+                    ctx.system_prompt.clone_from(&system_prompt);
+                    ctx.messages = (0..turns)
+                        .map(|i| Message::user_text(format!("turn {i}")))
+                        .collect();
+                    let options = StreamOptions {
+                        auth,
+                        ..session_options()
+                    };
+                    let body = build_body(&anthropic_model(), &ctx, &options);
+                    let count = serde_json::to_string(&body)
+                        .unwrap()
+                        .matches("\"cache_control\"")
+                        .count();
+                    assert!(count <= 4, "found {count} cache breakpoints: {body}");
+                    assert_eq!(marked_message_blocks(&body).len(), turns.min(1), "{body}");
+                }
+            }
+        }
     }
 
     // Non-Anthropic models must get a clean body with no cache_control anywhere,
@@ -2163,9 +2255,9 @@ mod tests {
         let ctx = Context {
             system_prompt: None,
             messages: vec![
-                Message::user_text("stable turn"),
+                Message::user_text("earlier turn"),
+                Message::user_text("newest surviving turn"),
                 unsigned_only,
-                Message::user_text("newest turn"),
             ],
             tools: vec![],
             dynamic_tool_declarations: Vec::new(),
@@ -2176,19 +2268,16 @@ mod tests {
         let messages = body["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 2, "unsigned-only message must be omitted");
         assert_eq!(
-            messages[0]["content"][0]["cache_control"]["type"], "ephemeral",
-            "the converted stable message must carry the rolling breakpoint: {body}"
-        );
-        assert!(
-            messages[1]["content"][0].get("cache_control").is_none(),
-            "the converted newest message must remain fresh: {body}"
+            marked_message_blocks(&body),
+            [(1, 0)],
+            "the newest converted message must carry the rolling breakpoint: {body}"
         );
     }
 
-    // With a single message there is no stable history yet, so the rolling
-    // message breakpoint is skipped — but tools + system still cache the prefix.
+    // The first request of a session has one message. It is marked too, so the
+    // second request reads it from the cache.
     #[test]
-    fn anthropic_build_body_skips_message_breakpoint_for_single_message() {
+    fn anthropic_build_body_marks_a_single_message_of_a_session() {
         let ctx = Context {
             system_prompt: Some("sys".into()),
             messages: vec![Message::user_text("only turn")],
@@ -2196,16 +2285,17 @@ mod tests {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: crate::types::ToolChoice::Auto,
         };
-        let body = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
-        let msgs = body["messages"].as_array().expect("messages array");
-        let only = msgs[0]["content"].as_array().expect("content array");
-        assert!(
-            only.last().unwrap().get("cache_control").is_none(),
-            "a lone message must not carry a rolling breakpoint: {body}"
-        );
+        let body = build_body(&anthropic_model(), &ctx, &session_options());
+        assert_eq!(marked_message_blocks(&body), [(0, 0)], "{body}");
         // System + tool breakpoints are still present.
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+
+        // Without a session it is a one-shot request, which nothing reads back.
+        let one_shot = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        assert!(marked_message_blocks(&one_shot).is_empty(), "{one_shot}");
+        assert_eq!(one_shot["system"], body["system"]);
+        assert_eq!(one_shot["tools"], body["tools"]);
     }
     // Helper: read a header off a built request as a &str (None if absent or
     // non-utf8). Keeps the auth assertions below compact and unambiguous.

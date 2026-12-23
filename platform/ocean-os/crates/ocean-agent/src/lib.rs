@@ -45,8 +45,8 @@ mod account_pool;
 pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
-    DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, VoiceSection,
-    VoiceSttConfig, WebSearchConfig,
+    DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
+    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -493,10 +493,23 @@ impl RuntimeState {
             &selection.model,
             selection.max_output_tokens,
         );
-        let window = match override_window {
-            Some(window) => Some(window),
-            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
+        let override_vision = ocean_providers::configured_local_vision(
+            env,
+            selection.provider.as_str(),
+            &selection.model,
+        );
+        let serving = if override_window.is_some() && override_vision.is_some() {
+            Default::default()
+        } else {
+            ocean_protocol::local_context::backend_serving(&self.model, override_window.is_some())
+                .await
         };
+        if let Some(vision) = override_vision {
+            self.model.supports_images = vision;
+        } else if serving.vision == Some(true) {
+            self.model.supports_images = true;
+        }
+        let window = override_window.or(serving.context_window);
         if let Some(window) = window.filter(|window| *window >= 2) {
             if window <= self.model.max_tokens {
                 self.model.max_tokens = window / 2;
@@ -1436,7 +1449,7 @@ impl AgentRuntime {
             model_rounds: 0,
             wall_ms: start.elapsed().as_millis() as u64,
             stdout: String::new(),
-            terminal_error: control.agent_fallback.as_ref().map(|_| error.clone()),
+            terminal_error: control.fallback_policy().map(|_| error.clone()),
             stderr: error,
             cwd: cwd.clone(),
             usage: TokenUsage::default(),
@@ -1489,7 +1502,7 @@ impl AgentRuntime {
                 Some(model_spec) => match self.resolve_state_for_model(model_spec) {
                     Ok(state) => Some(state),
                     Err(e) => {
-                        if control.agent_fallback.is_some() {
+                        if control.fallback_policy().is_some() {
                             return provider_unavailable(e.to_string());
                         }
                         tracing::warn!(
@@ -1771,7 +1784,7 @@ impl AgentRuntime {
             env,
             &requested.provider_config,
             now,
-            control.agent_fallback.as_ref(),
+            control.fallback_policy(),
         );
         match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
@@ -1786,6 +1799,9 @@ impl AgentRuntime {
                 Ok(alt_state)
             }
             None => {
+                if control.exact_model {
+                    return Err(primary_detail);
+                }
                 if let Some(fallback) = &control.agent_fallback {
                     return Err(fallback.unavailable(&primary_model, &primary_detail));
                 }
@@ -1867,7 +1883,8 @@ impl AgentRuntime {
                 if !failover_eligible(&e) {
                     // Mid-stream, user-error, or non-availability — final. Unwrap
                     // any TurnFailure wrapper so the caller sees the bare error.
-                    let refusal = control.agent_fallback.is_some()
+                    let refusal = !control.exact_model
+                        && control.agent_fallback.is_some()
                         && e.downcast_ref::<TurnFailure>()
                             .is_some_and(|turn| !turn.streamed_output)
                         && auth_rejection_status(&e).is_some();
@@ -1897,12 +1914,14 @@ impl AgentRuntime {
                     env,
                     &state.provider_config,
                     self.provider_now(),
-                    control.agent_fallback.as_ref(),
+                    control.fallback_policy(),
                 );
                 let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
                     let reason = reroute_reason_for(&e);
                     let error = take_turn_failure(e, failure);
-                    return if let Some(fallback) = &control.agent_fallback {
+                    return if control.exact_model {
+                        Err(error)
+                    } else if let Some(fallback) = &control.agent_fallback {
                         let model = &state.provider_config.selection.model;
                         Err(error.context(
                             control.with_requested_model_error(fallback.unavailable(model, reason)),
@@ -1918,6 +1937,7 @@ impl AgentRuntime {
                     fallback_provider =
                         alt_state.provider_config.selection.provider.as_str(),
                     fallback_model = %alt_state.provider_config.selection.model,
+                    reason = reroute_reason_for(&e),
                     error = %e,
                     "provider call failed before streaming; failing over to ready alternate"
                 );
@@ -2656,12 +2676,12 @@ impl AgentRuntime {
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         self.record_strict_provenanced_turn_started_with_lease(
-            lease, request_id, prompt, cwd, agent, false, origin,
+            lease, request_id, prompt, cwd, agent, false, None, origin,
         )
     }
 
     /// [`Self::record_provenanced_turn_started_with_lease`] for a turn admitted
-    /// under the strict named-agent contract.
+    /// under the strict named-agent contract or for exactly one model.
     #[allow(clippy::too_many_arguments)]
     pub fn record_strict_provenanced_turn_started_with_lease(
         &self,
@@ -2671,6 +2691,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         let session =
@@ -2682,6 +2703,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
             origin,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
@@ -2705,10 +2727,13 @@ impl AgentRuntime {
             cwd,
             client_type,
             None,
+            None,
         )
     }
 
-    /// [`Self::record_new_turn_started_with_lease`] carrying the marker origin.
+    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
+    /// exact-model turn and the marker origin.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
         lease: &SessionOperationLease,
@@ -2716,6 +2741,7 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -2725,7 +2751,16 @@ impl AgentRuntime {
         let mut session = session::Session::new_with_route(lease.id, String::new(), String::new());
         session.bind_workspace(Path::new(cwd));
         session.client_type = Some(resolve_new_session_client_type(client_type));
-        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, origin)?;
+        self.admit_provenanced_turn(
+            session,
+            request_id,
+            prompt,
+            None,
+            None,
+            false,
+            exact_model,
+            origin,
+        )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
@@ -2736,7 +2771,7 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None)
+        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2748,6 +2783,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -2775,6 +2811,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
             origin,
         );
         if superseded {
@@ -2795,6 +2832,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) {
         if session
@@ -2815,6 +2853,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
@@ -2887,6 +2926,7 @@ impl AgentRuntime {
             cwd,
             agent: turn.agent.clone(),
             agent_strict: turn.agent_strict,
+            exact_model: turn.exact_model.clone(),
             context,
             full_request,
         })
@@ -3098,12 +3138,13 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let active_history = session
-            .context_history
-            .as_ref()
-            .map(|history| history.project(&session.messages));
-        let active_messages = active_history.as_deref().unwrap_or(&session.messages);
-        let split = compact_protected_split(active_messages, model.context_window);
+        let mut active_messages = match &session.context_history {
+            Some(history) => history.project(&session.messages),
+            None => session.messages.clone(),
+        };
+        let selection = &snapshot.provider_config.selection;
+        strip_unsent_thinking(&selection.provider, None, &mut active_messages);
+        let split = compact_protected_split(&active_messages, model.context_window);
         if split == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
@@ -3128,10 +3169,12 @@ impl AgentRuntime {
         // not see it replayed (provider encoders drop cross-provider thinking,
         // this keeps the request minimal), then end on an explicit user
         // instruction so providers that require a trailing user message accept
-        // the request.
-        let mut summarize_messages = active_messages.to_vec();
-        let selection = &snapshot.provider_config.selection;
-        if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+        // the request. DeepSeek ignores reasoning in a request without tools, so
+        // there it must not use up the summary budget either.
+        let mut summarize_messages = active_messages;
+        if should_strip_assistant_thinking(&selection.provider, &selection.model)
+            || selection.provider == ProviderId::DeepSeek
+        {
             strip_assistant_thinking_content(&mut summarize_messages);
         }
         summarize_messages.push(Message::user_text(
@@ -3477,6 +3520,7 @@ impl AgentRuntime {
                 None,
                 false,
                 None,
+                None,
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3690,6 +3734,7 @@ impl AgentRuntime {
                 None,
                 false,
                 None,
+                None,
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3800,11 +3845,12 @@ impl AgentRuntime {
         // projection out of local transcripts: a temporary metadata failure
         // can shrink the replay window for one turn.
         let mut history = session.messages.clone();
+        let selection = &snapshot.provider_config.selection;
+        strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
         let elided = compact_history(&mut history, snapshot.model.context_window);
         if elided > 0 {
             tracing::info!(%session_id, elided, "elided old tool results in provider context");
         }
-        let selection = &snapshot.provider_config.selection;
         if should_strip_assistant_thinking(&selection.provider, &selection.model) {
             strip_assistant_thinking_content(&mut history);
         }
@@ -3823,7 +3869,19 @@ impl AgentRuntime {
             if preserve_original {
                 session.messages.clone()
             } else {
-                history.clone()
+                // The strip above is for this request only: the chat keeps the
+                // reasoning for the next turn that sends it back.
+                let to_deepseek = selection.provider == ProviderId::DeepSeek;
+                let mut saved = history.clone();
+                for (row, original) in saved.iter_mut().zip(&session.messages) {
+                    let Message::Assistant(answer) = original else {
+                        continue;
+                    };
+                    if to_deepseek || answer.provider == "deepseek" {
+                        *row = original.clone();
+                    }
+                }
+                saved
             }
         });
         // Keep the checkpoint in uncapped coordinates while streaming; each
@@ -3897,6 +3955,7 @@ impl AgentRuntime {
             model_id: _,
             agent_model: _,
             agent_fallback: _,
+            exact_model: _,
             tool_allowlist,
             strict_tool_allowlist,
             agent_name,
@@ -4621,9 +4680,10 @@ impl std::error::Error for TurnFailure {
 ///    A bare `anyhow::Error` that isn't a [`TurnFailure`] is treated as
 ///    "streamed/unknown" → not eligible, the conservative default.
 /// 2. **Availability error.** The underlying failure must be transient/
-///    availability (connect/timeout, 429, 5xx, missing credential, or an
-///    exhausted-retry wrapping one of those) — not a user/content error that
-///    would fail identically on any provider.
+///    availability (connect/timeout, 429, 5xx, a spent quota or balance, a
+///    model outside the plan, missing credential, or an exhausted-retry
+///    wrapping one of those) — not a user/content error that would fail
+///    identically on any provider.
 ///
 /// Returns `None` when not eligible, otherwise `Some(())` (the caller already
 /// holds the context it needs to pick the alternate).
@@ -4655,31 +4715,29 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
 /// sensitive data near its start) into durable session storage.
 fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     fn classify(e: &ocean_protocol::Error) -> &'static str {
-        match e {
-            ocean_protocol::Error::ProviderError { .. } if e.is_local_unavailable() => {
-                "local model busy"
+        use ocean_protocol::{Error, FailureClass};
+        let e = e.root();
+        if e.is_local_unavailable() {
+            return "local model busy";
+        }
+        match e.failure().class {
+            FailureClass::RateLimited => "rate limited",
+            FailureClass::QuotaSpent => "usage limit reached",
+            FailureClass::NoBalance => "no balance",
+            FailureClass::ModelUnavailable => "model unavailable",
+            FailureClass::Overloaded => "server error",
+            FailureClass::Interrupted | FailureClass::Unreachable => "connection failed",
+            FailureClass::Cancelled => "cancelled",
+            FailureClass::LoginRejected | FailureClass::Declined | FailureClass::BadRequest => {
+                "provider error"
             }
-            ocean_protocol::Error::ProviderError { status, .. } => {
-                if *status == 429 {
-                    "rate limited"
-                } else if (500..=599).contains(status) {
-                    "server error"
-                } else {
-                    "provider error"
-                }
-            }
-            ocean_protocol::Error::MissingApiKey(_) => "missing credential",
-            ocean_protocol::Error::Http(_)
-            | ocean_protocol::Error::Io(_)
-            | ocean_protocol::Error::StreamDropped(_) => "connection failed",
-            ocean_protocol::Error::RetryExhausted { source, .. } => classify(source),
-            ocean_protocol::Error::Cancelled => "cancelled",
-            ocean_protocol::Error::InvalidResponse(_) | ocean_protocol::Error::Json(_) => {
-                "invalid response"
-            }
-            ocean_protocol::Error::UnsupportedProvider(_) | ocean_protocol::Error::Other(_) => {
-                "provider unavailable"
-            }
+            FailureClass::Other => match e {
+                Error::ProviderError { .. } => "provider error",
+                Error::MissingApiKey(_) => "missing credential",
+                Error::Io(_) => "connection failed",
+                Error::InvalidResponse(_) | Error::Json(_) => "invalid response",
+                _ => "provider unavailable",
+            },
         }
     }
     let Some(turn) = err.downcast_ref::<TurnFailure>() else {
@@ -4897,6 +4955,8 @@ pub struct PromptControl {
     /// has no fallback policy. `None` = no agent model.
     pub agent_model: Option<String>,
     agent_fallback: Option<agentdir::ModelFallback>,
+    /// The caller asked for this model or a failure, never another provider.
+    exact_model: bool,
     /// A folder-as-agent's declared tier-1 subprocess capabilities plus the agent
     /// folder they resolve relative to (A2 capability binding). When `Some`, the
     /// turn launches each spec as an `ocean-plugin` subprocess and merges its
@@ -5289,6 +5349,7 @@ impl PromptControl {
             agent_name: None,
             agent_model: None,
             agent_fallback: None,
+            exact_model: false,
             agent_capabilities: None,
             authorized_capabilities: None,
             memory: PromptMemory::Operator,
@@ -5463,9 +5524,26 @@ impl PromptControl {
         self
     }
 
+    /// Refuse every stand-in for this turn, whatever the agent's policy allows,
+    /// and report the provider's own error. Another login of the same provider
+    /// may still serve the turn.
+    pub fn with_exact_model(mut self, exact: bool) -> Self {
+        self.exact_model = exact;
+        self
+    }
+
+    /// The stand-in policy in force: an exact-model turn allows none.
+    fn fallback_policy(&self) -> Option<&agentdir::ModelFallback> {
+        if self.exact_model {
+            return Some(&agentdir::ModelFallback::Disabled(
+                agentdir::NoModelFallback::None,
+            ));
+        }
+        self.agent_fallback.as_ref()
+    }
+
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
-        self.agent_fallback
-            .as_ref()
+        self.fallback_policy()
             .is_none_or(|policy| policy.allows(selection))
     }
 
@@ -6676,14 +6754,34 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
     // cross-provider privacy drop still holds on that route.
     matches!(
         provider,
-        ProviderId::DeepSeek
-            | ProviderId::OpenAiCompatible
+        ProviderId::OpenAiCompatible
             | ProviderId::MiniMax
             | ProviderId::Ollama
             | ProviderId::LlamaCpp
             | ProviderId::Mesh
     ) || (*provider == ProviderId::OpenAi && !ocean_providers::openai_uses_responses(model))
         || (*provider == ProviderId::Kimi && model != "kimi-k3")
+}
+
+/// Drop stored reasoning that the encoders never send, so that it does not
+/// count against the context window. DeepSeek's goes only to DeepSeek and only
+/// with thinking on, and DeepSeek never receives another provider's.
+fn strip_unsent_thinking(
+    provider: &ProviderId,
+    level: Option<ocean_protocol::ThinkingLevel>,
+    messages: &mut [Message],
+) {
+    let to_deepseek = *provider == ProviderId::DeepSeek;
+    let thinking_off = level == Some(ocean_protocol::ThinkingLevel::Off);
+    for message in messages {
+        let Message::Assistant(row) = &*message else {
+            continue;
+        };
+        let from_deepseek = row.provider == "deepseek";
+        if from_deepseek != to_deepseek || (to_deepseek && thinking_off) {
+            strip_assistant_thinking_content(std::slice::from_mut(message));
+        }
+    }
 }
 
 fn strip_assistant_thinking_content(messages: &mut [Message]) {
@@ -9306,6 +9404,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             );
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
@@ -9415,6 +9514,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         );
         // A loose pre-bucket file: recovery only sees it once migration moves it.
@@ -10390,6 +10490,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(original.len());
         session::save(&rt.config_dir, &marked).unwrap();
@@ -10515,6 +10616,131 @@ mod tests {
             ).await.unwrap();
         });
         (format!("http://{address}/v1"), server)
+    }
+
+    /// A stub local server that reports whether its one model takes images, on
+    /// both Ollama's and llama.cpp's endpoint, and logs the request lines.
+    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = String::new();
+                let mut buffer = [0; 4096];
+                // The head, then the small JSON body Ollama's lookup posts.
+                while !(request.contains("\r\n\r\n")
+                    && (request.starts_with("GET") || request.ends_with('}')))
+                {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                }
+                let capabilities = if vision {
+                    vec!["tools", "vision"]
+                } else {
+                    vec!["tools"]
+                };
+                let body = serde_json::json!({
+                    "capabilities": capabilities,
+                    "serving_context_length": 32_768,
+                    "default_generation_settings": {"n_ctx": 32_768},
+                    "modalities": {"vision": vision},
+                })
+                .to_string();
+                requests.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}/v1"), log)
+    }
+
+    #[tokio::test]
+    async fn local_context_probe_gives_pictures_only_to_models_that_take_them() {
+        for vision in [true, false] {
+            let (base, log) = vision_stub(vision).await;
+            let peers = format!("desk={base}");
+            for (route, base_key) in [
+                ("ollama/m:tag", "OCEAN_OLLAMA_BASE_URL"),
+                ("llama-cpp/m:tag", "OCEAN_LLAMA_CPP_BASE_URL"),
+                ("mesh/m:tag@desk", "OCEAN_OLLAMA_BASE_URL"),
+            ] {
+                let refreshed = |extra: Vec<(&'static str, String)>| {
+                    let mut env = provider_env(&[
+                        ("OCEAN_MODEL", route),
+                        (base_key, &base),
+                        ("OCEAN_MESH_PEERS", &peers),
+                    ]);
+                    for (key, value) in extra {
+                        env.vars.insert(key.into(), value);
+                    }
+                    async move {
+                        let config = resolve_provider_config(&env).unwrap();
+                        let dir = tempfile::tempdir().unwrap();
+                        let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
+                        let mut state = rt.snapshot();
+                        assert!(!state.model.supports_images);
+                        state.refresh_local_context(&env).await;
+                        state.model
+                    }
+                };
+                let windows = (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    format!(r#"{{"{route}":65536}}"#),
+                );
+                let sees = |on: bool| ("OCEAN_LOCAL_VISION", format!(r#"{{"{route}":{on}}}"#));
+
+                let model = refreshed(vec![]).await;
+                assert_eq!(model.supports_images, vision, "{route}");
+                assert_eq!(model.context_window, 32_768, "{route}");
+                // The peer is asked for its own model name.
+                let request = log.lock().unwrap().pop().unwrap();
+                assert!(!request.contains("@desk"), "{request}");
+
+                // A configured window does not hide what the model can do.
+                let model = refreshed(vec![windows.clone()]).await;
+                assert_eq!(model.supports_images, vision, "{route}");
+                assert_eq!(model.context_window, 65_536, "{route}");
+
+                // The setting wins over the server, both ways.
+                let model = refreshed(vec![sees(!vision)]).await;
+                assert_eq!(model.supports_images, !vision, "{route}");
+                // With both set there is nothing left to ask.
+                log.lock().unwrap().clear();
+                let model = refreshed(vec![windows, sees(!vision)]).await;
+                assert_eq!(model.supports_images, !vision, "{route}");
+                assert!(log.lock().unwrap().is_empty(), "{route}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compatible_server_takes_pictures_when_the_setting_says_so() {
+        for (setting, expected) in [
+            (r#"{"openai-compatible/m":true}"#, true),
+            (r#"{"openai-compatible/other":true}"#, false),
+        ] {
+            let env = provider_env(&[
+                ("OCEAN_PROVIDER", "openai-compatible"),
+                ("OCEAN_MODEL", "m"),
+                ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("OCEAN_LOCAL_VISION", setting),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let config = resolve_provider_config(&env).unwrap();
+            let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
+            let mut state = rt.snapshot();
+            state.refresh_local_context(&env).await;
+            assert_eq!(state.model.supports_images, expected, "{setting}");
+        }
     }
 
     #[tokio::test]
@@ -10747,6 +10973,172 @@ mod tests {
             serde_json::to_value(&original[split..]).unwrap()
         );
         let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    /// A row of `provider` with much more reasoning than text.
+    fn reasoned_answer(provider: &str, text: &str, reasoning_chars: usize) -> Message {
+        let mut answer = scripted_assistant(text);
+        answer.provider = provider.into();
+        answer.content.insert(
+            0,
+            Content::Thinking {
+                thinking: "r".repeat(reasoning_chars),
+                thinking_signature: None,
+            },
+        );
+        Message::Assistant(answer)
+    }
+
+    #[tokio::test]
+    async fn compact_session_leaves_deepseek_reasoning_out_of_its_budget() {
+        for (provider_id, model) in [
+            (ProviderId::DeepSeek, "deepseek-flash"),
+            (ProviderId::Glm, "glm-5.2"),
+        ] {
+            let (mut rt, _) = compact_runtime("compact-deepseek-reasoning", Vec::new());
+            {
+                let mut state = rt.state.write().unwrap();
+                state.provider_config = provider_config(provider_id, model, true);
+                state.model.context_window = 2_000;
+                state.model.max_tokens = 800;
+            }
+            let provider = Arc::new(CapturingCompactProvider::default());
+            rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+            let mut original = vec![
+                Message::user_text("old ask"),
+                reasoned_answer("deepseek", "old answer", 40_000),
+            ];
+            original.extend((0..4).map(|_| big_user(600)));
+            let (id, _) = seeded_session(&rt, original);
+
+            let res = rt.compact_session(id).await.unwrap();
+            assert!(res.ok, "{model}: {}", res.stderr);
+            let request = provider.request.lock().unwrap();
+            let (_, ctx, _) = request.as_ref().expect("provider called");
+            let Message::Assistant(sent) = &ctx.messages[1] else {
+                panic!("the old answer must be summarized");
+            };
+            assert_eq!(sent.content, vec![Content::text("old answer")]);
+            let _ = std::fs::remove_dir_all(&rt.config_dir);
+        }
+    }
+
+    /// Reasoning that the selected model never receives must not push recent
+    /// rows out of the part that a compaction keeps word for word.
+    #[tokio::test]
+    async fn compact_session_keeps_recent_reasoned_rows_after_a_model_switch() {
+        for (rows_from, provider_id, model) in [
+            ("deepseek", ProviderId::Glm, "glm-5.2"),
+            ("anthropic", ProviderId::DeepSeek, "deepseek-flash"),
+        ] {
+            let (mut rt, _) = compact_runtime("compact-after-switch", Vec::new());
+            {
+                let mut state = rt.state.write().unwrap();
+                state.provider_config = provider_config(provider_id, model, true);
+                state.model.context_window = 2_000;
+                state.model.max_tokens = 800;
+            }
+            let provider = Arc::new(CapturingCompactProvider::default());
+            rt.test_compact_provider = Some(TestCompactProvider(provider));
+            let recent = [
+                reasoned_answer(rows_from, "recent answer", 40_000),
+                Message::user_text("recent ask"),
+            ];
+            let mut original: Vec<_> = (0..4).map(|_| big_user(1_300)).collect();
+            original.extend(recent.clone());
+            let (id, _) = seeded_session(&rt, original);
+
+            let res = rt.compact_session(id).await.unwrap();
+            assert!(res.ok, "{model}: {}", res.stderr);
+            assert_eq!(res.elided_messages, 4, "{model}");
+            // The saved rows keep the reasoning for their own provider.
+            let saved = session::load(&rt.config_dir, id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&saved.messages[2..]).unwrap(),
+                serde_json::to_value(recent).unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&rt.config_dir);
+        }
+    }
+
+    /// Stored reasoning that a request does not carry must not cost the chat
+    /// its old messages or tool results: DeepSeek's at another provider, another
+    /// provider's at DeepSeek, and DeepSeek's own with thinking off. The saved
+    /// chat keeps it for the next turn that sends it back.
+    #[tokio::test]
+    async fn unsent_reasoning_does_not_count_against_the_context_window() {
+        let deepseek = || provider_config(ProviderId::DeepSeek, "deepseek-flash", true);
+        let anthropic = || provider_config(ProviderId::Anthropic, "claude-haiku-4-5", true);
+        let off = Some(ocean_protocol::ThinkingLevel::Off);
+        // The last case is the opposite: DeepSeek gets its own reasoning back.
+        // All of it fits there, so nothing may be dropped either.
+        for (rows_from, route, level, window, reasoning_sent) in [
+            ("deepseek", anthropic(), None, 200_000, false),
+            ("anthropic", deepseek(), None, 200_000, false),
+            ("deepseek", deepseek(), off, 200_000, false),
+            ("deepseek", deepseek(), None, 1_000_000, true),
+        ] {
+            for client_type in [None, Some("tui".to_string())] {
+                let case = format!(
+                    "{rows_from} rows to {}, {level:?}, {client_type:?}",
+                    route.selection.model
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let mut rt =
+                    runtime_with_env(dir.path().into(), route.clone(), Some(provider_env(&[])));
+                rt.state.write().unwrap().model.context_window = window;
+                let provider = Arc::new(CapturingCompactProvider::default());
+                rt.test_turn_provider = Some(TestCompactProvider(provider.clone()));
+
+                let mut call = scripted_assistant("");
+                call.provider = rows_from.into();
+                call.content = vec![Content::ToolCall {
+                    id: "old-call".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    thought_signature: None,
+                }];
+                let tool_output = "old tool output ".repeat(100);
+                let mut original = vec![
+                    Message::user_text("fact 0"),
+                    Message::Assistant(call),
+                    Message::ToolResult(ocean_protocol::ToolResultMessage {
+                        tool_call_id: "old-call".into(),
+                        tool_name: "read".into(),
+                        content: vec![Content::text(&tool_output)],
+                        is_error: false,
+                        timestamp: 0,
+                    }),
+                ];
+                for turn in 1..=4 {
+                    original.push(reasoned_answer(rows_from, "noted", 200_000));
+                    original.push(Message::user_text(format!("fact {turn}")));
+                }
+                original.push(reasoned_answer(rows_from, "noted", 200_000));
+                let (id, _) = seeded_session(&rt, original.clone());
+
+                let mut req = prompt_req("which facts?", Some(id));
+                req.cwd = dir.path().display().to_string();
+                req.client_type = client_type.clone();
+                let control = PromptControl::yolo(false).with_thinking_level(level);
+                let res = rt.prompt(req, control).await;
+                assert!(res.ok, "{case}: {}", res.stderr);
+
+                let request = provider.request.lock().unwrap();
+                let (_, ctx, _) = request.as_ref().expect("provider called");
+                let sent = serde_json::to_string(&ctx.messages).unwrap();
+                assert_eq!(ctx.messages.len(), original.len() + 1, "{case}");
+                assert!(sent.contains(&tool_output), "{case}");
+                assert_eq!(sent.contains("rrrr"), reasoning_sent, "{case}");
+
+                let saved = session::load(&rt.config_dir, id).unwrap();
+                assert!(
+                    serde_json::to_value(&saved.messages[..original.len()]).unwrap()
+                        == serde_json::to_value(&original).unwrap(),
+                    "{case}: the saved chat changed"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -11664,6 +12056,7 @@ done
             None,
             None,
             false,
+            None,
             None,
         );
         let boundary = Some(messages.len());
@@ -12773,7 +13166,19 @@ done
     }
 
     #[test]
-    fn strips_assistant_thinking_for_deepseek_reasoner_history_replay() {
+    fn strips_assistant_thinking_for_openai_compatible_history_replay() {
+        assert!(should_strip_assistant_thinking(
+            &ProviderId::OpenAiCompatible,
+            "example-reasoner"
+        ));
+        // DeepSeek wants the reasoning of earlier turns back.
+        for model in ["deepseek-flash", "deepseek-v4-pro"] {
+            assert!(!should_strip_assistant_thinking(
+                &ProviderId::DeepSeek,
+                model
+            ));
+        }
+
         let mut messages = vec![Message::Assistant(AssistantMessage {
             content: vec![
                 Content::Thinking {
@@ -12783,8 +13188,8 @@ done
                 Content::text("visible answer"),
             ],
             api: "chat".into(),
-            provider: "deepseek".into(),
-            model: "deepseek-reasoner".into(),
+            provider: "openai-compatible".into(),
+            model: "example-reasoner".into(),
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
@@ -13983,6 +14388,170 @@ done
             "{error}"
         );
         assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["ollama"]);
+    }
+
+    /// `exact_model` runs the requested model or fails with the bare provider
+    /// error, also for an agent whose own policy allows a stand-in.
+    #[tokio::test]
+    async fn exact_model_refuses_every_fallback_and_keeps_the_provider_error() {
+        for policy in [
+            None,
+            Some(agentdir::ModelFallback::Allow(vec!["fake-ok".into()])),
+        ] {
+            for (model, provider, status, error) in [
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    Some(429),
+                    "provider error: ",
+                ),
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    Some(401),
+                    "provider error: ",
+                ),
+                ("mesh/fixture@studio", "mesh", Some(503), "provider error: "),
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    None,
+                    "provider readiness failed for provider deepseek",
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut vars = vec![
+                    ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+                    ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
+                    ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                    (
+                        "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                        r#"{"mesh/fixture@studio":32768,"ollama/fixture":32768}"#,
+                    ),
+                ];
+                if status.is_some() {
+                    vars.push(("DEEPSEEK_API_KEY", "fixture"));
+                }
+                let mut runtime = runtime_with_env(
+                    dir.path().to_path_buf(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(provider_env(&vars)),
+                );
+                if let Some(status) = status {
+                    runtime.test_dispatch_status.insert(provider, status);
+                }
+                let (event_tx, mut events) = mpsc::unbounded_channel();
+                let response = runtime
+                    .prompt(
+                        prompt_req("hello", None),
+                        PromptControl::yolo(true)
+                            .with_model_id(Some(model.into()))
+                            .with_agent_fallback(policy.clone())
+                            .with_exact_model(true)
+                            .with_event_sink(event_tx),
+                    )
+                    .await;
+                assert!(!response.ok, "{model} {status:?}");
+                assert!(
+                    response.failure_message().starts_with(error),
+                    "{model} {status:?}: {}",
+                    response.failure_message()
+                );
+                assert!(!std::iter::from_fn(|| events.try_recv().ok())
+                    .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
+                let attempts = runtime.test_dispatch_attempts.lock().unwrap();
+                assert_eq!(attempts.len(), usize::from(status.is_some()));
+                assert!(attempts.iter().all(|attempt| *attempt == provider));
+            }
+        }
+
+        // An agent model that no longer resolves is not replaced by the global one.
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(provider_env(&[])),
+        );
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true)
+                    .with_agent_model(Some("missing-provider/unknown-model".into()))
+                    .with_exact_model(true),
+            )
+            .await;
+        assert!(!response.ok);
+        assert!(
+            response
+                .failure_message()
+                .contains("missing-provider/unknown-model"),
+            "{}",
+            response.failure_message()
+        );
+        assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
+    }
+
+    /// `exact_model` names a model, not a login: a limited login still hands
+    /// the request to the next one.
+    #[tokio::test]
+    async fn exact_model_still_uses_the_next_login_of_the_same_provider() {
+        fn main_limited(
+            _: &Model,
+            options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            if options.api_key.as_deref() == Some("exact-main") {
+                return Err(ocean_protocol::Error::ProviderError {
+                    status: 429,
+                    body: "slow down".into(),
+                });
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ocean_protocol::AssistantMessageEvent::Done {
+                    reason: ocean_protocol::StopReason::Stop,
+                    message: scripted_assistant("backup served"),
+                },
+            )])))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(&auth_file, r#"{"deepseek#2":{"api_key":"exact-backup"}}"#).unwrap();
+        let mut env = provider_env(&[
+            ("DEEPSEEK_API_KEY", "exact-main"),
+            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+        ]);
+        env.auth_file = Some(auth_file);
+        let runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(env),
+        );
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        account_pool::test_stub::set(Some(main_limited));
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true)
+                    .with_model_id(Some("deepseek/deepseek-v4-pro".into()))
+                    .with_exact_model(true)
+                    .with_event_sink(event_tx),
+            )
+            .await;
+        account_pool::test_stub::set(None);
+        assert!(response.ok, "{}", response.stderr);
+        assert!(response.stdout.contains("backup served"));
+        assert_eq!(
+            *runtime.test_dispatch_attempts.lock().unwrap(),
+            ["deepseek"]
+        );
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AccountSwitched { from, to, .. } if from == "main" && to == "2"
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
     }
 
     #[tokio::test]
@@ -15380,6 +15949,65 @@ done
         }
     }
 
+    /// A native CLI can have changed files before it reports a spent account.
+    /// Its launch counts as output, so the turn stays on that provider.
+    #[tokio::test]
+    async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
+        struct SpentCli {
+            error: &'static str,
+            launched: bool,
+        }
+        #[async_trait]
+        impl ocean_protocol::Provider for SpentCli {
+            async fn stream(
+                &self,
+                _model: &ocean_protocol::Model,
+                _ctx: &ocean_protocol::Context,
+                _options: &ocean_protocol::StreamOptions,
+            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+                let error = ocean_protocol::Error::Other(self.error.into());
+                if !self.launched {
+                    return Err(error);
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ocean_protocol::AssistantMessageEvent::NativeToolStart {
+                        id: "native-cli".into(),
+                        name: "delegation".into(),
+                        arguments: serde_json::json!({}),
+                    }),
+                    Err(error),
+                ])))
+            }
+        }
+
+        for error in [
+            "native CLI usage balance exhausted (status 402 Payment Required)",
+            "antigravity quota exhausted; resets in 4h",
+        ] {
+            for (launched, attempts) in [(false, 2), (true, 1)] {
+                let mut runtime = provider_refusal_runtime(
+                    "spent-native-cli",
+                    provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
+                );
+                runtime.test_turn_provider =
+                    Some(TestCompactProvider(Arc::new(SpentCli { error, launched })));
+                let result = runtime
+                    .prompt(
+                        provider_refusal_prompt(&runtime),
+                        PromptControl::yolo(false),
+                    )
+                    .await;
+                assert_eq!(result.ok, !launched, "{}", result.stderr);
+                assert_eq!(
+                    runtime.test_dispatch_attempts.lock().unwrap().len(),
+                    attempts,
+                    "{error}"
+                );
+                std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_fallback() {
         for status in [401, 403] {
@@ -15666,6 +16294,43 @@ done
             reroute_reason_for(&failure(503, "upstream overloaded")),
             "server error"
         );
+    }
+
+    // A spent account or a model outside the plan moves the turn to another
+    // provider, and the announced reason is a fixed word, never the body.
+    #[test]
+    fn a_spent_account_fails_over_with_a_fixed_reason() {
+        for (status, body, reason) in [
+            (429, "slow down", "rate limited"),
+            (
+                429,
+                r#"{"error":{"type":"usage_limit_reached"}}"#,
+                "usage limit reached",
+            ),
+            (402, "upstream text", "no balance"),
+            (
+                429,
+                r#"{"error":{"type":"usage_not_included"}}"#,
+                "model unavailable",
+            ),
+        ] {
+            let err: anyhow::Error = TurnFailure {
+                stdout: String::new(),
+                stderr: String::new(),
+                streamed_output: false,
+                usage: TokenUsage::default(),
+                model_rounds: 0,
+                error: anyhow::Error::new(AgentError::Provider(
+                    ocean_protocol::Error::ProviderError {
+                        status,
+                        body: body.into(),
+                    },
+                )),
+            }
+            .into();
+            assert!(failover_eligible(&err), "{status} {body}");
+            assert_eq!(reroute_reason_for(&err), reason, "{status} {body}");
+        }
     }
 
     // `failover_eligible`: a user/content error (4xx other than 429) is NOT

@@ -5,7 +5,8 @@ use std::{fmt, sync::Arc};
 use futures::StreamExt;
 
 use crate::{
-    AssistantMessageEvent, AssistantMessageEventStream, Error, Model, Result, StreamOptions,
+    AssistantMessageEvent, AssistantMessageEventStream, Error, FailureClass, Model, Result,
+    StreamOptions,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,11 @@ pub enum ReadinessReason {
 
 /// How long a [`ReadinessReason::RateLimited`] observation cools the account.
 pub const RATE_LIMIT_COOLING_SECS: i64 = 90;
+
+/// How long a spent quota or balance rests the account when the provider
+/// stated no reset. Set explicitly: the refusal store reads a missing time as
+/// its own, much longer, cap.
+const SPENT_COOLING_SECS: i64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadinessObservation {
@@ -56,30 +62,17 @@ impl fmt::Debug for ReadinessObserver {
 }
 
 fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
-    let (status, body) = match error {
-        Error::ProviderError { status, body } => (*status, body),
-        Error::RetryExhausted { source, attempts } => {
-            // A 429 that survived the full retry loop is no longer a
-            // per-minute blip: the account is being refused right now.
-            // Cool it briefly so the next turn reroutes at selection time
-            // (and the picker shows why) instead of repeating the wait.
-            if let Error::ProviderError { status: 429, body } = source.as_ref() {
-                if crate::error::quota_exhausted_body(body) {
-                    return classify(source, model);
-                }
-                let _ = attempts;
-                return Some(ReadinessObservation {
-                    reason: ReadinessReason::RateLimited,
-                    model_scoped: false,
-                    ready_again_at: Some(
-                        (crate::now_ms() / 1_000).saturating_add(RATE_LIMIT_COOLING_SECS),
-                    ),
-                });
-            }
-            return classify(source, model);
-        }
-        _ => return None,
+    let Error::ProviderError { status, body } = error.root() else {
+        return None;
     };
+    // Refused content says nothing about the account, and the body can quote it.
+    if error.failure().class == FailureClass::Declined {
+        return None;
+    }
+    let status = *status;
+    if status == 429 {
+        return classify_limit(error, body);
+    }
     let body = body.to_ascii_lowercase();
     let mentions = |words: &[&str]| words.iter().any(|word| body.contains(word));
     let model_specific = mentions(&[
@@ -121,6 +114,44 @@ fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
     Some(ReadinessObservation {
         reason,
         model_scoped: model_specific && reason == ReadinessReason::NoSubscription,
+        ready_again_at,
+    })
+}
+
+/// A 429, read from the failure table.
+fn classify_limit(error: &Error, body: &str) -> Option<ReadinessObservation> {
+    let now = crate::now_ms() / 1_000;
+    let failure = error.failure();
+    let resets_at = failure
+        .resets_in
+        .map(|wait| now.saturating_add(wait.as_secs() as i64));
+    // Z.AI states its reset only inside the message ("Your limit will reset
+    // at ..."), in no documented format or time zone. It is not parsed, so the
+    // default applies.
+    let spent_until = Some(resets_at.unwrap_or(now.saturating_add(SPENT_COOLING_SECS)));
+    let (reason, model_scoped, ready_again_at) = match failure.class {
+        FailureClass::QuotaSpent => (
+            ReadinessReason::QuotaExhausted,
+            // Google names the quotas it counts per model.
+            body.contains("PerModel"),
+            spent_until,
+        ),
+        FailureClass::NoBalance => (ReadinessReason::NoBalance, false, spent_until),
+        FailureClass::ModelUnavailable => (ReadinessReason::NoSubscription, true, resets_at),
+        // A 429 that survived the full retry loop is no longer a
+        // per-minute blip: the account is being refused right now.
+        // Cool it briefly so the next turn reroutes at selection time
+        // (and the picker shows why) instead of repeating the wait.
+        _ if matches!(error, Error::RetryExhausted { .. }) => (
+            ReadinessReason::RateLimited,
+            false,
+            Some(now.saturating_add(RATE_LIMIT_COOLING_SECS)),
+        ),
+        _ => return None,
+    };
+    Some(ReadinessObservation {
+        reason,
+        model_scoped,
         ready_again_at,
     })
 }
@@ -213,6 +244,21 @@ mod tests {
                 Some(ReadinessReason::Unauthenticated),
             ),
             (403, "content_filter", None),
+            (
+                403,
+                r#"{"error":{"code":403,"metadata":{"error_type":"content_policy_violation","flagged_input":"a billing plan"}}}"#,
+                None,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"message":"an access plan","metadata":{"error_type":"refusal"}}}"#,
+                None,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"message":"billing is not active"}}"#,
+                Some(ReadinessReason::NoBalance),
+            ),
             // A single 429 is a per-minute blip; never durable on its own.
             (429, "rate_limit_error", None),
             (500, "billing", None),
@@ -269,6 +315,59 @@ mod tests {
         let observation = classify(&quota, "gpt-6-astra").expect("recorded");
         assert_eq!(observation.reason, ReadinessReason::QuotaExhausted);
         assert!(observation.ready_again_at.unwrap() > ready_again_at);
+    }
+
+    /// A spent quota or balance with no stated reset is remembered for 30
+    /// minutes. A missing time would become the refusal store's 6-hour cap.
+    #[test]
+    fn a_spent_account_without_a_reset_is_recorded_for_thirty_minutes() {
+        let gemini = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{
+            "@type":"type.googleapis.com/google.rpc.QuotaFailure",
+            "violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#;
+        for (body, reason, model_scoped) in [
+            (
+                r#"{"error":{"code":"1113","message":"Insufficient balance"}}"#,
+                ReadinessReason::NoBalance,
+                false,
+            ),
+            (
+                r#"{"error":{"code":"1310","message":"Your limit will reset at 2026-12-29 08:00:00"}}"#,
+                ReadinessReason::QuotaExhausted,
+                false,
+            ),
+            // Google counts this quota per model.
+            (gemini, ReadinessReason::QuotaExhausted, true),
+        ] {
+            let before = crate::now_ms() / 1_000;
+            let error = Error::ProviderError {
+                status: 429,
+                body: body.into(),
+            };
+            let observation = classify(&error, "model-a").expect("recorded");
+            assert_eq!(observation.reason, reason, "{body}");
+            assert_eq!(observation.model_scoped, model_scoped, "{body}");
+            let ready_again_at = observation.ready_again_at.expect("a stated time");
+            assert!(
+                (before + 1_800..=before + 1_805).contains(&ready_again_at),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_429_for_a_model_outside_the_plan_rests_only_that_model() {
+        let error = Error::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_not_included"}}"#.into(),
+        };
+        assert_eq!(
+            classify(&error, "model-a"),
+            Some(ReadinessObservation {
+                reason: ReadinessReason::NoSubscription,
+                model_scoped: true,
+                ready_again_at: None,
+            })
+        );
     }
 
     #[tokio::test]

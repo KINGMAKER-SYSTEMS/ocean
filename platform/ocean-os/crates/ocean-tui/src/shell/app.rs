@@ -739,6 +739,8 @@ pub struct App {
     actions_rx: mpsc::UnboundedReceiver<Action>,
     /// Hold-Space is enabled only when the terminal reports real key releases.
     hold_to_dictate: bool,
+    /// Finished-transcript submit policy from `OCEAN_VOICE_SEND`.
+    voice_send: dictation::VoiceSend,
     space_hold: Option<SpaceHold>,
     next_dictation_id: u64,
     active_dictation_id: Option<u64>,
@@ -1045,6 +1047,7 @@ impl App {
             actions_tx,
             actions_rx,
             hold_to_dictate: false,
+            voice_send: dictation::VoiceSend::from_env(),
             space_hold: None,
             next_dictation_id: 0,
             active_dictation_id: None,
@@ -3682,7 +3685,13 @@ impl App {
                                 self.set_notice("didn't catch that".into());
                                 follow_up = Some(Action::DictationCancel { id: *id });
                             } else {
-                                follow_up = Some(Action::DictationInsert { id: *id, text });
+                                let toggle = self.chat.dictation_is_toggle();
+                                let send = self.voice_send.sends(toggle);
+                                follow_up = Some(Action::DictationInsert {
+                                    id: *id,
+                                    text,
+                                    send,
+                                });
                             }
                         }
                         Err(error) => {
@@ -8370,6 +8379,7 @@ impl App {
                 client_type: Some("tui".into()),
                 agent: None,
                 require_named_agent: false,
+                exact_model: false,
                 role: None,
                 thinking_level: thinking,
                 model_id,
@@ -8378,6 +8388,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
+                message_id: None,
             };
             let on_retry = retry_status("turn", tx.clone());
             match client.agent_turn_retrying(&req, on_retry).await {
@@ -9880,6 +9891,65 @@ mod tests {
         assert!(app.active_dictation_id.is_none());
         assert!(!app.chat.dictation_transcribing());
         assert_eq!(app.chat.composer_text(), "a你 hello world b");
+    }
+
+    #[test]
+    fn voice_send_toggle_transcript_is_inserted_but_not_sent_by_default() {
+        let mut app = offline_app();
+        assert_eq!(app.voice_send, dictation::VoiceSend::Hold);
+        app.active_dictation_id = Some(21);
+        app.chat.update(&Action::DictationStart {
+            id: 21,
+            toggle: true,
+        });
+        app.chat.update(&Action::DictationStop { id: 21 });
+        assert!(app.chat.dictation_is_toggle());
+        app.dispatch(Action::DictationTranscribed {
+            id: 21,
+            transcript: Ok("toggle stays".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "toggle stays");
+        assert!(!app.chat.is_busy());
+        assert!(!app.chat.dictation_is_toggle());
+        assert!(app.active_dictation_id.is_none());
+    }
+
+    #[test]
+    fn voice_send_never_keeps_a_hold_transcript_in_the_composer() {
+        let mut app = offline_app();
+        app.voice_send = dictation::VoiceSend::Never;
+        app.active_dictation_id = Some(22);
+        app.chat.update(&Action::DictationStart {
+            id: 22,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationStop { id: 22 });
+        assert!(!app.chat.dictation_is_toggle());
+        app.dispatch(Action::DictationTranscribed {
+            id: 22,
+            transcript: Ok("hold stays".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "hold stays");
+        assert!(!app.chat.is_busy());
+    }
+
+    #[tokio::test]
+    async fn voice_send_hold_sends_a_hold_transcript_on_arrival() {
+        let mut app = offline_app();
+        assert_eq!(app.voice_send, dictation::VoiceSend::Hold);
+        app.active_dictation_id = Some(23);
+        app.chat.update(&Action::DictationStart {
+            id: 23,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationStop { id: 23 });
+        app.dispatch(Action::DictationTranscribed {
+            id: 23,
+            transcript: Ok("send on arrival".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "");
+        assert!(app.chat.is_busy());
+        assert!(app.active_dictation_id.is_none());
     }
 
     #[test]
@@ -16732,5 +16802,92 @@ mod tests {
             }
             other => panic!("expected Err on actions_rx, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn choice_digit_posts_selected_ids_and_settles_card() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind choice answer server");
+        let address = listener.local_addr().expect("choice answer address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2364));
+        let component_id = "cmp-choice-answer".to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept choice");
+            let captured = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("200 OK", r#"{"status":"delivered"}"#).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.clone(),
+                kind: "choice".into(),
+                props: serde_json::json!({
+                    "question": "Which environment?",
+                    "options": [
+                        {"id": "prod", "label": "Production"},
+                        {"id": "stage", "label": "Staging"}
+                    ]
+                }),
+                replace: true,
+            },
+        )));
+
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('1'),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("1 answers the choice");
+        assert!(
+            matches!(
+                &action,
+                Action::ComponentAnswer {
+                    component_id: id,
+                    answer: ComponentAnswer::Choice { selected, other: None },
+                } if *id == component_id && selected == &vec!["prod".to_string()]
+            ),
+            "{action:?}"
+        );
+        app.dispatch(action);
+
+        let (request_line, body) = server.await.expect("choice server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::component_answer_event_body(
+                session_id,
+                &component_id,
+                &ComponentAnswer::Choice {
+                    selected: vec!["prod".into()],
+                    other: None,
+                }
+            )
+        );
+
+        let result = recv_confirm(&mut app).await;
+        assert!(
+            matches!(
+                &result,
+                Action::ComponentAnswerResult { result: Ok(()), .. }
+            ),
+            "{result:?}"
+        );
+        app.dispatch(result);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("→ Production"), "{screen}");
     }
 }

@@ -43,6 +43,9 @@ mod rooms_workspace;
 mod search;
 mod sessions;
 mod slash_menu;
+/// The daemon's own clean-up for speech, so both cut a reply the same way.
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/speech.rs"]
+mod speech;
 mod team_connection;
 mod transcript;
 mod tts;

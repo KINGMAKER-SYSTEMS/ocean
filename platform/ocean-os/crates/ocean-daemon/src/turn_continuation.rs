@@ -147,18 +147,20 @@ async fn continue_one(
         project_id: None,
         client_type: Some(CONTINUATION_CLIENT.to_string()),
         thinking_level: None,
-        model_id: None,
+        model_id: owed.exact_model.clone(),
         role: None,
         images: None,
         decision_token: None,
         agent: owed.agent.clone(),
         require_named_agent: owed.agent_strict,
+        exact_model: owed.exact_model.is_some(),
         client_context: None,
         max_turns: None,
         advisor: None,
+        message_id: None,
     };
     let (status, axum::Json(ack)) =
-        agent_turn_admission(state.clone(), request, permit, Some(lease)).await;
+        agent_turn_admission(state.clone(), request, permit, Some(lease), None).await;
     if status == StatusCode::ACCEPTED && ack.ok {
         state.agent_events.emit(AgentTurnEvent::Extension {
             extension: TURN_CONTINUED_EXTENSION.into(),

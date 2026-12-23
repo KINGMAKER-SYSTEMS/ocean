@@ -94,6 +94,29 @@ impl VoiceMode {
     }
 }
 
+/// What a person says to stop the running turn, unless they set their own list.
+const DEFAULT_CANCEL_PHRASES: &str = "stop, cancel, never mind, nevermind";
+
+/// Whether the whole utterance is one of the comma-separated `phrases`, such as
+/// "Stop." A longer sentence that only starts with one ("stop the server") is an
+/// ordinary prompt. An empty or missing list means the default one.
+pub fn is_cancel_phrase(transcript: &str, phrases: Option<&str>) -> bool {
+    let plain = |text: &str| {
+        text.to_lowercase()
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | '"' | '“' | '”')
+            })
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let said = plain(transcript);
+    let known = phrases
+        .filter(|list| list.split(',').any(|phrase| !plain(phrase).is_empty()))
+        .unwrap_or(DEFAULT_CANCEL_PHRASES);
+    !said.is_empty() && known.split(',').any(|phrase| plain(phrase) == said)
+}
+
 /// What the orb should do with a freshly transcribed utterance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandsFreeAction {
@@ -217,6 +240,34 @@ mod tests {
             s.on_utterance("and tomorrow"),
             HandsFreeAction::Submit("and tomorrow".to_string())
         );
+    }
+
+    #[test]
+    fn only_a_whole_utterance_cancels() {
+        for said in [
+            "stop",
+            "Stop.",
+            " STOP! ",
+            "Never mind.",
+            "never  mind",
+            "“Cancel”",
+        ] {
+            assert!(is_cancel_phrase(said, None), "{said:?}");
+            assert!(is_cancel_phrase(said, Some(" , ")), "{said:?}");
+        }
+        for said in [
+            "stop the server",
+            "cancel my order please",
+            "don't stop",
+            "",
+            " . ",
+        ] {
+            assert!(!is_cancel_phrase(said, None), "{said:?}");
+        }
+        // A person's own list replaces the default one.
+        assert!(is_cancel_phrase("Ya basta!", Some("ya basta, para")));
+        assert!(!is_cancel_phrase("stop", Some("ya basta, para")));
+        assert!(!is_cancel_phrase("", Some("para,,")));
     }
 
     #[test]

@@ -55,9 +55,11 @@ implicitly (submit a turn with `session_id: None`).
   `session_id` to continue an existing session; omit it (`None`) to create one.
   Other optional fields include `guidance`, `project_id`, `client_type`,
   `agent`, `thinking_level`, `model_id`, `role`, `images`, `decision_token`,
-  `client_context`, and `advisor`.
+  `client_context`, `advisor`, and `message_id`. With a `message_id` of your
+  own you can send the same request again after a lost reply; see
+  [the ecosystem contract](../../docs/OCEAN_ECOSYSTEM_CONTRACT.md#sending-a-turn-again-after-a-lost-reply).
 - Response: [`AgentTurnResponse`] — `{ ok, turn_id, session_id, status,
-  event_id_prefix, error? }`. `event_id_prefix` is the first 8 chars of the
+  event_id_prefix, error?, message_id?, repeated? }`. `event_id_prefix` is the first 8 chars of the
   turn id, so you can correlate this HTTP response with its SSE events.
 
 This call returns once the turn has been accepted/run; the *streamed* output
@@ -164,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
         client_type: Some("my-integration".into()),
         agent: None,
         require_named_agent: false,
+        exact_model: false,
         thinking_level: None,
         model_id: None,
         role: None,

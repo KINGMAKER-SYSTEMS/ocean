@@ -10,13 +10,14 @@
 //! matching callbacks, ordered commit, and successful return, but cannot interrupt a blocking
 //! filesystem syscall or a matcher call already in progress.
 
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
 use ocean_walker::{
-    CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FollowLinks, SizeHintPolicy, WalkDetail,
-    WalkFilter, WalkOrder, WalkRequest,
+    CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FileType, FollowLinks, SizeHintPolicy,
+    WalkDetail, WalkError, WalkFilter, WalkOrder, WalkRequest,
 };
 use std::{
+    borrow::Cow,
     error::Error,
     ffi::OsString,
     fmt,
@@ -25,6 +26,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+pub use ocean_walker::IgnoreRules;
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const REGEX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
@@ -64,6 +67,19 @@ pub enum PatternInterpretation {
     LiteralFallback,
 }
 
+/// Which lines a search tests and returns.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LineRule {
+    /// A line ends before its newline. The pattern sees the carriage return of
+    /// a Windows line ending; returned text drops it.
+    #[default]
+    Newline,
+    /// The lines of [`str::lines`]: a Windows line ending is no part of the
+    /// line, any other carriage return is. A pattern that contains a line break
+    /// is tested against one line at a time.
+    RustLines,
+}
+
 /// Typed output shape. Count and file modes never manufacture content rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputMode {
@@ -81,6 +97,9 @@ pub struct SearchLimits {
     pub max_file_bytes: usize,
     pub max_global_matches: u64,
     pub max_global_items: usize,
+    /// The most files that a folder search accepts, from 1 to 1,000,000. When unset,
+    /// `max_global_items` is that limit too.
+    pub max_candidates: Option<usize>,
     pub max_matches_per_file: usize,
     pub max_reported_files: usize,
     pub max_context_lines: usize,
@@ -99,6 +118,7 @@ impl Default for SearchLimits {
             max_file_bytes: 4 * 1024 * 1024,
             max_global_matches: 100_000,
             max_global_items: 10_000,
+            max_candidates: None,
             max_matches_per_file: 1_000,
             max_reported_files: 10_000,
             max_context_lines: 100,
@@ -120,6 +140,9 @@ impl SearchLimits {
             || self.max_file_bytes > ABSOLUTE_FILE_BYTES
             || self.max_global_matches > ABSOLUTE_MATCHES
             || self.max_global_items > ABSOLUTE_ITEMS
+            || self
+                .max_candidates
+                .is_some_and(|max| max == 0 || max > ABSOLUTE_ITEMS)
             || self.max_matches_per_file > ABSOLUTE_ITEMS
             || self.max_reported_files > ABSOLUTE_ITEMS
             || self.max_context_lines > ABSOLUTE_CONTEXT_LINES
@@ -147,6 +170,8 @@ pub struct SearchOptions {
     pub ignore_case: bool,
     /// Cross-line matching is opt-in; it is never inferred from pattern syntax.
     pub multiline: bool,
+    /// [`LineRule::RustLines`] cannot be combined with `multiline`.
+    pub line_rule: LineRule,
     pub context_before: usize,
     pub context_after: usize,
     /// Global unit offset: grep-searcher matching records for content/count, matched files for
@@ -166,6 +191,7 @@ impl Default for SearchOptions {
             output_mode: OutputMode::Content,
             ignore_case: false,
             multiline: false,
+            line_rule: LineRule::Newline,
             context_before: 0,
             context_after: 0,
             offset: 0,
@@ -181,6 +207,11 @@ impl SearchOptions {
         if self.pattern.len() > self.limits.max_pattern_bytes {
             return Err(SearchError::InvalidRequest(
                 "pattern byte limit exceeded".into(),
+            ));
+        }
+        if self.multiline && self.line_rule == LineRule::RustLines {
+            return Err(SearchError::InvalidRequest(
+                "multiline needs the newline line rule".into(),
             ));
         }
         if self.context_before > self.limits.max_context_lines
@@ -309,6 +340,17 @@ pub struct PathOptions {
     pub type_filter: Option<NativeTypeFilter>,
     pub include_hidden: bool,
     pub use_gitignore: bool,
+    /// The rules that `use_gitignore` turns on. [`IgnoreRules::Git`] needs a
+    /// resolved root, so set `resolve_root` with it.
+    pub ignore_rules: IgnoreRules,
+    /// Skip `node_modules` folders unless a glob names them. When false, only
+    /// the ignore rules decide.
+    pub skip_node_modules: bool,
+    /// Resolve `root` once, before the walk. A linked root is then searched,
+    /// and the ignore rules of the real folder apply. Results are relative to
+    /// the real folder; a file root keeps the name it was given. Links below
+    /// the root are still never followed.
+    pub resolve_root: bool,
 }
 
 impl PathOptions {
@@ -320,6 +362,9 @@ impl PathOptions {
             type_filter: None,
             include_hidden: true,
             use_gitignore: true,
+            ignore_rules: IgnoreRules::Donor,
+            skip_node_modules: true,
+            resolve_root: false,
         }
     }
 }
@@ -386,6 +431,7 @@ pub struct ContentMatch {
     pub context_before: Vec<TextLine>,
     pub context_after: Vec<TextLine>,
     /// Byte position supplied by the matcher, used for deterministic tie-breaking.
+    /// With [`LineRule::RustLines`] it counts each Windows line ending as one byte.
     pub match_position: u64,
 }
 
@@ -445,6 +491,12 @@ pub struct SkipCounters {
     pub special: u64,
     pub search_errors: u64,
     pub filtered: u64,
+    /// Folders that could not be read. The search goes on without them. The
+    /// root counts only if it is gone or closed to the reader; any other error
+    /// on it is a [`SearchError::Walk`].
+    pub directory_errors: u64,
+    /// Links to regular files that the hidden, ignore and name filters accept.
+    pub linked_files: u64,
 }
 
 impl SkipCounters {
@@ -458,6 +510,8 @@ impl SkipCounters {
         self.special = self.special.saturating_add(other.special);
         self.search_errors = self.search_errors.saturating_add(other.search_errors);
         self.filtered = self.filtered.saturating_add(other.filtered);
+        self.directory_errors = self.directory_errors.saturating_add(other.directory_errors);
+        self.linked_files = self.linked_files.saturating_add(other.linked_files);
     }
 }
 
@@ -478,6 +532,20 @@ pub struct SearchSummary {
     pub skipped: SkipCounters,
 }
 
+impl SearchSummary {
+    fn add_file(&mut self, work: &FileWork) {
+        self.limit_reached |= work.limited;
+        self.skipped.add_assign(work.skipped);
+        if work.searched {
+            self.files_searched = self.files_searched.saturating_add(1);
+        }
+        if work.match_count > 0 {
+            self.files_with_matches = self.files_with_matches.saturating_add(1);
+        }
+        self.matches_seen = self.matches_seen.saturating_add(work.match_count);
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemorySearchResult {
     pub interpretation: PatternInterpretation,
@@ -489,6 +557,28 @@ pub struct MemorySearchResult {
 pub struct PathSearchResult {
     pub interpretation: PatternInterpretation,
     pub output: PathOutput,
+    pub summary: SearchSummary,
+}
+
+/// What [`visit_path_matches`] delivers, file by file in path order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathEvent<'a> {
+    /// The next match of a file, in content mode only.
+    Match {
+        file: &'a FileIdentity,
+        matched: ContentMatch,
+    },
+    /// The end of a file that has a match. `matches` is exact in content and count modes. In files
+    /// mode it is 1 and means at least one.
+    FileDone {
+        file: &'a FileIdentity,
+        matches: u64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathVisitResult {
+    pub interpretation: PatternInterpretation,
     pub summary: SearchSummary,
 }
 
@@ -526,6 +616,7 @@ where
         options,
         &matcher,
         options.limits.max_result_text_bytes,
+        None,
         heartbeat,
     )?;
     summary.skipped.add_assign(file.skipped);
@@ -561,6 +652,89 @@ pub fn search_path_with_heartbeat<H>(
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
+    let mut output = empty_path_output(options.search.output_mode);
+    let (interpretation, summary) = search_windows(
+        options,
+        false,
+        heartbeat,
+        |candidate, work, _matcher, summary| {
+            commit_file(
+                &candidate.identity,
+                work,
+                &options.search,
+                &mut output,
+                summary,
+                heartbeat,
+            )
+        },
+    )?;
+    Ok(PathSearchResult {
+        interpretation,
+        output,
+        summary,
+    })
+}
+
+/// Search like [`search_path_with_heartbeat`], but pass every match to `visit` instead of
+/// collecting them. `visit` runs on the calling thread.
+///
+/// The offset, the limit and the limits on global matches, reported files and result text do not
+/// end the search. A file with more matches or text than one window may keep for it is read again
+/// when its turn comes, and its matches are passed on as they are found. Everything reported about
+/// such a file comes from that second read.
+///
+/// After an error, the events delivered so far are not a complete result.
+pub fn visit_path_matches<H>(
+    options: &PathOptions,
+    heartbeat: &H,
+    mut visit: impl FnMut(PathEvent<'_>),
+) -> Result<PathVisitResult, SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
+    // An ignored offset or limit must not make the request invalid either.
+    let mut options = options.clone();
+    options.search.offset = 0;
+    options.search.limit = 0;
+    let (interpretation, summary) = search_windows(
+        &options,
+        true,
+        heartbeat,
+        |candidate, work, matcher, summary| {
+            visit_file(
+                candidate,
+                work,
+                &options.search,
+                matcher,
+                summary,
+                heartbeat,
+                &mut visit,
+            )
+        },
+    )?;
+    Ok(PathVisitResult {
+        interpretation,
+        summary,
+    })
+}
+
+/// Search all candidates window by window and pass each file's work to `commit` in path order.
+/// With `every_match`, no output limit ends the search, and work over the limits of one file is
+/// passed on as `limited` and without its rows.
+fn search_windows<H>(
+    options: &PathOptions,
+    every_match: bool,
+    heartbeat: &H,
+    mut commit: impl FnMut(
+        &Candidate,
+        FileWork,
+        &RegexMatcher,
+        &mut SearchSummary,
+    ) -> Result<(), SearchError>,
+) -> Result<(PatternInterpretation, SearchSummary), SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
     beat(heartbeat)?;
     options.search.validate()?;
     if let Some(filter) = &options.type_filter {
@@ -568,10 +742,21 @@ where
     }
     let compiled_globs = compile_globs(options)?;
     let (matcher, interpretation) = compile_matcher(&options.search)?;
-    let root = absolute_path(&options.root)?;
+    let mut root = absolute_path(&options.root)?;
+    if options.resolve_root {
+        // On macOS, `canonicalize` alone resolves `file/` and `file/..`, which
+        // do not exist.
+        root = std::fs::metadata(&root)
+            .and_then(|_| std::fs::canonicalize(&root))
+            .map_err(|error| SearchError::Root {
+                path: root.clone(),
+                message: error.to_string(),
+            })?;
+    }
     let mut summary = SearchSummary::default();
     let mut candidates = collect_candidates(
         options,
+        every_match,
         &root,
         compiled_globs.as_ref(),
         heartbeat,
@@ -589,7 +774,6 @@ where
     });
     summary.candidates = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
 
-    let mut output = empty_path_output(options.search.output_mode);
     let window_size = options.search.limits.path_window;
     let stage_budget = options.search.path_stage_budget_per_candidate();
     for (window_index, window) in candidates.chunks(window_size).enumerate() {
@@ -601,13 +785,20 @@ where
                 .iter()
                 .position(|candidate| candidate.identity.absolute == walker_candidate.path)
                 .expect("window candidate identity is preserved");
-            let work = search_candidate(
+            let mut work = search_candidate(
                 &window[ordinal],
                 &options.search,
                 &matcher,
                 stage_budget,
+                None,
                 heartbeat,
             )?;
+            if every_match && (work.limited || work.cut) {
+                work = FileWork {
+                    limited: true,
+                    ..FileWork::default()
+                };
+            }
             slots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -620,30 +811,22 @@ where
         completed.sort_by_key(|(ordinal, _)| *ordinal);
         for (ordinal, work) in completed {
             beat(heartbeat)?;
-            commit_file(
-                &window[ordinal].identity,
-                work,
-                &options.search,
-                &mut output,
-                &mut summary,
-                heartbeat,
-            )?;
+            commit(&window[ordinal], work, &matcher, &mut summary)?;
         }
         let admitted = window_index
             .saturating_add(1)
             .saturating_mul(window_size)
             .min(candidates.len());
-        if path_output_saturated(&options.search, &summary) && admitted < candidates.len() {
+        if !every_match
+            && path_output_saturated(&options.search, &summary)
+            && admitted < candidates.len()
+        {
             summary.limit_reached = true;
             break;
         }
     }
     beat(heartbeat)?;
-    Ok(PathSearchResult {
-        interpretation,
-        output,
-        summary,
-    })
+    Ok((interpretation, summary))
 }
 
 fn beat<H>(heartbeat: &H) -> Result<(), SearchError>
@@ -656,18 +839,32 @@ where
 fn compile_matcher(
     options: &SearchOptions,
 ) -> Result<(RegexMatcher, PatternInterpretation), SearchError> {
-    let build = |pattern: &str| {
+    let build_with = |pattern: &str, line_terminator| {
         let mut builder = RegexMatcherBuilder::new();
         builder
             .case_insensitive(options.ignore_case)
             .multi_line(options.multiline)
             .size_limit(REGEX_PROGRAM_BYTES)
             .dfa_size_limit(REGEX_DFA_BYTES_PER_THREAD)
-            .nest_limit(REGEX_NEST_LIMIT);
-        if !options.multiline {
-            builder.line_terminator(Some(b'\n'));
-        }
+            .nest_limit(REGEX_NEST_LIMIT)
+            .line_terminator(line_terminator);
         builder.build(pattern)
+    };
+    let build = |pattern: &str| {
+        let rust_lines = options.line_rule == LineRule::RustLines;
+        // With the flags `m` and `R`, `$` takes a carriage return that belongs
+        // to the line for a part of the line ending.
+        let own_line_ends = ["(?", "m", "R"].iter().all(|part| pattern.contains(part));
+        let line_terminator =
+            (!options.multiline && !(rust_lines && own_line_ends)).then_some(b'\n');
+        match build_with(pattern, line_terminator) {
+            // Without a line terminator the searcher strips each line and tests
+            // it alone, so a line break in the pattern matches nothing.
+            Err(error) if rust_lines && matches!(error.kind(), ErrorKind::NotAllowed(_)) => {
+                build_with(pattern, None)
+            }
+            result => result,
+        }
     };
     match options.pattern_mode {
         PatternMode::Literal => build(&regex::escape(&options.pattern))
@@ -762,6 +959,7 @@ impl Candidate {
 
 fn collect_candidates<H>(
     options: &PathOptions,
+    every_match: bool,
     root: &Path,
     globs: Option<&CompiledWalkGlob>,
     heartbeat: &H,
@@ -783,12 +981,17 @@ where
         summary.skipped.special = 1;
         return Ok(Vec::new());
     }
-    if options.search.limit == 0 || options.search.limits.max_global_items == 0 {
+    let limits = &options.search.limits;
+    if !every_match && (options.search.limit == 0 || limits.max_global_items == 0) {
         beat(heartbeat)?;
         return Ok(Vec::new());
     }
     if metadata.is_file() {
-        let native_relative = root.file_name().map(PathBuf::from).unwrap_or_default();
+        let native_relative = options
+            .root
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_default();
         let display_relative = display_path(&native_relative);
         let glob_allowed = globs.is_none_or(|compiled| compiled.is_match(&display_relative));
         let type_allowed = options
@@ -807,14 +1010,17 @@ where
         summary.skipped.filtered = 1;
         return Ok(Vec::new());
     }
-    let mut filter = WalkFilter::files_only()
-        .node_modules_unless_mentioned(mentions_node_modules(&options.globs));
+    // Links are listed too, so that those to files can be counted.
+    let mut filter = WalkFilter::all().node_modules_unless_mentioned(
+        !options.skip_node_modules || mentions_node_modules(&options.globs),
+    );
     if let Some(glob) = globs {
         filter = filter.glob(glob.clone());
     }
     let request = WalkRequest::new(root)
         .hidden(options.include_hidden)
         .gitignore(options.use_gitignore)
+        .ignore_rules(options.ignore_rules)
         .skip_git(true)
         .skip_node_modules(false)
         .follow_links(FollowLinks::Never)
@@ -823,14 +1029,14 @@ where
         .order(WalkOrder::Path)
         .emit_root(false)
         .depth(1, usize::MAX)
-        .directory_errors(DirectoryErrorMode::SkipSkippable)
+        .directory_errors(DirectoryErrorMode::Visit)
         .cache(false)
         .filter(filter);
     let mut candidates = Vec::new();
     let mut exceeded = false;
     request
         .for_each_entry_with_heartbeat(
-            heartbeat,
+            || beat(heartbeat),
             |entry| {
                 let absolute = entry.absolute_path.into_owned();
                 let native_relative = absolute
@@ -841,11 +1047,22 @@ where
                     .type_filter
                     .as_ref()
                     .is_none_or(|filter| filter.matches(&native_relative));
+                match entry.file_type {
+                    FileType::File => {}
+                    FileType::Dir => return Ok(ocean_walker::WalkDecision::Include),
+                    FileType::Symlink => {
+                        if type_allowed && absolute.is_file() {
+                            summary.skipped.linked_files =
+                                summary.skipped.linked_files.saturating_add(1);
+                        }
+                        return Ok(ocean_walker::WalkDecision::Include);
+                    }
+                }
                 if !type_allowed {
                     summary.skipped.filtered = summary.skipped.filtered.saturating_add(1);
                     return Ok(ocean_walker::WalkDecision::Include);
                 }
-                if candidates.len() >= options.search.limits.max_global_items {
+                if candidates.len() >= limits.max_candidates.unwrap_or(limits.max_global_items) {
                     exceeded = true;
                     return Ok(ocean_walker::WalkDecision::Stop);
                 }
@@ -858,18 +1075,34 @@ where
                 });
                 Ok(ocean_walker::WalkDecision::Include)
             },
-            |_| Ok(ocean_walker::WalkDecision::Include),
+            |failed| {
+                let gone_or_closed = matches!(
+                    failed.error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                );
+                if failed.path == root && !gone_or_closed {
+                    let error = WalkError::<SearchError>::InvalidData {
+                        path: root.to_path_buf(),
+                        message: failed.error.to_string(),
+                    };
+                    return Err(SearchError::Walk(error.to_string()));
+                }
+                summary.skipped.directory_errors =
+                    summary.skipped.directory_errors.saturating_add(1);
+                Ok(ocean_walker::WalkDecision::Include)
+            },
         )
         .map_err(|error| match error {
-            ocean_walker::WalkError::Interrupted(interruption) => {
-                SearchError::Interrupted(interruption)
-            }
+            WalkError::Interrupted(error) => error,
             other => SearchError::Walk(other.to_string()),
         })?;
     if exceeded {
-        return Err(SearchError::InvalidRequest(
-            "candidate count exceeds max_global_items".into(),
-        ));
+        return Err(SearchError::InvalidRequest(match limits.max_candidates {
+            Some(max) => format!("more than {max} files to search; search a narrower folder"),
+            None => "candidate count exceeds max_global_items".into(),
+        }));
     }
     Ok(candidates)
 }
@@ -897,14 +1130,19 @@ struct FileWork {
     matches: Vec<ContentMatch>,
     match_count: u64,
     limited: bool,
+    /// A line was cut to what was left of the text budget.
+    cut: bool,
     skipped: SkipCounters,
 }
 
+/// With `deliver`, a content search passes each match on when it finds the next one, without a
+/// limit on their number, and returns only the last one.
 fn search_candidate<H>(
     candidate: &Candidate,
     options: &SearchOptions,
     matcher: &RegexMatcher,
     stage_budget: usize,
+    deliver: Option<&mut dyn FnMut(ContentMatch)>,
     heartbeat: &H,
 ) -> Result<FileWork, SearchError>
 where
@@ -980,7 +1218,7 @@ where
             ..FileWork::default()
         });
     }
-    search_loaded(&bytes, options, matcher, stage_budget, heartbeat)
+    search_loaded(&bytes, options, matcher, stage_budget, deliver, heartbeat)
 }
 
 #[derive(Clone, Copy)]
@@ -1042,6 +1280,7 @@ fn search_loaded<H>(
     options: &SearchOptions,
     matcher: &RegexMatcher,
     stage_budget: usize,
+    deliver: Option<&mut dyn FnMut(ContentMatch)>,
     heartbeat: &H,
 ) -> Result<FileWork, SearchError>
 where
@@ -1057,6 +1296,10 @@ where
             ..FileWork::default()
         });
     }
+    let content = match options.line_rule {
+        LineRule::Newline => Cow::Borrowed(content),
+        LineRule::RustLines => without_windows_line_endings(content),
+    };
     let collect_content = options.output_mode == OutputMode::Content;
     let mut searcher = SearcherBuilder::new()
         .line_number(collect_content)
@@ -1080,16 +1323,19 @@ where
             OutputMode::FilesWithMatches => 1,
             OutputMode::Count => usize::MAX,
         },
+        line_rule: options.line_rule,
         max_line_bytes: options.limits.max_line_bytes,
         stage_budget,
         staged_bytes: 0,
+        deliver,
         matches: Vec::new(),
         count: 0,
         before: Vec::new(),
         limited: false,
+        cut: false,
         interrupted: None,
     };
-    if searcher.search_slice(matcher, content, &mut sink).is_err() {
+    if searcher.search_slice(matcher, &content, &mut sink).is_err() {
         if let Some(interruption) = sink.interrupted {
             return Err(SearchError::Interrupted(interruption));
         }
@@ -1108,6 +1354,7 @@ where
         matches: sink.matches,
         match_count: sink.count,
         limited: sink.limited,
+        cut: sink.cut,
         skipped: SkipCounters::default(),
     })
 }
@@ -1118,21 +1365,24 @@ impl SearchOptions {
     }
 }
 
-struct CollectSink<'a, H> {
+struct CollectSink<'a, 'd, H> {
     heartbeat: &'a H,
     collect_content: bool,
     stop_after: usize,
+    line_rule: LineRule,
     max_line_bytes: usize,
     stage_budget: usize,
     staged_bytes: usize,
+    deliver: Option<&'d mut dyn FnMut(ContentMatch)>,
     matches: Vec<ContentMatch>,
     count: u64,
     before: Vec<TextLine>,
     limited: bool,
+    cut: bool,
     interrupted: Option<Interruption>,
 }
 
-impl<H> CollectSink<'_, H>
+impl<H> CollectSink<'_, '_, H>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
@@ -1155,13 +1405,19 @@ where
             self.limited = true;
             return None;
         }
+        let bytes = match self.line_rule {
+            LineRule::Newline => bytes,
+            // A carriage return that is left here belongs to the line.
+            LineRule::RustLines => bytes.strip_suffix(b"\n").unwrap_or(bytes),
+        };
         let line = text_line(line_number, bytes, self.max_line_bytes.min(remaining));
         self.staged_bytes = self.staged_bytes.saturating_add(line.text.len());
+        self.cut |= line.truncation.is_some() && remaining < self.max_line_bytes;
         Some(line)
     }
 }
 
-impl<H> Sink for CollectSink<'_, H>
+impl<H> Sink for CollectSink<'_, '_, H>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
@@ -1181,7 +1437,10 @@ where
                 usize::try_from(self.count).is_ok_and(|count| count < self.stop_after)
             });
         }
-        if self.matches.len() >= self.stop_after {
+        if let Some(deliver) = &mut self.deliver {
+            // The match before this one has all its context now.
+            self.matches.drain(..).for_each(deliver);
+        } else if self.matches.len() >= self.stop_after {
             self.before.clear();
             self.limited = true;
             return Ok(false);
@@ -1226,6 +1485,23 @@ where
         }
         Ok(true)
     }
+}
+
+/// Replace each `\r\n` by `\n`, which leaves every line number as it was.
+fn without_windows_line_endings(content: &[u8]) -> Cow<'_, [u8]> {
+    if !content.windows(2).any(|pair| pair == b"\r\n") {
+        return Cow::Borrowed(content);
+    }
+    let mut copy = Vec::with_capacity(content.len());
+    for line in content.split_inclusive(|byte| *byte == b'\n') {
+        if let Some(line) = line.strip_suffix(b"\r\n") {
+            copy.extend_from_slice(line);
+            copy.push(b'\n');
+        } else {
+            copy.extend_from_slice(line);
+        }
+    }
+    Cow::Owned(copy)
 }
 
 fn trim_line_ending(mut bytes: &[u8]) -> &[u8] {
@@ -1361,15 +1637,7 @@ where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
     beat(heartbeat)?;
-    summary.limit_reached |= work.limited;
-    summary.skipped.add_assign(work.skipped);
-    if work.searched {
-        summary.files_searched = summary.files_searched.saturating_add(1);
-    }
-    if work.match_count > 0 {
-        summary.files_with_matches = summary.files_with_matches.saturating_add(1);
-    }
-    summary.matches_seen = summary.matches_seen.saturating_add(work.match_count);
+    summary.add_file(&work);
     match output {
         PathOutput::Content(rows) => {
             let mut reported_this_file = false;
@@ -1447,6 +1715,54 @@ where
                 summary.limit_reached = true;
             }
         }
+    }
+    Ok(())
+}
+
+/// Pass a file's matches and its end to `visit`. A `limited` file is read again, because its rows
+/// were dropped.
+fn visit_file<H>(
+    candidate: &Candidate,
+    mut work: FileWork,
+    options: &SearchOptions,
+    matcher: &RegexMatcher,
+    summary: &mut SearchSummary,
+    heartbeat: &H,
+    visit: &mut impl FnMut(PathEvent<'_>),
+) -> Result<(), SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
+    beat(heartbeat)?;
+    let file = &candidate.identity;
+    let mut text_bytes = 0u64;
+    let mut deliver = |matched: ContentMatch| {
+        text_bytes = text_bytes.saturating_add(content_text_bytes(&matched) as u64);
+        visit(PathEvent::Match { file, matched });
+    };
+    if work.limited {
+        work = search_candidate(
+            candidate,
+            options,
+            matcher,
+            usize::MAX,
+            Some(&mut deliver),
+            heartbeat,
+        )?;
+    }
+    for matched in work.matches.drain(..) {
+        beat(heartbeat)?;
+        deliver(matched);
+    }
+    summary.add_file(&work);
+    summary.result_text_bytes = summary.result_text_bytes.saturating_add(text_bytes);
+    if work.match_count > 0 {
+        summary.units_returned = summary.units_returned.saturating_add(work.match_count);
+        summary.reported_files = summary.reported_files.saturating_add(1);
+        visit(PathEvent::FileDone {
+            file,
+            matches: work.match_count,
+        });
     }
     Ok(())
 }

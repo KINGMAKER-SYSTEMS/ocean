@@ -510,8 +510,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   returns a non-empty transcript, it strips control characters, collapses
   whitespace to single spaces, and inserts once at the current cursor via
   `Action::DictationInsert` (UTF-8 safe, with neighbor spacing) rather than
-  word-by-word animation; Esc, quit, late results, and dropped handles cancel
-  safely, and dictation never auto-submits.
+  word-by-word animation. `OCEAN_VOICE_SEND` chooses whether that insert also
+  submits through the same path as Enter, so a running turn is steered:
+  unset or unknown is `hold` (hold-to-talk sends, a toggle transcript stays
+  in the composer), `always`/`on`/`1`/`true` always sends, and
+  `never`/`off`/`0`/`false` never sends. An open composer overlay (history
+  search, the slash palette, or the `@` picker) holds the transcript in the
+  composer. Esc, quit, late results, and dropped handles cancel safely.
 - Bare `/login` categorizes credentials as Agent models and Voice models.
   Voice rows use masked inline API-key entry and dedicated auth blocks: `xai`
   for daemon-owned STT/TTS and `openai-realtime` for Realtime client-secret
@@ -650,6 +655,28 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   choice through the same in-flight path; the focused button renders reversed
   inline and pinned. Once answered or while in flight these keys keep their
   normal meaning. Verify: `cargo test --locked -p ocean-tui confirm_`.
+- Choice cards share that answerable mount tracking. A pending `choice`
+  projects as a bounded numbered list: keys `1`-`9` on the first nine options,
+  a blank key from the tenth, and an `o other` row when `allow_other` is set.
+  `multi` prefixes option rows (not `other`) with `[ ]` or `[x]` from the card
+  cursor. A non-empty description follows the label after ` — `. The newest
+  unresolved choice, inline or pinned, highlights `cursor.row` in reverse
+  video; re-render, unmount, and session reset drop that cursor. With no
+  dictation meter, no in-flight POST, and an empty composer (a non-empty draft
+  stays with the composer except on the `allow_other` row), plain Up/Down move
+  that highlight, plain `o` jumps to the free-text row, unmodified or Shift
+  `1`-`9` select that option (single-select submits it; `multi` toggles it),
+  unmodified or Shift Space toggles the highlighted option when `multi`, and
+  plain Enter submits the toggled ids or, when none are toggled, the
+  highlighted option. On the free-text row, unmodified Enter with
+  non-whitespace composer text submits it trimmed as `other`, keeping toggled
+  ids when `multi`. App posts `choice_response`
+  `{ "selected": ["<id>", ...], "other"?: "<text>" }` to `/v1/component/event`,
+  omitting `other` when absent. A failed post restores that free-text draft
+  when the composer is empty and leaves the card answerable. The card settles
+  only once the daemon accepts the answer, collapsing to a green `→ <label>`
+  line: selected ids mapped to labels, falling back to the id, plus other
+  text, joined by `, `. Verify: `cargo test --locked -p ocean-tui choice_`.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
@@ -701,14 +728,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
 - Chat display-cell width, line sanitization, and dictation glyph regressions:
   `cargo test -p ocean-tui chat::`.
-- Dictation capture, non-blocking transcription, and one-step cursor insertion:
-  `cargo test -p ocean-tui -- transcri dictation`.
+- Dictation capture, non-blocking transcription, one-step cursor insertion, and
+  `OCEAN_VOICE_SEND` auto-send:
+  `cargo test -p ocean-tui -- transcri voice_send`.
 - Shell app helper regressions (pane geometry, truncation, memory badges,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
 - Confirm choice dispatch posts `/v1/component/event` and reports the daemon result: `cargo test --locked -p ocean-tui confirm_dispatch`.
 - Confirm Y/N answers, in-flight dedupe and settle-on-accept: `cargo test --locked -p ocean-tui confirm_answer`.
+- Choice card projection, keyboard answers, settled `→` summary, and newest-card focus: `cargo test --locked -p ocean-tui choice_`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.

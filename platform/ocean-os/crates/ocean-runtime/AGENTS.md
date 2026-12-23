@@ -16,7 +16,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
   synthesis, rather than transcript rows.
-- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and 24 tokens per image, which goes out as a one-line note. Calibration samples are counted the same way. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers keep the plain estimate and send such a batch whole.
+- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way, and the history trim uses the same image cost there, so one screenshot does not push out the history before it within a turn. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers keep the plain estimate and send such a batch whole.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
   `AgentEvent::ProviderRetrying` with their respective scopes.
@@ -30,7 +30,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. Native CLI rounds instead default to 7,200 seconds;
   stdout progress resets idle and open native commands suspend idle, excluding
-  the synthetic delegation launch marker. `NativeUsage` carries cumulative
+  the synthetic delegation launch marker. The native idle limit is
+  `NATIVE_QUIET_SECS` (600 seconds) because a CLI can be silent for a whole
+  model request; a longer `OCEAN_PROVIDER_STALL_SECS` raises it and a shorter one
+  does not lower it. Other providers use the stall setting as it is (120
+  seconds by default). `NativeUsage` carries cumulative
   snapshots internally, independent of completed transcript checkpoints.
   An idle stall, total ceiling, or interrupted stream gets
   one round replay from the same provider context. Keep completed Ocean tool
@@ -64,6 +68,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `edit` matches exactly. A failed match adds advice after the first sentence
+  and applies nothing: the closest current lines in the `read` format (at most
+  40 lines or 4,000 bytes), or the line numbers of an ambiguous match. `read`
+  does not show how lines end, so the message says when `\r\n` or a missing final
+  newline is the difference. The same input must give the same text, because the
+  repeat guard compares results.
+  Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
 - `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
   refuses a call missing a `required` property of the tool's own schema before
   any preview or permission check; nothing is filled in. An unknown tool name
@@ -178,8 +189,39 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
   `--lib tools::bash::tests`, `--lib output_economy`,
   `--test artifact_spill_wiring bash` and `--test m2b_command_minimization`.
+- `src/tools/delete_guard.rs` keeps bash commands from deleting protected
+  folders. It sits below the permission check, so it applies in every approval
+  mode and nothing may switch it off per turn. `delete_guard::install` sets one
+  guard for the process and every `BashTool` reads it; with none installed, as
+  in library tests, bash behaves as before. Rules:
+  - `delete_guard/rules.rs` is the pure decision: it reads metadata and the
+    system's list of mounted disks, changes nothing, and never sees command
+    text. Its table is documented in `../../docs/OPERATIONS.md`, "Delete
+    guard"; change both together.
+  - `delete_guard/program.rs` runs inside a command. It must refuse when it is
+    unsure, and must never store command text. As root in another user's guard
+    folder, which `sudo` causes, it must not create a file there. Links to it
+    must work like the program, so find the guard folder through `own_program`.
+    It must not start the same wrapper again and again. On macOS rsync starts
+    `rsync --server` for a local destination, without naming the sources; it
+    counts as checked only below a command checked for the same destination.
+  - `delete_guard/host.rs` owns the guard folder, the environment of each call,
+    the record and the self-test. When the guard does not work, bash refuses
+    every command. Each new way to start a shell must apply `Launch`. Commands
+    get the folder's fixed path, `delete-guard/bin`, because build tools save
+    it; only a second daemon with the same state folder uses its own. The
+    generated shell file should change scripts as little as possible: it keeps
+    existing functions, passes a failure on to the caller's ERR trap, stays out
+    of `bash -x` traces, and leaves `find` and `rsync` to the search path.
+  - A refusal is a tool error, not `AgentEvent::PermissionDenied`, which the
+    daemon would turn into a second tool call for clients.
+  - Tests that run a delete live in `crates/ocean-daemon/tests/delete_guard.rs`
+    with a new temporary `HOME`. Ask `decide` about `/`, the parents of a home
+    folder, the real home and mounted disks; never name them in a command.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::` and
+  `cargo test --locked -p ocean-daemon --test delete_guard`.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
-- `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in until per-session screencast and local seed copy exist): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` kill Chrome and delete the profile. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.
+- `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in; daemon screencast follows that session's profile, and the local seed copy is still pending): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` kill Chrome and delete the profile. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.
 - Remote browser backend (`tools/browser/remote.rs`, plain HTTP, compiled in every build): with `BrowserProviderConfig.remote` set, a session's first browser tool call leases a browser computer from the pool (`POST /sessions`, always `headful: true` so the VNC view shows it), connects to its `cdp_ws_url` with `BrowserHandle::connect`, and closing the session, idle reap or `shutdown_all` gives the lease back (`DELETE /sessions/{id}`). A background pass every 20s reaps idle browsers, renews leases ending within 90s, releases a lease with no browser behind it, and closes a browser whose lease the pool took back (renew `404`) so the next call leases again. A held lease is renewed and reused; a pool `409` is adopted through renew. Every pool failure reaches the tool as `browser_host_unavailable: <reason>` (no token, unreachable, timed out, or the pool's status, code and message); the pool address and token never appear in it. There is no local fallback unless `fallback_local` is true. The bearer token comes from a `PoolTokenSource` closure on every call and is never stored. Default builds have no CDP client, so their tools never lease.
 - Operator takeover of a leased browser is a short lease held in `RemoteBrowserPool`: `BrowserProvider::take_over(session, refresh_only)` starts or refreshes it for `takeover_ttl` (default 120s) and `release_takeover` ends it; with `refresh_only` it only extends a takeover that is still running and returns `TakeoverRefused::Lapsed` otherwise, so a late heartbeat never pauses an agent that already resumed. The guarantee is exactly this: `LazyBrowser::get` returns `BROWSER_OPERATOR_CONTROL` (prefix `browser_operator_control:`) for a call that starts during a takeover, and it checks again after it has the browser, so a call that was waiting for a launch or a peer call does not act either. An action already running in the browser when the takeover begins finishes; nothing interrupts it, and a multi-step tool is not re-checked between its steps. Idle reap skips the session and lease renewal continues. A lapsed takeover is dropped lazily by the next tool call or `boxes()`; never add a state where a session stays paused without a deadline.
 - Ocean has no "session ended" event, so per-session browsers are released by turn end: `BrowserProvider::turn_started` / `turn_finished` (called by `ocean-agent` around every turn) mark the session's slot, and the upkeep pass closes a browser (and gives back its lease) whose session finished its last turn `release_after_turn_secs` (default 300) ago without starting another. A running turn is never cut short by this; `idle_secs` still applies on top. Shared mode ignores both.
@@ -237,7 +279,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   persists through clean round retries. The next turn builds a fresh catalog.
   The exact offered set gates calls before the normal permission check.
   Each search returns up to eight matches and shares the schema budgets below.
+  When the list is full, a new match replaces the loaded tools that were called
+  or found longest ago (of one search, the weakest match first), never another
+  match of the same search; the result names them in `unloaded`. A match that
+  scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
+  transcript, where loaded tools stay declared.
   A search requires one more tool-use round before final synthesis.
+  When `query` is missing or blank, search the newest user message instead,
+  with the tools it names first; the result says so in `note` and never copies
+  the message. Only already permitted tools can match.
 - Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
   the synthetic permission-free `search_tools` globally and return at most eight
   deterministic matches per search. Durable search results persist names only;
@@ -293,6 +343,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
 
+- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
+  on the same folders and records every difference. `ocean-search` is a
+  dev-dependency for this test only. A change to either side that alters a
+  recorded result updates its case. Run
+  `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
+  folder that is outside every git repository. The ignored
+  `real_folder` test replays a private list of searches; keep that list out of
+  the repository.
+
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
@@ -335,11 +394,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
-  streams, idle stalls, and mid-body socket drops, with checkpointed tool
-  results carried across a retry.
+  streams, idle stalls, mid-body socket drops, and errors sent inside a stream,
+  with checkpointed tool results carried across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`
+- `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation` — two headless sessions do not see each other's tabs, the default config is headless, and `close_session` removes the temp profile and its Chrome.
 - `cargo test -p ocean-runtime --features legacy-chromium lazy_browser_ -- --test-threads=1`
 - `cargo test -p ocean-runtime --features legacy-chromium --lib tools::browser` and `cargo test -p ocean-runtime --lib tools::browser` (per-session pool and both-mode tool contract)
 - `cargo test -p ocean-browser --features legacy-chromium cancelled_browser_launch_does_not_orphan_spawned_process -- --test-threads=1`
