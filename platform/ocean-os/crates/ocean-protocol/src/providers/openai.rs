@@ -17,9 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
-use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
-};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
@@ -1902,53 +1900,23 @@ impl Provider for OpenAiProvider {
                     for (k, v) in extra_headers {
                         req = req.header(k, v);
                     }
-                    let r = match req.json(&body).send().await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // A local server that let the first-token window
-                            // pass without answering is busy or hung, not a
-                            // network blip: re-sending would queue a second copy
-                            // behind the first and wait the whole window again.
-                            // Fail once (an availability error, so the turn can
-                            // still fail over to another route).
-                            return if e.is_timeout() && local_route {
-                                Attempt::Fatal(Error::ProviderError {
-                                    status: 503,
-                                    body: format!(
-                                        "{}{model_id} sent nothing within the first-token window",
-                                        crate::error::LOCAL_UNAVAILABLE
-                                    ),
-                                })
-                            } else if e.is_timeout() || e.is_connect() {
-                                Attempt::Retry {
-                                    error: Error::from(e),
-                                    retry_after: None,
-                                }
-                            } else {
-                                Attempt::Fatal(Error::from(e))
-                            };
+                    match req.json(&body).send().await {
+                        // A local server that let the first-token window
+                        // pass without answering is busy or hung, not a
+                        // network blip: re-sending would queue a second copy
+                        // behind the first and wait the whole window again.
+                        // Fail once (an availability error, so the turn can
+                        // still fail over to another route).
+                        Err(e) if e.is_timeout() && local_route => {
+                            Attempt::Fatal(Error::ProviderError {
+                                status: 503,
+                                body: format!(
+                                    "{}{model_id} sent nothing within the first-token window",
+                                    crate::error::LOCAL_UNAVAILABLE
+                                ),
+                            })
                         }
-                    };
-                    let status = r.status();
-                    if status.is_success() {
-                        return Attempt::Ok(r);
-                    }
-                    let retry_after = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_retry_after);
-                    let body = r.text().await.unwrap_or_default();
-                    let err = Error::ProviderError {
-                        status: status.as_u16(),
-                        body,
-                    };
-                    match classify_response(status.as_u16(), provider_error_body(&err)) {
-                        Some(_) => Attempt::Retry {
-                            error: err,
-                            retry_after,
-                        },
-                        None => Attempt::Fatal(err),
+                        sent => Attempt::from_send(sent).await,
                     }
                 }
             },

@@ -15827,6 +15827,7 @@ done
             let exhausted = anyhow::Error::new(AgentError::Provider(
                 ocean_protocol::Error::RetryExhausted {
                     attempts: 3,
+                    retry_after: None,
                     source: Box::new(ocean_protocol::Error::ProviderError {
                         status,
                         body: "synthetic refusal".into(),

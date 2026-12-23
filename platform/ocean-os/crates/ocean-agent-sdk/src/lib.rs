@@ -697,7 +697,8 @@ pub enum AgentTurnEvent {
     ///
     /// `reason` is a short classified phrase from a fixed vocabulary
     /// ("connection failed", "rate limited", "server error", "transient error",
-    /// "stream dropped", "no response") — never raw provider text. Clients should treat this as
+    /// "stream dropped", "provider idle stall", "provider total ceiling") —
+    /// never raw provider text. Clients should treat this as
     /// transient status, not transcript content: a turn that recovers emits no
     /// further notice, so surfaces should clear it on the next delta or on
     /// `TurnFinished`.
@@ -709,8 +710,9 @@ pub enum AgentTurnEvent {
         max_attempts: u32,
         delay_ms: u64,
         reason: String,
-        /// `"request"` (the HTTP call is being re-issued) or `"round"` (a
-        /// mid-stream drop is being replayed).
+        /// `"request"` (the HTTP call is being re-issued) or `"round"` (a model
+        /// round that broke off or hit a limit is being sent again, after
+        /// minutes when finished rounds are at stake).
         scope: String,
     },
     /// A local-route turn is waiting at the model gate (`phase: "gate"`) or

@@ -18,6 +18,7 @@ use tracing::{instrument, Instrument};
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
+use crate::round_retry::RoundRetry;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
     RetryScope, ToolSideEffect, WaitPhase,
@@ -1097,7 +1098,8 @@ pub async fn run_agent_with_history(
 
         let timeout_secs = config.turn_timeout_secs();
         let stall = ocean_protocol::http::StreamingTimeouts::from_env().stall;
-        let idle = if config.model.api == "native-cli" {
+        let native = config.model.api == "native-cli";
+        let idle = if native {
             stall.max(std::time::Duration::from_secs(NATIVE_QUIET_SECS))
         } else {
             stall
@@ -1108,7 +1110,7 @@ pub async fn run_agent_with_history(
             .provider
             .as_ref()
             .is_some_and(|provider| !provider.uses_http_transport())
-            || config.model.api == "native-cli";
+            || native;
         let local_base_url = options
             .base_url
             .clone()
@@ -1117,14 +1119,12 @@ pub async fn run_agent_with_history(
             &config.model.provider,
             &local_base_url,
         );
-        let mut interrupted_round_retried = false;
-        let mut attempt = 0;
+        let mut retry = RoundRetry::new(turn > 1 && !native, final_answer_round);
         loop {
-            attempt += 1;
             streamed_text.clear();
-            let mut attempt_emitted_delta = false;
-            let mut attempt_emitted_nonblank_delta = false;
-            let mut native_activity_observed = false;
+            let mut visible = false;
+            // Native tools can have effects while the reply is streaming.
+            let mut native_started = false;
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
@@ -1210,7 +1210,7 @@ pub async fn run_agent_with_history(
                             name,
                             arguments,
                         } => {
-                            native_activity_observed = true;
+                            native_started = true;
                             if native_activity.contains_key(&id) {
                                 continue;
                             }
@@ -1229,7 +1229,7 @@ pub async fn run_agent_with_history(
                             if native_activity.remove(&id).is_none() {
                                 continue;
                             }
-                            native_activity_observed = true;
+                            native_started = true;
                             emit(
                                 &events,
                                 AgentEvent::ToolExecutionEnd {
@@ -1272,8 +1272,8 @@ pub async fn run_agent_with_history(
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
-                            attempt_emitted_delta = true;
-                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
+                            native_started |= native;
+                            visible |= !delta.trim().is_empty();
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -1284,8 +1284,8 @@ pub async fn run_agent_with_history(
                             );
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                            attempt_emitted_delta = true;
-                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
+                            native_started |= native;
+                            visible |= !delta.trim().is_empty();
                             emit(
                                 &events,
                                 AgentEvent::ThinkingDelta {
@@ -1310,9 +1310,7 @@ pub async fn run_agent_with_history(
             .await
             {
                 Ok(result) => result,
-                Err(_elapsed) if config.model.api == "native-cli" => {
-                    Err(AgentError::NativeTimeout { secs: timeout_secs })
-                }
+                Err(_elapsed) if native => Err(AgentError::NativeTimeout { secs: timeout_secs }),
                 Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
             };
 
@@ -1333,38 +1331,9 @@ pub async fn run_agent_with_history(
             match result {
                 Ok(()) => break,
                 Err(e) => {
-                    let interruption = match &e {
-                        AgentError::IdleTimeout { .. } => Some("provider idle stall"),
-                        AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => {
-                            Some("provider total ceiling")
-                        }
-                        AgentError::Provider(
-                            ocean_protocol::Error::Http(_)
-                            | ocean_protocol::Error::StreamDropped(_),
-                        ) => Some("stream dropped"),
-                        _ => None,
-                    };
-                    // Ocean tools run only after Done. Native tools can have
-                    // effects while the reply is streaming, so never replay them.
-                    // A busy or silent local model goes to failover at once:
-                    // re-sending queues another copy behind the work already
-                    // on that server.
-                    let local_unavailable = matches!(
-                        &e,
-                        AgentError::Provider(error) if error.is_local_unavailable()
-                    );
-                    let retryable = attempt < MAX_ROUND_ATTEMPTS
-                        && !local_unavailable
-                        && !native_activity_observed
-                        && !interrupted_round_retried
-                        && if interruption.is_some() {
-                            config.model.api != "native-cli" || !attempt_emitted_delta
-                        } else {
-                            !attempt_emitted_nonblank_delta
-                                && (is_transient_stream_error(&e)
-                                    || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
-                        };
-                    if !retryable {
+                    let next = retry.after(&e, visible, native_started);
+                    let attempt = retry.attempt;
+                    let Some(next) = next else {
                         tracing::error!(
                             error = %log_text(&e),
                             kind = failure_kind(&e),
@@ -1374,43 +1343,41 @@ pub async fn run_agent_with_history(
                             "provider round failed"
                         );
                         return Err(e);
-                    }
-                    interrupted_round_retried |= interruption.is_some();
-                    // Exponential backoff (500ms, 1s, …), racing the cancel token
-                    // so a user halt during the wait still lands promptly.
-                    let delay =
-                        std::time::Duration::from_millis(ROUND_RETRY_BASE_MS << (attempt - 1));
+                    };
+                    let delay_ms = next.delay.as_millis() as u64;
                     tracing::warn!(
                         error = %log_text(&e),
                         kind = failure_kind(&e),
                         status = e.http_status(),
                         attempt,
                         final_answer_round,
-                        delay_ms = delay.as_millis() as u64,
+                        delay_ms,
                         "provider round failed; retrying"
                     );
-                    // Announce the replay so the operator knows why the
-                    // answer is delayed. Use a fixed reason to keep provider
-                    // error bodies out of client events.
+                    if next.single_request {
+                        options.retry_config = Some(ocean_protocol::retry::RetryConfig {
+                            max_attempts: 1,
+                            ..options.effective_retry_config().clone()
+                        });
+                    }
+                    // Announce the wait so the operator knows why the answer
+                    // is delayed.
                     emit(
                         &events,
                         AgentEvent::ProviderRetrying {
                             session_id: sid.clone(),
                             attempt,
-                            max_attempts: if interruption.is_some() {
-                                attempt + 1
-                            } else {
-                                MAX_ROUND_ATTEMPTS
-                            },
-                            delay_ms: delay.as_millis() as u64,
-                            reason: interruption.unwrap_or("provider error").into(),
+                            max_attempts: next.max_attempts,
+                            delay_ms,
+                            reason: next.reason.into(),
                             scope: RetryScope::Round,
                         },
                     );
+                    // A user halt during the wait still lands promptly.
                     tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
-                        () = tokio::time::sleep(delay) => {}
+                        () = tokio::time::sleep(next.delay) => {}
                     }
                 }
             }
@@ -2121,15 +2088,6 @@ pub async fn run_agent_with_history(
     })
 }
 
-/// Max attempts for one provider round (initial try + retries). Kept small:
-/// interrupted streams get at most one replay within this shared budget.
-/// The provider layer has its own request-level retry budget.
-const MAX_ROUND_ATTEMPTS: u32 = 3;
-/// First-step backoff between round retries, in milliseconds (doubles per
-/// attempt: 500ms, 1s).
-const ROUND_RETRY_BASE_MS: u64 = 500;
-
-/// Upstream availability statuses eligible for retry before a nonblank delta.
 /// Each round of a native CLI turn launches a fresh CLI process. The first
 /// launch is approved before dispatch (ocean-agent); every later one (a
 /// steering continuation) takes its own `native_cli` decision here, so one
@@ -2159,20 +2117,6 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
-    }
-}
-
-/// A rate limit or an overloaded provider. An exhausted request loop is final:
-/// it already sent the request as often as allowed.
-fn is_transient_stream_error(err: &AgentError) -> bool {
-    use ocean_protocol::{Error, FailureClass};
-    match err {
-        AgentError::Provider(Error::RetryExhausted { .. }) => false,
-        AgentError::Provider(error) => matches!(
-            error.failure().class,
-            FailureClass::RateLimited | FailureClass::Overloaded
-        ),
-        _ => false,
     }
 }
 
@@ -5270,36 +5214,7 @@ mod tests {
             );
         }
         let (calls, _) = calls_until_failure("upstream overloaded").await;
-        assert_eq!(
-            calls, MAX_ROUND_ATTEMPTS as usize,
-            "a plain 503 still retries"
-        );
-    }
-
-    /// A stream retry is offered only for provider statuses that can clear
-    /// themselves — 429 and the 5xx server range — never for other client
-    /// errors, a status above 5xx, or a non-provider failure.
-    #[test]
-    fn transient_stream_errors_are_rate_limit_and_server_statuses() {
-        for status in [429, 500, 503, 599] {
-            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status,
-                body: "overloaded".into(),
-            });
-            assert!(is_transient_stream_error(&err), "status {status} retries");
-        }
-        for status in [400, 401, 404, 499, 600] {
-            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status,
-                body: "no retry".into(),
-            });
-            assert!(
-                !is_transient_stream_error(&err),
-                "status {status} does not retry"
-            );
-        }
-        let other = AgentError::Other("stream broke".into());
-        assert!(!is_transient_stream_error(&other));
+        assert_eq!(calls, 3, "a plain 503 still retries");
     }
 
     /// The footer lands where the model will read it: appended to the last

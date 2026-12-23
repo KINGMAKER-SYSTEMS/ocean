@@ -36,13 +36,28 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   does not lower it. Other providers use the stall setting as it is (120
   seconds by default). `NativeUsage` carries cumulative
   snapshots internally, independent of completed transcript checkpoints.
-  An idle stall, total ceiling, or interrupted stream gets
-  one round replay from the same provider context. Keep completed Ocean tool
-  rounds and block replay after native tool activity. Native CLI interruptions
-  also block replay after any delta. For other retryable failures, whitespace
-  deltas alone do not block replay. Agent discards abandoned deltas from
-  aggregated output on a round retry, while the live retry event marks the
-  boundary for streaming consumers.
+- `round_retry.rs` is the one rule for sending a failed round again. It reads
+  `Error::failure()`, and a new attempt starts from the same provider context
+  with every completed Ocean tool round.
+  Never: after native tool activity, after any delta on a `native-cli` route, or
+  for a spent quota or balance, a rejected login, a model outside the plan,
+  refused content or a busy local model, not even in the last round.
+  Once per round: after an idle stall, the total ceiling or a dropped stream, and
+  after a rate limit or overload in an attempt that had shown output. Whitespace
+  deltas are not visible output.
+  A rate limit, overload or failed connection before any output is sent again
+  after 500 ms and 1 second, unless a request loop has already given up on it.
+  When the turn has a finished round and `wait_helps`, three more attempts follow
+  after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
+  an earlier attempt of the round was cut off. Native routes do not wait this
+  long. A longer stated wait takes the place of any of these. One round waits at
+  most 300 seconds in all, or 60 when no round is finished, so that a first round
+  still reaches failover soon.
+  Any other failure is repeated only in the last round, twice.
+  Agent discards abandoned deltas from aggregated output on a round retry, while
+  the live retry event marks the boundary for streaming consumers. Verify with
+  `cargo test --locked -p ocean-runtime --lib round_retry` and
+  `cargo test --locked -p ocean-runtime --test round_retry`.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
@@ -256,9 +271,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   limit, unless the caller set a smaller one. A smaller number in the model
   catalog is the room kept free for a reply, so it is never sent as a limit.
   Behind a hub, the API that the hub calls decides both.
-  A clean failure in the final synthesis round may retry within the existing
-  bounded round-attempt budget; it must never replay tools, retry cancellation,
-  or broaden ordinary-round retry policy.
+  A clean failure in the final synthesis round may retry within the limits of
+  `round_retry.rs`; it must never replay tools, retry cancellation or a final
+  refusal, or broaden ordinary-round retry policy.
 - Assistant text present in a provider's terminal message must be emitted as
   `TextDelta` when the provider did not stream text chunks, so SSE clients always
   render the final reply.
@@ -422,8 +437,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
-  streams, idle stalls, mid-body socket drops, and errors sent inside a stream,
-  with checkpointed tool results carried across a retry.
+  streams, idle stalls, mid-body socket drops, errors sent inside a stream, and
+  waits for a limit or an outage to pass, with checkpointed tool results carried
+  across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`

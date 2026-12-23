@@ -45,10 +45,16 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   the agent's account pool and reroute reason, and the runtime's round retry
   read this table: add a new provider code here, with a row in its test, and
   nowhere else. A spent quota or balance and a model outside the plan are not
-  retried on the same account. `wait_helps` is false for Z.AI 1313, a
+  retried on the same account. `wait_helps` is true for a rate limit, an
+  overload and a failed connection. It is false for Z.AI 1313, a
   fair-use restriction, which still gets the short request retries of a rate
-  limit. `is_local_unavailable` stays a separate check ahead of the table. Log
-  lines carry `FailureClass::as_str()`; error display text does not change.
+  limit, and for a server that sent `x-should-retry: false`. The stated wait is
+  the one in the headers of the last refusal, else the one in the body:
+  `resets_in_seconds`, `resets_at`, OpenAI's "try again in" beside
+  `rate_limit_exceeded`, or Google's `RetryInfo`. The last two are only about
+  the next request, so they count for a rate limit or overload and never for a
+  spent quota. `is_local_unavailable` stays a separate check ahead of the table.
+  Log lines carry `FailureClass::as_str()`; error display text does not change.
   Verify with `cargo test --locked -p ocean-protocol --lib failure`.
 
 - `readiness.rs` classifies only observed real-turn failures and completed
@@ -57,9 +63,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   reads the failure table for a 429: a spent quota or balance rests the account
   until its stated reset or for 30 minutes (Gemini per-model quotas rest only
   that model), a model outside the plan rests only that model, and a rate limit
-  that outlasted the request retry rests the account for 90 seconds. Refused
-  content is never recorded: it says nothing about the account, and its body can
-  quote the prompt.
+  that outlasted the request retry rests the account for 90 seconds, or for the
+  stated time when that is longer. Refused content is never recorded: it says
+  nothing about the account, and its body can quote the prompt.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
@@ -331,11 +337,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `tool_choice: "none"`. K3 omits fixed temperature, uses
   `max_completion_tokens`, maps enabled reasoning to `max`, and replays
   `reasoning_content` only from same-provider `kimi-k3` assistant history.
+- `retry.rs` owns the request loop, and `Attempt::from_send` is the one reader
+  of a response for every HTTP provider. A wait that the server states
+  (`retry-after-ms`, then `retry-after` in seconds or as a date, then the body)
+  is obeyed in full, also above `max_delay`, while the stated waits of one loop
+  add up to at most `MAX_STATED_WAIT` (60 seconds). One that would pass that ends
+  the loop at once. `Error::RetryExhausted::retry_after` carries the last stated
+  wait to the round retry, the account pool and the readiness record. Zero states
+  no wait, and `x-should-retry: false` ends the loop as `retry::NEVER`. Verify
+  with `cargo test --locked -p ocean-protocol --lib retry` and
+  `cargo test --locked -p ocean-protocol --test sse_errors`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
-  optional `StreamOptions::retry_observer` before each backoff sleep; providers
+  optional `StreamOptions::retry_observer` before each wait; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface
-  instead of leaving clients on a silent spinner. `with_retry` remains the
-  log-only form for call sites with no user-facing stream. The reported `reason`
+  instead of leaving clients on a silent spinner. The reported `reason`
   is a fixed `RetryReason` vocabulary classified from the error type — never
   provider body text, which is attacker-influenced, unbounded, and fans out to
   every connected client.
@@ -367,8 +382,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   the list. A Gemini `promptFeedback.blockReason` is a terminal message event
   too. An `error` field that states nothing (`null`, `""`, `{}`, only such
   values) is no error, except beside the Chat Completions `finish_reason`
-  `error`. Runtime retries and provider failover use the typed class
-  only before model output; emitted output still forbids replay. Verify with
+  `error`. The runtime's round retry and provider failover use the typed class.
+  Emitted output forbids failover and allows one replay on HTTP routes. Verify
+  with
   `cargo test --locked -p ocean-protocol --test sse_errors` and
   `cargo test --locked -p ocean-runtime --test round_retry`.
 - `OCEAN_PROMPT_CAPTURE_DIR` is an opt-in local diagnostics path: capture the

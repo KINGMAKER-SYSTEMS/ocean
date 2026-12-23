@@ -570,7 +570,8 @@ transcripts by session id.
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
   moves to the next login with the same model and context. Limited logins rest
-  in daemon-wide memory until a bounded reset. A login that lacks the model does
+  in daemon-wide memory until a bounded reset, and a burst limit rests for a
+  minute at least. A login that lacks the model does
   not rest; the turn only stops asking it for that model. Rejected credentials
   are skipped for the daemon's lifetime and appear as rejected in login status.
   A fresh token under the same label is eligible again. Each turn starts in
@@ -578,8 +579,10 @@ transcripts by session id.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
-  log line. When every login is refused the last refusal reaches the turn and
-  cross-provider failover applies as before. Native CLI routes and single
+  log line. When every login is refused, the refusal of the one that is back
+  first reaches the turn and cross-provider failover applies as before. While
+  every login rests, a request goes to that one, so a turn that waits for a
+  limit to lift waits for the right login. Native CLI routes and single
   logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
   sub-second rounding, and daemon-wide shared-state reporting. Verify with
   `cargo test --locked -p ocean-agent --lib account_pool`.

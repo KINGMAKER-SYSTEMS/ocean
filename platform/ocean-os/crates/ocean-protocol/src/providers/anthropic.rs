@@ -17,9 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::in_stream_error;
 use crate::providers::Provider;
-use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
-};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
@@ -846,40 +844,7 @@ impl Provider for AnthropicProvider {
                         for (k, v) in extra_headers {
                             req = req.header(k, v);
                         }
-                        let r = match req.json(&body).send().await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                return if e.is_timeout() || e.is_connect() {
-                                    Attempt::Retry {
-                                        error: Error::from(e),
-                                        retry_after: None,
-                                    }
-                                } else {
-                                    Attempt::Fatal(Error::from(e))
-                                }
-                            }
-                        };
-                        let status = r.status();
-                        if status.is_success() {
-                            return Attempt::Ok(r);
-                        }
-                        let retry_after = r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(parse_retry_after);
-                        let body = r.text().await.unwrap_or_default();
-                        let err = Error::ProviderError {
-                            status: status.as_u16(),
-                            body,
-                        };
-                        match classify_response(status.as_u16(), provider_error_body(&err)) {
-                            Some(_) => Attempt::Retry {
-                                error: err,
-                                retry_after,
-                            },
-                            None => Attempt::Fatal(err),
-                        }
+                        Attempt::from_send(req.json(&body).send().await).await
                     }
                 },
             )
