@@ -278,9 +278,13 @@ fn described(hands: &Hands, look: &Look, changed: Option<bool>) -> String {
 }
 
 fn observe(hands: &mut Hands, picture: bool) -> Result<AgentToolResult, String> {
-    let look = hands.look()?;
+    let mut look = if picture { hands.look()? } else { hands.glance()? };
+    let picture = picture || look.elements.as_ref().is_none_or(|table| table.is_empty());
+    if picture && look.frame.jpeg.is_empty() {
+        look = hands.look()?;
+    }
     let mut content = vec![Content::text(described(hands, &look, None))];
-    if picture || look.elements.as_ref().is_none_or(|table| table.is_empty()) {
+    if picture {
         content.push(Content::Image {
             data: base64::engine::general_purpose::STANDARD.encode(&look.frame.jpeg),
             mime_type: "image/jpeg".into(),
