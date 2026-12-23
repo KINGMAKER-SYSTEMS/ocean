@@ -1352,8 +1352,15 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 ## Verification
 
 - Legacy Chromium URL filtering and frame timestamp tests live in
-  `browser_stream.rs`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
+  `browser_stream.rs`. `GET /v1/browser/screencast` takes an optional
+  `session_id` query and `POST /v1/browser/input` an optional `session_id`
+  field. A named session attaches only to that session's live profile
+  (`attach_running_dir`); an unknown id answers `no-browser`. Omitting it
+  follows the active session, or the shared profile while agents still share
+  one Chrome. Idle session browsers are reaped until shutdown, and graceful
+  exit calls `shutdown_browsers`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
   without the feature, the filter runs against `browser_stream_stub.rs` instead.
+  Per-session tab isolation and profile cleanup: `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation`.
 
 - `cargo test -p ocean-daemon observatory_adapter::tests` checks the adapter's
   redaction and fixed reroute codes, including case-insensitivity and precedence.
