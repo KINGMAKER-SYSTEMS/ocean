@@ -302,6 +302,74 @@ class GatewayTests(unittest.TestCase):
         sock.sendall(f"GET {self.prefix()}/json HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         self.assertIn(b" 200 ", recv_until(sock, b"\r\n\r\n"))
 
+    def connect(self, port, source="127.0.0.1"):
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0))
+        self.addCleanup(sock.close)
+        return sock
+
+    def valid_request(self):
+        return f"GET {self.prefix()}/json HTTP/1.1\r\nHost: x\r\n\r\n".encode()
+
+    def test_one_address_with_many_unproven_connections_gets_503_while_another_connects(self):
+        port = self.small_gateway(max_unproven_per_address=2)
+        held = [self.connect(port) for _ in range(2)]  # connected, never show a capability
+        time.sleep(0.2)
+        extra = self.connect(port)
+        self.assertTrue(recv_until(extra, b"\r\n\r\n").startswith(b"HTTP/1.1 503 "))
+        try:
+            other = self.connect(port, source="127.0.0.2")  # a second address still connects
+        except OSError:
+            self.skipTest("no 127.0.0.2 loopback alias here; the counting test below covers it")
+        other.sendall(self.valid_request())
+        self.assertIn(b" 200 ", recv_until(other, b"\r\n\r\n"))
+        self.assertEqual(len(held), 2)
+
+    def test_unproven_limit_counts_each_address_on_its_own(self):
+        server = gateway.GatewayServer(("127.0.0.1", 0), self.service, max_unproven_per_address=1)
+        self.addCleanup(server.server_close)
+        first, second = object(), object()
+        self.assertTrue(server.admit_unproven(first, "10.0.0.1"))
+        self.assertFalse(server.admit_unproven(second, "10.0.0.1"))
+        self.assertTrue(server.admit_unproven(second, "10.0.0.2"))
+        server.settle_unproven(first)
+        self.assertTrue(server.admit_unproven(object(), "10.0.0.1"))
+        server.settle_unproven(second)
+        server.settle_unproven(second)  # settling twice is harmless
+        self.assertTrue(server.admit_unproven(object(), "10.0.0.2"))
+
+    def test_many_valid_connections_from_one_address_still_work(self):
+        port = self.small_gateway(max_unproven_per_address=1)
+        socks = []
+        for _ in range(4):
+            sock = self.connect(port)
+            sock.sendall((f"GET {self.prefix()}/devtools/browser/fake-alpha HTTP/1.1\r\n"
+                          "Host: pool.test:1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+            self.assertIn(b" 101 ", recv_until(sock, b"\r\n\r\n").split(b"\r\n")[0])
+            socks.append(sock)
+        for sock in socks:
+            sock.sendall(b"\x81\x02ok")
+            self.assertEqual(recv_until(sock, b"ok"), b"\x81\x02ok")
+
+    def test_closed_unproven_connections_free_their_place(self):
+        port = self.small_gateway(max_unproven_per_address=2)
+        held = [self.connect(port) for _ in range(2)]
+        time.sleep(0.2)
+        self.assertTrue(recv_until(self.connect(port), b"\r\n\r\n").startswith(b"HTTP/1.1 503 "))
+        held[0].close()
+        deadline = time.monotonic() + 3
+        while True:
+            sock = self.connect(port)
+            try:
+                sock.sendall(self.valid_request())
+            except OSError:
+                pass
+            reply = recv_until(sock, b"\r\n\r\n")
+            if reply.startswith(b"HTTP/1.1 200 "):
+                break
+            self.assertLess(time.monotonic(), deadline, reply)
+            time.sleep(0.05)
+
     def test_a_client_half_close_still_gets_the_reply(self):
         sock = self.raw(f"POST {self.prefix()}/json HTTP/1.1\r\nHost: x\r\nX-Delay: 1\r\n"
                         f"Content-Length: 5\r\n\r\nhello".encode())
