@@ -802,7 +802,9 @@ target.
   use the marker's request id, prompt and start/finish times, replacing only the
   accepted-user transcript checkpoint or appending one pre-transcript turn.
   Interrupted turns fail with fixed `daemon_restarted` context; markerless and
-  unfinished successor admissions are not inferred to be interrupted. Verify
+  unfinished successor admissions are not inferred to be interrupted. Only a
+  `user` entry with text or images begins an SDK turn (`begins_turn`); one with
+  neither is a runtime note inside a turn. Verify
   `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`
   and the same command with the `durable_session_detail` filter.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.

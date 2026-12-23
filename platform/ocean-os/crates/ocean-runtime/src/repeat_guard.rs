@@ -2,9 +2,9 @@
 //!
 //! A round "repeats" when the model made exactly the same tool calls (names and
 //! arguments) and got exactly the same results as the previous round. After
-//! [`NOTE_AFTER`] identical rounds in a row the next round's system prompt tells
-//! the model it is looping; after [`SYNTHESIZE_AFTER`] the loop switches to the
-//! existing tools-off final synthesis round for the rest of the turn. Nothing is
+//! [`NOTE_AFTER`] identical rounds in a row a runtime note tells the model it is
+//! looping; after [`SYNTHESIZE_AFTER`] the loop switches to the existing
+//! tools-off final synthesis round for the rest of the turn. Nothing is
 //! rewritten in the transcript and no tool is run or skipped by this guard.
 
 use std::collections::hash_map::DefaultHasher;
@@ -12,16 +12,16 @@ use std::hash::{Hash, Hasher};
 
 use ocean_protocol::{Content, Message};
 
-pub(crate) const NOTE_AFTER: u32 = 3;
+const NOTE_AFTER: u32 = 3;
 pub(crate) const SYNTHESIZE_AFTER: u32 = 6;
 /// A round whose tools ran at least this long is waiting on real work (a
 /// build, a subagent, a `sleep` before a status check), not looping, so it
 /// resets the count instead of adding to it.
 pub(crate) const WAITING_ROUND: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) const LOOP_NOTE: &str = "[Ocean runtime: your last tool calls repeated the same calls \
-with the same results several times in a row. Repeating them again will not change the outcome. \
-Try a different approach, or reply to the user with what you have.]";
+const LOOP_NOTE: &str = "your last tool calls repeated the same calls with the same results \
+several times in a row. Repeating them again will not change the outcome. Try a different \
+approach, or reply to the user with what you have.";
 
 /// Closing sentence for a reply cut short by the guard (instead of the
 /// step-limit sentence). The turn's machine stop reason is
@@ -32,6 +32,7 @@ pub(crate) const LOOP_STOP_NOTE: &str = "I stopped because the same step kept re
 pub(crate) struct RepeatGuard {
     last: Option<u64>,
     count: u32,
+    noted: bool,
 }
 
 impl RepeatGuard {
@@ -43,27 +44,24 @@ impl RepeatGuard {
     /// to a dead host, a hung server) is not waiting on progress, so it still
     /// counts as a repeat.
     pub(crate) fn observe(&mut self, messages: &[Message], waited: bool) -> u32 {
-        if waited && !round_all_errors(messages) {
-            self.last = None;
-            self.count = 0;
-            return 0;
-        }
-        match round_signature(messages) {
-            Some(signature) if self.last == Some(signature) => self.count += 1,
-            Some(signature) => {
-                self.last = Some(signature);
-                self.count = 1;
-            }
-            None => {
-                self.last = None;
-                self.count = 0;
-            }
-        }
+        let waiting = waited && !round_all_errors(messages);
+        let signature = round_signature(messages).filter(|_| !waiting);
+        self.count = match signature {
+            Some(_) if signature == self.last => self.count + 1,
+            Some(_) => 1,
+            None => 0,
+        };
+        self.last = signature;
+        self.noted &= self.count >= NOTE_AFTER;
         self.count
     }
 
-    pub(crate) fn count(&self) -> u32 {
-        self.count
+    /// The advice due once the count has reached [`NOTE_AFTER`]: given one time,
+    /// and again only after the count has dropped below that.
+    pub(crate) fn take_note(&mut self) -> Option<&'static str> {
+        let due = self.count >= NOTE_AFTER && !self.noted;
+        self.noted |= due;
+        due.then_some(LOOP_NOTE)
     }
 }
 
@@ -184,7 +182,7 @@ mod tests {
             history.extend(round(json!({"cmd": "status"}), "still running"));
             guard.observe(&history, false);
         }
-        assert_eq!(guard.count(), 5);
+        assert_eq!(guard.count, 5);
         history.extend(round(json!({"cmd": "status"}), "still running"));
         assert_eq!(guard.observe(&history, true), 0, "a slow poll resets");
         history.extend(round(json!({"cmd": "status"}), "still running"));
@@ -198,7 +196,36 @@ mod tests {
         assert_eq!(guard.observe(&history, false), 1);
         history.push(Message::user_text("new instruction"));
         assert_eq!(guard.observe(&history, false), 0);
-        assert_eq!(guard.count(), 0);
+        assert_eq!(guard.count, 0);
+    }
+
+    #[test]
+    fn the_note_is_due_once_per_run_of_repeats() {
+        let mut guard = RepeatGuard::default();
+        let mut history = Vec::new();
+        let mut observe = |guard: &mut RepeatGuard, result: &str| {
+            history.extend(round(json!({}), result));
+            guard.observe(&history, false);
+        };
+        for _ in 1..NOTE_AFTER {
+            observe(&mut guard, "same");
+            assert_eq!(guard.take_note(), None);
+        }
+        observe(&mut guard, "same");
+        observe(&mut guard, "same");
+        assert_eq!(
+            guard.take_note(),
+            Some(LOOP_NOTE),
+            "still due a round later"
+        );
+        assert_eq!(guard.take_note(), None);
+        observe(&mut guard, "same");
+        assert_eq!(guard.take_note(), None, "the same run gets no second note");
+
+        for _ in 0..NOTE_AFTER {
+            observe(&mut guard, "changed");
+        }
+        assert_eq!(guard.take_note(), Some(LOOP_NOTE), "a new run gets its own");
     }
 
     fn tool_result(name: &str, text: &str, is_error: bool) -> Message {

@@ -2600,11 +2600,12 @@ fn bulk_call(id: &str) -> Turn {
     )]
 }
 
-/// The user text of every `User` message in one provider request.
+/// What the operator wrote in one provider request, message by message.
 fn user_texts(context: &Context) -> Vec<String> {
     context
         .messages
         .iter()
+        .filter(|message| !message.is_runtime_note())
         .filter_map(|message| match message {
             Message::User { content, .. } => {
                 Some(content.iter().filter_map(Content::as_text).collect())
@@ -3327,8 +3328,42 @@ async fn component_render_without_props_runs_through_the_loop() {
     assert!(!text.contains("missing required"), "{text}");
 }
 
+/// The text of every runtime note among `messages`.
+fn runtime_notes(messages: &[Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .filter(|message| message.is_runtime_note())
+        .filter_map(|message| match message {
+            Message::User { content, .. } => content[0].as_text(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every request starts with exactly the rows of the request before it, so a
+/// provider's cache of the earlier one still counts.
+fn assert_requests_only_append(contexts: &[Context]) {
+    let requests: Vec<Vec<Value>> = contexts
+        .iter()
+        .map(|context| {
+            context
+                .messages
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap())
+                .collect()
+        })
+        .collect();
+    for (i, pair) in requests.windows(2).enumerate() {
+        assert!(
+            pair[1].starts_with(&pair[0]),
+            "request {} changed a row that request {i} sent",
+            i + 1
+        );
+    }
+}
+
 // ===========================================================================
-// Repeated identical tool rounds: an advisory system note after 3 in a row,
+// Repeated identical tool rounds: an advisory runtime note after 3 in a row,
 // then the existing tools-off synthesis round after 6. Every call the model
 // made before that still ran normally; the guard never skips or rewrites one.
 // ===========================================================================
@@ -3368,17 +3403,24 @@ async fn repeated_identical_tool_rounds_get_a_note_then_the_synthesis_round() {
     assert!(!run.stopped_at_turn_limit);
     assert_eq!(run.stop_reason, "repeat");
     let contexts = provider.contexts();
-    let prompt = |i: usize| contexts[i].system_prompt.clone().unwrap_or_default();
-    for i in 0..3 {
-        assert!(
-            !prompt(i).contains("repeated the same calls"),
-            "no note before 3 repeats (request {i})"
+    assert_requests_only_append(&contexts);
+    for (i, context) in contexts.iter().enumerate() {
+        let notes = runtime_notes(&context.messages);
+        assert_eq!(
+            notes.len(),
+            usize::from(i >= 3),
+            "one note, after 3 repeats (request {i})"
         );
+        assert!(notes
+            .iter()
+            .all(|note| note.contains("repeated the same calls")));
     }
-    for (i, context) in contexts.iter().enumerate().take(6).skip(3) {
-        assert!(
-            prompt(i).contains("repeated the same calls"),
-            "note after 3 repeats (request {i})"
+    let (synthesis, before) = contexts.split_last().unwrap();
+    for (i, context) in before.iter().enumerate() {
+        assert_eq!(
+            context.system_prompt.as_deref(),
+            Some("test system"),
+            "the note is no part of the system prompt (request {i})"
         );
         assert!(
             !context.tools.is_empty(),
@@ -3386,14 +3428,115 @@ async fn repeated_identical_tool_rounds_get_a_note_then_the_synthesis_round() {
         );
     }
     assert!(
-        contexts[6].tools.is_empty(),
+        synthesis.tools.is_empty(),
         "tools hidden on the synthesis round"
     );
-    assert!(prompt(6).contains("tool-call budget is exhausted"));
+    assert!(synthesis
+        .system_prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.contains("tool-call budget is exhausted")));
     assert_eq!(
         last_assistant_text(&run.messages),
         "summary\n\nI stopped because the same step kept repeating."
     );
+}
+
+/// Runs a turn whose model calls `echo` with `args(round)` in every round that
+/// has tools and answers in the last one, and returns the provider requests, the
+/// transcript and the events.
+async fn run_to_the_round_limit(
+    max_turns: u32,
+    args: impl Fn(u32) -> Value,
+) -> (Vec<Context>, Vec<Message>, Vec<AgentEvent>) {
+    let mut turns: Vec<Turn> = (1..max_turns)
+        .map(|round| {
+            vec![done(
+                vec![tool_call(&format!("call-{round}"), "echo", args(round))],
+                StopReason::ToolUse,
+            )]
+        })
+        .collect();
+    turns.push(vec![done(vec![Content::text("done")], StopReason::Stop)]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg = base_config(provider.clone())
+        .with_max_turns(max_turns)
+        .with_tools(vec![Arc::new(EchoTool {
+            ran: Arc::default(),
+        })]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent(&cfg, user("keep going"), Some(tx))
+        .await
+        .expect("the turn completes");
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), max_turns as usize);
+    (contexts, run.messages, collect_events(&mut rx))
+}
+
+#[tokio::test]
+async fn a_long_turn_is_warned_twice_before_its_tools_are_switched_off() {
+    let (contexts, messages, events) =
+        run_to_the_round_limit(40, |round| serde_json::json!({ "round": round })).await;
+
+    let (last, with_tools) = contexts.split_last().unwrap();
+    assert!(last.tools.is_empty());
+    for (i, context) in with_tools.iter().enumerate() {
+        assert!(!context.tools.is_empty(), "request {i}");
+        assert_eq!(
+            context.system_prompt.as_deref(),
+            Some("test system"),
+            "request {i}"
+        );
+        let left = with_tools.len() - i;
+        let notes = runtime_notes(&context.messages);
+        let expected = usize::from(left <= 10) + usize::from(left <= 3);
+        assert_eq!(notes.len(), expected, "request {i}");
+        if [10, 3].contains(&left) {
+            let newest = notes.last().unwrap();
+            let text = format!("[Ocean runtime: {left} more rounds with tools in this turn");
+            assert!(newest.starts_with(&text), "{newest}");
+        }
+    }
+
+    // Each warning is saved before its round starts, in a checkpoint of its own,
+    // and the model is sent exactly the saved rows.
+    let checkpoints: Vec<&Vec<Message>> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TurnCheckpoint { messages, .. } => Some(messages),
+            _ => None,
+        })
+        .collect();
+    let with_warning: Vec<usize> = checkpoints
+        .iter()
+        .filter(|rows| rows.iter().any(Message::is_runtime_note))
+        .map(|rows| rows.len())
+        .collect();
+    assert_eq!(with_warning, [1, 1]);
+    let saved: Vec<&Message> = checkpoints.into_iter().flatten().collect();
+    assert_eq!(serde_json::json!(saved), serde_json::json!(messages[1..]));
+    assert_requests_only_append(&contexts);
+    assert_eq!(
+        serde_json::json!(last.messages),
+        serde_json::json!(messages[..messages.len() - 1])
+    );
+}
+
+#[tokio::test]
+async fn a_short_turn_gets_no_warning() {
+    let (_, messages, _) =
+        run_to_the_round_limit(4, |round| serde_json::json!({ "round": round })).await;
+    assert_eq!(runtime_notes(&messages), [""; 0]);
+}
+
+#[tokio::test]
+async fn notes_due_in_the_same_round_share_one_message() {
+    // Rounds 6, 7 and 8 are the same, and before round 9 three are left.
+    let (_, messages, _) =
+        run_to_the_round_limit(12, |round| serde_json::json!({ "round": round.min(6) })).await;
+    let notes = runtime_notes(&messages);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("repeated the same calls"));
+    assert!(notes[0].contains("3 more rounds with tools in this turn"));
 }
 
 // A status-check tool that takes real time (a build or subagent poll).
@@ -3451,13 +3594,9 @@ async fn slow_identical_polls_are_waiting_not_a_loop() {
     assert_eq!(ran.load(Ordering::SeqCst), 7);
     assert_eq!(provider.call_count(), 8);
     for (i, context) in provider.contexts().iter().enumerate() {
-        let prompt = context.system_prompt.clone().unwrap_or_default();
-        assert!(
-            !prompt.contains("repeated the same calls"),
-            "no note on request {i}"
-        );
         assert!(!context.tools.is_empty(), "tools kept on request {i}");
     }
+    assert_eq!(runtime_notes(&run.messages), [""; 0]);
     assert_eq!(last_assistant_text(&run.messages), "build finished");
 }
 
@@ -3559,11 +3698,7 @@ async fn slow_identical_failures_still_trip_the_guard() {
     assert_eq!(ran.load(Ordering::SeqCst), 6);
     let contexts = provider.contexts();
     assert_eq!(contexts.len(), 7, "stopped after six repeats");
-    assert!(contexts[3]
-        .system_prompt
-        .clone()
-        .unwrap_or_default()
-        .contains("repeated the same calls"));
+    assert!(contexts[3].messages.last().unwrap().is_runtime_note());
     assert!(contexts[6].tools.is_empty(), "summary round has no tools");
     assert!(last_assistant_text(&run.messages).starts_with("host is down"));
 }

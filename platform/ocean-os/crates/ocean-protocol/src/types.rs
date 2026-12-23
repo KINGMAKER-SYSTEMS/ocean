@@ -132,12 +132,32 @@ pub struct ToolResultMessage {
     pub timestamp: i64,
 }
 
+/// What every [`Message::runtime_note`] starts with.
+pub const RUNTIME_NOTE_PREFIX: &str = "[Ocean runtime: ";
+
 impl Message {
     pub fn user_text(s: impl Into<String>) -> Self {
         Message::User {
             content: vec![Content::text(s)],
             timestamp: now_ms(),
         }
+    }
+
+    /// Advice from the runtime to the model in the middle of a turn. It is a
+    /// row of its own after a round's tool results, so nothing the provider has
+    /// already cached changes. The model reads it as a user message; a reader
+    /// of the saved session must not take it for something a person said (see
+    /// [`Message::is_runtime_note`]).
+    pub fn runtime_note(text: &str) -> Self {
+        Self::user_text(format!("{RUNTIME_NOTE_PREFIX}{text}]"))
+    }
+
+    pub fn is_runtime_note(&self) -> bool {
+        let Message::User { content, .. } = self else {
+            return false;
+        };
+        matches!(content.as_slice(), [Content::Text { text }]
+            if text.starts_with(RUNTIME_NOTE_PREFIX) && text.ends_with(']'))
     }
 }
 
@@ -1040,5 +1060,36 @@ mod tests {
         assert!(
             matches!(Message::user_text("hello"), Message::User { content, .. } if content == vec![Content::text("hello")])
         );
+    }
+
+    #[test]
+    fn a_runtime_note_is_told_apart_from_what_a_person_sent() {
+        let note = Message::runtime_note("3 more rounds.");
+        assert!(
+            matches!(&note, Message::User { content, .. } if *content == vec![Content::text("[Ocean runtime: 3 more rounds.]")])
+        );
+        assert!(note.is_runtime_note());
+        let reloaded: Message =
+            serde_json::from_value(serde_json::to_value(&note).unwrap()).unwrap();
+        assert!(reloaded.is_runtime_note(), "a saved note is still one");
+
+        for text in [
+            "hello",
+            "[TUI] [Ocean runtime: 3 more rounds.]",
+            "[Ocean runtime: 3 more rounds.] What does this mean?",
+        ] {
+            assert!(!Message::user_text(text).is_runtime_note(), "{text}");
+        }
+        let with_picture = Message::User {
+            content: vec![
+                Content::text("[Ocean runtime: 3 more rounds.]"),
+                Content::Image {
+                    data: "AA==".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+            timestamp: 0,
+        };
+        assert!(!with_picture.is_runtime_note());
     }
 }

@@ -800,6 +800,19 @@ class OceanSubagentTests(unittest.TestCase):
             fields = module.Subagents._output_fields(run, "completed", session)
             self.assertEqual(fields, {"output": "  legacy report\n"})
 
+    def test_a_runtime_note_does_not_hide_the_output_of_a_stopped_turn(self):
+        session = {"transcript": [
+            {"role": "assistant", "text": "an earlier turn"},
+            {"role": "user", "text": "", "images": [{"mime_type": "image/png"}]},
+            {"role": "assistant", "text": "found the cause"},
+            {"role": "tool", "text": "output"},
+            {"role": "user", "text": ""},
+        ]}
+        fields = module.Subagents._output_fields({}, "failed", session)
+        self.assertEqual(fields, {"output": "found the cause"})
+        del session["transcript"][2]
+        self.assertEqual(module.Subagents._output_fields({}, "failed", session), {})
+
     def test_follow_up_reuses_session_and_cancel_uses_turn_id(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
             manager = self.manager(root, daemon)

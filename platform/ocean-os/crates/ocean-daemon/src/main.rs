@@ -10795,12 +10795,18 @@ fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
     }
 }
 
+/// Whether a transcript entry begins a turn. A `user`-role entry with neither
+/// text nor an image is a note the runtime wrote into a running turn.
+fn begins_turn(entry: &ocean_core::SessionTranscriptEntry) -> bool {
+    entry.role == "user" && !(entry.text.is_empty() && entry.images.is_empty())
+}
+
 /// Derive the SDK `AgentTurn` list from a persisted session transcript.
 ///
 /// A "turn" is one operator instruction plus its execution. The transcript
-/// records messages by role; each `user`-role entry begins a turn whose prompt
-/// is that entry's text. The turn is considered completed once the session is
-/// no longer running. Returned newest-first to match the documented contract.
+/// records messages by role; each entry that [`begins_turn`] gives a turn whose
+/// prompt is that entry's text. The turn is considered completed once the session
+/// is no longer running. Returned newest-first to match the documented contract.
 fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec<AgentTurn> {
     let sid = sdk_sid(session.id);
     let session_running = matches!(
@@ -10812,7 +10818,7 @@ fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec
     let user_entries: Vec<&ocean_core::SessionTranscriptEntry> = session
         .transcript
         .iter()
-        .filter(|e| e.role == "user")
+        .filter(|entry| begins_turn(entry))
         .collect();
     let last_idx = user_entries.len().saturating_sub(1);
     let mut turns: Vec<AgentTurn> = user_entries
@@ -10876,10 +10882,10 @@ fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec
         // or a text match (prompts may repeat). Never relabel another turn.
         let accepted_index = marker.accepted_user_boundary.and_then(|boundary| {
             let index = boundary.checked_sub(1)?;
-            (session.transcript.get(index)?.role == "user").then(|| {
+            begins_turn(session.transcript.get(index)?).then(|| {
                 session.transcript[..index]
                     .iter()
-                    .filter(|entry| entry.role == "user")
+                    .filter(|entry| begins_turn(entry))
                     .count()
             })
         });
@@ -14957,6 +14963,45 @@ mod tests {
             serde_json::to_value(&again[1]).unwrap(),
             serde_json::to_value(turn).unwrap()
         );
+    }
+
+    #[test]
+    fn turns_from_detail_gives_a_runtime_note_no_turn_of_its_own() {
+        // A note in the first turn shifts the second turn's saved row by one.
+        let mut detail = interrupted_detail_fixture();
+        detail
+            .transcript
+            .insert(1, transcript_entry("user", "", 1_500));
+        detail.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(4);
+        let marker = detail.durable_turn.clone().unwrap();
+        let turns = turns_from_detail(&detail, &[]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, AgentTurnId(marker.request_id));
+        assert_eq!(turns[0].prompt, marker.prompt);
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[1].prompt, "first ask");
+        assert_eq!(turns[1].status, AgentTurnStatus::Completed);
+
+        // A marker that points at the note replaces no turn.
+        detail.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(2);
+        let turns = turns_from_detail(&detail, &[]);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].id, AgentTurnId(marker.request_id));
+        assert_eq!(turns[1].prompt, "second ask");
+
+        // A note as the newest row leaves the running turn the real one.
+        let mut running = detail_fixture(SessionRunState::Running);
+        running.transcript.push(transcript_entry("user", "", 4_500));
+        let turns = turns_from_detail(&running, &[]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].prompt, "second ask");
+        assert_eq!(turns[0].status, AgentTurnStatus::Running);
+
+        // An image sent without words is still a turn.
+        running.transcript[4].images = vec![ocean_core::ImageMeta {
+            mime_type: "image/png".into(),
+        }];
+        assert_eq!(turns_from_detail(&running, &[]).len(), 3);
     }
 
     #[test]

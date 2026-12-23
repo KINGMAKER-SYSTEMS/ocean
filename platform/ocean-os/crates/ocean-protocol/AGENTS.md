@@ -137,6 +137,13 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   omits private reasoning and visible assistant text alongside tool calls, and
   preserves image parts on vision routes. Add a user continuation if trimming
   removed every user message.
+- A runtime note (`Message::runtime_note`) is advice from the runtime to the
+  model inside a turn, saved as a user message with a fixed wrapper.
+  `Message::is_runtime_note` is the one test for it; whatever reads saved rows
+  must not show or count a note as something a person sent. On a local route
+  (`local_provider`) `convert_messages` adds it to the tool result before it,
+  because the chat templates of some local models refuse a user message there.
+  Verify with `cargo test --locked -p ocean-protocol --lib runtime_note`.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - Ollama reads MiMo V2 tool arguments only as `<parameter=...>` tags and drops
   the JSON form without an error, so `build_body` names the format in the system

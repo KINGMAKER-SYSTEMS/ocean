@@ -88,18 +88,29 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
   missing_required component_render`.
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
-  (same calls, arguments and results). After 3 in a row the next round's system
-  prompt carries an advisory note; after 6 the turn switches (sticky) to the
-  existing tools-off final synthesis round and the reply ends with a
-  loop-specific sentence. After it trips the turn gets the step limit's budget
-  (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round whose tools ran at
-  least `WAITING_ROUND` (10 s) with at least one successful result is waiting
-  on real work and resets the count; a slow round where every call failed
-  still counts, and a fast poll (under 10 s) counts as a repeat by design.
-  The machine `stop_reason` is `repeat` (a real step limit stays `max_turns`);
-  every consumer handles the two alike. No call is skipped or
+  (same calls, arguments and results). After 3 in a row the model gets one
+  runtime note, and another only after the count has dropped below 3; after 6
+  the turn switches (sticky) to the existing tools-off final synthesis round and
+  the reply ends with a loop-specific sentence. After it trips the turn gets the
+  step limit's budget (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round
+  whose tools ran at least `WAITING_ROUND` (10 s) with at least one successful
+  result is waiting on real work and resets the count; a slow round where every
+  call failed still counts, and a fast poll (under 10 s) counts as a repeat by
+  design. The machine `stop_reason` is `repeat` (a real step limit stays
+  `max_turns`); every consumer handles the two alike. No call is skipped or
   rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
   repeated_identical slow_identical forced_synthesis`.
+- Advice that comes up in the middle of a turn goes to the model as a runtime
+  note (`Message::runtime_note`), never into the system prompt: a changed system
+  prompt costs the provider's cache of the whole request. The loop adds the notes
+  that are due as one message at the top of a round, after steering, only when
+  the round has tools and the newest row is a tool result, and checkpoints it at
+  once. No code may take a note for what the operator wrote, and the trim keeps
+  the newest tool results before it. `src/step_warnings.rs` tells the model twice
+  how many rounds with tools are left: at 10 (or a quarter of `max_turns` if that
+  is less) and at 3. Turns of fewer than 12 rounds get no warning. Regressions:
+  `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due`,
+  `--test steering runtime_note` and `--test trim_invariants`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.

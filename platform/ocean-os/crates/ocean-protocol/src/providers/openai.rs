@@ -544,6 +544,7 @@ fn convert_messages(
     dynamic_declarations: &[crate::types::DynamicToolDeclaration],
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
+    let local = local_provider(&model.provider, &model.base_url);
     let replay_kimi_reasoning = model.supports_dynamic_tools();
     let replay_deepseek_reasoning = model.provider == "deepseek";
     let mut out: Vec<Value> = Vec::new();
@@ -562,6 +563,18 @@ fn convert_messages(
         }
         match m {
             Message::User { content, .. } => {
+                // The chat templates of some local models (Gemma, Mistral Nemo)
+                // refuse a user message right after a tool result, and the
+                // server then fails the request. There a note joins the result.
+                let result = out
+                    .last_mut()
+                    .filter(|row| local && m.is_runtime_note() && row["role"] == "tool");
+                if let Some(result) = result {
+                    let output = result["content"].as_str().unwrap_or_default();
+                    let note: String = content.iter().filter_map(Content::as_text).collect();
+                    result["content"] = json!(format!("{output}\n\n{note}"));
+                    continue;
+                }
                 // If any image is present AND the model takes image parts, emit
                 // the content-array form so vision turns survive. Otherwise keep
                 // the text form — strict text-only backends (DeepSeek, Kimi,
@@ -4445,6 +4458,66 @@ mod tests {
                 assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
             }
         }
+    }
+
+    #[test]
+    fn a_runtime_note_joins_the_tool_result_on_local_routes_only() {
+        let sent_after_a_tool_result = |provider: &str, base_url: &str, row: Message| {
+            let model = Model::openai_compat(provider, "m", base_url, 32_768, 2_048);
+            let call = Content::ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            };
+            let context = Context {
+                messages: vec![
+                    Message::user_text("go"),
+                    assistant_row(provider, "m", vec![call]),
+                    Message::ToolResult(crate::ToolResultMessage {
+                        tool_call_id: "call_1".into(),
+                        tool_name: "read".into(),
+                        content: vec![Content::text("output")],
+                        is_error: false,
+                        timestamp: 0,
+                    }),
+                    row,
+                ],
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            body["messages"].as_array().unwrap()[2..]
+                .iter()
+                .map(|row| (row["role"].clone(), row["content"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let note = || Message::runtime_note("3 more rounds.");
+        let local = "http://localhost/v1";
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            assert_eq!(
+                sent_after_a_tool_result(provider, local, note()),
+                [(
+                    json!("tool"),
+                    json!("output\n\n[Ocean runtime: 3 more rounds.]")
+                )],
+                "{provider}"
+            );
+        }
+        assert_eq!(
+            sent_after_a_tool_result("deepseek", "https://api.deepseek.com/v1", note()),
+            [
+                (json!("tool"), json!("output")),
+                (json!("user"), json!("[Ocean runtime: 3 more rounds.]"))
+            ]
+        );
+        assert_eq!(
+            sent_after_a_tool_result("ollama", local, Message::user_text("stop")),
+            [
+                (json!("tool"), json!("output")),
+                (json!("user"), json!("stop"))
+            ],
+            "what a person sent stays a message of its own"
+        );
     }
 
     // GLM takes a TOP-LEVEL reasoning_effort. The nested DeepSeek shape was

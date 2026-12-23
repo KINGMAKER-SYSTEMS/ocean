@@ -822,11 +822,12 @@ class Controller:
             if not isinstance(session,dict): return None
             rows = session.get('transcript',[])
             if not isinstance(rows,list): return None
-            newest_user = next((r for r in reversed(rows) if isinstance(r,dict) and r.get('role')=='user'),None)
+            # A user row with neither text nor images is a note from the runtime, not a prompt.
+            rows = [r for r in rows if isinstance(r,dict) and (r.get('role')!='user' or r.get('text') or r.get('images'))]
+            newest_user = next((r for r in reversed(rows) if r.get('role')=='user'),None)
             if not job.get('prompt_hash') or not newest_user or not isinstance(newest_user.get('text'),str) or hashlib.sha256(newest_user['text'].encode()).hexdigest()!=job['prompt_hash'] or type(newest_user.get('timestamp_ms')) is not int or newest_user['timestamp_ms']<int(job['started']*1000):
                 return None
             for row in reversed(rows):
-                if not isinstance(row,dict): continue
                 if row.get('role') == 'user': return None
                 if row.get('role') == 'assistant' and isinstance(row.get('text'),str) and row['text'].strip():
                     raw = row['text'].strip().encode()

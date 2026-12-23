@@ -397,15 +397,16 @@ def validate_thinking_level(value: Any) -> str | None:
 def last_assistant_text(session: dict[str, Any], *, final_only: bool = False) -> str | None:
     """The newest assistant text of the latest turn.
 
-    The scan stops at the newest user row. The daemon saves a turn's prompt
+    The scan stops at the newest prompt. The daemon saves a turn's prompt
     before any provider call, so anything older belongs to an earlier turn and
-    must not be reported as this one's result.
+    must not be reported as this one's result. A user row with neither text nor
+    images is a note the runtime wrote into the turn, not a prompt.
     """
     transcript = session.get("transcript", [])
     for row in reversed(transcript if isinstance(transcript, list) else []):
         if not isinstance(row, dict):
             continue
-        if row.get("role") == "user":
+        if row.get("role") == "user" and (row.get("text") or row.get("images")):
             return None
         if row.get("role") == "assistant":
             text = row.get("text")

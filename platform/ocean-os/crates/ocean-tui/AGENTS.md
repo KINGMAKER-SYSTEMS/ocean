@@ -154,7 +154,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   splash via `App::set_notice`. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
-  and resumed history leak the raw tag. `discover` filters through
+  and resumed history leak the raw tag. A saved user row that is a runtime note
+  (`is_runtime_note`, the rule of `ocean_protocol::Message::is_runtime_note`)
+  never becomes a title, a counted message or a history row. `discover` filters through
   `is_interactive_client`, keeping that interactive `surface_flag` client set
   (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
   `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy

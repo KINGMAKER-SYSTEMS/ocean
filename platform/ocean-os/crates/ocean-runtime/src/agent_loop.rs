@@ -530,6 +530,7 @@ fn latest_user_text(messages: &[Message]) -> String {
     messages
         .iter()
         .rev()
+        .filter(|message| !message.is_runtime_note())
         .find_map(|message| {
             let Message::User { content, .. } = message else {
                 return None;
@@ -816,8 +817,9 @@ pub async fn run_agent_with_history(
     // (the transcript still shows tools being used). That call is refused, and
     // the model gets exactly one more tools-off round to write its summary.
     let mut extra_synthesis_rounds: u32 = 0;
-    // Repeated identical tool rounds: note at NOTE_AFTER, then the tools-off
-    // synthesis round for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
+    let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
+    // Repeated identical tool rounds: a note, then the tools-off synthesis round
+    // for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
     let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
     let mut forced_synthesis = false;
     // Once the guard trips, the turn gets the same budget as at the real step
@@ -872,13 +874,28 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round = (turn >= config.max_turns || forced_synthesis)
-            && matches!(
-                messages[..round_message_end].last(),
-                Some(Message::ToolResult(_))
-            );
-        let loop_note =
-            !final_answer_round && repeat_guard.count() >= crate::repeat_guard::NOTE_AFTER;
+        let after_tools = matches!(
+            messages[..round_message_end].last(),
+            Some(Message::ToolResult(_))
+        );
+        let final_answer_round = after_tools && (turn >= config.max_turns || forced_synthesis);
+        // Advice for the model goes after the tool results as a row of its own,
+        // never into the system prompt: that and every row already sent stay
+        // the same, so the provider's cache holds.
+        if after_tools && !final_answer_round {
+            let note = [
+                repeat_guard.take_note().map(str::to_owned),
+                step_warnings.take_note(config.max_turns - turn),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+            if !note.is_empty() {
+                messages.push(Message::runtime_note(&note));
+                emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
+            }
+        }
         // The synthesis round was reached by the repeat guard, not the step limit.
         let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
@@ -904,11 +921,6 @@ pub async fn run_agent_with_history(
             )
         } else {
             config.system_prompt.clone()
-        };
-        let system_prompt = if loop_note {
-            format!("{system_prompt}\n\n{}", crate::repeat_guard::LOOP_NOTE)
-        } else {
-            system_prompt
         };
         let mut round_tools = if final_answer_round {
             Vec::new()
@@ -965,9 +977,9 @@ pub async fn run_agent_with_history(
         // does not count, and a local server refuses a prompt past its window.
         let latest_operator_input = match &projected {
             Some(history) => history.latest_operator_input,
-            None => provider_history
-                .iter()
-                .rposition(|message| matches!(message, Message::User { .. })),
+            None => provider_history.iter().rposition(|message| {
+                matches!(message, Message::User { .. }) && !message.is_runtime_note()
+            }),
         };
         // A session goal inside the instruction does not count toward the
         // margin: it has a size limit of its own, and a long one must not cost
@@ -3008,13 +3020,17 @@ fn trim_indices_to_context_window(
     // Walk newest → oldest, accumulating until we'd exceed the budget. Always
     // keep the last message even if it alone exceeds the budget (the provider
     // can reject an over-long single message, but dropping the live prompt is
-    // never correct).
+    // never correct). A runtime note is not that message: it comes with the
+    // tool results before it, which must not be dropped in its favor.
+    let last = messages
+        .iter()
+        .rposition(|message| !message.is_runtime_note())
+        .unwrap_or(messages.len() - 1);
     let mut used = 0usize;
     let mut keep_from = messages.len();
     for (idx, msg) in messages.iter().enumerate().rev() {
         let cost = cost(msg);
-        let is_last = idx == messages.len() - 1;
-        if !is_last && used + cost > budget {
+        if idx < last && used + cost > budget {
             break;
         }
         used += cost;
@@ -3022,7 +3038,7 @@ fn trim_indices_to_context_window(
     }
 
     // Drop leading orphan tool-results whose originating ToolCall was trimmed.
-    while keep_from < messages.len() && matches!(messages[keep_from], Message::ToolResult(_)) {
+    while keep_from <= last && matches!(messages[keep_from], Message::ToolResult(_)) {
         keep_from += 1;
     }
     // Never return empty: if dropping leading orphans ate everything, the last
@@ -3034,8 +3050,8 @@ fn trim_indices_to_context_window(
     // preferable to an invalid request. If no matching call exists anywhere
     // (never happens for histories the loop builds), the interior pairing pass
     // below will drop the orphan and we fall back to the last message.
-    if keep_from >= messages.len() {
-        keep_from = anchor_including_call_for_last(messages);
+    if keep_from > last {
+        keep_from = anchor_including_call_for_last(&messages[..=last]);
     }
 
     let suffix = &messages[keep_from..];
@@ -4712,6 +4728,15 @@ mod tests {
                 "context remains the final round"
             );
         }
+    }
+
+    #[test]
+    fn a_runtime_note_is_not_the_latest_user_text() {
+        let messages = [
+            user("find the invoice tool"),
+            Message::runtime_note("3 more rounds."),
+        ];
+        assert_eq!(latest_user_text(&messages), "find the invoice tool");
     }
 
     #[test]

@@ -28,6 +28,10 @@ use uuid::Uuid;
 /// crate directly.
 pub use ocean_protocol::ThinkingLevel;
 
+/// Start of a saved user row that is a note from the runtime to the model.
+/// Re-exported from `ocean-protocol` for clients that read raw saved rows.
+pub use ocean_protocol::RUNTIME_NOTE_PREFIX;
+
 /// [`ContextUsage::source`] for a reading taken at a completed turn's final
 /// round.
 pub const CONTEXT_SOURCE_FINAL_ROUND: &str = "provider_reported_final_round";

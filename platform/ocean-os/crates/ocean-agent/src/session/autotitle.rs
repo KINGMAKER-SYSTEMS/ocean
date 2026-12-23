@@ -69,7 +69,7 @@ pub(crate) fn completed_user_turns(session: &Session) -> usize {
     session
         .messages
         .iter()
-        .filter(|message| matches!(message, Message::User { .. }))
+        .filter(|message| matches!(message, Message::User { .. }) && !message.is_runtime_note())
         .count()
 }
 
@@ -101,7 +101,9 @@ pub(crate) fn conversation_excerpt(session: &Session) -> String {
     let mut total = 0usize;
     for message in session.messages.iter().rev() {
         let (role, raw) = match message {
-            Message::User { content, .. } => ("User", user_text(content)),
+            Message::User { content, .. } if !message.is_runtime_note() => {
+                ("User", user_text(content))
+            }
             Message::Assistant(assistant) => ("Assistant", assistant_text(&assistant.content)),
             _ => continue,
         };
@@ -430,6 +432,17 @@ mod tests {
         assert!(excerpt.contains("User: what about the linter"), "{excerpt}");
         assert!(!excerpt.contains("earlier"), "{excerpt}");
         assert!(!excerpt.contains("[TUI]"), "{excerpt}");
+    }
+
+    #[test]
+    fn a_runtime_note_is_neither_a_turn_nor_part_of_the_excerpt() {
+        let mut session = session_with(Some("tui"), None, Some(TitleSource::Auto));
+        session.messages = vec![
+            Message::user_text("[TUI] ship the patch"),
+            Message::runtime_note("3 more rounds."),
+        ];
+        assert_eq!(completed_user_turns(&session), 1);
+        assert_eq!(conversation_excerpt(&session), "User: ship the patch");
     }
 
     #[test]

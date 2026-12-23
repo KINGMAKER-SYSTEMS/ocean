@@ -103,7 +103,8 @@ legacy event rail and uses `ocean-core` types, **not** the types in this crate.
 
 It re-exports [`ThinkingLevel`] from `ocean-protocol` so you can set
 `AgentTurnRequest::thinking_level` without depending on the protocol crate
-directly. The `surface` module carries the agent-native canvas-patch types
+directly, and `RUNTIME_NOTE_PREFIX` for a client that reads raw saved rows and
+must not show the runtime's notes to the model. The `surface` module carries the agent-native canvas-patch types
 (`SurfacePatch`, `SurfacePatchEnvelope`, `CanvasId`, …) used by the
 `SurfacePatch` event.
 
@@ -262,8 +263,8 @@ can't answer.
   approval or a model change, and a frame that does not decode is refused
   `malformed`. The evaluator is pure; the daemon route that calls it is separate
   work. Contracts: `../docs/specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`.
-- **Depends on** `ocean-protocol` (for the re-exported `ThinkingLevel`),
-  `serde` / `serde_json`, `semver`, `chrono`, `uuid`. It has **no** HTTP client and **no**
+- **Depends on** `ocean-protocol` (for the re-exported `ThinkingLevel` and
+  `RUNTIME_NOTE_PREFIX`), `serde` / `serde_json`, `semver`, `chrono`, `uuid`. It has **no** HTTP client and **no**
   runtime dependency — it is pure data types. Native-extension lifecycle wire
   types and strict 65,536-byte NDJSON framing live in `extension_lifecycle`.
 - **Sibling crates:** `ocean-core` (lower-level protocol types incl. the

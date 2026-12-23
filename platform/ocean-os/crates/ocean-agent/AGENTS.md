@@ -520,6 +520,12 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
+- `SessionDetail.transcript` has one entry for each saved message, because an
+  entry's index is its message's index (search hits and accepted-user boundaries
+  use it). The entry of a runtime note (`Message::is_runtime_note`) has role
+  `user`, no text and no images. Titles, user-turn counts, the auto-title
+  excerpt, the sync snapshot and history search leave notes out. Verify with
+  `cargo test --locked -p ocean-agent --lib runtime_note`.
 - The shared session mutation mutex exposes an opaque operation lease for
   daemon admission. Interactive product/legacy/call turns and config/message/
   compact/sync routes acquire it non-blockingly before lifecycle or mutation;
