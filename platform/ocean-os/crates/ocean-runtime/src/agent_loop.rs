@@ -215,9 +215,6 @@ struct LoadedDynamicTools {
     schema_bytes: usize,
     /// Counts uses, to tell which tool was used longest ago.
     clock: u64,
-    /// Never drop a loaded tool. Kimi K3 rebuilds its list from the
-    /// transcript, where each loaded tool stays declared.
-    pinned: bool,
 }
 
 impl LoadedDynamicTools {
@@ -229,14 +226,20 @@ impl LoadedDynamicTools {
         }
     }
 
+    /// Drop a tool that a search result names as unloaded, so a rebuilt list
+    /// replays the same eviction the live search made.
+    fn forget(&mut self, name: &str) {
+        if let Some(entry) = self.entries.remove(name) {
+            self.schema_bytes = self.schema_bytes.saturating_sub(entry.schema_bytes);
+            self.names.retain(|loaded| loaded != name);
+        }
+    }
+
     /// Drop the tools used longest ago until `tool` fits, never one in `keep`.
     /// Drops nothing when that cannot make enough room. Returns the names.
     fn make_room(&mut self, tool: &ocean_protocol::Tool, keep: &HashSet<&str>) -> Vec<String> {
         let schema_bytes = serde_json::to_vec(tool).map_or(usize::MAX, |json| json.len());
-        if self.pinned
-            || self.entries.contains_key(&tool.name)
-            || schema_bytes > MAX_DYNAMIC_TOOL_SCHEMA_BYTES
-        {
+        if self.entries.contains_key(&tool.name) || schema_bytes > MAX_DYNAMIC_TOOL_SCHEMA_BYTES {
             return Vec::new();
         }
         let mut idle: Vec<_> = self
@@ -344,6 +347,42 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     )
 }
 
+/// Names a valid K3 search result reports as unloaded, in the order dropped.
+fn kimi_search_result_unloaded(messages: &[Message], index: usize) -> Vec<String> {
+    let Message::ToolResult(result) = &messages[index] else {
+        return Vec::new();
+    };
+    let text = result
+        .content
+        .iter()
+        .filter_map(Content::as_text)
+        .collect::<String>();
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.get("unloaded")?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether the assistant batch holding result `index` called `name` as `id` on Kimi K3.
+fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -> bool {
+    let Some(Message::Assistant(assistant)) = messages[..index]
+        .iter()
+        .rev()
+        .find(|message| !matches!(message, Message::ToolResult(_)))
+    else {
+        return false;
+    };
+    assistant.provider == "kimi"
+        && assistant.model == "kimi-k3"
+        && assistant.content.iter().any(|content| {
+            matches!(content, Content::ToolCall { id: called_id, name: called, .. }
+                if called_id == id && called == name)
+        })
+}
+
 fn after_tool_result_batch(messages: &[Message], result_index: usize) -> usize {
     let mut index = result_index.saturating_add(1);
     while matches!(messages.get(index), Some(Message::ToolResult(_))) {
@@ -360,50 +399,39 @@ fn reconstruct_loaded_dynamic_tools(
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let mut loaded = LoadedDynamicTools {
-        pinned: true,
-        ..Default::default()
-    };
+    let mut loaded = LoadedDynamicTools::default();
 
-    // Durable successful K3 search results are authoritative. Names only are
-    // persisted; current full schemas are resolved from this turn's registry.
+    // Replay in transcript order, so each eviction lands where the live search
+    // made it. Durable successful K3 search results are authoritative. Names
+    // only are persisted; current full schemas are resolved from this turn's registry.
     for index in 0..messages.len() {
-        let Some(matches) = kimi_search_result_matches(messages, index) else {
+        let Message::ToolResult(result) = &messages[index] else {
             continue;
         };
-        for (name, _) in matches {
-            if let Some(tool) = tool_defs.get(name.as_str()) {
-                let _ = loaded.try_add(tool);
+        if result.tool_name == DYNAMIC_SEARCH_TOOL {
+            let Some(matches) = kimi_search_result_matches(messages, index) else {
+                continue;
+            };
+            for name in kimi_search_result_unloaded(messages, index) {
+                loaded.forget(&name);
             }
-        }
-    }
-
-    // Compaction may remove a search result while retaining a later historical
-    // call. Require its paired successful result: a model can guess a name
-    // without activating it and must not gain visibility from that error.
-    for (index, message) in messages.iter().enumerate() {
-        let Message::Assistant(assistant) = message else {
-            continue;
-        };
-        if assistant.provider != "kimi" || assistant.model != "kimi-k3" {
+            for (name, _) in matches {
+                if let Some(tool) = tool_defs.get(name.as_str()) {
+                    let _ = loaded.try_add(tool);
+                }
+            }
             continue;
         }
-        let successful_results = messages[index + 1..]
-            .iter()
-            .take_while(|message| matches!(message, Message::ToolResult(_)))
-            .filter_map(|message| match message {
-                Message::ToolResult(result) if !result.is_error => Some(result),
-                _ => None,
-            });
-        for result in successful_results {
-            if let Some(tool) = tool_defs.get(result.tool_name.as_str()).filter(|_| {
-                assistant.content.iter().any(|content| {
-                    matches!(content, Content::ToolCall { id, name, .. }
-                        if id == &result.tool_call_id && name == &result.tool_name)
-                })
-            }) {
-                let _ = loaded.try_add(tool);
-            }
+        // Compaction may remove a search result while retaining a later historical
+        // call. Require its paired successful result: a model can guess a name
+        // without activating it and must not gain visibility from that error.
+        if result.is_error
+            || !kimi_batch_called(messages, index, &result.tool_call_id, &result.tool_name)
+        {
+            continue;
+        }
+        if let Some(tool) = tool_defs.get(result.tool_name.as_str()) {
+            let _ = loaded.try_add(tool);
         }
     }
     loaded
@@ -420,6 +448,18 @@ fn dynamic_declarations_for_messages(
         .collect();
     let mut declared = HashSet::new();
     let mut declarations = Vec::new();
+    // A tool is declared in its latest load epoch. One evicted and loaded again
+    // moves there, so a removed declaration is never restored at an earlier spot.
+    let mut last_load: HashMap<String, usize> = HashMap::new();
+    for message_index in 0..messages.len() {
+        for (name, already_loaded) in
+            kimi_search_result_matches(messages, message_index).unwrap_or_default()
+        {
+            if !already_loaded {
+                last_load.insert(name, message_index);
+            }
+        }
+    }
 
     // Preserve each retained search epoch as its own unchanged group.
     for message_index in 0..messages.len() {
@@ -430,7 +470,10 @@ fn dynamic_declarations_for_messages(
             .into_iter()
             .filter(|(_, already_loaded)| !already_loaded)
             .filter_map(|(name, _)| {
-                if !loaded.entries.contains_key(&name) || !declared.insert(name.clone()) {
+                if !loaded.entries.contains_key(&name)
+                    || last_load.get(&name) != Some(&message_index)
+                    || !declared.insert(name.clone())
+                {
                     return None;
                 }
                 tool_defs.get(name.as_str()).copied().cloned()
@@ -3751,11 +3794,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
             })
             .collect();
-        // Kimi K3's list, which never drops a tool.
-        let mut loaded = LoadedDynamicTools {
-            pinned: true,
-            ..Default::default()
-        };
+        let mut loaded = LoadedDynamicTools::default();
         let catalog = SearchableTool::catalog(&tools, false);
         let result = search_dynamic_tools(
             &catalog,
@@ -3797,33 +3836,108 @@ mod tests {
             "loaded registry is capped at 16"
         );
         assert!(
-            !loaded.entries.contains_key("tool19"),
-            "later matches cannot exceed the cap"
+            loaded.entries.contains_key("tool19"),
+            "a named match swaps out the least recently used tool"
         );
+    }
 
-        // TASK-17: once the registry is full, a fresh match is reported as an
-        // explicit exclusion, never silently dropped from the result list.
-        let result = search_dynamic_tools(
-            &catalog,
-            &mut loaded,
-            &serde_json::json!({"query": "tool19"}),
-            "",
-        )
-        .expect("post-cap search succeeds");
-        let json: Value = serde_json::from_str(&result).expect("JSON result");
-        let entry = json["matches"]
-            .as_array()
-            .expect("matches")
-            .iter()
-            .find(|entry| entry["name"] == "tool19")
-            .expect("capped match is still listed")
-            .clone();
-        assert_eq!(entry["loaded"], false);
-        assert_eq!(entry["excluded_reason"], "tool_limit");
+    #[test]
+    fn kimi_full_list_swaps_a_tool_and_the_rebuilt_list_matches_the_live_one() {
+        let tools: Vec<ocean_protocol::Tool> = (0..20)
+            .map(|index| ocean_protocol::Tool {
+                name: format!("tool{index:02}"),
+                description: "capability".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            })
+            .collect();
+        let catalog = SearchableTool::catalog(&tools, false);
+        let mut live = LoadedDynamicTools::default();
+        let mut messages = vec![Message::user_text("start")];
+        let queries: Vec<String> = (0..16)
+            .map(|index| format!("tool{index:02}"))
+            .chain(std::iter::once("tool19".to_string()))
+            .collect();
+        for (round, query) in queries.iter().enumerate() {
+            if query.as_str() == "tool19" {
+                assert!(
+                    !live.entries.contains_key("tool19"),
+                    "premise: not loaded yet"
+                );
+                assert_eq!(
+                    live.names.len(),
+                    MAX_DYNAMIC_TOOLS,
+                    "premise: the list is full"
+                );
+            }
+            let text = search_dynamic_tools(
+                &catalog,
+                &mut live,
+                &serde_json::json!({"query": query}),
+                "",
+            )
+            .expect("search succeeds");
+            let id = format!("search-{round}");
+            messages.push(Message::Assistant(AssistantMessage {
+                content: vec![Content::ToolCall {
+                    id: id.clone(),
+                    name: DYNAMIC_SEARCH_TOOL.into(),
+                    arguments: serde_json::json!({"query": query}),
+                    thought_signature: None,
+                }],
+                api: "openai-completions".into(),
+                provider: "kimi".into(),
+                model: "kimi-k3".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 0,
+            }));
+            messages.push(Message::ToolResult(ToolResultMessage {
+                tool_call_id: id,
+                tool_name: DYNAMIC_SEARCH_TOOL.into(),
+                content: vec![Content::text(text)],
+                is_error: false,
+                timestamp: 0,
+            }));
+        }
         assert!(
-            json["excluded_count"].as_u64().expect("excluded_count") >= 1,
-            "top-level counter surfaces exclusions"
+            live.entries.contains_key("tool19"),
+            "the new tool loads in place of an idle one"
         );
+        assert_eq!(live.names.len(), MAX_DYNAMIC_TOOLS);
+
+        let rebuilt = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        assert_eq!(
+            rebuilt.names, live.names,
+            "the rebuilt list matches the live list"
+        );
+        let declared = |loaded: &LoadedDynamicTools| {
+            dynamic_declarations_for_messages(&messages, loaded, &tools)
+                .iter()
+                .map(|declaration| {
+                    let names: Vec<String> = declaration
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect();
+                    (declaration.before_message, names)
+                })
+                .collect::<Vec<_>>()
+        };
+        let offered: Vec<String> = declared(&live)
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        let mut expected = live.names.clone();
+        expected.sort();
+        let mut offered_sorted = offered.clone();
+        offered_sorted.sort();
+        assert_eq!(
+            offered_sorted, expected,
+            "each loaded tool is declared once, and only those"
+        );
+        assert!(offered.contains(&"tool19".to_string()));
+        assert_eq!(declared(&rebuilt), declared(&live));
     }
 
     #[test]
@@ -4018,7 +4132,6 @@ mod tests {
         let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
         let declarations = dynamic_declarations_for_messages(&messages, &loaded, &tools);
         assert_eq!(loaded.names, vec!["echo"]);
-        assert!(loaded.pinned, "Kimi K3's list never drops a tool");
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].before_message, 1);
         assert_eq!(declarations[0].tools[0].name, "echo");
