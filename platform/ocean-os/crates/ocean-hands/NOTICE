@@ -4,10 +4,29 @@
 <https://github.com/walidboulanouar/freefall>, pinned at commit `67d3757`:
 
 - `src/lines/` and `tests/lines_*.rs` from `clients/brain/lines`
+- `src/gate/` and `tests/gate_*.rs` from `clients/brain/gate`
+- `src/redact.rs` and `src/instant.rs`, rewritten in Rust from
+  `src/freefall/redact.py`, `instant.py` and `open_links.py`
+- `src/routines.rs`, rewritten in Rust from `src/freefall/tasks/routines.py` and
+  `server/routines.py`, with the word list of `safety/gate.py`
 - `src/pycompat/` from `clients/brain/pycompat`
+- `src/gate/typed_line.rs`, rewritten in Rust from `src/freefall/safety/gate.py`
+- `src/core/` from `clients/core` and `clients/protocol`. `run.rs` is rewritten
+  from `session.rs`: it has no connection to a separate program, and it puts each
+  line through `src/gate/` itself. `line.rs` replaces a second line parser.
+  `consent.rs` is shorter and stricter.
+- `src/backend/linux/`, `scripts/linux-e2e.sh`, `tests/linux_e2e.rs` and
+  `tests/linux/gtk_fixture.py` from `clients/linux`, without its Wayland parts and its
+  command-line program. `x11.rs` changes how input is sent and when a window counts as
+  drawn; the comments there say why.
+- `src/backend/macos/` follows the method, the key names and the refusals of the Swift
+  app in `app/Sources`; the code is new. `src/backend/monitor.rs`, `pixels.rs` and
+  `target.rs` are the parts of `clients/linux` that both screens use.
 
 Copyright (c) 2026 Freefall contributors
 
-The copies differ from their source only in module paths, comments, and one
-type name in `src/pycompat/re.rs`, so they build with the `fancy-regex` version
-Ocean already uses. See `LICENSE` for the MIT terms.
+The other copies differ from their source only in module paths, comments and
+formatting.
+`tests/fixtures/gate_cases.json` keeps an eighth of the source's texts and all of
+its other cases. About 1,600 texts were added, with the source's own answers, so
+that a rule has a text that depends on it where one could be found. See `LICENSE` for the MIT terms.

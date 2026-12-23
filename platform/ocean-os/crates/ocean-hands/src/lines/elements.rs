@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use crate::pycompat::text::{is_format_char, is_printable, is_printable_char, len, lower, prefix, round, squash};
 
-use crate::lines::commands::{element_name, quote};
+use crate::lines::commands::{Elements, element_name, quote};
 
 /// What the prompt may carry; the client sends at most this many.
 pub const MAX_ELEMENTS: usize = 150;
@@ -94,6 +94,15 @@ pub struct ElementTable {
 
 fn get_int(el: &Map<String, Value>, k: &str) -> i64 {
     el.get(k).and_then(Value::as_i64).unwrap_or(0)
+}
+
+impl From<&ElementTable> for Elements {
+    fn from(t: &ElementTable) -> Elements {
+        Elements {
+            table: t.table.clone().into(),
+            items: t.elements.iter().map(|(n, el)| (*n, el.clone().into())).collect(),
+        }
+    }
 }
 
 impl ElementTable {
