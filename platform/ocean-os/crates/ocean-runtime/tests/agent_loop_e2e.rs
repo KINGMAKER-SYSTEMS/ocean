@@ -1843,6 +1843,62 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
     assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
+/// A tool that only has a name to be found by.
+struct NamedTool(String);
+
+#[async_trait]
+impl AgentTool for NamedTool {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn description(&self) -> &str {
+        "x"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        Ok(AgentToolResult::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn a_search_with_a_full_tool_list_keeps_the_tool_called_beside_it() {
+    let tools: Vec<Arc<dyn AgentTool>> = ["alpha", "beta"]
+        .iter()
+        .flat_map(|group| (0..8).map(move |i| format!("{group}_{i}")))
+        .chain(["navigate".to_string()])
+        .map(|name| Arc::new(NamedTool(name)) as Arc<dyn AgentTool>)
+        .collect();
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![search_call("a", "alpha"), search_call("b", "beta")],
+            StopReason::ToolUse,
+        )],
+        vec![done(
+            vec![
+                search_call("n", "navigate"),
+                tool_call("use", "alpha_0", Value::Null),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let config = base_config(provider.clone())
+        .with_tools(tools)
+        .with_tool_discovery(true)
+        .with_max_turns(5);
+    ocean_runtime::run_agent(&config, user("open a page"), None)
+        .await
+        .unwrap();
+    let contexts = provider.contexts();
+    let offered = |round: usize, name: &str| contexts[round].tools.iter().any(|t| t.name == name);
+    assert!(offered(1, "alpha_0") && offered(1, "alpha_1") && !offered(1, "navigate"));
+    assert!(offered(2, "navigate"), "a full list makes room");
+    assert!(offered(2, "alpha_0"), "just called");
+    assert!(!offered(2, "alpha_1"), "the one used longest ago");
+}
+
 #[tokio::test]
 async fn a_blank_tool_search_activates_the_tool_the_user_named() {
     let mut tools = ocean_runtime::CapabilityRegistry::builtin_only()

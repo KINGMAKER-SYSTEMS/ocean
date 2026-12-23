@@ -479,7 +479,11 @@ impl AgentTool for DeviceTool {
                 self.spec.mutates,
             )
             .await?;
-        render(self.spec, reply)
+        // Converting a big picture is too slow for the async threads.
+        let spec = self.spec;
+        tokio::task::spawn_blocking(move || render(spec, reply))
+            .await
+            .map_err(|error| format!("{} failed: {error}", spec.name))?
     }
 }
 

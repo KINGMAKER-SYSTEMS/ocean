@@ -1483,6 +1483,11 @@ pub async fn run_agent_with_history(
         // Phase 1 — permission gate, in order.
         let singleton = tool_calls.len() == 1;
         let mut gated: Vec<Gated> = Vec::with_capacity(tool_calls.len());
+        // Before any search in this batch, so it does not drop a tool called
+        // beside it.
+        for (_, name, _) in &tool_calls {
+            loaded_state.touch(name);
+        }
         for (id, name, args) in tool_calls {
             if final_answer_round {
                 // Never run a tool on the synthesis round, whatever the model
@@ -1523,7 +1528,6 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
-            loaded_state.touch(&name);
             if discovery && name == DYNAMIC_SEARCH_TOOL {
                 let result = if can_discover {
                     let catalog = search_catalog.get_or_insert_with(|| {
@@ -3999,6 +4003,7 @@ mod tests {
         let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
         let declarations = dynamic_declarations_for_messages(&messages, &loaded, &tools);
         assert_eq!(loaded.names, vec!["echo"]);
+        assert!(loaded.pinned, "Kimi K3's list never drops a tool");
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].before_message, 1);
         assert_eq!(declarations[0].tools[0].name, "echo");
