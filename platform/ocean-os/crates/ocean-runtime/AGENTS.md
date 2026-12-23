@@ -281,7 +281,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Each search returns up to eight matches and shares the schema budgets below.
   When the list is full, a new match replaces the loaded tools that were called
   or found longest ago (of one search, the weakest match first), never another
-  match of the same search; the result names them in `unloaded`. Kimi K3 never drops one: its list is rebuilt from the
+  match of the same search; the result names them in `unloaded`. A match that
+  scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
   transcript, where loaded tools stay declared.
   A search requires one more tool-use round before final synthesis.
   When `query` is missing or blank, search the newest user message instead,

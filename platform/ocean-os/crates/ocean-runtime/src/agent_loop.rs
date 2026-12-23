@@ -574,8 +574,12 @@ fn search_dynamic_tools(
     let mut excluded_count = 0usize;
     let matched: HashSet<&str> = ranked.iter().map(|(_, tool)| tool.name.as_str()).collect();
     let mut unloaded = Vec::new();
-    for &(_, tool) in &ranked {
-        unloaded.extend(loaded.make_room(tool, &matched));
+    let best = ranked.iter().map(|((_, score), _)| *score).max();
+    for &((named, score), tool) in &ranked {
+        // A weak match may take a free place, but not another tool's.
+        if named || Some(score.saturating_mul(2)) >= best {
+            unloaded.extend(loaded.make_room(tool, &matched));
+        }
         let was_loaded = match loaded.try_add(tool) {
             Ok(was_loaded) => was_loaded,
             Err(reason) => {
@@ -3865,6 +3869,13 @@ mod tests {
         assert_eq!(loaded.entries.len(), expected.len());
         let bytes: usize = loaded.entries.values().map(|e| e.schema_bytes).sum();
         assert_eq!(loaded.schema_bytes, bytes);
+
+        // A tool asked for by its full name comes in alone: the others that share
+        // a word with it are weak matches and push nothing out.
+        let json = search(&catalog, &mut loaded, "alpha_3");
+        assert_eq!(json["unloaded"], serde_json::json!(["beta_7"]));
+        assert_eq!(json["matches"][0]["loaded"], true);
+        assert_eq!(json["matches"][1]["excluded_reason"], "tool_limit");
 
         // The byte budget makes room too, but not by dropping tools in vain.
         let kib = 1024;
