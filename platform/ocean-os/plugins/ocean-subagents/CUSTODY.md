@@ -341,7 +341,13 @@ alone or an arbitrary `ok: false` body is not enough. Release the reservation
 only after the rejection is durably published; if that write fails it stays
 occupied.
 
-The daemon's 503 branch (lifecycle bookkeeping unavailable) happens **after
+The registered-503 path concerns only older daemon builds. The daemon no longer
+refuses a turn after request registration: without a free lifecycle bookkeeping
+slot the turn runs and gets the ordinary 202. The 503 answers that remain need a
+`message_id`, which this plugin does not send. Without this path, a 503 from an
+older build keeps an unresolved occupied hold like any other HTTP error.
+
+In those builds the 503 branch (lifecycle bookkeeping unavailable) comes **after
 request registration**: it marks that request errored and starts no provider
 work, but it is not an unsent response. Preserve its known request identity
 only from the complete envelope (strict `false` and failed status, canonical
@@ -447,8 +453,8 @@ review and proof before adoption.
 | Acceptance publication failure | A valid acknowledgement plus failed main publication recovers exact ids and token from the receipt; failed receipt persistence keeps the owner-memory obligation and reservation. Death with no durable ids yields an unresolved hold, not recovery or replay. |
 | Bounded storage | Test each byte and count cap at the limit and limit + 1, escaped-input expansion, final run, history, operation and receipt slots, peak accounting with every reservation, and pruning order. Sequential dispatches stay bounded through retention; with only unprunable records left, admission refuses with zero POST and no predecessor change. Oversized schema-1 import, excess startup entries or read bytes, stale stages and restart stay bounded and preserve original bytes. |
 | Quota and write failure | Fill the logical quota, and separately inject physical ENOSPC, replace or directory-fsync failure before POST, after intent, after each receipt kind and during run or lifecycle publication. Reserved active, unresolved and known-id obligations, tokens and full history survive; no quota reclamation beyond retention, no implicit retry and no promised free disk. |
-| Registered refusal recovery | A complete registered-503 with receipt, main, stage or fsync failures and owner death recovers only the exact private operation ids, token and disposition, or an unresolved hold if never persisted. Exact terminal, missing and error reads control occupancy; no accepted run, history append, predecessor change, child watchdog or replay. |
-| Transport truth | Exercise the exact 202, pre-registration refusals and post-registration 503; wrong session, ids or prefix, truthy `ok`, HTTP proxies and redirects, malformed or truncated bodies, timeout or reset, and stdout failure. Assert controlled errors, occupied uncertainty and zero implicit retry. |
+| Registered refusal recovery (older daemon builds only) | A complete registered-503 with receipt, main, stage or fsync failures and owner death recovers only the exact private operation ids, token and disposition, or an unresolved hold if never persisted. Exact terminal, missing and error reads control occupancy; no accepted run, history append, predecessor change, child watchdog or replay. |
+| Transport truth | Exercise the exact 202, pre-registration refusals and the post-registration 503 of older daemon builds; wrong session, ids or prefix, truthy `ok`, HTTP proxies and redirects, malformed or truncated bodies, timeout or reset, and stdout failure. Assert controlled errors, occupied uncertainty and zero implicit retry. |
 | Migration and rollback | Enforce the producer launch fence and real identity and exit evidence with no legacy mutators before import; simulate a cached legacy writer, held RPC, lost handle, migration crash and unsafe downgrade. Any missing proof keeps adoption fenced. Backup bytes, tokens, history and receipt holds survive; rollback cannot admit two writers. |
 | Release | Owning unit tests, real stdio, syntax and installer parsing, `cargo xtask docs-check`, independent review of the exact change, then the required Build Ocean and Build Surface checks on a reconciled head. No merge bypass or live claim; installation needs clean merged-main provenance and proof of the running outcome. |
 

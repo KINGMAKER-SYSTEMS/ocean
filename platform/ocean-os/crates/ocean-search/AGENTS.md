@@ -24,16 +24,30 @@ engine over `ocean-walker`.
 - Search candidates with cache disabled and `FollowLinks::Never`; fresh-open
   each candidate once, validate the opened handle, and read fixed chunks up to
   the hard validated cap plus one classifier byte. Oversized files are skipped.
+- `search_path` and `visit_path_matches` share one window loop. Only
+  `visit_path_matches` opens a file again: one that passes its row or text limit
+  loses its stored rows, and everything reported about it comes from the second
+  read, which holds one match at a time. Never deliver rows from both reads, and
+  never end a visit at a result limit.
 - Centralize NUL classification before all modes and bound result allocation
   before worker staging as well as through validated finite maxima and ordered commit.
 - Treat the supplied root as explicit: descendant hidden/ignore/pruning policy
   must not silently reject a direct file root. Zero output limits admit no candidates.
+- `line_rule`, `ignore_rules`, `skip_node_modules` and `resolve_root` default to
+  the donor's behavior. `RustLines`, `Git`, `false` and `true` select the rules
+  of the live `grep` tool, and `tests/search_parity.rs` runs with them. Resolve
+  the root at most once, before the walk, and do not use the CRLF mode of the
+  regex library, which is a different line rule.
 - Keep deterministic path-window completion through ocean-walker's centralized
   helper. Heartbeat before validation and successful return, around I/O, during
   callbacks, and during commit. Interruption never returns partial success.
 - This trusted-root path engine is not confinement. Runtime adoption requires a
   separately accepted descriptor/handle-relative authorization design covering
   every supported OS and all root/intermediate/candidate swaps.
+- The only allowed use outside this crate is the dev-dependency of
+  `ocean-runtime` for `tests/search_parity.rs`, which compares this engine with
+  the live `grep` tool. It is no runtime adoption. A change here that alters a
+  recorded result updates that case in the same pull request.
 - Keep Rust 2021 / Rust 1.88, standalone, outside `default-members`, and retain
   pinned donor attribution in `LICENSE`, `NOTICE`, tests, and README.
 
@@ -49,7 +63,13 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
   byte counts, `node_modules` globs, `compile_globs` count/byte limits,
   `path_output_saturated` limit boundaries, `content_text_bytes` context
   byte sums, and `display_path` unix projections.
+- For the line rule, root resolution, `node_modules` and skip counters, run
+  `cargo test -p ocean-search --test grep_rules`. `--test root_read_error` sets
+  the open-file limit of its process, so keep it the only test in its file.
+- For `visit_path_matches` and `max_candidates`, run
+  `cargo test -p ocean-search --test visit_matches`.
 - `cargo test -p ocean-search`
+- `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`
 - `cargo +1.88.0 test -p ocean-search`
 - `cargo check --workspace --tests`

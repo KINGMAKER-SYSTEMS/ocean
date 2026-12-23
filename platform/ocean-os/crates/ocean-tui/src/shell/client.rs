@@ -3191,6 +3191,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3199,6 +3200,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let error = client
             .agent_turn_retrying(&request, |_, _| {})
@@ -3265,6 +3267,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3273,6 +3276,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         for _ in 0..2 {
             tokio::time::timeout(
@@ -3383,6 +3387,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3391,6 +3396,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let client2 = client.clone();
         let turn = tokio::spawn(async move { client2.agent_turn_retrying(&req, |_, _| {}).await });
@@ -3661,6 +3667,33 @@ pub(crate) mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn choice_component_event_body_matches_daemon_contract() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2364));
+        let body = |selected: Vec<String>, other: Option<String>| {
+            component_answer_event_body(
+                session_id,
+                "choice-env",
+                &ComponentAnswer::Choice { selected, other },
+            )
+        };
+        let selected_only = body(vec!["staging".into(), "prod".into()], None);
+        assert_eq!(selected_only["session_id"], session_id.to_string());
+        assert_eq!(selected_only["component_id"], "choice-env");
+        assert_eq!(selected_only["event"]["type"], "choice_response");
+        assert_eq!(
+            selected_only["event"]["payload"]["selected"],
+            serde_json::json!(["staging", "prod"])
+        );
+        assert!(selected_only["event"]["payload"].get("other").is_none());
+
+        let other_only = body(vec![], Some("somewhere else".into()));
+        assert_eq!(
+            other_only["event"]["payload"],
+            serde_json::json!({ "selected": [], "other": "somewhere else" })
+        );
     }
 
     #[tokio::test]

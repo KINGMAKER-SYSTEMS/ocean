@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "packaging/npm"
@@ -95,6 +96,13 @@ elif name == "curl":
                   "release": "0.2.2" if revision.startswith("2") else "0.2.3"}
         if not (state["legacy"] and revision.startswith("2")):
             health["revision"] = revision
+        if state["guard"]:
+            # One state per answer; the last one stays.
+            seen = home / "guard-answers"
+            count = int(seen.read_text()) if seen.exists() else 0
+            seen.write_text(str(count + 1))
+            guard = state["guard"]
+            health["delete_guard"] = {"state": guard[min(count, len(guard) - 1)]}
         print(json.dumps(health))
     elif endpoint == "metrics":
         print("ocean_turns_in_flight 0\n200", end="")
@@ -196,7 +204,7 @@ class PackageUpdater(unittest.TestCase):
             command = mocks / name
             command.write_text(f"#!{sys.executable}\n" + MOCK)
             command.chmod(0o755)
-        for name in ("awk", "bash", "cmp", "dirname", "grep", "id", "install", "ln",
+        for name in ("awk", "bash", "cmp", "dirname", "find", "grep", "id", "install", "ln",
                      "mkdir", "mktemp", "ps", "python3", "rm", "rmdir", "sleep", "sort"):
             (mocks / name).symlink_to(shutil.which(name))
         timeout = mocks / "timeout"
@@ -204,11 +212,11 @@ class PackageUpdater(unittest.TestCase):
         timeout.chmod(0o755)
         self.mocks = mocks
         self.env = {"PATH": str(mocks), "HOME": str(self.home), "OCEAN_UPDATE_IDLE_MAX_WAIT": "3",
-                    "OCEAN_UPDATE_HEALTH_TIMEOUT": "2"}
+                    "OCEAN_UPDATE_HEALTH_TIMEOUT": "2", "OCEAN_UPDATE_GUARD_TIMEOUT": "4"}
         self.settings = {"manager": "", "pid": self.old_process.pid, "busy": False,
                          "fail": False, "ambiguous": False, "legacy": False, "unlinked": False,
                          "busy_on_recheck": False, "source_loaded": False,
-                         "latest": "0.2.3", "install_fails": False}
+                         "latest": "0.2.3", "install_fails": False, "guard": None}
 
     def stop_fixture(self):
         if self.old_process.poll() is None:
@@ -228,6 +236,15 @@ class PackageUpdater(unittest.TestCase):
         return [call[1:] for call in map(json.loads, (self.home / "calls").read_text().splitlines())
                 if call[0] == tool]
 
+    def start_in_an_ocean_shell(self):
+        """Put a delete guard first on the search path, and return the path without it."""
+        guard = self.home / "guard/bin"
+        guard.mkdir(parents=True)
+        (guard / "ocean-delete-guard").touch()
+        clean_path = self.env["PATH"]
+        self.env["PATH"] = f"{guard}:{clean_path}"
+        return clean_path
+
     def supervise(self):
         libexec = self.home / ".local/libexec/ocean-daemon"
         libexec.mkdir(parents=True)
@@ -243,6 +260,7 @@ class PackageUpdater(unittest.TestCase):
 
     def test_launchagent_install_replace_and_remove(self):
         self.running.write_text(NEW)
+        clean_path = self.start_in_an_ocean_shell()
         plist = self.home / "Library/LaunchAgents" / f"{UPDATE_LABEL}.plist"
         result = self.update()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -255,7 +273,7 @@ class PackageUpdater(unittest.TestCase):
             self.assertEqual(job["StartInterval"], 1800)
             self.assertIs(job["RunAtLoad"], True)
             self.assertEqual(job["ProgramArguments"], [str(self.script), "--auto"])
-            self.assertEqual(job["EnvironmentVariables"]["PATH"], self.env["PATH"])
+            self.assertEqual(job["EnvironmentVariables"]["PATH"], clean_path)
             self.assertEqual(list(plist.parent.iterdir()), [plist])
         domain = f"gui/{os.getuid()}"
         self.assertEqual([c for c in self.calls("launchctl") if c[0] == "bootstrap"],
@@ -272,6 +290,7 @@ class PackageUpdater(unittest.TestCase):
 
     def test_systemd_timer_install_replace_and_remove(self):
         self.running.write_text(NEW)
+        clean_path = self.start_in_an_ocean_shell()
         self.env["XDG_CONFIG_HOME"] = str(self.home / "xdg config")
         directory = self.home / "xdg config/systemd/user"
         timer = directory / "ocean-update.timer"
@@ -283,7 +302,7 @@ class PackageUpdater(unittest.TestCase):
             self.assertIn("OnCalendar=*-*-* *:00,30:00", timer.read_text())
             self.assertIn("WantedBy=timers.target", timer.read_text())
             self.assertIn(f'ExecStart=:"{self.script}" --auto', service.read_text())
-            self.assertIn(f'Environment="PATH={self.env["PATH"]}"', service.read_text())
+            self.assertIn(f'Environment="PATH={clean_path}"', service.read_text())
         self.assertEqual([call for call in self.calls("systemctl") if "is-active" not in call], [
             ["--user", "daemon-reload"], ["--user", "enable", "--now", "ocean-update.timer"],
         ] * 2)
@@ -408,6 +427,69 @@ class PackageUpdater(unittest.TestCase):
                          (1, "daemon update failed; rolled back to 0.2.2"))
         self.assertEqual(os.readlink(current), f"ocean-daemon-{OLD}")
         self.assertEqual(self.running.read_text(), OLD)
+        self.assertIsNone(self.old_process.poll())
+
+    def test_broken_delete_guard_rolls_back(self):
+        current = self.supervise()
+        result = self.update(manager="launchd", guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (1, "daemon update failed; rolled back to 0.2.2"))
+        self.assertEqual(os.readlink(current), f"ocean-daemon-{OLD}")
+        self.assertEqual(self.running.read_text(), OLD)
+
+    def test_scheduled_runs_try_a_broken_delete_guard_once(self):
+        self.supervise()
+        stops = lambda: sum(call[0] == "bootout" for call in self.calls("launchctl"))
+        result = self.update("--auto", manager="launchd", guard=["broken"])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(stops(), 2)  # The old version, then the new one.
+        result = self.update("--auto")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(stops(), 2)
+        self.assertEqual(self.running.read_text(), OLD)
+        self.assertIn("daemon stays on 0.2.2",
+                      (self.home / "Library/Logs/ocean-update.log").read_text())
+        # A run by hand tries it again, and a schedule tries a newer version.
+        result = self.update()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(stops(), 4)
+        newer = "4" * 40
+        (self.package / "package.json").write_text(json.dumps(
+            {"name": "@kingmaker-systems/ocean", "oceanRevision": newer, "version": "0.2.4"}
+        ))
+        result = self.update("--auto", latest="0.2.4", guard=["active"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.running.read_text(), newer)
+
+    def test_scheduled_runs_try_a_rejected_revision_again_after_a_day(self):
+        self.supervise()
+        # A busy computer can make a good guard look like a broken one.
+        self.assertEqual(self.update("--auto", manager="launchd", guard=["starting"]).returncode, 1)
+        mark = self.home / ".local/state/ocean/update-guard-rejected"
+        for hours, running in ((23, OLD), (25, NEW)):
+            with self.subTest(hours=hours):
+                made = time.time() - hours * 3600
+                os.utime(mark, (made, made))
+                result = self.update("--auto", guard=["active"])
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(self.running.read_text(), running)
+
+    def test_starting_delete_guard_is_waited_for(self):
+        current = self.supervise()
+        result = self.update(manager="launchd", guard=["starting"] * 3 + ["active"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (0, "updated daemon 0.2.2 → 0.2.3"))
+        self.assertEqual(current.resolve().name, f"ocean-daemon-{NEW}")
+
+    def test_broken_delete_guard_is_reported_without_a_supervisor(self):
+        result = self.update(guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (1, "daemon update failed; the new revision's delete guard does not work"))
+
+    def test_broken_delete_guard_on_the_current_version_does_not_restart(self):
+        self.running.write_text(NEW)
+        result = self.update(guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "already current"))
         self.assertIsNone(self.old_process.poll())
 
     def test_systemd_restarts_only_named_user_unit_and_rolls_back(self):

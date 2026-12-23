@@ -723,6 +723,9 @@ pub struct LocalModelState {
     pub size_bytes: Option<u64>,
     pub context_window: Option<u32>,
     pub expires_at: Option<String>,
+    /// Whether the model takes images; absent when nothing says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 /// Models one [`LocalModelSource`] reported as served and able to call tools.
@@ -3920,6 +3923,20 @@ pub fn configured_local_context_window(
         .and_then(serde_json::Value::as_u64)
         .and_then(|window| u32::try_from(window).ok())
         .filter(|window| *window > max_output_tokens)
+}
+
+/// Whether an exact provider-qualified local or compatible route takes images,
+/// from `OCEAN_LOCAL_VISION`. Anything but a JSON boolean leaves it to what the
+/// backend reports.
+pub fn configured_local_vision(env: &ProviderEnv, provider: &str, model: &str) -> Option<bool> {
+    if !matches!(
+        provider,
+        "ollama" | "llama-cpp" | "openai-compatible" | "mesh"
+    ) {
+        return None;
+    }
+    let vision: serde_json::Value = serde_json::from_str(env.get("OCEAN_LOCAL_VISION")?).ok()?;
+    vision.get(format!("{provider}/{model}"))?.as_bool()
 }
 
 fn model_for_explicit_provider(

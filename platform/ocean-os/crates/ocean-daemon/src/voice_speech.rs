@@ -11,6 +11,9 @@
 //! only when xAI is unconfigured or fails with a transport/timeout error or
 //! 5xx; see `transcribe_with_fallback`.
 //!
+//! `POST /v1/voice/tts` walks the `[voice.tts]` providers (`speak`): a local
+//! OpenAI-style speech server and/or xAI, xAI alone when nothing is set.
+//!
 //! The handler glue lives in `main.rs`; this module owns the pure pieces
 //! (multipart builder, JSON body builder, upstream calls, fallback policy) so
 //! they stay unit-testable without HTTP.
@@ -20,13 +23,16 @@ use std::{fmt, str::FromStr, sync::LazyLock, time::Duration};
 use regex::Regex;
 use reqwest::StatusCode;
 
+use ocean_agent::VoiceTtsConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_VOICE: &str = "leo";
+/// The longest text one speech request may carry. The apps send a sentence or two.
+pub(crate) const MAX_TTS_TEXT_CHARS: usize = 8_000;
 pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
-const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";
+pub(crate) const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";
 const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 pub(crate) const OPENAI_STT_MODEL: &str = "whisper-1";
 pub(crate) const OPENAI_STT_FIELDS: [(&str, &str); 3] = [
@@ -51,6 +57,16 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .timeout(Duration::from_secs(60))
         .build()
         .expect("bounded reqwest client")
+});
+/// 48 s at most, so the xAI attempt after it still fits the Surface proxy's
+/// 120 s. No proxy: a local server is never behind one.
+static LOCAL_TTS_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(48))
+        .build()
+        .expect("bounded local TTS client")
 });
 static STT_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -275,7 +291,7 @@ pub(crate) fn build_openai_stt_form(
 /// model `grok-tts`, text, voice, language `en`, response_format `mp3`.
 ///
 /// Exposed for unit testing; the handler uses this to build the body before
-/// calling [`synthesize`].
+/// calling the provider in [`speak`].
 pub(crate) fn build_tts_body(text: &str, voice: &str) -> Value {
     json!({"model":"grok-tts","text":text,"voice":voice,"language":"en","response_format":"mp3"})
 }
@@ -634,40 +650,152 @@ pub(crate) async fn transcribe_openai_at(
     post_stt_form(client, "openai", url, api_key, form).await
 }
 
-/// POST the TTS body to xAI and return the audio bytes with the upstream
-/// content-type (typically `audio/mpeg`).
-///
-/// Returns `Ok((audio_bytes, content_type))` on success, or a human-readable
-/// error string (mapped to 502 by the handler — the key itself never appears).
-pub(crate) async fn synthesize(
-    api_key: &str,
+/// Body of the OpenAI-style `POST /v1/audio/speech` that local servers answer.
+/// The caller's `voice` is an xAI voice name, so it never reaches them.
+/// `tts-1` and `alloy` are the names those servers accept when none is set.
+fn build_local_tts_body(cfg: &VoiceTtsConfig, text: &str) -> Value {
+    json!({
+        "model": cfg.local_model.as_deref().unwrap_or("tts-1"),
+        "input": text,
+        "voice": cfg.local_voice.as_deref().unwrap_or("alloy"),
+        "response_format": "wav",
+    })
+}
+
+/// Reply audio, its content type, and the provider that spoke it.
+#[derive(Debug)]
+pub(crate) struct Speech {
+    pub(crate) audio: Vec<u8>,
+    pub(crate) content_type: String,
+    pub(crate) provider: &'static str,
+}
+
+#[derive(Debug)]
+struct TtsError {
+    detail: String,
+    /// False only when the provider refused this request (4xx): the text is
+    /// then not sent on to anyone else.
+    try_next: bool,
+}
+
+/// Read `text` aloud with the first `[voice.tts]` provider that can. Errors are
+/// the status and message for the caller; no key or provider body is in them.
+pub(crate) async fn speak(
+    cfg: &VoiceTtsConfig,
+    xai_url: &str,
+    xai_key: Option<String>,
     text: &str,
     voice: &str,
-) -> Result<(Vec<u8>, String), String> {
-    let body = build_tts_body(text, voice);
-    let resp = HTTP
-        .post(XAI_TTS_URL)
-        .bearer_auth(api_key)
-        .json(&body)
+) -> Result<Speech, (StatusCode, String)> {
+    let chain = cfg.effective_providers();
+    if !chain.contains(&"local") && xai_key.is_none() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no xAI credential configured (XAI_API_KEY / auth.json xai block)".into(),
+        ));
+    }
+    if text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "text required".into()));
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for name in &chain {
+        let (provider, result) = match (*name, &cfg.local_url, &xai_key) {
+            ("local", Some(base), _) => {
+                let url = format!("{}/v1/audio/speech", base.trim_end_matches('/'));
+                let request = LOCAL_TTS_HTTP
+                    .post(url)
+                    .json(&build_local_tts_body(cfg, text));
+                (
+                    "local",
+                    fetch_speech(request, "audio/wav")
+                        .await
+                        .and_then(audio_only),
+                )
+            }
+            ("xai", _, Some(key)) => {
+                let request = HTTP
+                    .post(xai_url)
+                    .bearer_auth(key)
+                    .json(&build_tts_body(text, voice));
+                ("xai", fetch_speech(request, "audio/mpeg").await)
+            }
+            _ => {
+                failures.push(format!("{name}: not configured"));
+                continue;
+            }
+        };
+        match result {
+            Ok((audio, content_type)) => {
+                tracing::info!(provider, "voice tts answered");
+                return Ok(Speech {
+                    audio,
+                    content_type,
+                    provider,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(provider, error = %err.detail, "tts upstream failed");
+                failures.push(if chain.len() == 1 {
+                    err.detail
+                } else {
+                    format!("{provider}: {}", err.detail)
+                });
+                if !err.try_next {
+                    break;
+                }
+            }
+        }
+    }
+    Err((StatusCode::BAD_GATEWAY, failures.join("; ")))
+}
+
+/// Send one TTS request; returns the audio bytes and content type.
+async fn fetch_speech(
+    request: reqwest::RequestBuilder,
+    default_type: &str,
+) -> Result<(Vec<u8>, String), TtsError> {
+    let unreachable = |detail: &str| TtsError {
+        detail: detail.to_string(),
+        try_next: true,
+    };
+    let resp = request
         .send()
         .await
-        .map_err(|_| "tts upstream request failed".to_string())?;
+        .map_err(|_| unreachable("tts upstream request failed"))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("tts upstream failed ({status})"));
+        return Err(TtsError {
+            detail: format!("tts upstream failed ({status})"),
+            try_next: !status.is_client_error(),
+        });
     }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("audio/mpeg")
+        .unwrap_or(default_type)
         .to_string();
     let audio = resp
         .bytes()
         .await
-        .map_err(|_| "tts upstream response failed".to_string())?
+        .map_err(|_| unreachable("tts upstream response failed"))?
         .to_vec();
     Ok((audio, content_type))
+}
+
+/// A wrong `local_url` can answer 200 with a web page. That is no reply to play.
+fn audio_only(speech: (Vec<u8>, String)) -> Result<(Vec<u8>, String), TtsError> {
+    let (audio, content_type) = &speech;
+    let kind = content_type.trim().to_ascii_lowercase();
+    if audio.is_empty()
+        || !(kind.starts_with("audio/") || kind.starts_with("application/octet-stream"))
+    {
+        return Err(TtsError {
+            detail: "tts upstream returned no audio".into(),
+            try_next: true,
+        });
+    }
+    Ok(speech)
 }
 
 #[cfg(test)]

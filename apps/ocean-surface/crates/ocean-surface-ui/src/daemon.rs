@@ -2369,6 +2369,8 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// The last turn the person stopped, so its partial reply stays unspoken.
+    pub halted_turn: RwSignal<Option<String>>,
     /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
@@ -2536,6 +2538,9 @@ pub struct Daemon {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct LocalModelState {
     pub loaded: Option<bool>,
+    /// Whether the model takes images; older daemons do not say.
+    #[serde(default)]
+    pub vision: Option<bool>,
 }
 
 /// A selectable model, mirroring the daemon's KnownModel.
@@ -2949,6 +2954,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
@@ -3050,6 +3056,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
@@ -5265,6 +5272,7 @@ impl Daemon {
         let Some(turn_id) = self.active_turn_id.get_untracked() else {
             return;
         };
+        self.halted_turn.set(Some(turn_id.clone()));
         self.cancel_request(turn_id);
     }
 
@@ -9880,12 +9888,12 @@ mod tests {
         daemon.endpoint_ready.set(true);
         let response = serde_json::from_value(json!({
             "routes": [
-                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true, "vision":true}},
                 {"id":"cold", "tier":"standard", "local":{"loaded":false}},
                 {"id":"offline", "ready":false}
             ],
             "picker":[{"group":"Local", "models":[
-                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true, "vision":true}},
                 {"id":"cold"}, {"id":"offline"}
             ]}]
         }))
@@ -9898,6 +9906,8 @@ mod tests {
         ] {
             assert_eq!(models[0].tier.as_deref(), Some("legacy"));
             assert_eq!(models[0].local.as_ref().unwrap().loaded, Some(true));
+            assert_eq!(models[0].local.as_ref().unwrap().vision, Some(true));
+            assert_eq!(models[1].local.as_ref().unwrap().vision, None);
             assert_eq!(models[1].tier.as_deref(), Some("standard"));
             assert_eq!(models[1].local.as_ref().unwrap().loaded, Some(false));
             assert_eq!(models[2].ready, Some(false));

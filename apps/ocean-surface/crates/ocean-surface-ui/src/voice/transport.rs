@@ -108,7 +108,7 @@ pub enum SttOutcome {
 /// with `{error}`. Either is a failure and yields the daemon's message (or a
 /// neutral default) rather than a transcript.
 pub fn interpret_stt(status_ok: bool, body: &SttBody) -> SttOutcome {
-    let succeeded = status_ok && body.ok != Some(false);
+    let succeeded = stt_succeeded(status_ok, body);
     let text = body.text.as_deref().map(str::trim).unwrap_or("");
     if succeeded && !text.is_empty() {
         SttOutcome::Transcript(text.to_string())
@@ -119,6 +119,11 @@ pub fn interpret_stt(status_ok: bool, body: &SttBody) -> SttOutcome {
                 .unwrap_or_else(|| "no transcript heard".to_string()),
         )
     }
+}
+
+/// Did speech-to-text itself work, even if it heard no words?
+pub fn stt_succeeded(status_ok: bool, body: &SttBody) -> bool {
+    status_ok && body.ok != Some(false)
 }
 
 fn media_type(content_type: Option<&str>) -> Option<String> {
