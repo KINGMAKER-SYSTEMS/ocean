@@ -774,6 +774,31 @@ pub async fn run_agent_with_history(
                 | "google-generative-ai"
         );
     let discovery = kimi_declarations || top_level_discovery;
+    // One system prompt for the whole turn: every message comes after it, so a
+    // change would cost the provider's cache of the conversation. A turn of one
+    // or two rounds has none left to use what a search finds, so it gets no hint.
+    let system_prompt = if discovery && config.max_turns >= 3 {
+        format!(
+            "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
+             find tools absent from this request. Use matches marked loaded starting in the \
+             next round.]",
+            config.system_prompt
+        )
+    } else {
+        config.system_prompt.clone()
+    };
+    // A hub passes the request on: what counts is the API behind it.
+    let wire_api = config
+        .stream_options
+        .hub_upstream_api
+        .as_deref()
+        .unwrap_or(&config.model.api);
+    // The routes that document that `tool_choice: "none"` keeps the cache. On the
+    // last round it stops a tool call before it is made. On Claude a changed value
+    // drops the cached messages, GLM knows only "auto", and Gemini reads it as a
+    // request without tools.
+    let can_forbid_calls =
+        kimi_declarations || matches!(wire_api, "codex-responses" | "openai-responses");
     let mut loaded_state = if kimi_declarations {
         let projected = context_history
             .has_projection()
@@ -814,12 +839,13 @@ pub async fn run_agent_with_history(
     let mut provider_overrides = ProviderOverrides::default();
 
     // The reserved synthesis round can be answered with yet another tool call
-    // (the transcript still shows tools being used). That call is refused, and
-    // the model gets exactly one more tools-off round to write its summary.
+    // (the tools are still listed). That call is refused, and the model gets
+    // exactly one more round to write its summary.
     let mut extra_synthesis_rounds: u32 = 0;
+    let mut wrap_up_note = Some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
-    // Repeated identical tool rounds: a note, then the tools-off synthesis round
-    // for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
+    // Repeated identical tool rounds: a note, then the synthesis round for the
+    // rest of the turn (sticky) at SYNTHESIZE_AFTER.
     let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
     let mut forced_synthesis = false;
     // Once the guard trips, the turn gets the same budget as at the real step
@@ -871,26 +897,29 @@ pub async fn run_agent_with_history(
         // Reserve the final provider round after a tool result for synthesis, not
         // another tool call. Without this, a model that keeps choosing tools can
         // consume `max_turns` with `assistant(tool_use) -> tool_result` loops and
-        // return no user-visible reply. On the last round we hide tools and make
-        // the instruction explicit so the provider must answer from the results
-        // it already has.
+        // return no user-visible reply. A note tells the model to answer from the
+        // results it already has, and a call it makes anyway is refused below.
         let after_tools = matches!(
             messages[..round_message_end].last(),
             Some(Message::ToolResult(_))
         );
         let final_answer_round = after_tools && (turn >= config.max_turns || forced_synthesis);
         // Advice for the model goes after the tool results as a row of its own,
-        // never into the system prompt: that and every row already sent stay
-        // the same, so the provider's cache holds.
-        if after_tools && !final_answer_round {
-            let note = [
-                repeat_guard.take_note().map(str::to_owned),
-                step_warnings.take_note(config.max_turns - turn),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+        // never into the system prompt or the tool list: those and every row
+        // already sent stay the same, so the provider's cache holds.
+        if after_tools {
+            let note = if final_answer_round {
+                wrap_up_note.take().unwrap_or_default().to_owned()
+            } else {
+                [
+                    repeat_guard.take_note().map(str::to_owned),
+                    step_warnings.take_note(config.max_turns - turn),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+            };
             if !note.is_empty() {
                 messages.push(Message::runtime_note(&note));
                 emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
@@ -899,32 +928,7 @@ pub async fn run_agent_with_history(
         // The synthesis round was reached by the repeat guard, not the step limit.
         let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
-        let system_prompt = if final_answer_round {
-            format!(
-                "{}\n\n[Ocean runtime: tool-call budget is exhausted. Do not call tools. \
-                 Reply to the user now in plain prose: summarize what you did and found, and \
-                 say what is left to do. Do not paste raw tool output.]",
-                config.system_prompt
-            )
-        } else if discovery && can_discover {
-            format!(
-                "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
-                 find tools absent from this request. Use matches marked loaded starting in the \
-                 next round.]",
-                config.system_prompt
-            )
-        } else if discovery {
-            format!(
-                "{}\n\n[Ocean runtime: use already offered tools. There is no round left to \
-                 activate additional tools through search_tools.]",
-                config.system_prompt
-            )
-        } else {
-            config.system_prompt.clone()
-        };
-        let mut round_tools = if final_answer_round {
-            Vec::new()
-        } else if kimi_declarations {
+        let mut round_tools = if kimi_declarations {
             vec![search_tool_def()]
         } else if top_level_discovery {
             std::iter::once(search_tool_def())
@@ -944,7 +948,7 @@ pub async fn run_agent_with_history(
         } else {
             tool_defs.clone()
         };
-        if checkpoint_tools && !final_answer_round {
+        if checkpoint_tools {
             round_tools.extend(context_checkpoint::definitions());
         }
         let projected = context_history.has_projection().then(|| {
@@ -1015,9 +1019,8 @@ pub async fn run_agent_with_history(
         } else {
             Vec::new()
         };
-        // Final synthesis keeps historical declarations so Kimi can tokenize
-        // retained calls, but tool_choice none and an empty offered set make
-        // every new tool call non-executable.
+        // The last round sends the same tools and declarations as any other, but
+        // none of them can run.
         let offered_this_round: HashSet<String> =
             if final_answer_round {
                 HashSet::new()
@@ -1043,7 +1046,7 @@ pub async fn run_agent_with_history(
             messages: trimmed_messages,
             tools: round_tools,
             dynamic_tool_declarations,
-            tool_choice: if final_answer_round && kimi_declarations {
+            tool_choice: if final_answer_round && can_forbid_calls {
                 ocean_protocol::ToolChoice::None
             } else {
                 ocean_protocol::ToolChoice::Auto
@@ -1056,6 +1059,13 @@ pub async fn run_agent_with_history(
         }
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
+        }
+        if final_answer_round
+            && wire_api == "openai-completions"
+            && config.model.max_tokens > MAX_SUMMARY_TOKENS
+        {
+            let limit = options.max_tokens.unwrap_or(MAX_SUMMARY_TOKENS);
+            options.max_tokens = Some(limit.min(MAX_SUMMARY_TOKENS));
         }
         // Let the provider layer's request retries reach this turn's event
         // stream. Without this the only trace of a reconnect is a daemon log
@@ -1555,7 +1565,7 @@ pub async fn run_agent_with_history(
             if final_answer_round {
                 // Never run a tool on the synthesis round, whatever the model
                 // asked for: answer the call so the transcript stays valid and
-                // grant one more tools-off round for the summary.
+                // grant one more round for the summary.
                 extra_synthesis_rounds = MAX_EXTRA_SYNTHESIS_ROUNDS;
                 gated.push(Gated::ReadyResult {
                     id,
@@ -2507,9 +2517,23 @@ fn finalize_outcome(
     terminate
 }
 
-/// Extra tools-off rounds granted when the reserved synthesis round is answered
-/// with a tool call instead of text.
+/// The runtime note that opens the reserved synthesis round. It stays in the
+/// session, so it says that the next turn has its tools again.
+const WRAP_UP_NOTE: &str = "this turn's tool budget is used up. Do not call tools; calls will be \
+     refused. Reply to the user now in plain prose: what you did, what you found, what is left. \
+     Do not paste raw tool output. This applies to this turn only; tools work again after the \
+     user's next message.";
+
+/// Extra rounds granted when the reserved synthesis round is answered with a
+/// tool call instead of text.
 const MAX_EXTRA_SYNTHESIS_ROUNDS: u32 = 1;
+
+/// The most a chat-completions model may write on a synthesis round, reasoning
+/// included. Without a limit, one that repeats itself goes on to its own maximum.
+/// Only a model whose limit is known to be higher gets this one: the smaller
+/// numbers in the catalog are the room kept free for a reply (2,048 tokens on a
+/// local route), and reasoning alone can take more than that.
+const MAX_SUMMARY_TOKENS: u32 = 32_768;
 
 /// Result recorded for a tool call the model made on a synthesis round. The
 /// call is never executed.

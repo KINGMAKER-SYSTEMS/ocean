@@ -348,7 +348,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     let mut body = json!({
         "model": model.id,
         "input": convert_input(&context.messages, (model.api == "openai-responses").then_some((model.api.as_str(), model.provider.as_str()))),
-        "tool_choice": "auto",
+        "tool_choice": context.tool_choice.as_str(),
         "store": false,
         "stream": true,
     });
@@ -1364,7 +1364,7 @@ impl Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{now_ms, Tool, ToolResultMessage};
+    use crate::types::{now_ms, Tool, ToolChoice, ToolResultMessage};
     #[test]
     fn codex_request_includes_client_version_header() {
         let built = apply_request_headers(
@@ -1974,6 +1974,28 @@ mod tests {
             body.get("max_output_tokens").is_none(),
             "Codex must omit max_output_tokens when no cap is set. Got: {body}"
         );
+    }
+
+    // The last round of a turn forbids tool calls but still sends the tools:
+    // they come first in what the provider caches.
+    #[test]
+    fn tool_choice_none_keeps_the_tools_in_the_body() {
+        let mut context = Context {
+            tools: vec![Tool {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            ..Context::default()
+        };
+        let mut allowed = build_body(&codex_model(), &context, &StreamOptions::default());
+        context.tool_choice = ToolChoice::None;
+        let forbidden = build_body(&codex_model(), &context, &StreamOptions::default());
+
+        assert_eq!(forbidden["tools"][0]["name"], "read");
+        assert_eq!(allowed["tool_choice"], "auto");
+        allowed["tool_choice"] = json!("none");
+        assert_eq!(forbidden, allowed, "nothing else may change");
     }
 
     // OCEAN-176 (Codex P2 on #111): `response.incomplete` with reason

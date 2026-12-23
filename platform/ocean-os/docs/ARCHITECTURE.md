@@ -115,8 +115,8 @@ session's ordered declaration epochs from transcript truth under a sixteen-tool,
 later calls so resumed turns preserve visibility and cached prefixes. If
 compaction removed a result but retained a historical call, its schema is
 fallback-anchored immediately before that call. Final synthesis retains those
-historical declarations for provider-valid replay while `tool_choice: "none"`
-and runtime dispatch expose no executable tool. The runtime rejects calls that
+historical declarations for provider-valid replay, sends `tool_choice: "none"`,
+and the runtime refuses any call in it. The runtime also rejects calls that
 were not actually offered in that round, so a model cannot search and execute a
 newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other

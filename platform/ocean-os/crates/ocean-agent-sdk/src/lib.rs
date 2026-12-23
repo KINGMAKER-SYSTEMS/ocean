@@ -420,8 +420,8 @@ pub struct AgentTurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<ClientContext>,
     /// Per-turn ceiling on provider model rounds. When set to a positive value,
-    /// the agent loop stops after that cap (plus at most one final tools-off
-    /// summary round) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
+    /// the agent loop stops after that cap (plus at most one more round for the
+    /// summary) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
     /// because the same step kept repeating). `None` leaves
     /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]

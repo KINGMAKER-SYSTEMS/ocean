@@ -90,8 +90,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
   (same calls, arguments and results). After 3 in a row the model gets one
   runtime note, and another only after the count has dropped below 3; after 6
-  the turn switches (sticky) to the existing tools-off final synthesis round and
-  the reply ends with a loop-specific sentence. After it trips the turn gets the
+  the turn switches (sticky) to the final synthesis round and the reply ends
+  with a loop-specific sentence. After it trips the turn gets the
   step limit's budget (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round
   whose tools ran at least `WAITING_ROUND` (10 s) with at least one successful
   result is waiting on real work and resets the count; a slow round where every
@@ -100,17 +100,21 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `max_turns`); every consumer handles the two alike. No call is skipped or
   rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
   repeated_identical slow_identical forced_synthesis`.
-- Advice that comes up in the middle of a turn goes to the model as a runtime
-  note (`Message::runtime_note`), never into the system prompt: a changed system
-  prompt costs the provider's cache of the whole request. The loop adds the notes
-  that are due as one message at the top of a round, after steering, only when
-  the round has tools and the newest row is a tool result, and checkpoints it at
-  once. No code may take a note for what the operator wrote, and the trim keeps
-  the newest tool results before it. `src/step_warnings.rs` tells the model twice
-  how many rounds with tools are left: at 10 (or a quarter of `max_turns` if that
-  is less) and at 3. Turns of fewer than 12 rounds get no warning. Regressions:
-  `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due`,
-  `--test steering runtime_note` and `--test trim_invariants`.
+- The system prompt and the tool list are the same in every round of a turn, the
+  last one included: a change to either costs the provider's cache of the whole
+  request. Only a tool search changes the list. Advice that comes up in the
+  middle of a turn goes to the model as a runtime note (`Message::runtime_note`).
+  The loop adds the notes that are due as one message at the top of a round,
+  after steering, only when the newest row is a tool result, checkpoints it at
+  once, and leaves `round_message_end` where it was. No code may take a note for
+  what the operator wrote, and the trim keeps the newest tool results before it.
+  `src/step_warnings.rs` tells the model twice how many rounds with tools are
+  left: at 10 (or a quarter of `max_turns` if that is less) and at 3. Turns of
+  fewer than 12 rounds get no warning. The final synthesis round opens with
+  `WRAP_UP_NOTE`, once per turn and in place of any other note. Regressions:
+  `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due
+  last_round synthesis`, `--test steering runtime_note` and
+  `--test trim_invariants`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -242,9 +246,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   calls consume the entire turn budget without a user-visible assistant reply.
   Deferred diagnostic notes remain in the transcript after the tool results.
   Use the preceding round boundary for synthesis and turn-limit reporting.
-  A clean failure in that read-only, tool-free final synthesis round may retry
-  within the existing bounded round-attempt budget; it must never replay tools,
-  retry cancellation, or broaden ordinary-round retry policy.
+  The final synthesis round lists its tools like any other, but the permission
+  phase refuses every call in it, and one more round follows for the summary.
+  Codex, OpenAI Responses and Kimi K3 also get `tool_choice: none` there. Add a
+  route only when its provider documents that this keeps the cache: on Claude a
+  changed value drops the cached messages, GLM knows only `auto`, and Gemini
+  reads it as a request without tools. On a Chat Completions route whose model
+  may write more than `MAX_SUMMARY_TOKENS` (32,768), that is the round's output
+  limit, unless the caller set a smaller one. A smaller number in the model
+  catalog is the room kept free for a reply, so it is never sent as a limit.
+  Behind a hub, the API that the hub calls decides both.
+  A clean failure in the final synthesis round may retry within the existing
+  bounded round-attempt budget; it must never replay tools, retry cancellation,
+  or broaden ordinary-round retry policy.
 - Assistant text present in a provider's terminal message must be emitted as
   `TextDelta` when the provider did not stream text chunks, so SSE clients always
   render the final reply.
@@ -295,7 +309,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   match of the same search; the result names them in `unloaded`. A match that
   scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
   transcript, where loaded tools stay declared.
-  A search requires one more tool-use round before final synthesis.
+  A search requires one more tool-use round before final synthesis; a later one
+  gets an error that says so. The search hint in the system prompt is there for
+  the whole turn, or not at all in a turn of one or two rounds.
   When `query` is missing or blank, search the newest user message instead,
   with the tools it names first; the result says so in `note` and never copies
   the message. Only already permitted tools can match.
@@ -312,9 +328,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   is reserved on this route and collisions fail closed.
   A real call must have been offered in that exact provider round before ordinary
   permission, cancellation, and execution handling may dispatch it; same-batch
-  search results never grant execution authority. Final synthesis retains all
-  historical declarations, sets `tool_choice` to `none`, and offers no executable
-  tool. Budget-rejected matches are never silently dropped from a `search_tools`
+  search results never grant execution authority. Final synthesis keeps
+  `search_tools` and all historical declarations, sets `tool_choice` to `none`,
+  and refuses every call.
+  Budget-rejected matches are never silently dropped from a `search_tools`
   result: each carries `loaded:false` plus a machine-readable `excluded_reason`
   (`tool_limit` at sixteen loaded tools, `schema_too_large` past the 128-KiB
   per-schema cap, `byte_budget` past the 512-KiB declaration total), and the

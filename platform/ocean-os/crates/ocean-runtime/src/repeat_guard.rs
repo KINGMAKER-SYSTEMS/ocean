@@ -3,9 +3,9 @@
 //! A round "repeats" when the model made exactly the same tool calls (names and
 //! arguments) and got exactly the same results as the previous round. After
 //! [`NOTE_AFTER`] identical rounds in a row a runtime note tells the model it is
-//! looping; after [`SYNTHESIZE_AFTER`] the loop switches to the existing
-//! tools-off final synthesis round for the rest of the turn. Nothing is
-//! rewritten in the transcript and no tool is run or skipped by this guard.
+//! looping; after [`SYNTHESIZE_AFTER`] the loop switches to the final synthesis
+//! round, as at the step limit, for the rest of the turn. Nothing is rewritten
+//! in the transcript and no tool is run or skipped by this guard.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

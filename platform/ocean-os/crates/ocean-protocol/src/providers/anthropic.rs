@@ -2066,6 +2066,22 @@ mod tests {
         }
     }
 
+    // Claude drops the cached messages when `tool_choice` changes.
+    #[test]
+    fn anthropic_body_never_carries_a_tool_choice() {
+        for tool_choice in [
+            crate::types::ToolChoice::Auto,
+            crate::types::ToolChoice::None,
+        ] {
+            let ctx = Context {
+                tool_choice,
+                ..ctx_with_history()
+            };
+            let body = build_body(&anthropic_model(), &ctx, &session_options());
+            assert!(body.get("tool_choice").is_none(), "{body}");
+        }
+    }
+
     // Non-Anthropic models must get a clean body with no cache_control anywhere,
     // and the system prompt stays a plain string (no array conversion).
     #[test]

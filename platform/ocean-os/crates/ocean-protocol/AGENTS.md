@@ -255,8 +255,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and, on Anthropic accounts created on or after 2026-08-31, reject a request
   that replays a block whose prefix changed. Ocean changes that prefix often:
   the system prompt carries the git branch and commit and is rebuilt every
-  turn, so every commit the agent makes invalidates every earlier block; the
-  final round of a turn appends a budget notice and withdraws the tools;
+  turn, so every commit the agent makes invalidates every earlier block;
   `trim_to_context_window` drops the oldest messages; memories, re-read
   project instructions, the client profile and room context move it too.
   Nothing is sent for this until the account rejects a replay: on an account
@@ -318,6 +317,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   degeneration into malformed tool calls (harmony `to=functions.*` leakage,
   token salad in argument strings). Malformed tool-call argument JSON still
   fails open to `{}` but must WARN with the raw payload.
+- `Context::tool_choice` is sent on the Responses routes, and on Chat Completions
+  when it is `none`. The Claude and Gemini bodies never carry it: Claude drops the
+  cached messages when it changes, and for Gemini `NONE` is a request without
+  tools. The runtime decides which routes get `none`. Verify with
+  `cargo test --locked -p ocean-protocol --lib tool_choice`.
 - Dynamic tool declarations are ordered request-only Kimi K3 epochs. Only the
   exact `openai-completions`/`kimi`/`kimi-k3` route on Moonshot's official endpoint
   may encode nonempty groups, as content-less `role: system` messages at validated

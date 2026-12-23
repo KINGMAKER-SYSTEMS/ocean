@@ -1,6 +1,6 @@
 //! Tell the model before its turn runs out of rounds.
 //!
-//! A turn has a round limit, and its last round has no tools. A model that does
+//! A turn has a round limit, and its last round runs no tools. A model that does
 //! not know how many rounds are left is stopped in the middle of its work, so a
 //! runtime note says it twice while there is still time to finish.
 
