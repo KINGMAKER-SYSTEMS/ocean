@@ -11,9 +11,9 @@
 
 This document records structured decisions on eight foundational questions that must be accepted before Ocean Observatory implementation begins. Each decision includes a recommendation, rationale, risks, and reversibility analysis.
 
-The Observatory is a truthful operator view of root agents, extension-owned subagents, their relationships, and work state. It answers: What needs attention? What's active? How are executions related? What happened? What can the operator safely do?
+The Observatory is a truthful operator view of root agents, ~~extension-owned~~ subagents, their relationships, and work state. It answers: What needs attention? What's active? How are executions related? What happened? What can the operator safely do?
 
-**Invariant:** Extension ownership of subagent orchestration is preserved. The core daemon provides only generic permission-gated execution seams; dispatch, spawn, retry, recursion, and budget policy remain extension-owned per `2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`.
+**Invariant:** Extension ownership of subagent orchestration is preserved. ~~The core daemon provides only generic permission-gated execution seams; dispatch, spawn, retry, recursion, and budget policy remain extension-owned per `2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`.~~ **Amended 2026-12-23:** Messages and tasks between sessions are core by a separate decision of the operator ([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)); graphs, joins, retries, and worker budgets remain extension-owned. Observatory still only observes.
 
 ---
 
@@ -300,11 +300,13 @@ Per `2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`, the co
 
 Specifically:
 - **Extension admission seam (section 7, decision 3 implementation):** The daemon validates and mints IDs for topology relationships, but the extension owns the semantics (which child to spawn, under what conditions, with what lifetime).
-- **No core scheduler:** The daemon does not add a `spawn_worker`, task queue, retry loop, or join strategy. These remain extension-owned.
+- **No core scheduler:** ~~The daemon does not add a `spawn_worker`, task queue, retry loop, or join strategy. These remain extension-owned.~~ **Amended 2026-12-23:** The daemon saves and delivers tasks between sessions. It adds no fleet scheduler, retry loop, or join strategy; these remain extension-owned.
 - **No core subagent runtime:** Observatory records facts about subagents; it does not execute them or manage their lifecycle.
 - **Topology attestation:** Extensions attest that they have spawned children; the daemon validates the claim and records the fact. The extension remains accountable for reconciliation and updates.
 
 **If a design challenge later suggests moving orchestration to core, that change must be **explicitly approved as a separate decision**, not inferred from Observatory's existence.**
+
+**Note 2026-12-23:** The operator made such a decision for messages and tasks between sessions, and for nothing else.
 
 ---
 

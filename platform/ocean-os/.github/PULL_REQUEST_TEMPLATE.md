@@ -23,4 +23,4 @@ What checks were run? (e.g., `cargo xtask ci`, `node scripts/check-asset-provena
 - [ ] Nearest `AGENTS.md` reviewed
 - [ ] Tests pass for affected crates/packages
 - [ ] No credentials, destinations, or private content introduced
-- [ ] `events.md` updated if meaningful
+- [ ] New file in the root `events/` folder if meaningful

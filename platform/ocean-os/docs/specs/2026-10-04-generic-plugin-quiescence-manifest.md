@@ -61,6 +61,10 @@ scheduled, how many subagents are admitted, which credentials they receive, or
 how durable subagent jobs and request identifiers are stored. Those policies
 and durable state remain extension-owned.
 
+**Note 2026-12-23:** tasks between sessions and their records are now core
+([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)). That is a
+separate part of the daemon, and this process owner still decides none of it.
+
 The process owner must outlive any one capability-registry build, session turn,
 request waiter, or caller future. The operating-system adapter must also define
 how that owner remains available across daemon restart and what happens if the

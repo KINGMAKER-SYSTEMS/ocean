@@ -442,7 +442,7 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
@@ -628,7 +628,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -731,8 +731,12 @@ The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
-unwind, and then exits, so a stuck turn can't hang shutdown. `TurnEnd` hooks that
-still run then get up to 5s while the daemon closes its plugins and browsers.
+unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
+resumes those of them that were sent with `on_restart: "resume"`, once. The others
+do not run again. See
+[When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
+`TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
+plugins and browsers.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -930,7 +934,9 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, on_restart, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
+GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1003,7 +1009,7 @@ POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope
 POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request
+POST   /v1/requests/{id}/cancel           cancel an in-flight request; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
@@ -1169,7 +1175,7 @@ POST   /v1/longhouse/prepare              read-only pre-turn prep: compact skill
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (no spawn; extension migration pending)
+POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -1195,6 +1201,10 @@ diagnostics, names and descriptions, never template bodies. No invocation is
 supported by this endpoint.
 
 ### Synchronous prompt
+
+This call and the next one are for a quick try by hand. Both go once their
+callers have moved. A program sends `POST /v1/agent/turns` with a `message_id`
+instead; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
 
 ```bash
 curl -sS http://127.0.0.1:4780/v1/prompt \
@@ -1322,7 +1332,7 @@ A device ends 90 days after it joined, or after 30 days without use.
 
 - Everything it has open is cut.
 - The chat turns it started are stopped, also one that Ocean continued after a
-  restart.
+  restart. One that a restart cut off does not go on.
 - Its "always allow" ends, so the next call of that tool asks again.
 
 Removing it does not take back an approval that was used, text that it added to a

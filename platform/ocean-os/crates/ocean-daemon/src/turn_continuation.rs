@@ -1,4 +1,4 @@
-//! Restart continuation of interrupted ordinary turns (#635, issue 943).
+//! Restart continuation of interrupted turns (#635, issue 943).
 //!
 //! The startup sweep (`AgentRuntime::interrupt_unfinished_turns`) settles every
 //! turn the previous daemon left running as `interrupted` and, for an ordinary
@@ -9,20 +9,30 @@
 //! [`agent_turn_admission`] path, so the current model, permission and
 //! named-agent gates apply exactly as for an operator turn.
 //!
+//! A turn that its caller sent with a `message_id` continues on its row in
+//! `session_messages.rs` instead, on the same path but with its own settings.
+//! That module decides whether it may run again; nobody answers its permission
+//! prompts. When admission refuses it, its row ends as interrupted like every
+//! turn that is not resumed, and its session goes on saying the same.
+//!
 //! What is never continued:
 //! - Room work cards (their Room membership/binding cannot be revalidated
 //!   here; the sweep owes them nothing and they keep the interrupted outcome).
 //! - A continuation that was itself interrupted (the sweep owes it nothing).
-//! - A turn of a connected device that was removed, or whose time is over.
 //! - A session whose record moved on (cancelled, completed, newer turn). The
 //!   owed record is cleared and the outcome the session shows stands.
+//! - A turn of a connected device that was removed, or whose time is over. It
+//!   ends like one that admission refuses.
 //! - A turn admission refuses, for example because its named agent no longer
 //!   resolves or its model no longer routes. It ends as failed with the reason,
 //!   in the session and as a `turn_finished` event.
 //!
 //! Each refusal is logged. There is no retry.
+//!
+//! Nothing starts once the daemon shuts down. What is still owed then stays
+//! saved for the next daemon.
 
-use axum::http::StatusCode;
+use axum::Json;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus,
@@ -30,8 +40,13 @@ use ocean_agent_sdk::{
 pub(crate) use ocean_core::CONTINUATION_MARKER;
 use ocean_core::{PendingContinuation, RequestId, SessionId};
 use serde_json::json;
+use tokio::sync::OwnedSemaphorePermit;
 
-use super::{agent_turn_admission, devices::DeviceCaller, emit_agent, AppState};
+use super::{
+    agent_turn_admission, core_sid, emit_agent,
+    session_messages::{MessageClaim, Owed, SavedRequest},
+    AppState,
+};
 
 /// `client_type` of a daemon-submitted continuation. A wake in
 /// [`ocean_core::clients`]: the turn runs as the chat it continues.
@@ -78,9 +93,93 @@ pub(crate) enum ContinuationOutcome {
     Refused(String),
 }
 
-/// Continue every owed session once. Runs in the background after `AppState`
-/// exists, so daemon readiness never waits on it. Sessions are handled one at
-/// a time, each waiting for a turn-limiter permit like any queued turn.
+/// Continue everything a restart cut off, turns with a row first. Runs in the
+/// background after `AppState` exists, so daemon readiness never waits on it.
+/// Turns are handled one at a time, each waiting for a turn-limiter permit like
+/// any queued turn.
+pub(crate) async fn take_up(state: AppState, owed: Owed) {
+    let shutdown = state.shutdown.clone();
+    let continued = async move {
+        for id in owed.messages {
+            resume_message(&state, id).await;
+        }
+        continue_after_restart(state, owed.continuations).await;
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        () = continued => {}
+    }
+}
+
+/// Admit a turn that continues the `interrupted` one, and tell the session's
+/// clients. Runs on a task of its own, so that neither a panic nor a shutdown
+/// leaves it halfway. A turn that a connected device sent goes on as the work of
+/// that device or not at all. The error is why the turn was refused.
+async fn admit(
+    state: &AppState,
+    request: AgentTurnRequest,
+    permit: OwnedSemaphorePermit,
+    lease: SessionOperationLease,
+    message: Option<MessageClaim>,
+    device: Option<String>,
+    interrupted: RequestId,
+) -> Result<AgentTurnId, String> {
+    let device = device
+        .map(|id| state.devices.connected(&id).ok_or("device_not_connected"))
+        .transpose()?;
+    let session_id = lease.session_id();
+    let lease = Some(lease);
+    let admission = agent_turn_admission(state.clone(), request, permit, lease, message, device);
+    let (_, Json(ack)) = tokio::spawn(admission)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(refusal) = ack.error {
+        return Err(refusal);
+    }
+    state.agent_events.emit(AgentTurnEvent::Extension {
+        extension: TURN_CONTINUED_EXTENSION.into(),
+        payload: json!({
+            "session_id": session_id,
+            "turn_id": ack.turn_id,
+            "interrupted_request_id": interrupted,
+        }),
+        scope: Some(AgentSessionId(session_id)),
+    });
+    Ok(ack.turn_id)
+}
+
+/// Run the turn of an unfinished row once more, if the row is still owed that.
+async fn resume_message(state: &AppState, id: AgentTurnId) {
+    let messages = &state.session_messages;
+    let Ok(permit) = state.turn_limiter.clone().acquire_owned().await else {
+        return;
+    };
+    // Asked before the lease as well: a newer turn that holds it ends the row
+    // now, not only when that turn is over.
+    let owed = messages.owed(id, &state.runtime).await;
+    let Some(session_id) = owed.and_then(|saved| saved.request.session_id) else {
+        return;
+    };
+    let lease = state.runtime.session_operation(core_sid(session_id)).await;
+    let Some((saved, claim)) = messages.claim_resume(id, &state.runtime).await else {
+        return;
+    };
+    let SavedRequest {
+        request, device, ..
+    } = saved;
+    match admit(state, request, permit, lease, Some(claim), device, id.0).await {
+        Ok(turn_id) => {
+            tracing::info!(message_id = %id, %turn_id, "resumed a turn after daemon restart");
+        }
+        Err(refusal) => {
+            tracing::warn!(message_id = %id, refusal, "could not resume a turn after daemon restart");
+            messages.interrupt(id).await;
+        }
+    }
+}
+
+/// Continue every owed session once.
 pub(crate) async fn continue_after_restart(
     state: AppState,
     pending: Vec<(SessionId, PendingContinuation)>,
@@ -133,8 +232,8 @@ async fn continue_one(
         })
         .await
     };
-    let (lease, device) = match recheck {
-        Ok((lease, Ok(device))) => (lease, device),
+    let lease = match recheck {
+        Ok((lease, Ok(()))) => lease,
         Ok((_, Err(reason))) => return ContinuationOutcome::Refused(reason.into()),
         Err(_) => {
             clear_refused(state, session_id, owed.request_id, None).await;
@@ -143,46 +242,24 @@ async fn continue_one(
     };
     // Keep the same lease through durable admission so newer work cannot slip in.
     let request = AgentTurnRequest {
-        project_command: None,
         session_id: Some(AgentSessionId(session_id)),
         prompt: continuation_prompt(&owed.context, owed.full_request),
         cwd: owed.cwd.clone(),
-        guidance: None,
-        project_id: None,
         client_type: Some(CONTINUATION_CLIENT.to_string()),
-        thinking_level: None,
         model_id: owed.exact_model.clone(),
-        role: None,
-        images: None,
-        decision_token: None,
         agent: owed.agent.clone(),
         require_named_agent: owed.agent_strict,
         exact_model: owed.exact_model.is_some(),
-        client_context: None,
-        max_turns: None,
-        advisor: None,
-        message_id: None,
+        ..Default::default()
     };
-    let (status, axum::Json(ack)) =
-        agent_turn_admission(state.clone(), request, permit, Some(lease), None, device).await;
-    if status == StatusCode::ACCEPTED && ack.ok {
-        state.agent_events.emit(AgentTurnEvent::Extension {
-            extension: TURN_CONTINUED_EXTENSION.into(),
-            payload: json!({
-                "session_id": session_id,
-                "turn_id": ack.turn_id,
-                "interrupted_request_id": owed.request_id,
-            }),
-            scope: Some(AgentSessionId(session_id)),
-        });
-        return ContinuationOutcome::Continued(ack.turn_id);
+    let device = owed.device.clone();
+    match admit(state, request, permit, lease, None, device, owed.request_id).await {
+        Ok(turn_id) => ContinuationOutcome::Continued(turn_id),
+        Err(reason) => {
+            fail_interrupted(state, session_id, owed.request_id, &reason).await;
+            ContinuationOutcome::Refused(reason)
+        }
     }
-
-    let reason = ack
-        .error
-        .unwrap_or_else(|| format!("admission_status_{}", status.as_u16()));
-    fail_interrupted(state, session_id, owed.request_id, &reason).await;
-    ContinuationOutcome::Refused(reason)
 }
 
 /// End the interrupted turn as failed because admission refused to continue it.
@@ -233,13 +310,12 @@ async fn clear_refused(
         .unwrap_or(false)
 }
 
-/// Validate the settled marker and the outstanding record under the lease, and
-/// find the connected device whose work it is, if any.
+/// Validate the settled marker and the outstanding record under the lease.
 fn recheck_owed(
     state: &AppState,
     lease: &SessionOperationLease,
     owed: &PendingContinuation,
-) -> Result<Option<DeviceCaller>, &'static str> {
+) -> Result<(), &'static str> {
     let session_id = lease.session_id();
     let detail = match state.runtime.session_detail_optional(session_id) {
         Ok(Some(detail)) => detail,
@@ -261,10 +337,7 @@ fn recheck_owed(
     {
         return Err("continuation_no_longer_owed");
     }
-    owed.device
-        .as_deref()
-        .map(|id| state.devices.connected(id).ok_or("device_not_connected"))
-        .transpose()
+    Ok(())
 }
 
 /// Whether the continuation was still owed and is cleared now.

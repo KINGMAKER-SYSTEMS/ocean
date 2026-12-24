@@ -141,6 +141,8 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  The marker keeps the turn's cwd, agent and strict flag from the first turn of a
+  session on, so a continuation cannot widen a restricted agent's tools.
   `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
   continue such a turn, and then ends it as failed in the same save.
   Recovery takes its candidates from the session index, which ranks ID-named
@@ -150,13 +152,14 @@ transcripts by session id.
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request
   writer shutdown. Verify with
-  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
+  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery` and
+  `cargo test --locked -p ocean-agent --lib first_turn_of_a_session`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step
   (handled the same way). Store the failure classification (including the terminal HTTP status,
-  even when wrapped by exhausted provider retries) without retaining raw provider
-  error text. Verify with
+  even when wrapped by exhausted provider retries) from `PromptResponse::saved_failure`,
+  without retaining raw provider error text. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated
   checkpoint usage without replaying the turn. The failed prompt response keeps

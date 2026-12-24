@@ -775,6 +775,9 @@ struct DaemonPermissionPolicy {
     /// so the decision POST can be bound to the original submitter. `None` = the
     /// turn was submitted without binding (legacy client). Never emitted on SSE.
     decision_token: Option<String>,
+    /// Ocean started this turn itself, so nobody is there to answer. What needs
+    /// a decision is denied at once instead of waiting for one.
+    unattended: bool,
     lifecycle: Option<LifecyclePermissionContext>,
     /// Observer for this turn's permission waits (team-platform P4 room work
     /// cards): called with the request when a waiter is registered and with
@@ -860,6 +863,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/host", get(host::host))
         .route("/v1/host-sessions", get(host_sessions::list))
         .route("/v1/agent/turns", post(agent_turn))
+        .route("/v1/messages", get(session_messages::list))
+        .route("/v1/messages/{id}", get(session_messages::get))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -1279,8 +1284,9 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => tracing::warn!(%e, "room agent run recovery failed"),
     }
     tracing::info!(path = %rooms_db_path.display(), "persistent rooms store ready");
-    let session_messages =
-        session_messages::SessionMessages::open(&rooms_db_path, &runtime).await?;
+    let shutdown = CancellationToken::new();
+    let (session_messages, owed_turns) =
+        session_messages::SessionMessages::open(&rooms_db_path, &runtime, shutdown.clone()).await?;
 
     // Persisted Longhouse title registry (OCEAN-246/272): open the durable escrow
     // store at startup so firekeeper/validator titles survive a daemon restart and
@@ -1336,7 +1342,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
-    let shutdown = CancellationToken::new();
     let agent_event_bus = AgentEventBus::new(1024);
     let observatory_boot_id = Uuid::new_v4().to_string();
     let observatory_auth =
@@ -1531,6 +1536,8 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(state.session_messages.clone().clean_up_daily());
+
     // Mesh peers' readiness counts from their last answer: re-list them on a
     // timer so a quiet daemon's picker does not report them unavailable.
     tokio::spawn(local_model_discovery::keep_mesh_peers_warm(
@@ -1551,13 +1558,10 @@ async fn main() -> anyhow::Result<()> {
     // startup downgrades them to Recovering and spawns no network tasks.
     state.room_federation.startup().await;
 
-    // #635: continue each interrupted ordinary turn the startup sweep owes a
-    // continuation, once, through normal admission. Detached so readiness
-    // never waits on it; each continuation queues on the turn limiter.
-    tokio::spawn(turn_continuation::continue_after_restart(
-        state.clone(),
-        state.runtime.pending_continuations(),
-    ));
+    // #635: continue each interrupted turn that is owed a continuation, once,
+    // through normal admission. Detached so readiness never waits on it; each
+    // continuation queues on the turn limiter.
+    tokio::spawn(turn_continuation::take_up(state.clone(), owed_turns));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -2075,6 +2079,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/host",
         "GET /v1/host-sessions",
         "POST /v1/agent/turns",
+        "GET /v1/messages",
+        "GET /v1/messages/{id}",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2273,6 +2279,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/host",
             "GET /v1/host-sessions",
             "POST /v1/agent/turns",
+            "GET /v1/messages",
+            "GET /v1/messages/{id}",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -2503,7 +2511,9 @@ struct HealthEnvelope {
     /// retention window that never got set looks exactly like a healthy
     /// daemon with nothing to collect.
     room_maintenance: room_maintenance::RoomMaintenanceReport,
-    /// Level of `message_id` support, `1` or more when it is honoured.
+    /// Level of `message_id` support: `1` or more when it is honoured, `2` or
+    /// more when `/v1/messages` serves results, and `3` or more when
+    /// `on_restart` and `create_if_missing` are honoured too.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3269,8 +3279,16 @@ async fn cancel_request(
     State(state): State<AppState>,
     Path(request_id): Path<RequestId>,
 ) -> Json<RequestControlResponse> {
+    let Some(turn_id) = state.session_messages.cancel(request_id).await else {
+        return Json(RequestControlResponse {
+            ok: true,
+            request_id,
+            state: RequestState::Cancelled,
+            message: "cancelled before the turn could resume after a restart".into(),
+        });
+    };
     let mut requests = state.requests.write().await;
-    let Some(control) = requests.get_mut(&request_id) else {
+    let Some(control) = requests.get_mut(&turn_id) else {
         return Json(RequestControlResponse {
             ok: false,
             request_id,
@@ -3300,13 +3318,13 @@ async fn cancel_request(
     drop(requests);
 
     if let Some(permission_id) = permission_id {
-        cancel_permission_waiter(&state.permissions, permission_id, request_id).await;
+        cancel_permission_waiter(&state.permissions, permission_id, turn_id).await;
     }
 
     emit(
         &state.events,
         session_id,
-        Some(request_id),
+        Some(turn_id),
         None,
         OceanEvent::Cancelled {
             reason: Some("cancel requested; runtime cancellation token signalled".into()),
@@ -3556,27 +3574,6 @@ fn build_prompt_control(
     cancel: CancellationToken,
     decision_token: Option<String>,
 ) -> PromptControl {
-    build_prompt_control_with_lifecycle(
-        state,
-        request_id,
-        session_id,
-        mode,
-        cancel,
-        decision_token,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_prompt_control_with_lifecycle(
-    state: &AppState,
-    request_id: RequestId,
-    session_id: Option<SessionId>,
-    mode: PermissionMode,
-    cancel: CancellationToken,
-    decision_token: Option<String>,
-    lifecycle: Option<LifecyclePermissionContext>,
-) -> PromptControl {
     build_prompt_control_inner(
         state,
         request_id,
@@ -3584,7 +3581,8 @@ fn build_prompt_control_with_lifecycle(
         mode,
         cancel,
         decision_token,
-        lifecycle,
+        false,
+        None,
         None,
     )
 }
@@ -3607,6 +3605,7 @@ fn build_room_prompt_control(
         mode,
         cancel,
         Some(decision_token),
+        false,
         None,
         Some(wait_hook),
     )
@@ -3620,6 +3619,7 @@ fn build_prompt_control_inner(
     mode: PermissionMode,
     cancel: CancellationToken,
     decision_token: Option<String>,
+    unattended: bool,
     lifecycle: Option<LifecyclePermissionContext>,
     wait_hook: Option<PermissionWaitHook>,
 ) -> PromptControl {
@@ -3634,6 +3634,7 @@ fn build_prompt_control_inner(
         cancel: cancel.clone(),
         always_allowed: Arc::new(AlwaysAllowed::new(state.devices.clone())),
         decision_token,
+        unattended,
         lifecycle,
         wait_hook,
         notices: notices.clone(),
@@ -3662,6 +3663,13 @@ impl PermissionPolicy for DaemonPermissionPolicy {
     async fn check(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
         if self.mode == PermissionMode::SkipAll {
             return AgentPermissionDecision::Allow;
+        }
+        if self.unattended {
+            return AgentPermissionDecision::Deny {
+                reason: "this needs approval, but nobody can give it: Ocean continues this turn \
+                         by itself after a restart. Do what needs no approval and say what is left"
+                    .into(),
+            };
         }
         if self.always_allowed.covers(tool_name) {
             return AgentPermissionDecision::Allow;
@@ -6567,8 +6575,9 @@ async fn persist_abandoned_session_turn(
     let lease = runtime.session_operation(session_id).await;
     let result = turn_failure(request_id, session_id, "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
-    if let Some(message) = message {
+    if let Some(mut message) = message {
         message.finish(&result).await;
+        drop(lease);
     }
 }
 
@@ -6693,11 +6702,14 @@ impl DurableTurnGuard {
     }
 
     /// Settle the caller's message row after [`Self::finish`], while the same
-    /// lease is still held.
-    async fn finish_message(&mut self, result: &ocean_core::PromptResponse) {
-        if let Some(message) = self.message.take() {
-            message.finish(result).await;
-        }
+    /// lease is still held. Drop the message after the lease.
+    async fn finish_message(
+        &mut self,
+        result: &ocean_core::PromptResponse,
+    ) -> Option<session_messages::RunningMessage> {
+        let mut message = self.message.take()?;
+        message.finish(result).await;
+        Some(message)
     }
 }
 
@@ -6994,27 +7006,13 @@ async fn agent_voice(
         let session_id = req.session_id.unwrap_or_else(AgentSessionId::new_v4);
         return (
             StatusCode::BAD_REQUEST,
-            Json(AgentTurnResponse {
-                ok: false,
-                turn_id: AgentTurnId::new_v4(),
+            Json(AgentTurnResponse::refused(
+                AgentTurnId::new_v4(),
                 session_id,
-                status: AgentTurnStatus::Failed,
-                event_id_prefix: String::new(),
-                error: Some(
-                    "Voice turns can't approve permission prompts on their own. \
-                     Turn on yolo mode, or send a decision_token with the voice \
-                     turn and use it to approve."
-                        .to_string(),
-                ),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-                wall_ms: None,
-                message_id: None,
-                repeated: false,
-            }),
+                "Voice turns can't approve permission prompts on their own. \
+                 Turn on yolo mode, or send a decision_token with the voice \
+                 turn and use it to approve.",
+            )),
         );
     }
 
@@ -7048,8 +7046,8 @@ async fn agent_voice(
         // Voice turns run on the surface profile, not a named folder-as-agent.
         agent: None,
         require_named_agent: false,
-        message_id: None,
         exact_model: false,
+        ..Default::default()
     };
     agent_turn(State(state), turn.into()).await
 }
@@ -7058,9 +7056,31 @@ async fn agent_turn(
     State(state): State<AppState>,
     submission: session_messages::TurnSubmission,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
-    let device = submission.device.clone();
-    // A repeated message id is answered before it can need a turn slot.
     let message_id = submission.request.message_id;
+    let on_restart = submission.request.on_restart;
+    let (status, Json(mut response)) = submit_agent_turn(state, submission).await;
+    // Echoed on every answer, so the caller knows that this daemon honors them.
+    response.message_id = message_id;
+    response.on_restart = on_restart;
+    (status, Json(response))
+}
+
+async fn submit_agent_turn(
+    state: AppState,
+    submission: session_messages::TurnSubmission,
+) -> (StatusCode, Json<AgentTurnResponse>) {
+    let message_id = submission.request.message_id;
+    let session_id = submission.request.session_id;
+    let refused = |status, error: &str| {
+        let turn_id = message_id.unwrap_or_else(AgentTurnId::new_v4);
+        let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
+        let response = AgentTurnResponse::refused(turn_id, session_id, error);
+        (status, Json(response))
+    };
+    if submission.request.on_restart.is_some() && message_id.is_none() {
+        return refused(StatusCode::BAD_REQUEST, "on_restart_requires_message_id");
+    }
+    // A repeated message id is answered before it can need a turn slot.
     let message = match message_id {
         None => None,
         Some(id) => match state
@@ -7074,74 +7094,33 @@ async fn agent_turn(
             }
         },
     };
-    let req = submission.request;
+    let session_messages::TurnSubmission {
+        request: req,
+        device,
+        ..
+    } = submission;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
     let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            let turn_id = message_id.unwrap_or_else(AgentTurnId::new_v4);
             tracing::warn!(
                 limit = state.turn_limiter.available_permits(),
                 "agent_turn: at concurrency cap; rejecting turn with 429 (OCEAN-304)"
             );
-            return (
+            return refused(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id: req.session_id.unwrap_or_else(AgentSessionId::new_v4),
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some(
-                        "daemon at concurrent-turn capacity; busy, try again shortly".to_string(),
-                    ),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
+                "daemon at concurrent-turn capacity; busy, try again shortly",
             );
         }
     };
 
-    let session_id = req.session_id;
-    match tokio::spawn(agent_turn_admission(
-        state,
-        req,
-        turn_permit,
-        None,
-        message,
-        device,
-    ))
-    .await
-    {
+    let admission = agent_turn_admission(state, req, turn_permit, None, message, device);
+    match tokio::spawn(admission).await {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "turn admission task failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id: message_id.unwrap_or_else(AgentTurnId::new_v4),
-                    session_id: session_id.unwrap_or_else(AgentSessionId::new_v4),
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some("turn admission failed".into()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            )
+            refused(StatusCode::INTERNAL_SERVER_ERROR, "turn admission failed")
         }
     }
 }
@@ -7189,8 +7168,22 @@ pub(crate) async fn agent_turn_admission(
         client_context,
         max_turns,
         advisor: advisor_ctl,
-        message_id,
+        create_if_missing,
+        // `message` stands for these.
+        message_id: _,
+        on_restart: _,
     } = req;
+
+    let names_session = session_id.is_some();
+    let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
+    let turn_id = message
+        .as_ref()
+        .map_or_else(AgentTurnId::new_v4, |message| message.turn_id());
+    let request_id = turn_id.0;
+    let refused = |status, error: &str| {
+        let response = AgentTurnResponse::refused(turn_id, session_id, error);
+        (status, Json(response))
+    };
 
     // OCEAN-320: `TurnImage` is now `pub use ocean_core::PromptImage as TurnImage`
     // in ocean-agent-sdk, so the `images` binding from the destructured
@@ -7225,35 +7218,8 @@ pub(crate) async fn agent_turn_admission(
     .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace resolution failed")));
     let (cwd, prompt) = match cwd {
         Ok(resolved) => resolved,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id: message_id.unwrap_or_else(AgentTurnId::new_v4),
-                    session_id: session_id.unwrap_or_else(AgentSessionId::new_v4),
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some(error.to_string()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            );
-        }
+        Err(error) => return refused(StatusCode::BAD_REQUEST, &error.to_string()),
     };
-
-    let is_new_session = session_id.is_none();
-    let client_type = resolve_turn_client_type(client_type, is_new_session);
-    let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
-    let turn_id = message_id.unwrap_or_else(AgentTurnId::new_v4);
-    let request_id = turn_id.0;
-    let event_prefix = request_id.to_string()[..8].to_string();
 
     // Turn-root span (OCEAN-274). Every log line emitted while this turn runs —
     // including everything inside the runtime, the provider call, tool execution
@@ -7274,7 +7240,7 @@ pub(crate) async fn agent_turn_admission(
 
     // Session↔workspace binding (OCEAN-52) + resume cwd selection (OCEAN-55).
     //
-    // A NEW session (`is_new_session`) legitimately sets its own cwd: the
+    // A NEW session legitimately sets its own cwd: the
     // path-traversal guard still applies, but there is no prior workspace to
     // bind against. A RESUMED session still runs in the caller's cwd; the
     // session record is refreshed on save so the stored cwd and workspace root
@@ -7290,25 +7256,7 @@ pub(crate) async fn agent_turn_admission(
                 error = %binding_error.message(),
                 "agent_turn: rejected by session/workspace binding guard"
             );
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: event_prefix,
-                    error: Some(binding_error.message()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            );
+            return refused(StatusCode::BAD_REQUEST, &binding_error.message());
         }
     };
 
@@ -7319,7 +7267,7 @@ pub(crate) async fn agent_turn_admission(
     // selection and truthful `TurnStarted` announcement happen after the named
     // agent has resolved, when every precedence input is available.
     let (global_provider, global_model) = state.runtime.current_model();
-    let session_config = if is_new_session {
+    let session_config = if !names_session {
         None
     } else {
         let runtime = state.runtime.clone();
@@ -7371,27 +7319,7 @@ pub(crate) async fn agent_turn_admission(
     let agent = named_agent(agent);
     let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
-        Err(reason) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some(reason),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            );
-        }
+        Err(reason) => return refused(StatusCode::BAD_REQUEST, &reason),
     };
     // A named agent's `instructions.md` is NOT prepended to the user message:
     // it travels on the turn control and the runtime puts it in this turn's
@@ -7454,27 +7382,21 @@ pub(crate) async fn agent_turn_admission(
     {
         Ok(lease) => lease,
         Err(_) => {
-            return (
+            return refused(
                 StatusCode::CONFLICT,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: event_prefix,
-                    error: Some("session has an active operation; try again shortly".into()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
+                "session has an active operation; try again shortly",
             );
         }
     };
+    // Decided under the lease, so that no other turn can create it meanwhile. A
+    // session that cannot be read exists: recording the turn will refuse it.
+    let is_new_session = !names_session
+        || create_if_missing
+            && matches!(
+                state.runtime.session_exists_with_lease(&session_lease),
+                Ok(false)
+            );
+    let client_type = resolve_turn_client_type(client_type, is_new_session);
     let admission_state = state.clone();
     let workspace = cwd.clone();
     let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
@@ -7513,27 +7435,7 @@ pub(crate) async fn agent_turn_admission(
     .unwrap_or_else(|_| Err("project resolution failed".into()));
     let lifecycle_project_id = match lifecycle_project_id {
         Ok(project_id) => project_id,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: event_prefix,
-                    error: Some(error),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            );
-        }
+        Err(error) => return refused(StatusCode::BAD_REQUEST, &error),
     };
     let lifecycle_scope = state.extension_lifecycle.source_scope(
         lifecycle_project_id,
@@ -7559,9 +7461,9 @@ pub(crate) async fn agent_turn_admission(
         images,
         request_id: Some(request_id),
         session_id: Some(core_sid(session_id)),
-        // New session → allow creating under the freshly-minted id. Resume
-        // (client supplied the id) → strict: error if that session is gone,
-        // rather than silently forking a fresh transcript under the same id.
+        // New session → allow creating it under this id. Resume → strict: error
+        // if that session is gone, rather than silently forking a fresh
+        // transcript under the same id.
         create_if_missing: is_new_session,
         max_turns,
         yolo: permission_mode == PermissionMode::SkipAll,
@@ -7573,35 +7475,17 @@ pub(crate) async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
+    let device_id = device.as_ref().map(|device| device.id.clone());
+
     // Save the caller's message row before the turn exists anywhere else.
-    let running_message = match &message {
+    let mut running_message = match &message {
         None => None,
         Some(message) => match message
-            .record(session_id, prompt_req.client_type.as_deref())
+            .record(&prompt_req, device_id.clone(), &state.runtime)
             .await
         {
             Ok(running) => Some(running),
-            Err(reason) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(AgentTurnResponse {
-                        ok: false,
-                        turn_id,
-                        session_id,
-                        status: AgentTurnStatus::Failed,
-                        event_id_prefix: String::new(),
-                        error: Some(reason.into()),
-                        output_tokens: None,
-                        input_tokens: None,
-                        cache_read_tokens: None,
-                        tokens_per_second: None,
-                        context_usage: None,
-                        wall_ms: None,
-                        message_id,
-                        repeated: false,
-                    }),
-                );
-            }
+            Err(reason) => return refused(StatusCode::SERVICE_UNAVAILABLE, reason),
         },
     };
 
@@ -7613,32 +7497,23 @@ pub(crate) async fn agent_turn_admission(
         agent.clone(),
         require_named_agent,
         exact_route,
-        device.as_ref().map(|device| device.id.clone()),
+        device_id,
     ) {
         Ok(durable) => durable,
         Err(reason) => {
-            if let Some(message) = running_message {
-                message.refuse().await;
-            }
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some(reason.into()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                    message_id,
-                    repeated: false,
-                }),
-            );
+            let settled = match &mut running_message {
+                Some(message) => message.refuse().await,
+                None => true,
+            };
+            drop(session_lease);
+            return if settled {
+                refused(StatusCode::INTERNAL_SERVER_ERROR, reason)
+            } else {
+                refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    session_messages::LOOKUP_FAILED,
+                )
+            };
         }
     };
     durable.message = running_message;
@@ -8219,13 +8094,14 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|ctx| ctx.structural_edit_previews),
         decision_token.is_some(),
     );
-    let control = build_prompt_control_with_lifecycle(
+    let control = build_prompt_control_inner(
         &state,
         request_id,
         Some(core_sid(session_id)),
         permission_mode,
         cancel,
         decision_token,
+        message.as_ref().is_some_and(|message| message.resumes()),
         lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
@@ -8233,6 +8109,9 @@ pub(crate) async fn agent_turn_admission(
             turn_id: Some(turn_id.inner()),
             request_id,
         }),
+        message
+            .is_some()
+            .then(|| state.session_messages.permission_hook()),
     )
     // TASK-40: label the session from the ORIGINAL `prompt` — captured before
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
@@ -8348,7 +8227,7 @@ pub(crate) async fn agent_turn_admission(
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
         durable.finish(&session_lease, &res);
-        durable.finish_message(&res).await;
+        let settled_message = durable.finish_message(&res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -8505,6 +8384,9 @@ pub(crate) async fn agent_turn_admission(
                 }
             }
         }
+        // Whoever waited for this turn may send the session's next one at once.
+        drop(session_lease);
+        drop(settled_message);
     });
     attach_request_handle(&state.requests, request_id, handle).await;
 
@@ -8516,22 +8398,7 @@ pub(crate) async fn agent_turn_admission(
     // SSE — no client (ocean-tui / ocean-surface) branched on HTTP 408 here.
     (
         StatusCode::ACCEPTED,
-        Json(AgentTurnResponse {
-            ok: true,
-            turn_id,
-            session_id,
-            status: AgentTurnStatus::Running,
-            event_id_prefix: event_prefix,
-            error: None,
-            output_tokens: None,
-            input_tokens: None,
-            cache_read_tokens: None,
-            tokens_per_second: None,
-            context_usage: None,
-            wall_ms: None,
-            message_id,
-            repeated: false,
-        }),
+        Json(AgentTurnResponse::accepted(turn_id, session_id)),
     )
 }
 
@@ -18107,9 +17974,36 @@ mod tests {
                 EventBus::new(1),
             )))),
             decision_token,
+            unattended: false,
             lifecycle: None,
             wait_hook: None,
             notices: None,
+        }
+    }
+
+    /// Without anybody to ask, what would raise a prompt is denied at once, and
+    /// no "always allow" changes that. Skip-all raises none, so it stays as it is.
+    #[tokio::test]
+    async fn an_unattended_turn_is_denied_instead_of_waiting_for_a_decision() {
+        for (mode, allowed) in [
+            (PermissionMode::Automatic, false),
+            (PermissionMode::Manual, false),
+            (PermissionMode::SkipAll, true),
+        ] {
+            let mut policy = gating_policy_with_mode(mode, None);
+            policy.unattended = true;
+            policy.always_allowed.add("write", None);
+            let args = json!({"path": "src/lib.rs"});
+            let check = policy.check("write", &args);
+            let decision = tokio::time::timeout(std::time::Duration::from_secs(15), check)
+                .await
+                .expect("nobody is there to decide");
+            assert_eq!(
+                matches!(decision, AgentPermissionDecision::Allow),
+                allowed,
+                "{mode:?}"
+            );
+            assert!(policy.permissions.read().await.is_empty());
         }
     }
 
@@ -18406,7 +18300,7 @@ mod tests {
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
-            session_messages: session_messages::SessionMessages::in_memory(),
+            session_messages: session_messages::SessionMessages::in_memory(shutdown.clone()),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -19956,7 +19850,7 @@ esac
             client_context: None,
             max_turns: None,
             advisor: None,
-            message_id: None,
+            ..Default::default()
         }
     }
 
@@ -22810,7 +22704,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
-            session_messages: session_messages::SessionMessages::in_memory(),
+            session_messages: session_messages::SessionMessages::in_memory(shutdown.clone()),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -24164,7 +24058,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
-            session_messages: session_messages::SessionMessages::in_memory(),
+            session_messages: session_messages::SessionMessages::in_memory(shutdown.clone()),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -26440,7 +26334,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
-            session_messages: session_messages::SessionMessages::in_memory(),
+            session_messages: session_messages::SessionMessages::in_memory(shutdown.clone()),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -35140,16 +35034,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 182 = 158 (through local background Ollama preloading, #1026) plus
+        // 184 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
         // devices, the four routes of session_inspect, the tool server list,
-        // and GET /v1/host-sessions.
+        // GET /v1/host-sessions and the two message reads.
         assert_eq!(
             banner.len(),
-            182,
+            184,
             "route baseline changed; review the manifest"
         );
 

@@ -32,10 +32,16 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
-  with a `message_id`. It holds a request hash and the turn's state, never the
-  request text or a token. `SessionMessageStore` is a second connection to
-  `rooms.db` with `synchronous=FULL`. The first final state of a row stays. Add
-  columns through `PRAGMA table_info` and `ALTER TABLE ADD COLUMN`. Verify with
+  with a `message_id`. It holds a request hash, the turn's state and its result,
+  never a token. `body` has the request, and is the right to run it once more
+  after a restart: a turn that must not be resumed has none, `resume` uses it up,
+  and `finish` clears it. `cancel_ms` says that a caller cancelled the turn, and
+  `resume` leaves such a row alone. `SessionMessageStore` is a second connection
+  to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
+  result in one update, and the first final state of a row stays. `list` never
+  reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still `running`. Add
+  columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
+  `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
