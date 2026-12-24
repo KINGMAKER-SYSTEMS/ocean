@@ -20,8 +20,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   refuses a request, the hub answers 502 with a `HubRefusal`: the `Failure` it
   read, and how many requests it sent if it gave up repeating them.
   `failure::classify` and the client read that body, so a refusal means the same
-  on both sides. The provider's text and status never cross. `max_attempts` in the
-  request can lower the hub's own number of attempts. Verify with
+  on both sides. The provider's text and status never cross. A refusal inside a
+  reply is the same `HubRefusal`, in the `error_message` of the `error` event.
+  `max_attempts` in the request can lower the hub's own number of attempts. Verify with
   `cargo test -p ocean-protocol hub`.
 
 - `session_goal.rs` defines the frame of the session goal block that

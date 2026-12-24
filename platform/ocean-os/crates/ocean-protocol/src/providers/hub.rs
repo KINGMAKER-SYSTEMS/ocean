@@ -12,8 +12,8 @@ use crate::error::{Error, Result};
 use crate::failure::Failure;
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
-    AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model, StreamOptions,
-    ThinkingLevel, Tool, ToolChoice,
+    AssistantMessage, AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model,
+    StreamOptions, ThinkingLevel, Tool, ToolChoice,
 };
 
 pub const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
@@ -48,6 +48,8 @@ impl Default for HubProvider {
     }
 }
 
+/// One event of a reply. An `error` event that carries a [`HubRefusal`] is the
+/// error that the same refusal would be before the reply.
 fn parse_line(line: &[u8]) -> Result<Option<AssistantMessageEvent>> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() {
@@ -58,7 +60,17 @@ fn parse_line(line: &[u8]) -> Result<Option<AssistantMessageEvent>> {
             "hub event exceeded {MAX_EVENT_BYTES} bytes"
         )));
     }
-    serde_json::from_slice(line).map(Some).map_err(Error::from)
+    match serde_json::from_slice(line)? {
+        AssistantMessageEvent::Error {
+            error:
+                AssistantMessage {
+                    error_message: Some(body),
+                    ..
+                },
+            ..
+        } if HubRefusal::read(&body).is_some() => Err(Error::ProviderError { status: 502, body }),
+        event => Ok(Some(event)),
+    }
 }
 
 async fn error_body(
@@ -235,7 +247,8 @@ const PROVIDER_ERROR: &str = "hub_provider_error";
 
 /// What the hub answers when the provider behind it refuses a request: what the
 /// refusal means, never the provider's own text or status. A bare 401 would look
-/// as if the hub had refused the operator key.
+/// as if the hub had refused the operator key. Before the reply it is the body of
+/// a 502, inside a reply the `error_message` of the `error` event.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HubRefusal {
     error: String,
@@ -322,7 +335,7 @@ mod tests {
     use tokio::sync::{oneshot, Notify};
 
     use super::*;
-    use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason, Usage};
+    use crate::types::{StopReason, Usage};
 
     fn message() -> AssistantMessage {
         AssistantMessage {

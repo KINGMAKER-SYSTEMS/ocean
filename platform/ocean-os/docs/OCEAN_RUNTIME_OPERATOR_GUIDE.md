@@ -282,7 +282,7 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 
 A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. Before the first finished round another provider can take the turn, so Ocean does not wait long. After it, failover would repeat tool effects, so waiting is the only way to keep the work. Halt ends a wait at once.
 
-With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait. After a long wait the hub sends one request too. A hub older than this rule reports every refusal as an overload, so update the hub first.
+With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait, also inside a reply, and passes a broken reply on as a broken one. After a long wait the hub sends one request too. A hub that shuts down counts as an overload, or as a dropped stream when a reply was already under way. A hub older than this rule reports every refusal as an overload, and a reply that fails behind it is not sent again, so update the hub first.
 
 #### Spent accounts are not retried
 

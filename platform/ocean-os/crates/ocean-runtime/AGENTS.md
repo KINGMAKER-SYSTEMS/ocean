@@ -39,7 +39,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `round_retry.rs` is the one rule for sending a failed round again. It reads
   `Error::failure()`, and a new attempt starts from the same provider context
   with every completed Ocean tool round.
-  Behind a hub it reads the class that the hub reports, so both sides agree.
+  Behind a hub it reads the class that the hub reports, before or inside a
+  reply, and a reply that breaks off breaks off here too, so both sides agree.
   Never: after native tool activity, after any delta on a `native-cli` route, or
   for a spent quota or balance, a rejected login, a model outside the plan,
   refused content or a busy local model, not even in the last round.

@@ -282,8 +282,10 @@ target.
   configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
   `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
   provider's refusal is a 502 `HubRefusal` (`ocean-protocol`), which says what it
-  means and whether waiting helps; a busy local model keeps its 503. A
-  client disconnect cancels the upstream call; no request context or credential
+  means and whether waiting helps; a busy local model keeps its 503, and a hub
+  that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
+  the shutdown cuts off is cut off for the client too, so the round retry sees
+  what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
   is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
   that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
