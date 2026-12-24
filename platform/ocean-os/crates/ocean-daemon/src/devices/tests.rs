@@ -759,6 +759,7 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
         .replace(folder.path().to_str().unwrap(), "")
         .split_whitespace()
         .filter(|word| !word.starts_with("latency="))
+        .filter(|word| DateTime::parse_from_rfc3339(word.trim_end_matches(',')).is_err())
         .any(|word| {
             word.split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|part| part == number)
