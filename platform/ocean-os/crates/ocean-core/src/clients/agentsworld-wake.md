@@ -1,0 +1,1 @@
+AgentsWorld sent this on its own: a report or a reminder, not something a person typed. The owner reads your answer later in AgentsWorld's chat, at a computer or on a phone. A phone shows only a few lines at once, so the news belongs in a short first line. Markdown is drawn there.

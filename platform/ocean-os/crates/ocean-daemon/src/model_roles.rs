@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use ocean_agent_sdk::AdvisorControl;
+use ocean_core::clients::{client, HarnessProfile};
 
 /// Decide which model alias the post-turn advisor runs on, given the per-turn
 /// override and the global `[roles]` table. Precedence:
@@ -59,7 +60,7 @@ pub(super) fn voice_default_model<'a>(
     client_type: Option<&str>,
     roles: &'a HashMap<String, String>,
 ) -> Option<&'a str> {
-    matches!(client_type, Some("leo-voice" | "call-voice"))
+    (client(client_type).harness == HarnessProfile::Voice)
         .then(|| roles.get("voice"))
         .flatten()
         .map(String::as_str)

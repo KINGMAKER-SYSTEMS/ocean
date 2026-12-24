@@ -37,16 +37,17 @@ use agent_client_protocol::schema::{
     PermissionOptionId, PermissionOptionKind, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities, SessionId,
     SessionInfo, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
-    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, ToolCallUpdate,
-    ToolCallUpdateFields,
+    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Result as AcpResult, Stdio};
 use anyhow::Context;
 use clap::Parser;
 use ocean_agent_sdk::ThinkingLevel;
+use ocean_core::{permission_details, PermissionDetail};
 use serde_json::Value;
 
-use convert::{event_to_update, stop_reason_for, text_block};
+use convert::{event_to_update, stop_reason_for, text_block, verbatim_block};
 use daemon::{DaemonClient, DEFAULT_BASE_URL};
 
 #[derive(Parser, Debug)]
@@ -656,8 +657,14 @@ async fn main() -> AcpResult<()> {
                 // missing/future ACP feature (e.g. `session/authenticate`,
                 // `session/list`) invisible — you couldn't tell WHICH message
                 // the editor sent that we didn't handle. `Dispatch::method()`
-                // returns the JSON-RPC method for requests, notifications, and
-                // responses alike.
+                // returns the JSON-RPC method for requests and notifications
+                // alike.
+                //
+                // The editor's answers to our own questions pass through here
+                // too and go on to the task that asked.
+                if let Dispatch::Response(answer, router) = message {
+                    return router.respond_with_result(answer);
+                }
                 let method = message.method().to_string();
                 tracing::warn!(%method, "ocean-acp: unhandled ACP message; responding internal_error");
                 message.respond_with_error(
@@ -941,14 +948,144 @@ async fn run_turn(
 const OPT_ALLOW: &str = "allow";
 const OPT_DENY: &str = "deny";
 
+/// Ask the editor about one gated call. Some editors show only the title beside
+/// the options and some cut it to one line, so the title and the content both
+/// carry the whole call. `_meta.ocean.person_required` tells an editor that can
+/// answer by itself to leave the question to a person.
+fn permission_question(
+    session: SessionId,
+    permission_id: uuid::Uuid,
+    tool: &str,
+    reason: &str,
+    args: &Value,
+    person_required: bool,
+) -> RequestPermissionRequest {
+    let mut call = vec![PermissionDetail {
+        label: tool.to_owned(),
+        value: reason.to_owned(),
+    }];
+    call.extend(permission_details(args));
+    let lines: Vec<String> = call.iter().flat_map(PermissionDetail::lines).collect();
+    let text = lines.join("\n");
+    let fields = ToolCallUpdateFields::new()
+        .content(vec![ToolCallContent::from(verbatim_block(&text))])
+        .title(text);
+    let options = vec![
+        PermissionOption::new(
+            PermissionOptionId::new(OPT_ALLOW),
+            "Allow",
+            PermissionOptionKind::AllowOnce,
+        ),
+        PermissionOption::new(
+            PermissionOptionId::new(OPT_DENY),
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ),
+    ];
+    let meta = person_required.then(|| {
+        serde_json::Map::from_iter([(
+            "ocean".to_owned(),
+            serde_json::json!({ "person_required": true }),
+        )])
+    });
+    RequestPermissionRequest::new(
+        session,
+        ToolCallUpdate::new(
+            agent_client_protocol::schema::ToolCallId::new(permission_id.to_string()),
+            fields,
+        ),
+        options,
+    )
+    .meta(meta)
+}
+
+/// What the editor's card of a call shows once Ocean settled the call.
+fn settled(allowed: bool, why: &str) -> ToolCallUpdateFields {
+    ToolCallUpdateFields::new()
+        .status(if allowed {
+            ToolCallStatus::Completed
+        } else {
+            ToolCallStatus::Failed
+        })
+        .content(vec![ToolCallContent::from(text_block(why))])
+}
+
+/// Put one question to the editor and post the answer to the daemon. When
+/// `closed` says that Ocean settled the call first, the editor hears that and a
+/// late answer is dropped.
+async fn ask_editor(
+    client: DaemonClient,
+    conn: ConnectionTo<Client>,
+    question: RequestPermissionRequest,
+    permission_id: uuid::Uuid,
+    // OCEAN-185: the turn's per-turn secret, so the daemon binds the approval to
+    // this submitter.
+    decision_token: String,
+    closed: tokio::sync::oneshot::Receiver<ToolCallUpdateFields>,
+) -> AcpResult<()> {
+    let session = question.session_id.clone();
+    let card = question.tool_call.tool_call_id.clone();
+    // An editor that kept no row for the question names the update by its title.
+    let title = question.tool_call.fields.title.as_deref();
+    let title = title
+        .and_then(|text| text.lines().next())
+        .map(str::to_owned);
+    let mut answer = std::pin::pin!(conn.send_request(question).block_task());
+    let outcome = tokio::select! {
+        biased;
+        Ok(settled) = closed => {
+            let update = ToolCallUpdate::new(card, settled.title(title));
+            let update = SessionUpdate::ToolCallUpdate(update);
+            conn.send_notification(SessionNotification::new(session, update))?;
+            // The connection reports an answer that nobody waits for as an error.
+            let _ = answer.await;
+            return Ok(());
+        }
+        outcome = &mut answer => outcome,
+    };
+
+    // A failed round-trip is a denial, so the daemon's waiter is always released.
+    let (allow, deny_reason) = match outcome {
+        Ok(resp) => match resp.outcome {
+            RequestPermissionOutcome::Selected(sel) => {
+                (sel.option_id.0.as_ref() == OPT_ALLOW, None)
+            }
+            // Editor cancelled the turn before deciding.
+            RequestPermissionOutcome::Cancelled => (
+                false,
+                Some("permission request cancelled by editor".to_string()),
+            ),
+            // Forward-compatible: unknown outcome → deny.
+            _ => (false, Some("unknown permission outcome".to_string())),
+        },
+        Err(err) => {
+            tracing::warn!(%permission_id, error = %err, "request_permission failed; denying");
+            (
+                false,
+                Some(format!("editor permission request failed: {err}")),
+            )
+        }
+    };
+
+    if let Err(err) = client
+        .decide_permission(permission_id, allow, deny_reason, Some(decision_token))
+        .await
+    {
+        tracing::warn!(%permission_id, error = %err, "permission decision POST failed");
+    } else {
+        tracing::info!(%permission_id, allow, "permission decision forwarded to daemon");
+    }
+    Ok(())
+}
+
 /// Spawn a per-turn permission bridge.
 ///
 /// The daemon surfaces tool approvals on its legacy control stream
 /// (`/v1/events`) as `PermissionRequest` envelopes carrying a `permission_id`
 /// and `request_id`. This task watches that stream for our turn's
-/// `request_id`, forwards each pending approval to the editor as a
-/// `session/request_permission` request, blocks for Zed's response, and POSTs
-/// the resulting decision to `/v1/permissions/{id}/decision`.
+/// `request_id`, hands each pending approval to [`ask_editor`], and keeps
+/// reading, so a call that Ocean settles without the editor closes its question
+/// there and the next question is shown at once.
 ///
 /// OCEAN-146: the caller subscribes the control `stream` BEFORE submitting the
 /// turn and hands it to us already connected, so the daemon's broadcast routes
@@ -967,9 +1104,9 @@ const OPT_DENY: &str = "deny";
 /// works because we subscribe the control stream before `submit_turn`.
 ///
 /// Lifetime: the task self-terminates when it observes a terminal control
-/// event (`TurnFinished` / `Cancelled` / `Error`) for our `request_id`, when the
-/// control stream closes, or if the caller drops `request_id_rx` (turn never
-/// established).
+/// event (`TurnFinished` / `Cancelled` / `Error`) for our `request_id`, which
+/// also closes the open questions, when the control stream closes, which leaves
+/// them open, or if the caller drops `request_id_rx` (turn never established).
 fn spawn_permission_bridge(
     client: &DaemonClient,
     conn: &ConnectionTo<Client>,
@@ -1001,6 +1138,7 @@ fn spawn_permission_bridge(
                 }
             };
             let acp_session = SessionId::new(acp_session_id.clone());
+            let mut open = HashMap::new();
 
             loop {
                 let envelope = match stream.next_event().await {
@@ -1021,82 +1159,52 @@ fn spawn_permission_bridge(
                 }
 
                 match &envelope.event {
-                    OceanEvent::PermissionRequest { tool, reason, .. } => {
+                    OceanEvent::PermissionRequest {
+                        tool,
+                        reason,
+                        args,
+                        person_required,
+                    } => {
                         let Some(permission_id) = envelope.permission_id else {
                             tracing::warn!(%request_id, "permission_request without permission_id; skipping");
                             continue;
                         };
 
-                        // Describe the gated tool to the editor.
-                        let mut fields = ToolCallUpdateFields::default();
-                        fields.title = Some(format!("{tool}: {reason}"));
-                        let tool_call = ToolCallUpdate::new(
-                            agent_client_protocol::schema::ToolCallId::new(permission_id.to_string()),
-                            fields,
-                        );
-                        let options = vec![
-                            PermissionOption::new(
-                                PermissionOptionId::new(OPT_ALLOW),
-                                "Allow",
-                                PermissionOptionKind::AllowOnce,
-                            ),
-                            PermissionOption::new(
-                                PermissionOptionId::new(OPT_DENY),
-                                "Reject",
-                                PermissionOptionKind::RejectOnce,
-                            ),
-                        ];
-
-                        // Ask Zed and wait. We're in a spawned task, so
-                        // `block_task()` is safe (it does not block the event
-                        // loop). A failed round-trip is treated as a denial so
-                        // the daemon waiter is always released.
-                        let outcome = conn
-                            .send_request(RequestPermissionRequest::new(
+                        let (close, closed) = tokio::sync::oneshot::channel();
+                        open.insert(permission_id, close);
+                        conn.spawn(ask_editor(
+                            client.clone(),
+                            conn.clone(),
+                            permission_question(
                                 acp_session.clone(),
-                                tool_call,
-                                options,
-                            ))
-                            .block_task()
-                            .await;
-
-                        let (allow, deny_reason) = match outcome {
-                            Ok(resp) => match resp.outcome {
-                                RequestPermissionOutcome::Selected(sel) => {
-                                    (sel.option_id.0.as_ref() == OPT_ALLOW, None)
-                                }
-                                // Editor cancelled the turn before deciding.
-                                RequestPermissionOutcome::Cancelled => (
-                                    false,
-                                    Some("permission request cancelled by editor".to_string()),
-                                ),
-                                // Forward-compatible: unknown outcome → deny.
-                                _ => (false, Some("unknown permission outcome".to_string())),
-                            },
-                            Err(err) => {
-                                tracing::warn!(%permission_id, error = %err, "request_permission failed; denying");
-                                (false, Some(format!("editor permission request failed: {err}")))
-                            }
-                        };
-
-                        if let Err(err) = client
-                            .decide_permission(
                                 permission_id,
-                                allow,
-                                deny_reason,
-                                Some(decision_token.clone()),
-                            )
-                            .await
-                        {
-                            tracing::warn!(%permission_id, error = %err, "permission decision POST failed");
-                        } else {
-                            tracing::info!(%permission_id, allow, "permission decision forwarded to daemon");
+                                tool,
+                                reason,
+                                args,
+                                *person_required,
+                            ),
+                            permission_id,
+                            decision_token.clone(),
+                            closed,
+                        ))?;
+                    }
+                    // Our own answer comes back here too; nobody waits for that.
+                    OceanEvent::PermissionDecision { allowed, reason } => {
+                        let question = envelope.permission_id.and_then(|id| open.remove(&id));
+                        if let Some(close) = question {
+                            let _ = close.send(settled(
+                                *allowed,
+                                reason.as_deref().unwrap_or("Answered somewhere else."),
+                            ));
                         }
                     }
                     // Terminal control events for our turn → stop watching.
                     OceanEvent::TurnFinished { .. }
                     | OceanEvent::Cancelled { .. }
                     | OceanEvent::Error { .. } => {
+                        for (_, close) in open.drain() {
+                            let _ = close.send(settled(false, "The turn ended."));
+                        }
                         return Ok(());
                     }
                     _ => {}
@@ -1580,6 +1688,37 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_gets_the_whole_call_and_learns_that_a_person_must_answer() {
+        let ask = |person_required| {
+            let question = permission_question(
+                SessionId::new("editor"),
+                uuid::Uuid::nil(),
+                "land_pr",
+                "permission required for land_pr",
+                &serde_json::json!({
+                    "number": 7,
+                    "reason": "all green\n[the diff](https://example.com) ````",
+                }),
+                person_required,
+            );
+            serde_json::to_value(question).unwrap()
+        };
+
+        let question = ask(true);
+        let call = "land_pr: permission required for land_pr\n\
+                    number: 7\n\
+                    The agent says: all green\n  \
+                    [the diff](https://example.com) ````";
+        assert_eq!(question["toolCall"]["title"], call);
+        assert_eq!(
+            question["toolCall"]["content"][0]["content"]["text"],
+            format!("`````\n{call}\n`````")
+        );
+        assert_eq!(question["_meta"]["ocean"]["person_required"], true);
+        assert!(ask(false).get("_meta").is_none());
+    }
+
+    #[test]
     fn permission_decision_serializes_to_daemon_shape() {
         use ocean_core::{PermissionDecision, PermissionDecisionRequest};
 
@@ -1590,12 +1729,14 @@ mod tests {
             permission_id: id,
             decision: PermissionDecision::Allow,
             decision_token: Some("secret-token".into()),
+            by_person: true,
         };
         let v = serde_json::to_value(&allow).unwrap();
         assert_eq!(v["permission_id"], id.to_string());
         assert_eq!(v["decision"], "allow");
         // OCEAN-185: the per-turn secret travels on the decision body.
         assert_eq!(v["decision_token"], "secret-token");
+        assert_eq!(v["by_person"], true);
 
         // Deny carries the reason inline (flattened).
         let deny = PermissionDecisionRequest {
@@ -1604,6 +1745,7 @@ mod tests {
                 reason: Some("nope".into()),
             },
             decision_token: None,
+            by_person: false,
         };
         let v = serde_json::to_value(&deny).unwrap();
         assert_eq!(v["decision"], "deny");
