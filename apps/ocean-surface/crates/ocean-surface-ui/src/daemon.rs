@@ -3497,7 +3497,7 @@ impl Daemon {
                     status.set("agent stream did not open".into());
                     continue;
                 }
-                agent_stream_ready.set(stream_marker_for_state(
+                daemon.agent_stream_opened(stream_marker_for_state(
                     es.state(),
                     &active_session_id,
                     generation,
@@ -3663,6 +3663,13 @@ impl Daemon {
                 gloo_timers::future::TimeoutFuture::new(1_000).await;
             }
         });
+    }
+
+    /// Call this before the first frame of the stream is read: it starts with the calls
+    /// that still run. A call from an earlier stream may have ended unseen, so it goes.
+    fn agent_stream_opened(&self, marker: Option<(String, u64)>) {
+        self.turns.maybe_update(|t| remove_blocks(t, is_running));
+        self.agent_stream_ready.set(marker);
     }
 
     /// Subscribe to the daemon's control stream `/v1/events` for permission
@@ -5656,7 +5663,6 @@ impl Daemon {
         SessionCommitSignals {
             session_id: self.session_id,
             sse_generation: self.sse_generation,
-            agent_stream_ready: self.agent_stream_ready,
             activity_revision: self.activity_revision,
             streaming: self.streaming,
             active_turn_id: self.active_turn_id,
@@ -6908,7 +6914,6 @@ fn publish_permission_view(
 struct SessionCommitSignals {
     session_id: RwSignal<Option<String>>,
     sse_generation: RwSignal<u64>,
-    agent_stream_ready: RwSignal<Option<(String, u64)>>,
     activity_revision: RwSignal<u64>,
     streaming: RwSignal<bool>,
     active_turn_id: RwSignal<Option<String>>,
@@ -7132,13 +7137,9 @@ fn apply_session_projection(
 
     let (mut rebuilt_turns, rebuilt_pinned) =
         turns_from_session_transcript(transcript, &tool_context, &components);
-    // The transcript has a call only when it has ended, so the running ones come from
-    // the stream. Without one, a call may have ended unseen: the next stream starts
-    // with those that still run.
-    let stream = sig.agent_stream_ready.get_untracked();
-    if stream.is_some_and(|(session, open)| session == id && open == generation) {
-        rebuilt_turns.extend(sig.turns.with_untracked(|turns| running_calls(turns)));
-    }
+    // The transcript has a call only when it has ended, so the running ones stay. Only
+    // the stream says when they end, see `agent_stream_opened`.
+    rebuilt_turns.extend(sig.turns.with_untracked(|turns| running_calls(turns)));
     let authority = sig.decision_authority.get_untracked();
     // Publish the two-state permission view through the shared signal seam: reads
     // prior view + tombstones from their signals, folds `detail_ids − tombstones`,
@@ -8609,18 +8610,23 @@ fn draw_component(
     }
 }
 
-/// Take a component out of the turns, and a turn that showed nothing else with
-/// it. False when none of them shows it.
+/// Take a component out of the turns. False when none of them shows it.
 fn unmount_component(turns: &mut Vec<Turn>, id: &str) -> bool {
-    let mut shown = false;
+    remove_blocks(turns, |block| is_component(block, id))
+}
+
+/// Take blocks out of the turns, and a turn that showed nothing else with them.
+/// False when there are none.
+fn remove_blocks(turns: &mut Vec<Turn>, gone: impl Fn(&Block) -> bool) -> bool {
+    let mut found = false;
     turns.retain_mut(|turn| {
         let blocks = turn.blocks.len();
-        turn.blocks.retain(|block| !is_component(block, id));
+        turn.blocks.retain(|block| !gone(block));
         let removed = turn.blocks.len() < blocks;
-        shown |= removed;
+        found |= removed;
         !(removed && turn.blocks.is_empty())
     });
-    shown
+    found
 }
 
 /// Read a component's placement from its payload. `props.placement == "pinned"`
@@ -8660,13 +8666,21 @@ fn tool_calls(turns: &mut [Turn]) -> impl Iterator<Item = (&String, &mut Option<
     })
 }
 
+fn is_running(block: &Block) -> bool {
+    matches!(block, Block::ToolCall { live: Some(_), .. })
+}
+
 /// The calls in `turns` that are running, each in its turn.
 fn running_calls(turns: &[Turn]) -> Vec<Turn> {
-    let running = |block: &&Block| matches!(block, Block::ToolCall { live: Some(_), .. });
     let turns = turns.iter().map(|turn| Turn {
         turn_id: turn.turn_id.clone(),
         role: turn.role,
-        blocks: turn.blocks.iter().filter(running).cloned().collect(),
+        blocks: turn
+            .blocks
+            .iter()
+            .filter(|block| is_running(block))
+            .cloned()
+            .collect(),
     });
     turns.filter(|turn| !turn.blocks.is_empty()).collect()
 }
@@ -10255,7 +10269,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_keeps_the_calls_that_an_open_stream_says_are_running() {
+    fn a_snapshot_keeps_running_calls_until_a_new_stream_no_longer_names_them() {
         let daemon = wrapper_daemon();
         let call = |turn: &str, call: &str| AgentEvent::ToolCallStarted {
             session_id: "s1".into(),
@@ -10278,7 +10292,6 @@ mod tests {
             run_wrapper(&daemon, detail, SnapshotSettle::Fresh(Vec::new()));
             daemon.turns.get_untracked()
         };
-        daemon.agent_stream_ready.set(Some(open_marker("s1", 5)));
         apply_test_event(&daemon, text("in the transcript already"));
         apply_test_event(&daemon, call("t1", "c1"));
         apply_test_event(
@@ -10290,7 +10303,7 @@ mod tests {
                 chunk: "Compiling\n".into(),
             },
         );
-        // Another connection names the call again.
+        // A call that starts while a stream opens can be named twice.
         apply_test_event(&daemon, call("t1", "c1"));
 
         let turns = read();
@@ -10304,9 +10317,27 @@ mod tests {
         };
         assert_eq!(live.shown(), "Compiling");
 
-        // While there is no stream, the call may have ended unseen.
-        daemon.agent_stream_ready.set(None);
-        assert_eq!(read().len(), 1);
+        // The snapshot of a reconnect may come before or after its stream opens.
+        let reconnect = |snapshot_first: bool| {
+            daemon.reconnect_session_with(
+                |daemon| daemon.sse_generation.update(|value| *value += 1),
+                |daemon, id, generation| {
+                    if snapshot_first {
+                        read();
+                    }
+                    daemon.agent_stream_opened(Some((id, generation)));
+                },
+            );
+        };
+        for snapshot_first in [true, false] {
+            reconnect(snapshot_first);
+            apply_test_event(&daemon, call("t1", "c1"));
+            assert_eq!(read().len(), 2, "still runs");
+
+            reconnect(snapshot_first);
+            assert_eq!(read().len(), 1, "ended unseen");
+            apply_test_event(&daemon, call("t1", "c1"));
+        }
     }
 
     #[test]
@@ -13701,7 +13732,9 @@ mod tests {
     /// claiming a fresh permission epoch (the ordinary single-publisher case).
     fn run_wrapper(daemon: &Daemon, detail: SessionDetail, settle: SnapshotSettle) {
         let epoch = daemon.claim_permission_epoch();
-        apply_session_projection(&daemon.commit_signals(), "s1", 5, 0, epoch, detail, settle)
+        let generation = daemon.sse_generation.get_untracked();
+        let signals = daemon.commit_signals();
+        apply_session_projection(&signals, "s1", generation, 0, epoch, detail, settle)
             .expect("admission passes for the focused session")
     }
 
