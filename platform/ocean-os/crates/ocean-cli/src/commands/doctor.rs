@@ -266,6 +266,12 @@ fn updater_state(state: &Value) -> Finding {
         warn(CHECK, message, "see why its job does not run")
     } else if matches!(reason, "checks-failed" | "sha-rejected") {
         warn(CHECK, message, "it waits for the next change on main")
+    } else if reason == "disk-low" {
+        warn(
+            CHECK,
+            message,
+            "free some disk space: it builds only with 10 GB free",
+        )
     } else {
         ok(CHECK, message)
     }
@@ -490,6 +496,9 @@ mod tests {
         );
         assert_eq!(state("skip", "checks-pending", 1).status, Status::Ok);
         assert_eq!(state("skip", "sha-rejected", 1).status, Status::Warn);
+        let full = state("skip", "disk-low", 1);
+        assert_eq!(full.status, Status::Warn);
+        assert!(full.fix.unwrap().contains("10 GB"));
         assert_eq!(
             state("current", "main-equals-installed", 30).status,
             Status::Warn
