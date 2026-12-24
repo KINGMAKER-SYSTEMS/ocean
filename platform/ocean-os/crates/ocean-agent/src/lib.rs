@@ -2731,29 +2731,9 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Persist a first admission under the caller's reserved session identity.
-    /// The dispatch path supplies the model route once provider selection runs.
-    pub fn record_new_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: &str,
-        client_type: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_new_provenanced_turn_started_with_lease(
-            lease,
-            request_id,
-            prompt,
-            cwd,
-            client_type,
-            None,
-            None,
-        )
-    }
-
-    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
-    /// exact-model turn and the marker origin.
+    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// turn of a session, which it creates under the caller's reserved id. The
+    /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
@@ -2762,6 +2742,8 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
@@ -2776,9 +2758,9 @@ impl AgentRuntime {
             session,
             request_id,
             prompt,
-            None,
-            None,
-            false,
+            Some(cwd.to_owned()),
+            agent,
+            agent_strict,
             exact_model,
             origin,
         )?;
@@ -2997,26 +2979,33 @@ impl AgentRuntime {
             .unwrap_or_default()
     }
 
-    /// Clear the restart continuation owed to a session once it has been
-    /// admitted (the successor's own marker replaces the settled one) or
-    /// refused. Under the session's operation lease, like every other write.
+    /// Clear the restart continuation owed to a session, under its operation
+    /// lease like every other write. A `failure` ends the interrupted turn as
+    /// failed for that reason; without one its outcome stands. False when the
+    /// continuation is no longer owed, and then nothing changes.
     pub fn clear_pending_continuation_with_lease(
         &self,
         lease: &SessionOperationLease,
         request_id: RequestId,
-    ) -> anyhow::Result<()> {
+        failure: Option<String>,
+    ) -> anyhow::Result<bool> {
         let mut session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
         if session
             .pending_continuation
             .as_ref()
-            .is_some_and(|pending| pending.request_id == request_id)
+            .is_none_or(|pending| pending.request_id != request_id)
         {
-            session.pending_continuation = None;
-            session.updated_ms = ocean_protocol::now_ms();
-            session::save(&self.config_dir, &session)?;
+            return Ok(false);
         }
-        Ok(())
+        session.pending_continuation = None;
+        if failure.is_some() {
+            session.last_turn_status = Some("failed".into());
+            session.last_turn_error = failure;
+        }
+        session.updated_ms = ocean_protocol::now_ms();
+        session::save(&self.config_dir, &session)?;
+        Ok(true)
     }
 
     /// Save terminal status using the same lease as the turn transcript.
@@ -4137,7 +4126,7 @@ impl AgentRuntime {
             // tools: absent here, but not typos.
             known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
             // Room-owned names this turn's room did not admit are still real.
-            if matches!(memory, PromptMemory::Room(_)) || authorized_capabilities.is_some() {
+            if !matches!(memory, PromptMemory::Operator) {
                 known_tools.extend(room_owned_tool_names().map(str::to_owned));
             }
             if let Err(error) = refuse_unknown_tools(
@@ -4947,9 +4936,9 @@ pub struct PromptControl {
     pub model_id: Option<String>,
     /// Per-turn tool allowlist (folder-as-agent). When `Some` and non-empty, the
     /// turn's toolset is narrowed to tools whose `name()` is in the list — a
-    /// named agent's declared `agent.toml` `tools`/`capabilities`. `None` (every
-    /// non-folder turn) leaves the full registry toolset in force. A name no
-    /// tool source of the turn provides refuses the turn; it never widens.
+    /// named agent's declared `agent.toml` `tools`. `None` (every non-folder
+    /// turn) leaves the full registry toolset in force. A name no tool source of
+    /// the turn provides refuses the turn; it never widens.
     pub tool_allowlist: Option<Vec<String>>,
     /// Optional exact tool ceiling captured by daemon strict named-agent admission.
     /// Unlike the legacy allowlist, empty or zero-match policies fail closed.
@@ -4972,10 +4961,11 @@ pub struct PromptControl {
     /// unchanged. Fail-soft: a spec that can't spawn is warned and skipped, never
     /// breaking the turn.
     pub agent_capabilities: Option<(PathBuf, Vec<agentdir::SubprocessCapability>)>,
-    /// Immutable authorization snapshot computed by the daemon at admission.
-    /// `None` preserves ordinary-turn behavior; `Some`, including an empty
-    /// vector, is a security boundary applied after every built-in/dynamic
-    /// provider has been assembled so no later provider can widen the turn.
+    /// Immutable authorization snapshot computed by the daemon at admission: a
+    /// room's grant, or the `capabilities` of a named agent. `None` = no limit;
+    /// `Some`, including an empty vector, is a security boundary applied after
+    /// every built-in/dynamic provider has been assembled so no later provider
+    /// can widen the turn.
     pub authorized_capabilities: Option<Vec<String>>,
     /// Exact memory authority for this turn. Private and mutually exclusive so
     /// no caller can combine operator-global and Room memory tools.
@@ -5078,7 +5068,14 @@ fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
     use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
     !control.tools_disabled
         && matches!(control.memory, PromptMemory::Operator)
-        && control.authorized_capabilities.is_none()
+        && control
+            .authorized_capabilities
+            .as_deref()
+            .is_none_or(|limit| {
+                [CHECKPOINT, REWIND]
+                    .iter()
+                    .all(|name| capability_authorizes_tool(limit, name))
+            })
         && control.room_history.is_none()
         && control.room_resources.is_none()
         && control.room_mail.is_none()
@@ -5470,7 +5467,8 @@ impl PromptControl {
         self
     }
 
-    /// Apply a fail-closed capability snapshot after all providers are built.
+    /// Limit the turn to these capabilities, after all providers are built. An
+    /// empty list permits no tool.
     pub fn with_authorized_capabilities(mut self, capabilities: Vec<String>) -> Self {
         self.authorized_capabilities = Some(capabilities);
         self

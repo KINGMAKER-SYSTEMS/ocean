@@ -721,7 +721,7 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, message_id, ... }; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1347,6 +1347,14 @@ If the prompt reports a missing OpenAI key while you expected DeepSeek, check `O
 ### CLI reports `ok=false`
 
 Inspect stderr/stdout and the footer. As of OCEAN-189 the CLI exits non-zero on an `ok=false` daemon response (after printing stdout), so scripts can rely on the exit code; the footer also surfaces token usage for cost visibility.
+
+### A turn is refused with `named_agent_unavailable`
+
+The turn names an agent folder that is missing or does not load. The error says why: a wrong name comes with the installed agents, a broken `agent.toml` with the line and, for an unknown key, the nearest known one. Nothing was saved, so correct it and send the turn again. To check every folder at once:
+
+```bash
+OCEAN_AGENTS_DIR="$HOME/.config/ocean-rs/agents" ocean-rs agents lint
+```
 
 ### Permission/tool action stalls
 

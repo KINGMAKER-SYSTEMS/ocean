@@ -169,10 +169,13 @@ impl DaemonClient {
             // and emitted a failed TurnFinished. Its JSON body is therefore a
             // normal known terminal response, not an admission rejection.
             if status_proves_turn_rejection(status) {
-                let rejection = response.json::<AgentTurnResponse>().await.ok();
+                let reason = response
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|body| rejection_reason(&body));
                 if status == reqwest::StatusCode::CONFLICT
-                    && rejection.as_ref().and_then(|body| body.error.as_deref())
-                        == Some("session has an active operation; try again shortly")
+                    && reason.as_deref() == Some(SESSION_ACTIVE_OPERATION)
                 {
                     return Err(TurnSubmitError::SessionBusy);
                 }
@@ -187,9 +190,12 @@ impl DaemonClient {
                         "turn conflicted with current session state".into()
                     }
                     reqwest::StatusCode::BAD_REQUEST
-                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
-                        "turn request was rejected".into()
-                    }
+                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY => match reason {
+                        Some(reason) => {
+                            format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
+                        }
+                        None => "turn request was rejected".into(),
+                    },
                     _ => format!("turn rejected ({})", status.as_u16()),
                 };
                 return Err(TurnSubmitError::Rejected(message));
@@ -3150,37 +3156,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn busy_409_decodes_typed_body_without_exposing_raw_http_error() {
+    async fn a_refused_turn_reports_a_busy_session_or_the_daemons_reason() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        const UNKNOWN_ROLE: &str = "unknown model role `deep`";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock turn server");
         let address = listener.local_addr().expect("mock address");
         let session_id = AgentSessionId(uuid::Uuid::from_u128(41));
         let turn_id = uuid::Uuid::from_u128(42);
-        let body = serde_json::json!({
-            "ok": false,
-            "turn_id": turn_id,
-            "session_id": session_id,
-            "status": "failed",
-            "event_id_prefix": turn_id,
-            "error": "session has an active operation; try again shortly"
-        })
-        .to_string();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept turn request");
-            let mut request = [0u8; 8192];
-            let _ = socket.read(&mut request).await.expect("read turn request");
-            let response = format!(
-                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("write busy response");
+            for (status, reason) in [
+                ("409 Conflict", SESSION_ACTIVE_OPERATION),
+                ("400 Bad Request", UNKNOWN_ROLE),
+            ] {
+                let body = serde_json::json!({
+                    "ok": false,
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "status": "failed",
+                    "event_id_prefix": turn_id,
+                    "error": reason,
+                })
+                .to_string();
+                let (mut socket, _) = listener.accept().await.expect("accept turn request");
+                let mut request = [0u8; 8192];
+                let _ = socket.read(&mut request).await.expect("read turn request");
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write refusal");
+            }
         });
 
         let client = DaemonClient::new(&format!("http://{address}")).expect("client");
@@ -3209,9 +3220,18 @@ pub(crate) mod tests {
             .agent_turn_retrying(&request, |_, _| {})
             .await
             .expect_err("busy session must reject the second turn");
-
         assert!(matches!(error, TurnSubmitError::SessionBusy));
         assert_eq!(error.to_string(), "session is still working");
+
+        let error = client
+            .agent_turn_retrying(&request, |_, _| {})
+            .await
+            .expect_err("a refused request must reject the turn");
+        assert!(matches!(error, TurnSubmitError::Rejected(_)));
+        assert_eq!(
+            crate::shell::errfmt::humanize(&format!("turn: {error}")),
+            UNKNOWN_ROLE
+        );
         server.await.expect("mock server completed");
     }
 

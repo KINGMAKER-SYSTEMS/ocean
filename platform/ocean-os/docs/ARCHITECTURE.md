@@ -178,9 +178,9 @@ most recent turn was given: the client's name, `built-in` or `file`, and the
 first eight digits of the text's SHA-256.
 
 Named folder-as-agent turns add the instructions of the agent folder selected by
-`AgentTurnRequest.agent`; discovery is exposed through `/v1/agents`. Runtime
-tool and permission enforcement remains in Ocean OS regardless of what these
-texts say.
+`AgentTurnRequest.agent`; discovery is exposed through `/v1/agents`. A name that
+does not resolve refuses the turn. Runtime tool and permission enforcement
+remains in Ocean OS regardless of what these texts say.
 
 `surface-web`, `surface-tauri` and `surface-extension` have the same Web harness
 profile and describe their screen in the same words, since all three host the one
