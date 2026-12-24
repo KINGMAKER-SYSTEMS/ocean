@@ -586,9 +586,9 @@ fn new_appends_populate_every_column() {
     assert_eq!(marks, 1);
 }
 
-/// Retention prunes across the new constraints: terminal executions' events
-/// go, their nodes and edges stay (no FK from nodes to events), the live
-/// session's history stays, and the archive records why.
+/// Retention prunes across the new constraints: old events go, and with them
+/// the nodes that have no later one and the edges to those nodes. What still
+/// has an event stays, and the archive records why.
 #[test]
 fn retention_still_prunes_a_migrated_database() {
     let d = tempdir().unwrap();
@@ -620,15 +620,22 @@ fn retention_still_prunes_a_migrated_database() {
         ["e6", "s-done"]
     );
     let db = Connection::open(&path).unwrap();
-    let nodes: u32 = db
-        .query_row("SELECT COUNT(*) FROM execution_nodes", [], |r| r.get(0))
-        .unwrap();
-    let edges: u32 = db
-        .query_row("SELECT COUNT(*) FROM execution_edges", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!((nodes, edges), (4, 2), "the projection outlives the log");
-    // `t`'s cursors now name pruned events; they are kept, not nulled.
-    assert_eq!(node(&db, "t").6, Some(5));
+    let left = |sql: &str| -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    // `gone` had lost its events before this migration, `t` lost them now.
+    assert_eq!(
+        left("SELECT execution_id FROM execution_nodes ORDER BY id"),
+        ["s", "orphan"]
+    );
+    assert_eq!(
+        left("SELECT edge_id FROM execution_edges"),
+        ["edge:lost:orphan"]
+    );
+    // The first cursor of `s` names a pruned event; it is kept, not nulled.
+    assert_eq!(node(&db, "s").5, Some(3));
     let reason: String = db
         .query_row(
             "SELECT reason FROM retention_archive ORDER BY id DESC LIMIT 1",
@@ -739,8 +746,8 @@ mod f2_review {
         }
     }
 
-    /// When the never-pruned projection alone exceeds the bound, retention
-    /// does not empty the event log trying to reach an unreachable size.
+    /// When the projection alone exceeds the bound, retention does not empty
+    /// the event log trying to reach an unreachable size.
     #[test]
     fn a_bound_below_the_projection_floor_does_not_wipe_the_log() {
         let d = tempdir().unwrap();

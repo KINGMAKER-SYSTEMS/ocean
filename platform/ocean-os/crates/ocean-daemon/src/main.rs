@@ -144,6 +144,8 @@ mod history_search;
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
 mod host_guard;
+/// `GET /v1/host-sessions`: this computer's Claude Code, Codex and Pi sessions.
+mod host_sessions;
 /// Login hub relay: `POST /v1/hub/model-stream` (issue #970).
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
@@ -869,6 +871,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         // FLOW rail host card: load, memory and swap of this daemon's box,
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
+        .route("/v1/host-sessions", get(host_sessions::list))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/messages", get(session_messages::list))
         .route("/v1/messages/{id}", get(session_messages::get))
@@ -1355,18 +1358,7 @@ async fn main() -> anyhow::Result<()> {
     let observatory_store = observatory_services.store_handle();
 
     if let Some(store) = observatory_store.as_ref() {
-        let interrupted = observatory_adapter.mark_interrupted(store.as_ref());
-        if interrupted > 0 {
-            tracing::info!(
-                interrupted,
-                "observatory restart sweep closed stale executions"
-            );
-        }
-        if let Err(error) =
-            store.append_event(observatory_adapter.daemon_started(env!("CARGO_PKG_VERSION")))
-        {
-            tracing::error!(%error, "observatory daemon-started append failed");
-        }
+        observatory_adapter.begin_boot(store, env!("CARGO_PKG_VERSION"));
 
         let (_replay, observatory_rx) = agent_event_bus.subscribe_with_full_replay();
         tokio::spawn(observatory_adapter::run_durability_pump(
@@ -1669,7 +1661,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
         .layer(axum::Extension(github_service))
-        // The extension change routes check the caller's address.
+        // `host_guard::asked_on_this_computer` reads the caller's address.
         .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(%addr, "ocean-daemon listening");
@@ -2106,6 +2098,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /metrics",
         "GET /v1/identity",
         "GET /v1/host",
+        "GET /v1/host-sessions",
         "POST /v1/agent/turns",
         "GET /v1/messages",
         "GET /v1/messages/{id}",
@@ -2304,6 +2297,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /metrics",
             "GET /v1/identity",
             "GET /v1/host",
+            "GET /v1/host-sessions",
             "POST /v1/agent/turns",
             "GET /v1/messages",
             "GET /v1/messages/{id}",
@@ -34961,16 +34955,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 182 = 158 (through local background Ollama preloading, #1026) plus
+        // 183 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
-        // devices, the four routes of session_inspect and the two message
-        // reads.
+        // devices, the four routes of session_inspect,
+        // GET /v1/host-sessions and the two message reads.
         assert_eq!(
             banner.len(),
-            182,
+            183,
             "route baseline changed; review the manifest"
         );
 

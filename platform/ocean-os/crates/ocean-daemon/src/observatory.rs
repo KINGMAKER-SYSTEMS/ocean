@@ -267,9 +267,9 @@ fn store_unavailable(headers: HeaderMap) -> Response {
 
 /// Run a store call on Tokio's blocking pool (F1).
 ///
-/// Every `ObservatoryStore` method except `latest_cursor` takes the store's
-/// connection mutex and runs rusqlite, and an append can hold that mutex for
-/// up to the store's busy timeout while it waits on a competing writer. Done
+/// Every `ObservatoryStore` method except `latest_cursor` waits for one of the
+/// store's connections and runs rusqlite, and an append can hold its connection
+/// for up to the busy timeout while it waits on a competing writer. Done
 /// inline, that wait parks an async worker — on a current-thread runtime, the
 /// whole daemon. `spawn_blocking` rather than `block_in_place`: it works on
 /// every runtime flavor (`block_in_place` panics on a current-thread runtime,
@@ -964,9 +964,9 @@ fn matches_filter(envelope: &EventEnvelope, filter: Option<&(&str, String)>) -> 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 /// F1 test support: wedge a store the way production can — an append that
-/// holds the store's connection mutex while it waits (busy timeout) on
-/// another connection's write lock. Anything that then touches the store
-/// blocks until `release`; on the async executor, that would freeze it.
+/// holds the store's writing connection while it waits (busy timeout) on
+/// another program's write lock. Everything else that uses that connection
+/// then blocks until `release`; on the async executor, that would freeze it.
 #[cfg(test)]
 pub(crate) struct StoreWedge {
     blocker: rusqlite::Connection,
@@ -1302,8 +1302,29 @@ mod tests {
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// The cursor in the header and in the body of a 200 snapshot answer.
+    async fn snapshot_cursors(store: &Arc<ObservatoryStore>) -> (String, String) {
+        let request = app(Arc::clone(store)).oneshot(authed("/v1/observatory/snapshot"));
+        let response = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .expect("snapshot completes")
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = response.headers()["x-observatory-cursor"]
+            .to_str()
+            .expect("header string")
+            .to_owned();
+        let body: Value = serde_json::from_str(&body_string(response).await).expect("json");
+        (
+            header,
+            body["watermark_cursor"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// A snapshot needs nothing that a waiting append holds: it answers with
+    /// the state before that append.
     #[tokio::test]
-    async fn snapshot_success_headers_match_projection_after_concurrent_append() {
+    async fn snapshot_answers_while_an_append_waits() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("obs.db");
         let store =
@@ -1311,31 +1332,33 @@ mod tests {
         store
             .append_event(envelope("e-1", EventKind::ExecutionAdmitted))
             .expect("seed");
-        let router = app(Arc::clone(&store));
         let wedge = StoreWedge::engage(
             &path,
             &store,
             envelope("e-1", EventKind::ExecutionPhaseChanged),
         );
-        let request = tokio::spawn(router.oneshot(authed("/v1/observatory/snapshot")));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cursors = snapshot_cursors(&store).await;
         wedge.release();
-        let response = tokio::time::timeout(Duration::from_secs(10), request)
-            .await
-            .expect("snapshot completes")
-            .expect("task")
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let header_cursor = response
-            .headers()
-            .get("x-observatory-cursor")
-            .expect("cursor header")
-            .to_str()
-            .expect("header string")
-            .to_owned();
-        let body: Value = serde_json::from_str(&body_string(response).await).expect("json");
-        assert_eq!(header_cursor, body["watermark_cursor"].as_str().unwrap());
-        assert_eq!(header_cursor, "2");
+        assert_eq!(cursors, ("1".to_owned(), "1".to_owned()));
+    }
+
+    /// The header names the watermark of the projection, not the cursor the
+    /// request started at. A second handle on the file stands in for an append
+    /// that lands in between.
+    #[tokio::test]
+    async fn snapshot_success_headers_match_projection_after_concurrent_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("obs.db");
+        let open = || ObservatoryStore::open(&path, RetentionPolicy::default()).expect("open");
+        let store = Arc::new(open());
+        open()
+            .append_event(envelope("e-1", EventKind::ExecutionAdmitted))
+            .expect("append");
+        assert_eq!(store.latest_cursor(), Cursor::new(0));
+        assert_eq!(
+            snapshot_cursors(&store).await,
+            ("1".to_owned(), "1".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -1669,8 +1692,8 @@ mod tests {
         assert!(body["earliest_available"].is_string(), "{body}");
     }
     /// F1: snapshot, replay and the SSE tail do their store work on the
-    /// blocking pool. With the store wedged behind a writer, all three
-    /// requests wait — and the (current-thread) executor keeps running.
+    /// blocking pool. With the store wedged behind a writer, replay and the
+    /// tail wait — and the (current-thread) executor keeps running.
     #[tokio::test]
     async fn store_calls_do_not_stall_the_executor() {
         let dir = tempfile::tempdir().expect("tempdir");
