@@ -96,7 +96,8 @@ pub struct HookCommand {
     /// The kinds of chat to run for. Empty means all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SessionKind>,
-    /// Run only when the turn has lasted at least this long.
+    /// Run only when the turn has lasted at least this long. An interrupted turn
+    /// always counts as long enough, because its real length is unknown.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_secs: u64,
     /// Names of variables to pass on besides the basic environment.

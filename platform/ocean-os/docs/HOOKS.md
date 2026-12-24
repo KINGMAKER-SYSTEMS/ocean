@@ -13,6 +13,7 @@ ocean hooks add tell-me       # and `ocean hooks remove tell-me`
 From then on, the computer that runs the daemon shows a desktop alert when
 
 - a turn of more than a minute ends, however it ended;
+- the daemon died during a turn, however long that ran;
 - a turn waits for you, or has been silent for ten minutes.
 
 This covers your own chats and the foreman, not worker sessions. The alert shows
@@ -53,8 +54,8 @@ kinds = ["chat", "foreman"]
   did not end in time;
 - `max_turns`: it used up its model rounds;
 - `repeat`: it kept repeating the same step;
-- `interrupted`: the daemon died. This is told after the restart, and
-  `duration_ms` counts to the last time the turn was saved.
+- `interrupted`: the daemon died. This is told after the restart. The turn ran
+  for at least `duration_ms`, which counts to the last time it was saved.
 
 Each turn ends once. A daemon that is told to stop gives the hooks of its last
 turns five seconds. If it dies between saving a turn and running its hooks, that
@@ -77,7 +78,7 @@ one is lost.
 | `name` | What `ocean hooks remove` calls it. |
 | `match` | Run only for these outcomes or notification types. Without it, for all. |
 | `kinds` | Run only for `chat`, `foreman`, `factory` or `headless` sessions. Without it, for all. |
-| `min_secs` | Run only when the turn has lasted this long. |
+| `min_secs` | Run only when the turn has lasted this long. An `interrupted` turn always runs the hook, because its real length is unknown. |
 | `env` | Names of variables to pass on from the daemon. |
 | `timeout_secs` | 60 by default, at most 600. A `Stop` hook may ask for more. |
 | `enabled` | `false` keeps the entry and does not run it. |

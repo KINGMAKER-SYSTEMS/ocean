@@ -152,6 +152,24 @@ async fn filters_choose_outcome_kind_and_length() {
 }
 
 #[tokio::test]
+async fn an_interrupted_turn_is_long_enough_for_any_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = on_turn_end(vec![HookCommand {
+        min_secs: 60,
+        ..shell("cat >> told")
+    }]);
+    for outcome in Outcome::ALL {
+        let mut end = ended(outcome, dir.path());
+        end.duration_ms = 0;
+        assert_eq!(tell(&config, &end).await, Vec::<String>::new());
+    }
+    let told = std::fs::read(dir.path().join("told")).unwrap();
+    // Two payloads in a row would not parse.
+    let told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+    assert_eq!(told["outcome"], "interrupted");
+}
+
+#[tokio::test]
 async fn hooks_run_side_by_side_and_one_failure_stays_alone() {
     let dir = tempfile::tempdir().unwrap();
     // Each waits for the other, so one after the other would never end.

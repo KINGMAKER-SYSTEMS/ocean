@@ -112,17 +112,22 @@ pub struct TurnPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub model: String,
-    /// How long the turn ran, or has run so far.
+    /// How long the turn ran, or has run so far. An interrupted turn ran at least
+    /// this long.
     pub duration_ms: u64,
 }
 
 impl HookCommand {
     fn wants(&self, payload: &TurnPayload) -> bool {
         let subject = payload.news.subject();
+        let interrupted = News::TurnEnd {
+            outcome: Outcome::Interrupted,
+        };
         self.enabled
             && (self.matches.is_empty() || self.matches.iter().any(|name| name == subject))
             && (self.kinds.is_empty() || self.kinds.contains(&payload.kind))
-            && payload.duration_ms >= self.min_secs.saturating_mul(1000)
+            && (payload.news == interrupted
+                || payload.duration_ms >= self.min_secs.saturating_mul(1000))
     }
 }
 

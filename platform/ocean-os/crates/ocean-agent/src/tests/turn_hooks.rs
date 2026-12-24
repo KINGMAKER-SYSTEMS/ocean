@@ -128,9 +128,11 @@ async fn each_ending_is_told_once_and_only_after_the_session_is_free() {
 #[tokio::test]
 async fn a_turn_that_a_restart_cut_off_is_told_once_without_the_downtime() {
     let fixture = Fixture::new();
+    fixture.settings(&format!("{}min_secs = 60\n", fixture.hook("TurnEnd")));
     let runtime = fixture.runtime();
     let (lease, id) = admitted(&runtime).await;
-    // It ran for three seconds, eight hours ago.
+    // It was saved after three seconds, eight hours ago. How long it went on
+    // after that is unknown, so `min_secs` does not leave it out.
     let mut session = runtime.session_write_for_test(lease.session_id());
     let turn = session.durable_turn.as_mut().unwrap();
     turn.started_ms -= 8 * 60 * 60 * 1000;
