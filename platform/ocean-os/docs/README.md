@@ -33,9 +33,9 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 - [`RELIABILITY_SOAK.md`](RELIABILITY_SOAK.md) — soak fault injection (daemon restart,
   simulated sleep/wake, model unload/reload, network loss), outcomes, short and
   long-mode commands; the 8-hour real-model run still needs a person.
-- [`DEVICE_ACTIONS.md`](DEVICE_ACTIONS.md) — default-off Room device actions,
-  deployment prerequisites and [parser-checked inert registry](devices.toml.example);
-  device-side interfaces remain pending, not production-ready.
+- [`DEVICE_ACTIONS.md`](DEVICE_ACTIONS.md) — let Ocean run agreed actions on another
+  machine over SSH: the key, the gate on the machine, `devices.toml`
+  ([example](devices.toml.example)) and what each result means. Off by default.
 
 - [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) — extended API/configuration/troubleshooting reference; the concise `OPERATIONS.md`, executable route parity, and source override stale examples.
 - [`AGENT_RENDER_PROTOCOL.md`](AGENT_RENDER_PROTOCOL.md) — render-protocol design and implementation reference; verify interaction behavior against daemon handlers and SDK types.
@@ -73,8 +73,9 @@ Active plans:
 
 - [`specs/2026-09-01-ocean-rooms-definition-of-done.md`](specs/2026-09-01-ocean-rooms-definition-of-done.md) — the production-grade finish line for Ocean Rooms across ocean-os, ocean-surface and ocean-bedrock, written 2026-09-01 from three read-only assessments. It records member-visible outcomes, current evidence, owners, and the executable checks or remaining check gaps known for each criterion. It authorizes no implementation by itself.
 - [`specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md`](specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md) — reviewed design for conservative minimization of explicitly tokenized Bash argv in active-run provider requests; live events and durable session history stay raw, while exact recovery artifacts remain pinned for the projection lifetime. Implementation is a separate characterization-first checkpoint.
-- [`specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`](specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md) — approved extension architecture, ownership boundaries, accepted Phases 0–1 evidence, and staged migration gates; Phase 1 includes strict installed/trusted/enabled state and static no-execution inspect/doctor reads, while lifecycle/service and package-management mutations remain pending.
+- [`specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`](specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md) — approved extension architecture, ownership boundaries, accepted Phases 0–1 evidence, and staged migration gates; Phase 1 includes strict installed/trusted/enabled state and static no-execution inspect/doctor reads, while updating, removing, the CLI commands for changes and Git installs remain pending.
 - [`specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md`](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md) — operator-ratified 2026-07-27 exact Crew Stage A / Extension Phases 2–3 contract for metadata-only lifecycle delivery, supervised services, and local/pinned-Git package management; only its ordered A1 → A2a → A2b → A3a → A3b → A4 → A5 sequence is authorized.
+- [`specs/2026-10-03-ocean-extension-a3b-contract-amendment.md`](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md) — accepted 2026-12-15: how a change reports facts it cannot prove, and what a confirmed trust may start or stop. The Stage A manifest carries both rulings.
 - [`specs/2026-07-25-ocean-imessage-bridge-implementation-manifest.md`](specs/2026-07-25-ocean-imessage-bridge-implementation-manifest.md) — first operator-managed iMessage adapter slice; its fixed-pair admission is superseded, while its privilege rulings stand: the metadata-only extension package exposes no service until a separately ratified FDA/Automation-capable privileged-service boundary exists.
 - [`specs/2026-11-13-ocean-imessage-team-roster-implementation-manifest.md`](specs/2026-11-13-ocean-imessage-team-roster-implementation-manifest.md) — operator-ruled 2026-11-13 team roster slice: enrolled members text one agent identity, each on their own session under their role's named agent, with owner-bound replies. Landed in source and rehearsed against a live daemon with a fixture database; live Messages read/send and daemon-enforced per-member authority remain open gates.
 - [`specs/2026-07-17-ocean-observatory-architecture.md`](specs/2026-07-17-ocean-observatory-architecture.md) — cross-repository architecture for authenticated, metadata-safe root/subagent topology, replay, and the Ocean Floor product mode. Gate 0 is accepted in [`specs/2026-07-17-observatory-gate0-decisions.md`](specs/2026-07-17-observatory-gate0-decisions.md); the operator accepted the [`Gate 1 implementation manifest`](specs/2026-07-17-observatory-gate1-implementation-manifest.md) on 2026-07-17, authorizing its strictly ordered code tasks. Tasks 2–8 are landed; the Task 9 independent review is retained at [`specs/2026-07-20-observatory-gate1-task9-independent-review.md`](specs/2026-07-20-observatory-gate1-task9-independent-review.md) with gating repairs G1–G5 that precede production Surface renderer work.
@@ -93,7 +94,6 @@ Proposals awaiting independent review:
 
 Proposals awaiting operator ruling:
 
-- [`specs/2026-10-03-ocean-extension-a3b-contract-amendment.md`](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md) — proposed treatment of unknown commit/revision evidence and confirmed live-trust reconciliation. Both decisions require explicit operator ruling before A3b source; the accepted Stage A manifest and complete A3b boundary remain authoritative.
 - [`specs/2026-07-19-cross-device-approval-and-attention.md`](specs/2026-07-19-cross-device-approval-and-attention.md) — phased design for permission-block notifications, a daemon-wide "Needs you" attention surface, and Web Push background reach, building on the 2026-07-19 `/web` `/desk` `/beam` session-handoff fabric. Phase 1 (notify on block) is accepted and implemented in `ocean-surface-ui`; Phases 2–3 remain proposed.
 
 Active implementation reference:

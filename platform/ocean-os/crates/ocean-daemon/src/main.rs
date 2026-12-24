@@ -49,7 +49,7 @@ use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
     Stream, StreamExt,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -119,7 +119,7 @@ mod devices;
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
 mod extension_lifecycle;
-/// Sole coherent read-only install/trust/enable/service-grant registry authority.
+/// The extension registry: its reader, its writer and the routes over both.
 mod extension_registry;
 /// Stage A native-service transport, replay/health policy, and group supervisor.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -373,6 +373,9 @@ struct AppState {
     /// from both client buses and every publication call is synchronous.
     extension_lifecycle: Arc<LifecycleDispatcher>,
     extension_supervisor: Option<Arc<extension_service::ExtensionSupervisor>>,
+    /// Extension changes in progress. A client that hangs up does not end one,
+    /// and shutdown waits for them.
+    extension_changes: TaskTracker,
     agent_events: AgentEventBus,
     requests: RequestRegistry,
     permissions: PermissionRegistry,
@@ -856,6 +859,10 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/observatory/replay", get(observatory::replay))
         .route("/v1/extensions", get(extension_registry::list))
         .route(
+            "/v1/extensions/install",
+            post(extension_registry::mutation::install),
+        )
+        .route(
             "/v1/extensions/{id}/inspect",
             get(extension_registry::inspect),
         )
@@ -866,6 +873,18 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route(
             "/v1/extensions/{id}/status",
             get(extension_registry::status),
+        )
+        .route(
+            "/v1/extensions/{id}/trust",
+            post(extension_registry::mutation::trust),
+        )
+        .route(
+            "/v1/extensions/{id}/enable",
+            post(extension_registry::mutation::enable),
+        )
+        .route(
+            "/v1/extensions/{id}/disable",
+            post(extension_registry::mutation::disable),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -959,6 +978,12 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route(
             "/v1/browser/boxes/{session_id}/takeover",
             post(browser_boxes::takeover).delete(browser_boxes::release),
+        )
+        // The owner tries a reading action of a machine without a room.
+        // Operator-gated inside the handler.
+        .route(
+            "/v1/devices/{device}/actions/{action}",
+            post(device_actions::owner_action),
         )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
@@ -1294,10 +1319,6 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing. The extension read routes
-    // serve this same cache; no route changes the registry.
-    let extension_status_cache = extension_supervisor.status_cache();
-    let _ = extension_status_cache.snapshot();
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
@@ -1419,6 +1440,7 @@ async fn main() -> anyhow::Result<()> {
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
+        extension_changes: TaskTracker::new(),
         agent_events: agent_event_bus.clone(),
         requests: Arc::new(RwLock::new(HashMap::new())),
         permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -1611,6 +1633,7 @@ async fn main() -> anyhow::Result<()> {
     // Clone the registry handle BEFORE `state` is consumed by `with_state`.
     let drain_requests = state.requests.clone();
     let debug_adapters = state.debug_adapters.clone();
+    let extension_changes = state.extension_changes.clone();
     // OCEAN-300: clone the daemon-wide shutdown token too, BEFORE `state` is
     // consumed, so the graceful-shutdown future can fire it. Firing it is what
     // terminates the live SSE streams (`/v1/events`, `/v1/agent/events`) and lets
@@ -1623,7 +1646,9 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
-        .layer(axum::Extension(github_service));
+        .layer(axum::Extension(github_service))
+        // The extension change routes check the caller's address.
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(%addr, "ocean-daemon listening");
 
@@ -1701,7 +1726,7 @@ async fn main() -> anyhow::Result<()> {
     extension_lifecycle.stop_publication();
     // Native extension groups are drained before other daemon task trees and
     // before the Tokio runtime can drop their direct-child handles.
-    extension_supervisor.shutdown().await;
+    stop_extension_host(&extension_supervisor, &extension_changes).await;
 
     // A disconnected HTTP caller can leave its debug session in teardown.
     debug_adapters.drain_for_shutdown().await;
@@ -2017,6 +2042,28 @@ async fn start_extension_host(
     supervisor
 }
 
+/// How long shutdown waits for extension changes that are past their commit
+/// point. The others stop by themselves, and the next start finishes any that
+/// this cuts off.
+const EXTENSION_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Stop the extension processes while changes in progress finish. Neither waits
+/// for the other.
+async fn stop_extension_host(
+    supervisor: &extension_service::ExtensionSupervisor,
+    changes: &TaskTracker,
+) {
+    changes.close();
+    let finished = tokio::time::timeout(EXTENSION_CHANGE_GRACE, changes.wait());
+    let ((), finished) = tokio::join!(supervisor.shutdown(), finished);
+    if finished.is_err() {
+        tracing::warn!(
+            reason = "extension_change_unfinished",
+            "extension changes still running at shutdown"
+        );
+    }
+}
+
 /// The canonical route discovery list served by `GET /`.
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
@@ -2043,6 +2090,10 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/extensions/{id}/inspect",
         "GET /v1/extensions/{id}/doctor",
         "GET /v1/extensions/{id}/status",
+        "POST /v1/extensions/install",
+        "POST /v1/extensions/{id}/trust",
+        "POST /v1/extensions/{id}/enable",
+        "POST /v1/extensions/{id}/disable",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2157,6 +2208,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/browser/boxes",
         "POST /v1/browser/boxes/{session_id}/takeover",
         "DELETE /v1/browser/boxes/{session_id}/takeover",
+        "POST /v1/devices/{device}/actions/{action}",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2230,6 +2282,10 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/extensions/{id}/inspect",
             "GET /v1/extensions/{id}/doctor",
             "GET /v1/extensions/{id}/status",
+            "POST /v1/extensions/install",
+            "POST /v1/extensions/{id}/trust",
+            "POST /v1/extensions/{id}/enable",
+            "POST /v1/extensions/{id}/disable",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -2344,6 +2400,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/browser/boxes",
             "POST /v1/browser/boxes/{session_id}/takeover",
             "DELETE /v1/browser/boxes/{session_id}/takeover",
+            "POST /v1/devices/{device}/actions/{action}",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -18200,6 +18257,7 @@ mod tests {
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -22349,6 +22407,7 @@ esac
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -23645,6 +23704,7 @@ esac
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -25922,6 +25982,7 @@ esac
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -34489,13 +34550,15 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 171 = 158 (through local background Ollama preloading, #1026) plus
+        // 176 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
-        // status reads, and the seven owner routes for connected devices.
+        // status reads, installing, trusting, enabling and disabling one, the
+        // owner's device action, and the seven owner routes for connected
+        // devices.
         assert_eq!(
             banner.len(),
-            171,
+            176,
             "route baseline changed; review the manifest"
         );
 
@@ -39066,7 +39129,7 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let agents_root = tmp.path().join("agents");
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         write_agent_fixture(
             &agents_root,
             "builder",
@@ -39076,17 +39139,7 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let state = isolated_room_fixture_state(&tmp);
         let registry_path = state.runtime.config_dir().join("devices.toml");
-        std::fs::write(
-            &registry_path,
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
-        )
-        .unwrap();
+        std::fs::write(&registry_path, device_actions::test_devices()).unwrap();
         let key = RoomKey::new("bootstrap-route");
         // The literal `persistent_rooms.rs` and `room_summary.rs` use as their
         // poison, so both halves of the audit link-forgery vector answer for one

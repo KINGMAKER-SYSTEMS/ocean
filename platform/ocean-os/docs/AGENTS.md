@@ -11,7 +11,7 @@ This child contract governs current architecture, operations, cross-repository r
 - **Documentation index:** `README.md`
 - **Cross-repository policy:** `OCEAN_DOCUMENTATION_CONTRACT.md`
 - **Active daemon-refactor mission:** `DAEMON_REFACTOR_MISSION.md`
-- **Proposed A3b amendment:** `specs/2026-10-03-ocean-extension-a3b-contract-amendment.md` records the two unresolved wire-evidence and live-trust decisions; it remains PROPOSED until explicit operator ruling.
+- **Accepted A3b amendment:** `specs/2026-10-03-ocean-extension-a3b-contract-amendment.md` records the operator's rulings of 2026-12-15 on facts that a change cannot prove and on what a confirmed trust may run.
 
 ## Local Contracts
 
@@ -43,7 +43,7 @@ This child contract governs current architecture, operations, cross-repository r
 - `ARCHITECTURE.md` describes implemented composition and state authority; package inventory belongs only in `../crates/AGENTS.md`.
 - `OPERATIONS.md` documents project instruction and skill compatibility grants and is the concise runbook, including the Login hub section (hub setup, local-login exceptions, unreachable-hub behavior) and the Delete guard section (rule table, settings, record, off switch, limits), which must match `../crates/ocean-runtime/src/tools/delete_guard/rules.rs`. The extended runtime operator guide is reference material and remains subordinate to source and current scripts.
 - `DAEMON_REFACTOR_MISSION.md` is the living authority for the active behavior-neutral daemon extraction program. Its completed extraction manifests are retained evidence; do not mistake an individual completed checkpoint for completion of the mission.
-- `specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md` governs the approved extension architecture and staged migration. Phases 0–1 are accepted; Phase 1 owns strict installed/trusted/enabled state plus static no-execution inspect/doctor reads. `specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md` is the operator-ratified exact Stage A contract and authorizes only A1 → A2a → A2b → A3a → A3b → A4 → A5 under its review gates. A1, A2a, and A2b are accepted. A2b supplies the nine authoritative metadata-only lifecycle producers, synchronous project snapshots with immutable activation epochs, bounded replay/live delivery and ACK state, checked project reconciliation, health/restart/circuit policy, and retained generation-safe cleanup without registry mutation, routes, CLI, durable replay, or A3+ behavior. The A3a registry writer, including the durable first-Stage-A-publication marker, is present in this monorepo; it does not bind HTTP/CLI mutations or live supervisor reconciliation, and its slice acceptance remains a separate gate. Complete A3b follows A3a and is subject to the two concrete wire-evidence/live-trust contract decisions in [specs/2026-10-03-ocean-extension-a3b-contract-amendment.md](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md). Its proposed amendment does not change the operator-ratified manifest or authorize implementation before those decisions.
+- `specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md` governs the approved extension architecture and staged migration. Phases 0–1 are accepted; Phase 1 owns strict installed/trusted/enabled state plus static no-execution inspect/doctor reads. `specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md` is the operator-ratified exact Stage A contract and authorizes only A1 → A2a → A2b → A3a → A3b → A4 → A5 under its review gates. A1, A2a, and A2b are accepted. A2b supplies the nine authoritative metadata-only lifecycle producers, synchronous project snapshots with immutable activation epochs, bounded replay/live delivery and ACK state, checked project reconciliation, health/restart/circuit policy, and retained generation-safe cleanup without registry mutation, routes, CLI, durable replay, or A3+ behavior. The A3a registry writer, including the durable first-Stage-A-publication marker, is present in this monorepo, and its slice acceptance remains a separate gate. Of A3b, startup recovery, live reconciliation and the routes that install, trust, enable and disable are present, under the operator's two rulings of 2026-12-15 in [specs/2026-10-03-ocean-extension-a3b-contract-amendment.md](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md), which the manifest carries. Update, remove and the CLI mutations are not present, and A3b stays unaccepted.
 - `specs/2026-07-17-ocean-observatory-architecture.md` governs the Ocean Observatory direction; `specs/2026-07-17-observatory-gate0-decisions.md` records operator-accepted Gate 0 decisions and the 90s-game visual-parity ruling. The operator accepted `specs/2026-07-17-observatory-gate1-implementation-manifest.md` on 2026-07-17, authorizing tasks 2–9 under its strict dependency order and stop conditions; tasks 2–8 are landed and the Task 9 independent review is retained at `specs/2026-07-20-observatory-gate1-task9-independent-review.md`. Its gating repairs G1–G5 (snapshot point-in-time projection, §7.3 replay wire shape, scheduled retention + restart-safe cursor seeding, §7.4-compliant 401s) must land and pass delta review before the production Surface renderer consumes the contract.
 - `specs/2026-07-19-ocean-webkit-browser-program.md` governs the browser-engine program: the Chromium backend is quarantined behind the default-off `legacy-chromium` feature (supervised daemon interim-enabled via `ops/install-ocean-daemon.sh`), and its replacement is a custom WebKit build with earned Chrome DevTools parity produced outside the Cargo graph. Acceptance gates and security invariants are fixed there; partial-fidelity network capture must not be represented as parity.
 - `specs/2026-08-14-session-model-pin-provenance.md` is the operator-approved
@@ -69,13 +69,10 @@ This child contract governs current architecture, operations, cross-repository r
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
 
-## Proposed A3b amendment boundary
+## Accepted A3b amendment boundary
 
-- This documentation-only proposal describes the public A3a registry writer and unresolved A3b decisions. Record explicit operator rulings in the canonical public proposal or a linked public decision record before implementation; private history is not public acceptance evidence. Allowed changes are `../AGENTS.md`, this file, `README.md`, `specs/2026-10-03-ocean-extension-a3b-contract-amendment.md`, and an entry in the canonical monorepo-root `events.md`.
-- Keep the accepted Stage A manifest byte-unchanged while proposing nullable unknown outcome facts/nonretry CLI classification and explicit postcommit live-trust reconciliation semantics. Preserve every known fact and the full A3b scope.
-- The proposal, its merge, and reviewer acceptance are not operator ratification. Obtain explicit decisions on both conflicts before A3b source; do not substitute startup-only work or add disable-before-trust as an inferred rule.
-- No source/Cargo/HTTP/CLI implementation, activation, installation, schedule/account/protection changes, Git acquisition, Crew/integration work, or migration-hold release belongs to this proposal.
-- Verify Markdown targets, `cargo xtask docs-check`, `git diff --check`, exact independent review, and unchanged accepted-manifest bytes. Automatic CI remains only Build Ocean / Build Surface.
+- `specs/2026-10-03-ocean-extension-a3b-contract-amendment.md` keeps the conflicts, the options and the operator's rulings; the Stage A manifest states the resulting contract. Change either ruling only with a new recorded operator decision.
+- The rulings accept neither A3b nor Stage A. They authorize no Git acquisition, activation, installation, Crew/integration work or migration-hold release.
 
 ## Rooms Phase 3 proposal boundary
 
@@ -90,9 +87,10 @@ This child contract governs current architecture, operations, cross-repository r
   implementation needs a separately accepted Phase 3 authority/wire contract and
   security checklist, with independent review and separate default-off rollout gates.
 
-- `DEVICE_ACTIONS.md` and `devices.toml.example` document default-off Room device
-  authority and pending deployment interfaces. Keep the example inert; the
-  daemon registry test loads it through the production loader without SSH.
+- `DEVICE_ACTIONS.md` tells a person how to let Ocean use another machine. It and
+  `devices.toml.example` name only invented machines; a daemon registry test loads
+  the example through the production loader. A new result code or registry rule
+  belongs in its tables.
 
 - Prefer concise present-tense contracts over dated overlays and append-only handoffs.
 - Name source anchors and executable validation for behavioral claims.
