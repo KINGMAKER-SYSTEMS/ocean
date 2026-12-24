@@ -8,6 +8,7 @@
     wrong_code: 'That code is not right. Compare it with the one on your computer.',
     too_many_tries: 'Too many wrong codes. Make a new code on your computer.',
     code_ended: 'This code has ended. Make a new one on your computer.',
+    number_lost: 'This device no longer knows its number. Make a new code on your computer.',
     refused: 'The computer did not let this device in. To try again, make a new code there.',
     unreachable:
       'Ocean does not answer. Check that the computer is on, that Ocean runs there, ' +
@@ -85,8 +86,9 @@
     });
     at('connect').disabled = false;
     if (answer.error) return tell(problemOf(answer));
-    // Ocean tells the number only once, and the page may be loaded again.
-    sessionStorage.setItem('number', answer.number);
+    // Ocean tells the number only once, and a phone may close the page while it
+    // waits. Like the cookie, the number then has to outlive it.
+    localStorage.setItem('ocean-connect-number', answer.number);
     wait(answer.number);
   });
   at('here').addEventListener('click', () => show('join'));
@@ -96,6 +98,8 @@
   const linked = location.hash.slice(1);
   history.replaceState(null, '', location.pathname + location.search);
   input.value = linked;
+  // A new link in the same tab changes only the part after `#`.
+  addEventListener('hashchange', () => location.reload());
 
   const standing = await ask('/v1/devices/self');
   if (standing.state === 'connected') {
@@ -103,7 +107,7 @@
     const code = linked && new URLSearchParams({ code: linked });
     return enter(code ? await ask(`/v1/devices/self?${code}`) : standing);
   }
-  const number = sessionStorage.getItem('number');
+  const number = localStorage.getItem('ocean-connect-number');
   if (standing.state === 'waiting' && number) return wait(number);
   if (navigator.standalone === false) {
     // On an iPhone or iPad only the Home Screen app gets alerts. It does not
@@ -115,5 +119,5 @@
   } else {
     show('join');
   }
-  tell(problemOf(standing));
+  tell(standing.state === 'waiting' ? TEXTS.number_lost : problemOf(standing));
 })();

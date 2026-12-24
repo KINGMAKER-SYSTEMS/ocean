@@ -53,6 +53,7 @@ async function open(address, answers, { standalone, kept = {} } = {}) {
   const page = {
     asked: [],
     went: null,
+    reloaded: null,
     address: null,
     kept,
     input: elements.code,
@@ -65,6 +66,19 @@ async function open(address, answers, { standalone, kept = {} } = {}) {
       await settle();
     },
   };
+  const location = {
+    origin: url.origin,
+    pathname: url.pathname,
+    search: url.search,
+    hash: url.hash,
+    replace: (to) => { page.went = to; },
+    reload: () => { page.reloaded = location.hash; },
+  };
+  const listeners = {};
+  page.paste = (hash) => {
+    location.hash = hash;
+    listeners.hashchange?.();
+  };
   vm.runInNewContext(script, {
     URL,
     URLSearchParams,
@@ -72,16 +86,11 @@ async function open(address, answers, { standalone, kept = {} } = {}) {
       getElementById: (id) => elements[id],
       createElement: (tag) => new FakeElement(tag),
     },
-    location: {
-      origin: url.origin,
-      pathname: url.pathname,
-      search: url.search,
-      hash: url.hash,
-      replace: (to) => { page.went = to; },
-    },
+    location,
+    addEventListener: (name, listener) => { listeners[name] = listener; },
     history: { replaceState: (_state, _title, to) => { page.address = to; } },
     navigator: { standalone },
-    sessionStorage: {
+    localStorage: {
       getItem: (key) => kept[key] ?? null,
       setItem: (key, value) => { kept[key] = String(value); },
     },
@@ -109,6 +118,13 @@ test('only the tap sends the code', async () => {
   assert.deepEqual(page.asked, [SELF, KNOCK, SELF, SELF]);
   assert.equal(page.text('number'), 'Type 47 on your computer');
   assert.equal(page.went, `${ORIGIN}/`);
+});
+
+test('a new link in the same tab loads the page again', async () => {
+  const page = await open(`/connect#${CODE}`, [UNKNOWN]);
+  assert.equal(page.reloaded, null);
+  page.paste('#NEWC-2345');
+  assert.equal(page.reloaded, '#NEWC-2345');
 });
 
 test('the code names the chat to open', async () => {
@@ -183,7 +199,7 @@ test('each answer has its text, and a new code can follow', async () => {
   }
 });
 
-test('a waiting page survives a lost connection and a reload', async () => {
+test('a waiting page survives a lost connection and a restart of the app', async () => {
   const page = await open(`/connect#${CODE}`, [UNKNOWN, NUMBER, WAITING, null]);
   await page.tap('connect');
   assert.match(page.problem(), UNREACHABLE);
@@ -193,4 +209,8 @@ test('a waiting page survives a lost connection and a reload', async () => {
   const again = await open('/connect', [WAITING, WAITING, null, WAITING], { kept });
   assert.equal(again.text('number'), 'Type 47 on your computer');
   assert.equal(again.problem(), null, 'Ocean answers again');
+
+  const lost = await open('/connect', [WAITING]);
+  assert.match(lost.problem(), /no longer knows its number/);
+  assert.deepEqual(lost.shown(), ['join']);
 });
