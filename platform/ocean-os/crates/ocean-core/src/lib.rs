@@ -799,6 +799,10 @@ pub struct SessionDetail {
     /// clients can render which surface owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
+    /// Which text about its client the most recent turn gave the agent. `None`
+    /// when it gave none, and from daemons that do not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<clients::ClientProfile>,
     /// The project that owns this session, derived by mapping the session's
     /// `workspace_root` back to the project that claims that directory
     /// (`projects.json`). `None` when no project is bound to the session's

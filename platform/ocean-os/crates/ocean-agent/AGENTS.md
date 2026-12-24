@@ -333,6 +333,12 @@ transcripts by session id.
   rewind tools follow the second; a "surface switch" line is written exactly when
   the first changes. A wake changes neither, so with the same `PromptControl` the
   system prompt and tools stay the same bytes. Verify with `cargo test --locked -p ocean-agent --lib client_names`.
+- `client_text.rs` picks the "Current client" section of a turn's system prompt: a
+  non-empty `assistants/<FLAG>/system.md`, or else the text in `ocean_core::clients`
+  plus "Nobody can answer here." where the row says so. A client name never reaches
+  the prompt. The session keeps `client_profile` (name, `built-in` or `file`, first
+  8 digits of the text's SHA-256) of its latest turn, and the session detail shows
+  it. Verify with `cargo test --locked -p ocean-agent --lib client_`.
 - For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
   with the original transcript under the existing session operation lease. After
   the first successful mark, the session retains original rows across model/surface changes,

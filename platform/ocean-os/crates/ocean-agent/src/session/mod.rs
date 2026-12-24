@@ -1,5 +1,5 @@
 use super::*;
-use ocean_core::{SessionGoal, SessionId};
+use ocean_core::{clients::ClientProfile, SessionGoal, SessionId};
 use std::io::{Read, Write};
 
 mod goal;
@@ -54,6 +54,10 @@ pub struct Session {
     /// field and deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
+    /// Which text about its client the prompt of the most recent turn held.
+    /// `None` when it held none, and in files older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_profile: Option<ClientProfile>,
     /// Human-facing session label, captured from the ORIGINAL user prompt of the
     /// first turn — BEFORE any turn-prep composition (the surface flag, room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory
@@ -148,6 +152,8 @@ struct SessionWire {
     git_commit: Option<String>,
     #[serde(default)]
     client_type: Option<String>,
+    #[serde(default, deserialize_with = "read_stored")]
+    client_profile: Option<ClientProfile>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -172,12 +178,33 @@ struct SessionWire {
     durable_turn: Option<ocean_core::DurableSessionTurn>,
     #[serde(default)]
     pending_continuation: Option<ocean_core::PendingContinuation>,
-    #[serde(default, deserialize_with = "goal::read_stored")]
+    #[serde(default, deserialize_with = "read_stored")]
     goal: Option<SessionGoal>,
     #[serde(default)]
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+}
+
+/// Read an optional field. One this daemon cannot read, such as a goal status
+/// from a later version, is dropped: it must not cost the user the whole
+/// session.
+fn read_stored<'de, T, D>(stored: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let stored = Option::<Value>::deserialize(stored)?;
+    Ok(stored.and_then(|field| {
+        let field = serde_json::from_value(field).ok();
+        if field.is_none() {
+            tracing::warn!(
+                field = std::any::type_name::<T>(),
+                "ignoring a session field this daemon cannot read"
+            );
+        }
+        field
+    }))
 }
 
 impl From<SessionWire> for Session {
@@ -203,6 +230,7 @@ impl From<SessionWire> for Session {
             git_branch: raw.git_branch,
             git_commit: raw.git_commit,
             client_type: raw.client_type,
+            client_profile: raw.client_profile,
             title: raw.title,
             title_source,
             requested_model: raw.requested_model,
@@ -267,6 +295,7 @@ impl Session {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             title: None,
             title_source: None,
             requested_model: None,
@@ -1857,6 +1886,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         git_branch: session.git_branch,
         git_commit: session.git_commit,
         client_type: session.client_type,
+        client_profile: session.client_profile,
         // Resolved by the daemon's `enrich_session_detail` from
         // `workspace_root` (it owns the project store path); the agent layer
         // has no project index, so it leaves the binding unresolved here.
@@ -2228,6 +2258,7 @@ mod history_search_tests {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             title: None,
             title_source: None,
             requested_model: None,

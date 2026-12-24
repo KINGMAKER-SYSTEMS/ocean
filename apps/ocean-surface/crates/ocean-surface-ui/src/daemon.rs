@@ -4324,11 +4324,10 @@ impl Daemon {
     }
 
     /// Send a voice-orb transcript. Identical to [`send_prompt`] except the turn
-    /// is tagged `client_type="leo-voice"` so the daemon's voice system prompt
-    /// (`voice_surface_prompt`, routed on `client_type == "leo-voice"`) applies —
-    /// concise, speakable replies with no visual components. Without this the
-    /// transcript would be tagged `surface-web`/`surface-extension` like a typed
-    /// message and that voice guidance would be unreachable (OCEAN-181).
+    /// is tagged `client_type="leo-voice"`, so the agent is told that its reply
+    /// is read aloud. Without this the transcript would be tagged
+    /// `surface-web`/`surface-extension` like a typed message and the agent would
+    /// not know (OCEAN-181).
     pub fn send_voice_prompt(&self, prompt: String) {
         if prompt.trim().is_empty() {
             return;
@@ -9180,9 +9179,9 @@ fn parse_data_url(data_url: &str) -> Option<TurnImage> {
     })
 }
 
-/// `client_type` for voice-orb turns. The daemon routes its concise, speakable,
-/// no-visual-components voice system prompt (`voice_surface_prompt`) on exactly
-/// this string, so it must stay in lockstep with the daemon (OCEAN-181).
+/// `client_type` for voice-orb turns. The daemon finds the text about spoken
+/// replies under exactly this name, so it must stay in lockstep with the
+/// daemon's `ocean_core::clients` (OCEAN-181).
 pub(crate) const VOICE_CLIENT_TYPE: &str = "leo-voice";
 
 /// The surface identity sent to the daemon as `client_type`, so the agent's
@@ -12817,11 +12816,10 @@ mod tests {
 
     #[test]
     fn voice_client_type_matches_daemon_routing_string() {
-        // OCEAN-181: the daemon routes its concise/speakable voice system prompt
-        // (`voice_surface_prompt`) on `client_type == "leo-voice"` exactly
-        // (ocean-os crates/ocean-agent/src/lib.rs). If this constant drifts, the
-        // voice prompt silently goes unreachable again — the original bug. Lock
-        // it to the literal the daemon checks.
+        // OCEAN-181: the daemon finds the text about spoken replies under the
+        // name `leo-voice` exactly (ocean-os crates/ocean-core/src/clients.rs).
+        // If this constant drifts, that text silently goes unreachable again —
+        // the original bug. Lock it to the literal in the daemon's table.
         assert_eq!(VOICE_CLIENT_TYPE, "leo-voice");
     }
 

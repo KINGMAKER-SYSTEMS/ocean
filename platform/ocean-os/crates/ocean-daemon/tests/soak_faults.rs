@@ -409,6 +409,10 @@ async fn a_restart_and_a_report_leave_a_persons_chat_as_it_was() {
         let chats = harness.get("/v1/sessions?interactive=true").await;
         assert_eq!(chats["sessions"][0]["id"], session, "{chats}");
         assert_eq!(chats["sessions"][0]["client_type"], client);
+        let path = format!("/v1/sessions/{}", session.as_str().unwrap());
+        let profile = &harness.get(&path).await["session"]["client_profile"];
+        assert_eq!(profile["name"], client, "{profile}");
+        assert_eq!(profile["source"], "built-in", "{profile}");
     }
 }
 

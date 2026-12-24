@@ -237,9 +237,9 @@ impl std::error::Error for HistorySearchCapacityError {}
 /// projection. `config_revision > 0` proves at least one explicit config RPC
 /// mutation; revision zero covers both inherited new sessions and legacy files.
 /// Default `client_type` stamped on newly created sessions when the caller
-/// omits `client_type` (one-shot runs and headless API turns). Kept out of
-/// `ocean_core::clients` and `append_client_type_from` so prompts
-/// and tool policy stay identical to an omitted client type.
+/// omits `client_type` (one-shot runs and headless API turns). Its row in
+/// `ocean_core::clients` keeps prompts and tool policy identical to an omitted
+/// client type.
 pub const HEADLESS_CLIENT_TYPE: &str = "headless";
 
 /// Normalize an optional `client_type` for a newly created session, falling
@@ -3788,6 +3788,9 @@ impl AgentRuntime {
                 if old != new && (old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
         );
         let client = clients::client(req.client_type.as_deref());
+        let (client_text, client_profile) =
+            client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+        session.client_profile = client_profile;
         let native_cli = snapshot.model.api == "native-cli";
         let checkpoint_tools = !native_cli
             && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
@@ -4175,7 +4178,7 @@ impl AgentRuntime {
         };
         let mut system_prompt = system_prompt::build_turn_system_prompt(
             &req.cwd,
-            req.client_type.as_deref(),
+            client_text.as_deref(),
             &self.config_dir,
             prompt_memory,
             snapshot,
@@ -17709,6 +17712,7 @@ pub mod project_instruction;
 mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
+mod client_text;
 mod system_prompt;
 
 #[cfg(test)]

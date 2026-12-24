@@ -14879,6 +14879,7 @@ mod tests {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             owning_project: None,
         }
     }
