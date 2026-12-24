@@ -107,7 +107,7 @@ impl HarnessProfile {
     }
 
     /// The shared Surface UI renders the exact permission preview and requires
-    /// a click. Other clients have automatic approvals or omit preview details.
+    /// a click. No other client offers to show one.
     pub fn structural_edits(self, can_preview: bool, has_decision_token: bool) -> bool {
         self == Self::Web && can_preview && has_decision_token
     }

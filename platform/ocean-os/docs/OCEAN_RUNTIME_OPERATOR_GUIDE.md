@@ -68,15 +68,17 @@ starts. In the TUI, run `/permissions` and choose:
 - **Manually approve** (`manual`) — pause for every known tool action.
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
-- **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+- **Skip all approvals** (`skip_all`) — run every tool, even unsafe ones, and
+  pause only for [calls that need a person](#calls-that-need-a-person).
   The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
   protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
 already-active request and releases its pending and later same-turn prompts
-through the normal token-bound decision endpoint. That bridge authorization is
-cleared when the request finishes and never applies to a new turn.
+through the normal token-bound decision endpoint, except those for
+[calls that need a person](#calls-that-need-a-person). That bridge authorization
+is cleared when the request finishes and never applies to a new turn.
 
 The call active lane is stricter and independent of that wrapper: every
 `client_type: "call-voice"` turn uses the Voice harness profile, forces
@@ -109,6 +111,33 @@ Permission decisions remain bound to the submitting turn's `decision_token`
 (OCEAN-185). A voice turn without a token is accepted only in effective
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
+
+#### Calls that need a person
+
+A few calls wait for a person who saw what they would do, in every approval mode:
+applying a structural edit, and the room tools that stop, answer, land or pause
+AgentsWorld work. For such a call:
+
+- Every screen that can allow it shows all of its fields: the terminal card, the
+  full card of the web client, the room card, `ocean-rs prompt` and the question
+  in your editor.
+- An Allow is for this one call. The same call asks again, and there is no
+  "allow for the session".
+- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
+  denies it at once.
+- It is denied when nobody answers within ten minutes.
+
+In the terminal, `Ctrl-Y` first moves through a card that is longer than the
+window, and allows the call once all of it has been on screen for a second.
+
+A client that does not know this rule yet gets `409` with
+`"error": "needs_person"` for its Allow, and the call keeps waiting. Update or
+reload that client, then answer there.
+
+This stops automatic and blind answers. It is not a security boundary: the
+client says that a person answered (`by_person`), and a program running as you on
+this computer can still claim to be a person.
 
 #### `OCEAN_ALLOWED_ORIGINS` — CORS whitelist (OCEAN-53)
 
@@ -695,7 +724,7 @@ Primary controls:
 - `Ctrl-J` — insert a composer newline
 - `Ctrl-R` — search prompt history
 - `Ctrl-O` — expand/collapse tool drawers
-- `Ctrl-Y` / `Ctrl-N` — allow/deny a pending permission request
+- `Ctrl-Y` / `Ctrl-N` — allow/deny the approval on screen, or scroll to one that waits
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project
@@ -860,7 +889,7 @@ POST   /v1/requests/{id}/cancel           cancel an in-flight request
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
-POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request
+POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request; 409 needs_person when only a person who saw the call may allow it
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
 GET    /v1/me                             daemon owner identity { participant_id, display_name }; id = member.toml / OCEAN_MEMBER_ID member id, else minted once from OCEAN_OWNER_NAME / USER
@@ -911,7 +940,7 @@ POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in pla
 GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+has_more (?after_seq=N&limit=M)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames
-POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now
+POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny, by_person?}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now, or needs_person
 GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent overrides (instructions overlay, model); local only, never federated
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
@@ -1082,6 +1111,8 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 ```
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
+
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it.
 
 ### Connected devices
 

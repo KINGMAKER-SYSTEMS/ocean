@@ -35,7 +35,7 @@ use super::room_retirement;
 use super::{
     build_room_prompt_control, core_sid, emit_session_changed, record_prompt_result,
     resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DurableTurnGuard,
-    PermissionDecisionBody, PermissionId, PermissionWaitHook, SSE_KEEPALIVE_INTERVAL,
+    PermissionDecisionBody, PermissionId, SSE_KEEPALIVE_INTERVAL,
 };
 use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
@@ -4452,21 +4452,6 @@ pub(super) async fn spawn_room_agent_turn(
             Ok(guard) => guard.mint_decision_token(),
             Err(poisoned) => poisoned.into_inner().mint_decision_token(),
         };
-        let hook_tracker = tracker.clone();
-        let wait_hook: PermissionWaitHook = Arc::new(
-            move |pending: Option<(PermissionId, &str, &serde_json::Value)>| {
-                let mut t = match hook_tracker.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match pending {
-                    Some((permission_id, tool, args)) => {
-                        t.awaiting_permission(permission_id.to_string(), tool, args)
-                    }
-                    None => t.permission_resolved(),
-                }
-            },
-        );
         let control = build_room_prompt_control(
             &state,
             request_id,
@@ -4474,7 +4459,7 @@ pub(super) async fn spawn_room_agent_turn(
             permission_mode,
             cancel.clone(),
             decision_token,
-            wait_hook,
+            crate::room_agent_runs::permission_wait_hook(tracker.clone()),
         )
         .with_event_sink(run_sink);
         let control =
@@ -5619,6 +5604,9 @@ pub(super) struct RoomRunPermissionDecisionBody {
     pub(super) tool: Option<String>,
     #[serde(flatten)]
     pub(super) decision: PermissionDecisionBody,
+    /// See [`ocean_core::PermissionDecisionRequest::by_person`].
+    #[serde(default)]
+    pub(super) by_person: bool,
 }
 
 fn stale_permission(error: &'static str) -> (StatusCode, Json<serde_json::Value>) {
@@ -5695,16 +5683,23 @@ pub(super) async fn room_agent_run_permission(
         }
         Some(_) => {}
     }
-    let (status, resp) =
-        resolve_permission_waiter(&state, permission_id, body.decision, Some(&token)).await;
+    let (status, resp) = resolve_permission_waiter(
+        &state,
+        permission_id,
+        body.decision,
+        Some(&token),
+        body.by_person,
+    )
+    .await;
     if status == StatusCode::NOT_FOUND {
         // Lost a race with another decision or a cancellation.
         return stale_permission("permission_already_decided");
     }
-    (
-        status,
-        Json(json!({ "ok": resp.ok, "message": resp.message })),
-    )
+    let mut answer = json!({ "ok": resp.ok, "message": resp.message });
+    if let Some(error) = resp.error {
+        answer["error"] = error.into();
+    }
+    (status, Json(answer))
 }
 
 /// Longest per-room instructions overlay (characters).
@@ -11710,6 +11705,7 @@ env = { FIXTURE = "1" }
             permission_id: permission_id.to_string(),
             tool: tool.map(str::to_string),
             decision,
+            by_person: false,
         }
     }
 
@@ -11735,6 +11731,7 @@ env = { FIXTURE = "1" }
                     reason: format!("permission required for {tool}"),
                     args: json!({}),
                     created_at: Utc::now(),
+                    person_required: false,
                 },
                 sender: Some(tx),
                 decision_token: Some(token.into()),
@@ -11749,6 +11746,8 @@ env = { FIXTURE = "1" }
             permission_id: id.to_string(),
             tool: tool.into(),
             tool_label: tool.into(),
+            person_required: false,
+            details: Vec::new(),
         });
         with_rooms(state, |store| store.put_room_agent_run(run)).unwrap();
     }
@@ -11873,6 +11872,30 @@ env = { FIXTURE = "1" }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(third_rx.try_recv().is_err());
         assert!(state.permissions.read().await.contains_key(&third));
+
+        // A call that needs a person waits on until the body says one saw it.
+        if let Some(waiter) = state.permissions.write().await.get_mut(&third) {
+            waiter.status.person_required = true;
+        }
+        let allow = |extra: serde_json::Value| {
+            let mut body = json!({ "permission_id": third, "tool": "bash", "decision": "allow" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<RoomRunPermissionDecisionBody>(body).unwrap()
+        };
+        let (status, Json(answer)) = decide(allow(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"], "needs_person");
+        assert!(answer["message"].as_str().unwrap().contains("A person"));
+        assert!(third_rx.try_recv().is_err());
+        let (status, Json(answer)) = decide(allow(json!({ "by_person": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(answer.get("error").is_none());
+        assert!(matches!(
+            third_rx.try_recv(),
+            Ok(ocean_runtime::PermissionDecision::Allow)
+        ));
     }
 
     #[tokio::test]
@@ -13104,11 +13127,19 @@ env = { FIXTURE = "1" }
         ));
         // The synchronous wait hook lands before deltas still queued in the
         // runtime's event channels.
-        tracker.lock().unwrap().awaiting_permission(
-            PermissionId::new_v4().to_string(),
-            "bash",
-            &json!({"command": "rm -rf build"}),
-        );
+        tracker
+            .lock()
+            .unwrap()
+            .awaiting_permission(&ocean_core::PermissionStatus {
+                permission_id: PermissionId::new_v4(),
+                request_id: Uuid::new_v4(),
+                session_id: None,
+                tool: "bash".into(),
+                reason: "permission required for bash".into(),
+                args: json!({"command": "rm -rf build"}),
+                created_at: Utc::now(),
+                person_required: false,
+            });
         let (sink, events) = mpsc::unbounded_channel();
         for event in [
             ocean_runtime::AgentEvent::TextDelta {

@@ -783,7 +783,10 @@ struct DaemonPermissionPolicy {
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
-type PermissionWaitHook = Arc<dyn Fn(Option<(PermissionId, &str, &Value)>) + Send + Sync>;
+type PermissionWaitHook = Arc<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
+
+/// How long a call that needs a person waits for one before it is denied.
+const PERSON_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Parse a `Last-Event-ID` SSE reconnect header (RFC: EventSource sets it to the
 /// last `id:` it saw) into a `Uuid`. Returns `None` when absent or unparseable.
@@ -3313,6 +3316,7 @@ async fn permission_decision(
                 ok: false,
                 permission_id,
                 message: "permission id mismatch between path and body".into(),
+                error: None,
             }),
         );
     }
@@ -3321,19 +3325,23 @@ async fn permission_decision(
         permission_id,
         decision.decision,
         decision.decision_token.as_deref(),
+        decision.by_person,
     )
     .await;
     (status, Json(body))
 }
 
 /// Verify `decision_token` against the pending waiter, release it with
-/// `decision`, and record the result. Shared by the generic decision route and
-/// the room run route (team-platform P4), so both keep one authority.
+/// `decision`, and record the result. A call that needs a person keeps waiting
+/// unless `by_person` says one allowed it, and is allowed one time only. Shared
+/// by the generic decision route and the room run route (team-platform P4), so
+/// both keep one authority.
 pub(crate) async fn resolve_permission_waiter(
     state: &AppState,
     permission_id: PermissionId,
     decision: PermissionDecisionBody,
     decision_token: Option<&str>,
+    by_person: bool,
 ) -> (StatusCode, PermissionControlResponse) {
     // OCEAN-185 (P0): verify the per-turn secret BEFORE consuming the waiter, so
     // an attacker who sniffed the broadcast `permission_id` off /v1/events but
@@ -3354,6 +3362,7 @@ pub(crate) async fn resolve_permission_waiter(
                         ok: false,
                         permission_id,
                         message: "permission request not found or already handled".into(),
+                        error: None,
                     },
                 );
             }
@@ -3373,31 +3382,34 @@ pub(crate) async fn resolve_permission_waiter(
                                 message: "forbidden: missing or invalid decision token; this \
                                     decision was not authorized by the turn's submitter"
                                     .into(),
+                                error: None,
                             },
                         );
                     }
                 }
+                // Nobody saw what this would allow, or it would also allow
+                // later calls that nobody has seen yet.
+                let unseen = match decision {
+                    PermissionDecisionBody::Allow => !by_person,
+                    PermissionDecisionBody::AllowSession => true,
+                    PermissionDecisionBody::Deny { .. } => false,
+                };
+                if waiter.status.person_required && unseen {
+                    return (
+                        StatusCode::CONFLICT,
+                        PermissionControlResponse {
+                            ok: false,
+                            permission_id,
+                            message: "A person has to answer this. Update or reload Ocean on \
+                                this screen, then answer it there."
+                                .into(),
+                            error: Some("needs_person".into()),
+                        },
+                    );
+                }
             }
         }
     }
-
-    let waiter = {
-        let mut permissions = state.permissions.write().await;
-        permissions.remove(&permission_id)
-    };
-
-    let Some(mut waiter) = waiter else {
-        // Lost a race: the waiter was resolved/cancelled between our verify and
-        // our remove. Treat as already-handled.
-        return (
-            StatusCode::NOT_FOUND,
-            PermissionControlResponse {
-                ok: false,
-                permission_id,
-                message: "permission request not found or already handled".into(),
-            },
-        );
-    };
 
     let agent_decision = match decision {
         PermissionDecisionBody::Allow => AgentPermissionDecision::Allow,
@@ -3412,12 +3424,58 @@ pub(crate) async fn resolve_permission_waiter(
         },
     };
 
+    if !release_permission_waiter(
+        &state.events,
+        &state.permissions,
+        &state.requests,
+        permission_id,
+        agent_decision,
+    )
+    .await
+    {
+        // Lost a race: the waiter was resolved/cancelled between our verify and
+        // our remove. Treat as already-handled.
+        return (
+            StatusCode::NOT_FOUND,
+            PermissionControlResponse {
+                ok: false,
+                permission_id,
+                message: "permission request not found or already handled".into(),
+                error: None,
+            },
+        );
+    }
+
+    (
+        StatusCode::OK,
+        PermissionControlResponse {
+            ok: true,
+            permission_id,
+            message: "permission decision recorded and waiter released".into(),
+            error: None,
+        },
+    )
+}
+
+/// Give a waiting call its decision, record it, and tell every screen. False
+/// when something else already settled the call.
+async fn release_permission_waiter(
+    events: &EventBus,
+    permissions: &PermissionRegistry,
+    requests: &RequestRegistry,
+    permission_id: PermissionId,
+    agent_decision: AgentPermissionDecision,
+) -> bool {
+    let Some(mut waiter) = permissions.write().await.remove(&permission_id) else {
+        return false;
+    };
+
     if let Some(sender) = waiter.sender.take() {
         let _ = sender.send(agent_decision.clone());
     }
 
     update_request_permission_result(
-        &state.requests,
+        requests,
         waiter.status.request_id,
         permission_id,
         agent_decision.clone(),
@@ -3425,7 +3483,7 @@ pub(crate) async fn resolve_permission_waiter(
     .await;
 
     emit(
-        &state.events,
+        events,
         waiter.status.session_id,
         Some(waiter.status.request_id),
         Some(permission_id),
@@ -3444,15 +3502,7 @@ pub(crate) async fn resolve_permission_waiter(
             },
         },
     );
-
-    (
-        StatusCode::OK,
-        PermissionControlResponse {
-            ok: true,
-            permission_id,
-            message: "permission decision recorded and waiter released".into(),
-        },
-    )
+    true
 }
 
 fn build_prompt_control(
@@ -3567,7 +3617,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
 
-        self.request_permission(tool_name, args).await
+        self.request_permission(tool_name, args, false).await
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
@@ -3576,19 +3626,28 @@ impl PermissionPolicy for DaemonPermissionPolicy {
                 reason: "explicit approval requires a submitter decision token".into(),
             };
         }
-        self.request_permission(tool_name, preview).await
+        self.request_permission(tool_name, preview, true).await
     }
 }
 
 impl DaemonPermissionPolicy {
-    async fn request_permission(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
+    async fn request_permission(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        person_required: bool,
+    ) -> AgentPermissionDecision {
         // OCEAN-21: within one turn, an identical tool+args combination must map
         // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
         // agent retrying after a failure) otherwise mints a fresh id and shows a
         // duplicate approval in the UI. Reuse the original id for identical
-        // tool+args; only the first occurrence allocates a new one.
+        // tool+args; only the first occurrence allocates a new one. A call that
+        // needs a person always gets a new id, so an Allow for an earlier
+        // question cannot meet a later one.
         let dedupe_key = (tool_name.to_string(), permission_args_hash(args));
-        let permission_id = {
+        let permission_id = if person_required {
+            PermissionId::new_v4()
+        } else {
             let mut seen = self
                 .seen_permissions
                 .lock()
@@ -3604,6 +3663,7 @@ impl DaemonPermissionPolicy {
             reason: reason.clone(),
             args: args.clone(),
             created_at: Utc::now(),
+            person_required,
         };
         let (tx, rx) = oneshot::channel();
 
@@ -3665,10 +3725,11 @@ impl DaemonPermissionPolicy {
                 tool: status.tool.clone(),
                 reason,
                 args: status.args.clone(),
+                person_required,
             },
         );
         if let Some(hook) = &self.wait_hook {
-            hook(Some((permission_id, tool_name, args)));
+            hook(Some(&status));
         }
 
         let cancelled = || {
@@ -3682,7 +3743,7 @@ impl DaemonPermissionPolicy {
         let (decision, lifecycle_resolution) = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => cancelled(),
-            decision = rx => {
+            decision = self.answer(permission_id, rx, person_required) => {
                 // cancel_request sets the token before releasing the synthetic
                 // deny waiter. Even if both become ready in one scheduler turn,
                 // cancellation is the deterministic lifecycle authority.
@@ -3760,6 +3821,34 @@ impl DaemonPermissionPolicy {
         } else {
             decision
         }
+    }
+
+    /// The answer to a waiting call. One that needs a person is denied when
+    /// nobody answers it within [`PERSON_ANSWER_LIMIT`].
+    async fn answer(
+        &self,
+        permission_id: PermissionId,
+        mut rx: oneshot::Receiver<AgentPermissionDecision>,
+        person_required: bool,
+    ) -> Result<AgentPermissionDecision, oneshot::error::RecvError> {
+        if person_required {
+            if let Ok(answer) = tokio::time::timeout(PERSON_ANSWER_LIMIT, &mut rx).await {
+                return answer;
+            }
+            release_permission_waiter(
+                &self.events,
+                &self.permissions,
+                &self.requests,
+                permission_id,
+                AgentPermissionDecision::Deny {
+                    reason: "nobody answered in ten minutes".into(),
+                },
+            )
+            .await;
+        }
+        // Whoever released the waiter first filled the channel, so an answer
+        // that came just before the limit still stands.
+        rx.await
     }
 }
 
@@ -12254,6 +12343,7 @@ mod tests {
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
                 created_at,
+                person_required: false,
             },
             sender: None,
             decision_token: None,
@@ -12269,6 +12359,7 @@ mod tests {
             reason: "permission required for write".into(),
             args: json!({"path": "src/lib.rs"}),
             created_at: Utc::now(),
+            person_required: false,
         }
     }
 
@@ -14663,6 +14754,7 @@ mod tests {
                 tool: "write".into(),
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
+                person_required: false,
             },
         );
         emit(
@@ -21385,6 +21477,7 @@ esac
                     reason: "permission required for write".into(),
                     args: json!({"path": "src/lib.rs"}),
                     created_at: Utc::now(),
+                    person_required: false,
                 },
                 sender: Some(tx),
                 decision_token: token,
@@ -21407,6 +21500,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21442,6 +21536,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(ocean_core::mint_decision_token()), // different secret
+            by_person: false,
         };
         let (status, _resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21468,6 +21563,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token),
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21546,6 +21642,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21556,6 +21653,167 @@ esac
             rx.await.expect("decision delivered"),
             AgentPermissionDecision::Allow
         ));
+    }
+
+    /// A skip-all policy for a turn that holds `token` and asks in `state`.
+    fn asking_policy(state: &AppState, token: &str) -> DaemonPermissionPolicy {
+        DaemonPermissionPolicy {
+            events: state.events.clone(),
+            permissions: state.permissions.clone(),
+            requests: state.requests.clone(),
+            ..gating_policy_with_token(true, Some(token.into()))
+        }
+    }
+
+    /// The question the turn is waiting on, once it has been asked.
+    async fn asked(state: &AppState) -> PermissionStatus {
+        loop {
+            if let Some(waiter) = state.permissions.read().await.values().next() {
+                return waiter.status.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// An always-ask call waits on, whatever software answers, until a person
+    /// allows it. That Allow is for one call: the same call asks again under a
+    /// new id. A deny needs no person.
+    #[tokio::test]
+    async fn an_always_ask_call_is_allowed_only_by_a_person_and_only_once() {
+        let state = permission_test_state();
+        let policy = Arc::new(asking_policy(&state, "token"));
+        let ask = || {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await })
+        };
+        let decide = |permission_id, decision, by_person| {
+            permission_decision(
+                State(state.clone()),
+                Path(permission_id),
+                Json(PermissionDecisionRequest {
+                    permission_id,
+                    decision,
+                    decision_token: Some("token".into()),
+                    by_person,
+                }),
+            )
+        };
+
+        let check = ask();
+        let first = asked(&state).await;
+        assert!(first.person_required);
+        for (decision, by_person) in [
+            (PermissionDecisionBody::Allow, false),
+            (PermissionDecisionBody::AllowSession, false),
+            (PermissionDecisionBody::AllowSession, true),
+        ] {
+            let (status, Json(answer)) = decide(first.permission_id, decision, by_person).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(answer.error.as_deref(), Some("needs_person"));
+            assert!(answer.message.starts_with("A person has to answer this."));
+            assert_eq!(asked(&state).await.permission_id, first.permission_id);
+            assert!(!check.is_finished());
+        }
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(check.await.unwrap(), AgentPermissionDecision::Allow);
+
+        let check = ask();
+        let second = asked(&state).await;
+        assert_ne!(second.permission_id, first.permission_id);
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!check.is_finished());
+        let deny = PermissionDecisionBody::Deny { reason: None };
+        let (status, _) = decide(second.permission_id, deny, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny { .. }
+        ));
+    }
+
+    /// Nobody is there: the call is denied after ten minutes, and the same
+    /// event as for an ordinary answer closes the cards that show it.
+    #[tokio::test(start_paused = true)]
+    async fn an_always_ask_call_nobody_answers_is_denied_after_ten_minutes() {
+        let state = permission_test_state();
+        let room = RoomKey::new("nobody-home");
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Nobody home", None, Utc::now())
+        })
+        .unwrap();
+        let run = room_agent_runs::RunTracker::start(
+            state.clone(),
+            room,
+            "helper",
+            AgentSessionId::new_v4(),
+            Uuid::new_v4(),
+            Some(1),
+            Some(1),
+            "/repo".into(),
+        )
+        .unwrap();
+        let run_id = run.run_id().to_string();
+        let card = || {
+            with_rooms(&state, |store| store.room_agent_run(&run_id))
+                .unwrap()
+                .unwrap()
+                .pending_permission
+        };
+        let policy = DaemonPermissionPolicy {
+            wait_hook: Some(room_agent_runs::permission_wait_hook(Arc::new(Mutex::new(
+                run,
+            )))),
+            ..asking_policy(&state, "token")
+        };
+        let request_id = policy.request_id;
+        let waiting = status(request_id, RequestState::Running);
+        state.requests.write().await.insert(request_id, waiting);
+        let mut events = state.events.subscribe();
+
+        let asked_at = tokio::time::Instant::now();
+        let check =
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await });
+        let question = asked(&state).await;
+        while card().is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            card().unwrap().permission_id,
+            question.permission_id.to_string()
+        );
+
+        assert_eq!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny {
+                reason: "nobody answered in ten minutes".into()
+            }
+        );
+        assert_eq!(asked_at.elapsed().as_secs(), 600);
+        assert!(state.permissions.read().await.is_empty());
+        assert_eq!(card(), None);
+        assert_eq!(
+            state.requests.read().await[&request_id].status.state,
+            RequestState::Running
+        );
+        assert!(matches!(
+            events.recv().await.unwrap().event,
+            OceanEvent::PermissionRequest {
+                person_required: true,
+                ..
+            }
+        ));
+        let closed = events.recv().await.unwrap();
+        assert_eq!(closed.permission_id, Some(question.permission_id));
+        assert_eq!(closed.request_id, Some(request_id));
+        assert_eq!(
+            closed.event,
+            OceanEvent::PermissionDecision {
+                allowed: false,
+                reason: Some("nobody answered in ten minutes".into()),
+            }
+        );
     }
 
     /// Constant-time token compare semantics (the verify primitive).
@@ -29393,6 +29651,7 @@ esac
                         reason: "permission required for write".into(),
                         args: json!({"path": "src/lib.rs"}),
                         created_at: old,
+                        person_required: false,
                     },
                     sender: {
                         let (tx, _rx) = oneshot::channel();
@@ -38372,6 +38631,7 @@ prunable gitdir file points to non-existent location
                         permission_id: permission,
                         decision: PermissionDecisionBody::Allow,
                         decision_token: presented,
+                        by_person: false,
                     })
                     .unwrap(),
                 ),
@@ -38387,6 +38647,7 @@ prunable gitdir file points to non-existent location
             permission_id: permission,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token.clone()),
+            by_person: false,
         })
         .unwrap();
         let (status, _) = operator_room_http_request(
