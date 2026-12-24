@@ -2736,45 +2736,4 @@ mod tests {
             "headless"
         );
     }
-
-    /// Live check against the real session store. Ignored by default (machine-
-    /// specific); run with `cargo test -- --ignored --nocapture live_discovery`.
-    #[test]
-    #[ignore]
-    fn live_discovery_dump() {
-        let root = std::env::var("OCEAN_TUI_LIST_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/Users/risingtidesdev/dev/ocean-os"));
-        let found = discover(&root);
-        println!(
-            "discovered {} ocean sessions under {}",
-            found.len(),
-            root.display()
-        );
-        for s in found.iter().take(15) {
-            println!("  [{}] {} · {}", s.worktree, ago(s.mtime), s.title);
-        }
-    }
-}
-
-#[cfg(test)]
-mod live_transcript {
-    use super::*;
-    #[test]
-    #[ignore]
-    fn dump_one_transcript() {
-        // Newest ocean-os session on disk.
-        let root = PathBuf::from("/Users/risingtidesdev/dev/ocean-os");
-        let sessions = discover(&root);
-        let Some(s) = sessions.first() else {
-            println!("no sessions");
-            return;
-        };
-        let hist = load_transcript(&s.path);
-        println!("session '{}' → {} messages", s.title, hist.len());
-        for m in hist.iter().take(6) {
-            let preview: String = m.text.chars().take(70).collect();
-            println!("  {}: {}", m.role, preview);
-        }
-    }
 }
