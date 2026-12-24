@@ -28,12 +28,14 @@ GROUPS = {
         apps/ocean-surface                              node scripts/social-cards.test.mjs
         apps/ocean-surface                              node scripts/surface-auto-deploy.test.mjs
         apps/ocean-surface                              node scripts/surface-scripts.test.mjs
+        apps/ocean-surface                              node scripts/sw-connect.test.mjs
         apps/ocean-surface                              node scripts/sw-wasm-magic.test.mjs
         apps/ocean-surface/packaging                    python3 -B -m unittest test_desktop.py
         apps/ocean-surface/packaging                    python3 -B -m unittest test_sign_macos.py
         packages/ocean-agents/assistants/bonzai/harness python3 -B -m unittest test_bonzai.py
         packages/ocean-agents/couriers/tests            python3 -B -m unittest test_router.py
         packages/ocean-agents/couriers/tests            python3 -B -m unittest test_slack.py
+        platform/ocean-os/crates/ocean-daemon           node src/devices/connect.test.mjs
         platform/ocean-os/integrations/coding-engines   python3 -B -m unittest test_worker.py
         platform/ocean-os/integrations/coding-hosts     python3 -B -m unittest test_connect.py
         platform/ocean-os/integrations/grokbot          python3 -B -m unittest test_control.py
