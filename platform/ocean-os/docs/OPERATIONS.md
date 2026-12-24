@@ -570,6 +570,8 @@ launchctl print "gui/$(id -u)/dev.risingtides.ocean-daemon"
 tail -n 200 ~/.local/state/ocean/logs/daemon.log
 ```
 
+If the daemon does not start, its reason is in `/private/tmp/ocean-daemon.log`.
+
 Use the actual plist/script paths if local configuration differs; the tracked
 installer and `ops/README.md` are authoritative.
 
@@ -868,8 +870,8 @@ hosted lanes.
 
 ## Recovery rules
 
-- If `/health` fails, inspect launchd state and the daemon error log before
-  restarting repeatedly.
+- If `/health` fails, inspect launchd state and the daemon log before restarting
+  repeatedly. The reason for a failed start is in `/private/tmp/ocean-daemon.log`.
 - If the daemon reports a repository cwd, fix the service working directory;
   do not bypass the startup guard with `OCEAN_ALLOW_REPO_CWD=1`.
 - If a surface appears stale, compare the daemon revision and client revision;

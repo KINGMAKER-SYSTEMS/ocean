@@ -6223,6 +6223,7 @@ async fn terminate_orphaned_turn_with_lifecycle(
                 %session_id,
                 %turn_id,
                 ?status,
+                error_code = (status == AgentTurnStatus::Failed).then_some("agent_turn_failed"),
                 "turn task unwound before recording its result; forcing terminal TurnFinished"
             );
 
@@ -13857,6 +13858,33 @@ mod tests {
             RequestState::Cancelled,
             "the cancel branch of update_request_finished must own the transition"
         );
+    }
+
+    #[test]
+    fn only_an_orphaned_turn_that_failed_logs_the_failure_code() {
+        for (state, failed) in [
+            (RequestState::Running, true),
+            (RequestState::Cancelling, false),
+        ] {
+            let request_id = RequestId::new_v4();
+            let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::from([(
+                request_id,
+                status(request_id, state),
+            )])));
+            let log = turn_log::logged_by(|| {
+                futures::executor::block_on(terminate_orphaned_turn(
+                    &requests,
+                    &EventBus::new(16),
+                    &AgentEventBus::new(64),
+                    request_id,
+                    AgentSessionId::new_v4(),
+                    AgentTurnId::new_v4(),
+                ));
+            });
+            assert_eq!(log.lines().count(), 1, "{log}");
+            let code = r#"error_code="agent_turn_failed""#;
+            assert_eq!(log.contains(code), failed, "{log}");
+        }
     }
 
     /// A completed-turn agent-bus terminal frame, used by the TASK-61 finalizer

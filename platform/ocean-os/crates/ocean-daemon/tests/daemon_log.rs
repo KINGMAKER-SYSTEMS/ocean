@@ -61,7 +61,11 @@ async fn output_to_a_file_moves_into_the_private_log() {
 async fn an_unsupervised_daemon_writes_to_the_file_it_was_given() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
+    let given = root.join("daemon.log");
+    fs::write(&given, "").unwrap();
+    fs::set_permissions(&given, fs::Permissions::from_mode(0o644)).unwrap();
     let log = serve_one_turn(&root, |_| ()).await;
+    assert_eq!(mode(&given), 0o600);
     assert!(log.contains("ocean-daemon listening"), "{log}");
     assert!(!log.contains(WATCHED), "{log}");
     assert!(!root.join(LOGS).exists());

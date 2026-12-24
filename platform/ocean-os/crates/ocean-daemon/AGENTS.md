@@ -863,18 +863,21 @@ target.
   logs with turn, request and session correlation. The one-shot SSE error frame
   and an `ok=false` summary alone are insufficient postmortem evidence. Never log
   prompt, response, tool output, credentials, or authorization material.
-  `turn_log.rs` writes this line. It is the only log line for the end of a turn,
-  whichever route started it.
+  `turn_log.rs` writes this line for every turn that has a result, whichever
+  route started it. A turn whose task panicked leaves a warning with the same
+  code instead. A voice answer that runs out of time leaves only the warning of
+  its call.
 - `daemon_log.rs` owns the output of a daemon that writes to a file:
   `<state_dir>/logs/daemon.log`, for the owner only, 20 MB and five full files.
   Full files are copied and then emptied, never renamed, because child processes
   keep writing to the same open file. Of the files the daemon was given, only one
-  named `*.log` may be emptied. `OCEAN_UNSUPERVISED` leaves the output alone.
+  named `*.log` may be emptied. Under `OCEAN_UNSUPERVISED` the given file becomes
+  private and stays in use.
 - `watchdog.rs` ends a hanging daemon with code 75. Every doubt must keep the
   daemon running: no answer yet, a computer that slept or is overloaded, a
   supervisor that does not confirm this process and its restart, three restarts
   within an hour, or a report that cannot be saved. `/health` must never wait
-  without a limit, because a missing answer now ends the daemon.
+  without a limit or panic, because a missing answer now ends the daemon.
   Verify all three with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
   and `cargo test --locked -p ocean-daemon --test daemon_log`.
@@ -1384,7 +1387,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   endpoint statuses, the file error envelope, capped reads, and the private
   credential names that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`).
+  (`is_private_path`), and the folders whose whole content is private, among
+  them the daemon's config and state folders.
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

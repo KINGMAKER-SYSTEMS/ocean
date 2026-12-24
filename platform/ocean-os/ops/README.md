@@ -1076,6 +1076,9 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 
 # Tail logs:
 tail -f ~/.local/state/ocean/logs/daemon.log
+
+# If the daemon does not start, its reason is here:
+tail -n 50 /private/tmp/ocean-daemon.log
 ```
 
 > A `kickstart -k` **drops whatever turn is in flight**. Persisted sessions remain

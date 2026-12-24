@@ -66,19 +66,20 @@ pub(crate) fn in_colour() -> bool {
 
 /// Moves this process's output into the daemon's own log if it goes to a file.
 ///
-/// Call this once no second daemon can run on the same stores, and before any
-/// child process inherits the output. A terminal, a pipe and the system journal
-/// stay as they are, and so does everything under `OCEAN_UNSUPERVISED`: whoever
-/// starts a daemon that way reads the file they gave it.
+/// Call this once no second daemon can run on the same config folder, and before
+/// any child process inherits the output. A terminal, a pipe and the system
+/// journal stay as they are. Under `OCEAN_UNSUPERVISED` a file becomes private
+/// but stays in use: whoever starts a daemon that way reads the file they gave
+/// it.
 pub(crate) fn take_over_output() {
+    let (stdout, stderr) = (io::stdout(), io::stderr());
+    let (out, err) = (private_file(stdout.as_fd()), private_file(stderr.as_fd()));
     if crate::startup::unsupervised() {
         return;
     }
-    let (stdout, stderr) = (io::stdout(), io::stderr());
-    let Some(out) = private_file(stdout.as_fd()) else {
+    let Some(out) = out else {
         return;
     };
-    let err = private_file(stderr.as_fd());
     let taken_over = folder().and_then(|logs| {
         let mut log = Log::open(logs.join("daemon.log"), MAX_BYTES)?;
         log.take_over(stdout.as_fd(), out)?;
@@ -357,7 +358,10 @@ mod tests {
         log.append(b"a new line\n").unwrap();
 
         let text = fs::read_to_string(&log.path).unwrap();
-        assert!(text.contains("the log before this line is lost"), "{text}");
+        assert!(
+            text.starts_with("ocean-daemon: the log before this line is lost: "),
+            "{text}"
+        );
         assert!(text.ends_with("\na new line\n"), "{text}");
     }
 

@@ -74,16 +74,19 @@ fn switched_off() -> bool {
     std::env::var("OCEAN_WATCHDOG").is_ok_and(|value| value.trim().eq_ignore_ascii_case("off"))
 }
 
-/// Answers `health` each time the last answer was taken.
-fn answers<F>(health: impl Fn() -> F + Send + 'static) -> mpsc::Receiver<()>
+/// Asks `health` each time the last result was taken: `true` for an answer,
+/// `false` if it panicked. The channel closes only when the runtime shuts down.
+fn answers<F>(health: impl Fn() -> F + Send + 'static) -> mpsc::Receiver<bool>
 where
     F: Future + Send + 'static,
 {
     let (answer, answers) = mpsc::channel(1);
     tokio::spawn(async move {
         while let Ok(free) = answer.reserve().await {
-            health().await;
-            free.send(());
+            let question = health();
+            // A task of its own, so that a panic ends only this question.
+            let asked = tokio::spawn(async { drop(question.await) });
+            free.send(asked.await.is_ok());
         }
     });
     answers
@@ -99,12 +102,12 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn watch(&self, mut answers: mpsc::Receiver<()>) {
+    fn watch(&self, mut answers: mpsc::Receiver<bool>) {
         let mut misses = None;
         loop {
             let fair = self.wait_a_round();
             let answered = match answers.try_recv() {
-                Ok(()) => true,
+                Ok(answered) => answered,
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Disconnected) => return,
             };
@@ -129,7 +132,7 @@ impl Watchdog {
     }
 
     /// Saves a report and ends the process. Returns if the daemon must go on.
-    fn restart(&self, answers: &mut mpsc::Receiver<()>) {
+    fn restart(&self, answers: &mut mpsc::Receiver<bool>) {
         let watchdog = self.clone();
         let report = self
             .try_to(move || watchdog.new_report())
@@ -137,7 +140,7 @@ impl Watchdog {
         let reason = match report {
             Ok((path, file)) => {
                 self.try_to(move || write_threads(file));
-                if answers.try_recv() == Err(TryRecvError::Empty) {
+                if matches!(answers.try_recv(), Ok(false) | Err(TryRecvError::Empty)) {
                     self.try_to(move || {
                         tracing::error!(
                             report = %path.display(),
@@ -318,7 +321,12 @@ fn overloaded() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::Path,
+        process::Stdio,
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+    };
 
     const TEST_ROUND: Duration = Duration::from_millis(400);
     /// Set for a test that runs a second time, as a daemon of its own.
@@ -345,14 +353,18 @@ mod tests {
     }
 
     /// Runs `work` on the only worker thread of a daemon that is watched.
-    fn run_daemon(logs: &Path, work: impl Future<Output = ()> + Send + 'static) {
+    fn run_daemon<F: Future + Send + 'static>(
+        logs: &Path,
+        health: impl Fn() -> F + Send + 'static,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let answers = answers(|| async {});
+            let answers = answers(health);
             let watchdog = watchdog(logs);
             thread::spawn(move || watchdog.watch(answers));
             tokio::time::sleep(TEST_ROUND * 3 / 2).await;
@@ -388,9 +400,8 @@ mod tests {
                     }
                 })
                 .init();
-            return run_daemon(Path::new(&logs), async {
-                thread::sleep(Duration::from_secs(120));
-            });
+            let work = async { thread::sleep(Duration::from_secs(120)) };
+            return run_daemon(Path::new(&logs), || async {}, work);
         }
         let logs = tempfile::tempdir().unwrap();
         let ended = daemon(
@@ -404,13 +415,41 @@ mod tests {
     }
 
     #[test]
+    fn a_health_check_that_panics_after_its_first_answer_ends_the_daemon() {
+        if let Some(logs) = std::env::var_os(DAEMON_LOGS) {
+            let answered = AtomicBool::new(false);
+            let health = move || {
+                let broken = answered.swap(true, Relaxed);
+                async move { assert!(!broken, "on purpose") }
+            };
+            let work = async { tokio::time::sleep(Duration::from_secs(120)).await };
+            return run_daemon(Path::new(&logs), health, work);
+        }
+        let logs = tempfile::tempdir().unwrap();
+        let ended = daemon(
+            "a_health_check_that_panics_after_its_first_answer_ends_the_daemon",
+            logs.path(),
+        )
+        .status()
+        .unwrap();
+        assert_eq!(ended.code(), Some(75));
+        assert!(!reports(logs.path()).is_empty());
+    }
+
+    #[test]
     fn a_report_is_private_and_shows_what_each_thread_is_doing() {
         let logs = tempfile::tempdir().unwrap();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (run, runs) = std::sync::mpsc::channel();
         let waiting = thread::Builder::new()
             .name("waits-for-test".into())
-            .spawn(move || stopped.recv())
+            .spawn(move || {
+                run.send(()).unwrap();
+                stopped.recv()
+            })
             .unwrap();
+        // On Linux a new thread gives itself its name.
+        runs.recv().unwrap();
         let (path, file) = watchdog(logs.path()).new_report().unwrap();
         write_threads(file).unwrap();
         drop(stop);
@@ -427,12 +466,13 @@ mod tests {
     fn a_computer_that_sleeps_does_not_end_the_daemon() {
         if let Some(logs) = std::env::var_os(DAEMON_LOGS) {
             // Too few misses before and after the sleep, but enough together.
-            return run_daemon(Path::new(&logs), async {
+            let work = async {
                 thread::sleep(TEST_ROUND * 2);
                 // SAFETY: stops this process until the test continues it.
                 unsafe { libc::raise(libc::SIGSTOP) };
                 thread::sleep(TEST_ROUND * 5 / 2);
-            });
+            };
+            return run_daemon(Path::new(&logs), || async {}, work);
         }
         let logs = tempfile::tempdir().unwrap();
         let mut daemon = daemon(
@@ -494,7 +534,7 @@ mod tests {
         no_folder.restart(&mut answers);
 
         // The answer comes while the report is written.
-        answer.try_send(()).unwrap();
+        answer.try_send(true).unwrap();
         watchdog(logs.path()).restart(&mut answers);
         assert_eq!(reports(logs.path()).len(), 1);
 

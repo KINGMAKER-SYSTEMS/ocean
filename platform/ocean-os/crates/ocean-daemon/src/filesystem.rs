@@ -87,8 +87,9 @@ fn is_within(path: &std::path::Path, folder: &std::path::Path) -> bool {
     })
 }
 
-/// [`PRIVATE_FOLDERS`] under one home plus the daemon's config folder, both as
-/// listed and as resolved, so a folder that is itself a symlink is covered.
+/// [`PRIVATE_FOLDERS`] under one home plus the daemon's config and state
+/// folders, as listed and as resolved, so a folder that is itself a symlink is
+/// covered.
 struct PrivateFolders {
     folders: Vec<std::path::PathBuf>,
     #[cfg(unix)]
@@ -100,17 +101,23 @@ struct PrivateFolders {
 }
 
 impl PrivateFolders {
-    fn under(home: Option<&str>, config: &std::path::Path) -> Self {
-        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
-        let resolved_config = resolve_lossy(&config, |_| {});
+    fn under(
+        home: Option<&str>,
+        config: &std::path::Path,
+        state: Option<&std::path::Path>,
+    ) -> Self {
+        let listed_and_resolved = |folder: &std::path::Path| {
+            let listed = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+            let resolved = resolve_lossy(&listed, |_| {});
+            [listed, resolved]
+        };
+        let [config, resolved_config] = listed_and_resolved(config);
         let mut folders = vec![config, resolved_config.clone()];
+        folders.extend(state.into_iter().flat_map(listed_and_resolved));
         // An unusable home is reported by `resolve_under_home`.
         if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok()) {
-            folders.extend(PRIVATE_FOLDERS.iter().flat_map(|name| {
-                let listed = home.join(name);
-                let resolved = resolve_lossy(&listed, |_| {});
-                [listed, resolved]
-            }));
+            let names = PRIVATE_FOLDERS.iter();
+            folders.extend(names.flat_map(|name| listed_and_resolved(&home.join(name))));
         }
         Self {
             folders,
@@ -334,12 +341,13 @@ pub(super) struct FsDirsQuery {
 /// entirely when the flag is unset, so callers that never ask for it see the
 /// same body they always have. Private credential files (`is_private_path`),
 /// by entry name or symlink target, and anything in or pointing into a
-/// [`PRIVATE_FOLDERS`] folder or the daemon's config folder, are left out of
-/// `files[]`, as are hard links to config files.
+/// [`PRIVATE_FOLDERS`] folder or the daemon's config or state folder, are left
+/// out of `files[]`, as are hard links to config files.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
     fs_dirs_in(
         std::env::var("HOME").ok().as_deref(),
         &ocean_agent::config_dir_from_env(),
+        crate::device_actions::state_dir().as_deref(),
         q,
     )
 }
@@ -347,6 +355,7 @@ pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<s
 fn fs_dirs_in(
     home: Option<&str>,
     config: &std::path::Path,
+    state: Option<&std::path::Path>,
     q: FsDirsQuery,
 ) -> (StatusCode, Json<serde_json::Value>) {
     // Default the path to `$HOME`; `resolve_under_home` reports HomeUnset
@@ -382,7 +391,7 @@ fn fs_dirs_in(
         })
     };
 
-    let private_folders = PrivateFolders::under(home, config);
+    let private_folders = PrivateFolders::under(home, config, state);
     let mut dirs: Vec<serde_json::Value> = Vec::new();
     let mut files: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&target) {
@@ -482,12 +491,13 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// success predicate is `error.is_none()` (the daemon does NOT send an `ok`
 /// field on this route). Errors map to 403 (outside `$HOME`, a private
 /// credential file name, anything in a [`PRIVATE_FOLDERS`] folder or the
-/// daemon's config folder, present or not, or a hard link to a config file)
-/// or 404 (missing/unreadable).
+/// daemon's config or state folder, present or not, or a hard link to a config
+/// file) or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
     fs_file_in(
         std::env::var("HOME").ok().as_deref(),
         &ocean_agent::config_dir_from_env(),
+        crate::device_actions::state_dir().as_deref(),
         &q.path,
     )
 }
@@ -495,6 +505,7 @@ pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<s
 fn fs_file_in(
     home: Option<&str>,
     config: &std::path::Path,
+    state: Option<&std::path::Path>,
     raw: &str,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let refused = || {
@@ -503,7 +514,7 @@ fn fs_file_in(
             Json(fs_file_error_body("access denied: file is private")),
         )
     };
-    let private_folders = PrivateFolders::under(home, config);
+    let private_folders = PrivateFolders::under(home, config, state);
     // The requested name and folder are checked before resolving, so a missing
     // private file answers exactly like a present one.
     if is_private_path(std::path::Path::new(raw))
@@ -733,7 +744,7 @@ mod tests {
     }
 
     fn file_in(home: &std::path::Path, raw: &str) -> (u16, serde_json::Value) {
-        let (status, Json(body)) = fs_file_in(home.to_str(), &default_config(home), raw);
+        let (status, Json(body)) = fs_file_in(home.to_str(), &default_config(home), None, raw);
         (status.as_u16(), body)
     }
 
@@ -742,7 +753,7 @@ mod tests {
             path: None,
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), None, query);
         assert_eq!(status, StatusCode::OK);
         body["files"]
             .as_array()
@@ -821,7 +832,7 @@ mod tests {
             path: Some(dir.into()),
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), None, query);
         assert_eq!(status, StatusCode::OK, "{dir}");
         body["files"]
             .as_array()
@@ -892,6 +903,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_daemons_log_and_reports_are_refused_and_not_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let config = default_config(root);
+        let state = root.join(".local/state/ocean");
+        let read = |raw: &str| {
+            let (status, Json(body)) = fs_file_in(root.to_str(), &config, Some(&state), raw);
+            (status.as_u16(), body)
+        };
+        for name in ["daemon.log", "daemon.log.1", "hang-20261224T100000Z.txt"] {
+            let path = format!(".local/state/ocean/logs/{name}");
+            assert_eq!(read(&format!("~/{path}")), refusal(), "missing {name}");
+            write_in(root, &path);
+            assert_eq!(read(&format!("~/{path}")), refusal(), "present {name}");
+        }
+        write_in(root, ".local/state/other/a.log");
+        assert_eq!(read("~/.local/state/other/a.log").0, 200);
+
+        let query = FsDirsQuery {
+            path: Some("~/.local/state/ocean/logs".into()),
+            files: Some("1".into()),
+        };
+        let (status, Json(body)) = fs_dirs_in(root.to_str(), &config, Some(&state), query);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["files"], json!([]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_into_a_private_folder_are_refused_and_not_listed() {
@@ -946,7 +985,7 @@ mod tests {
     }
 
     fn config_status(home: &std::path::Path, config: &std::path::Path, raw: &str) -> u16 {
-        let (status, Json(body)) = fs_file_in(home.to_str(), config, raw);
+        let (status, Json(body)) = fs_file_in(home.to_str(), config, None, raw);
         if status == StatusCode::FORBIDDEN {
             assert_eq!(body, refusal().1, "{raw}");
         }
@@ -958,7 +997,7 @@ mod tests {
             path: Some(dir.into()),
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), config, query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), config, None, query);
         assert_eq!(status, StatusCode::OK, "{dir}");
         body["files"]
             .as_array()
