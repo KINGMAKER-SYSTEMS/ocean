@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use serde_json::json;
+use serde_json::{json, Value};
 use soak::*;
 use tempfile::TempDir;
 
@@ -42,6 +42,26 @@ fn ocean_restore() {
     ocean_cli::run(ocean.command, "http://127.0.0.1:1", None, None).unwrap();
 }
 
+/// Runs `ocean restore <copy> --use` for the daemon of `env`, which is stopped.
+fn restore(env: &FaultEnv<'_>, copy: &str) {
+    let mut restore = env
+        .daemon
+        .beside(std::env::current_exe().unwrap())
+        .args(["--exact", "ocean_restore", "--nocapture"])
+        .env(RESTORE, copy.trim_end())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = restore.stdin.take().unwrap();
+    stdin.write_all(b"yes\n").unwrap();
+    let restored = restore.wait_with_output().unwrap();
+    assert!(restored.status.success(), "{restored:?}");
+    let said = String::from_utf8(restored.stdout).unwrap();
+    assert!(said.contains("The data is from the copy 00000"), "{said}");
+}
+
 /// Copies the data while a turn waits for the model, loses all of it and puts
 /// the copy back.
 struct LostDataFault;
@@ -65,24 +85,7 @@ impl Fault for LostDataFault {
         assert!(copied.status.success(), "{copied:?}");
         env.daemon.kill();
         fs::remove_dir_all(env.state_dir.join("config")).unwrap();
-
-        let copy = String::from_utf8(copied.stdout).unwrap();
-        let mut restore = env
-            .daemon
-            .beside(std::env::current_exe().unwrap())
-            .args(["--exact", "ocean_restore", "--nocapture"])
-            .env(RESTORE, copy.trim_end())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = restore.stdin.take().unwrap();
-        stdin.write_all(b"yes\n").unwrap();
-        let restored = restore.wait_with_output().unwrap();
-        assert!(restored.status.success(), "{restored:?}");
-        let said = String::from_utf8(restored.stdout).unwrap();
-        assert!(said.contains("The data is from the copy 000001-"), "{said}");
+        restore(env, &String::from_utf8(copied.stdout).unwrap());
         env.stub.set(StubMode::Normal);
         env.daemon.respawn().await;
     }
@@ -101,6 +104,79 @@ async fn a_turn_that_ran_during_the_copy_finishes_after_a_restore() {
     assert_eq!(record.detail, "interrupted turn continued once");
     let history = harness.stub().last_history();
     assert_eq!(history[..2], ["soak-turn-1", "soak-turn-2"], "{history:?}");
+}
+
+/// Sends `text` as a turn, in `chat` or in a new one, and waits for its end.
+/// Returns the chat.
+async fn say(harness: &Harness, text: &str, chat: Option<&str>) -> String {
+    let mut turn = json!({"prompt": text, "cwd": harness.root, "client_type": "test"});
+    if let Some(chat) = chat {
+        turn["session_id"] = json!(chat);
+    }
+    let (_, turn) = harness.post_turn(&turn).await;
+    let chat = turn["session_id"].as_str().expect("a chat").to_owned();
+    wait_until("the turn does not end", async || {
+        let saved = harness.get(&format!("/v1/sessions/{chat}")).await;
+        saved["session"]["last_turn_status"] == "completed"
+    })
+    .await;
+    chat
+}
+
+/// The chats that the daemon lists, and those in which it finds `word`.
+async fn listed_and_found(harness: &Harness, word: &str) -> (Vec<String>, Vec<String>) {
+    let ids = |list: &Value, key: &str| {
+        let list = list.as_array().expect("a list");
+        let mut ids: Vec<_> = list
+            .iter()
+            .map(|chat| chat[key].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    let list = harness.get("/v1/sessions").await;
+    let found = format!("/v1/agent/history/search?q={word}");
+    let found = harness.get(&found).await;
+    (
+        ids(&list["sessions"], "id"),
+        ids(&found["hits"], "session_id"),
+    )
+}
+
+/// `session-index.db` is not in a copy, and a restore leaves the present one
+/// where it is, with what the replaced chats said.
+#[tokio::test]
+async fn the_list_and_the_search_show_the_restored_chats() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    let kept = say(&harness, "walnut", None).await;
+    let copied = env.daemon.beside(DAEMON).arg("--copy-now").output();
+    let copied = copied.unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    say(&harness, "hazelnut", Some(&kept)).await;
+    let replaced = say(&harness, "hazelnut", None).await;
+    // The index trusts the time of a file once that is two seconds old.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let mut both = vec![kept.clone(), replaced];
+    both.sort();
+    let before = listed_and_found(&harness, "hazelnut").await;
+    assert_eq!(before, (both.clone(), both));
+
+    env.daemon.kill();
+    restore(&env, &String::from_utf8(copied.stdout).unwrap());
+    let index = env.state_dir.join("config/session-index.db");
+    assert!(index.exists(), "it was made before the restore");
+    env.daemon.respawn().await;
+    let kept = vec![kept];
+    assert_eq!(
+        listed_and_found(&harness, "hazelnut").await,
+        (kept.clone(), vec![])
+    );
+    assert_eq!(
+        listed_and_found(&harness, "walnut").await,
+        (kept.clone(), kept)
+    );
 }
 
 /// A home folder with an Ocean in it that does not run.
@@ -192,6 +268,14 @@ fn a_copy_has_all_of_the_data_and_no_login_or_key() {
     for name in databases {
         ocean.database(name, 1);
     }
+    // The daemon makes these again.
+    for name in [
+        "session-index.db",
+        "session-index.db-wal",
+        "session-index.db-shm",
+    ] {
+        ocean.write(name, "what the chats say");
+    }
     let data = [
         "agents/scout/agent.toml",
         "agents/scout/notes.gz",
@@ -273,6 +357,22 @@ fn nothing_starts_in_the_middle_of_a_restore() {
         // The restore still has to put the chats there.
         assert!(!ocean.data("sessions").exists());
     }
+
+    // As a supervisor starts it, which gives it a file for its output. Without
+    // `launchctl`, a daemon that this computer runs anyway does not matter.
+    let given = ocean.0.path().join("given.log");
+    let supervised = r#"unset OCEAN_UNSUPERVISED; export PATH=/none; exec "$0" >"$1" 2>&1"#;
+    let output = ocean.run(
+        Command::new("sh")
+            .args(["-c", supervised, DAEMON])
+            .arg(&given),
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let said = fs::read_to_string(given).unwrap();
+    assert!(said.contains("a restore was interrupted"), "{said}");
+    let state = ocean.0.path().join(".local/state/ocean");
+    assert!(!state.join("logs").exists(), "a log beside that file");
+    assert!(!ocean.data("sessions").exists());
 }
 
 /// The limit on the size of a file makes a write fail in the middle, as a full

@@ -303,6 +303,35 @@ fn a_large_database_is_copied_once_a_day_and_on_request() {
     assert_eq!(query(&copy, "observatory.db", count), 2);
 }
 
+/// The daemon does all of this to `observatory.db` while it runs or starts.
+#[test]
+fn a_database_that_is_rewritten_during_the_copy_is_copied_whole() {
+    let mut ocean = Ocean::new();
+    let create = "PRAGMA journal_mode = WAL; CREATE TABLE a (text); CREATE TABLE b (text);";
+    ocean.sql("observatory.db", create);
+    let path = ocean.data("observatory.db");
+    let change = "BEGIN;
+         INSERT INTO a SELECT hex(zeroblob(900)) FROM pragma_function_list LIMIT 20;
+         INSERT INTO b SELECT hex(zeroblob(900)) FROM pragma_function_list LIMIT 20;
+         COMMIT;
+         PRAGMA auto_vacuum = FULL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);";
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let database = Connection::open(&path).unwrap();
+            for _ in 0..40 {
+                database.execute_batch(change).unwrap();
+            }
+        });
+        for minutes in 0..10 {
+            let round = ocean.copies.round_at(at(minutes), true, &|| false).unwrap();
+            assert_eq!(round.problems, [""; 0]);
+            let difference = "SELECT (SELECT count(*) FROM a) - (SELECT count(*) FROM b)";
+            let copy = round.copy.unwrap();
+            assert_eq!(query(&copy, "observatory.db", difference), 0);
+        }
+    });
+}
+
 #[test]
 fn a_damaged_database_is_reported_and_keeps_its_last_good_copy() {
     let mut ocean = Ocean::new();

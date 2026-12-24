@@ -18,7 +18,8 @@ pub struct Places {
     pub copies: PathBuf,
     /// What a copy holds and a restore brings back. Logins, keys, environment
     /// files, extensions, the browser profile and which devices may come in are
-    /// not in it.
+    /// not in it, and neither is `session-index.db`: the daemon makes that again
+    /// from the chats, and compares it with them each time it reads it.
     pub items: Vec<Source>,
 }
 
