@@ -359,6 +359,13 @@ impl Model {
             && self.base_url.trim_end_matches('/') == "https://api.moonshot.ai/v1"
     }
 
+    /// The prompt size, in tokens, above which the provider charges more for the
+    /// whole request.
+    pub fn long_prompt_price_step(&self) -> Option<u32> {
+        let price = model_facts(&self.provider, &self.id).price?;
+        Some(price.long_prompt?.above)
+    }
+
     /// A model on the wire of `api`, with what `ocean-providers` knows about it.
     fn new(
         api: &str,
@@ -597,6 +604,19 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde::Serialize;
     use serde_json::{json, Value};
+
+    #[test]
+    fn long_prompt_price_step_comes_from_the_price_of_the_model() {
+        let step = |provider: &str, id: &str| {
+            Model::openai_compat(provider, id, "http://localhost", 1_000_000, 8_000)
+                .long_prompt_price_step()
+        };
+        assert_eq!(step("openai", "gpt-6.3-astra"), Some(272_000));
+        assert_eq!(step("xai", "grok-4.7"), Some(199_999));
+        assert_eq!(step("anthropic", "claude-haiku-5-5"), Some(100_000));
+        assert_eq!(step("anthropic", "claude-haiku-4-5"), None);
+        assert_eq!(step("ollama", "a-local-model"), None);
+    }
 
     #[test]
     fn effective_retry_config_uses_global_unless_overridden() {

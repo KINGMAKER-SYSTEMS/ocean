@@ -1,14 +1,27 @@
 //! Provider-context branching inspired by Oh My Pi's MIT-licensed checkpoint
 //! and branch summary mechanism. See the workspace NOTICE for provenance.
 
-use ocean_protocol::{AssistantMessage, Content, Message, StopReason, Tool, ToolResultMessage};
+use crate::agent_loop::{cut_text, estimate_tokens_json, image_tokens};
+use ocean_protocol::{
+    now_ms, AssistantMessage, Content, Message, StopReason, Tool, ToolResultMessage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+mod budget;
+pub use budget::{context_budget, HideStep};
+
 pub const CHECKPOINT: &str = "checkpoint";
 pub const REWIND: &str = "rewind";
 const MAX_REPORT_BYTES: usize = 8_192;
+/// The most that a summary repeats of the request it hides, in estimated tokens.
+const MAX_REQUEST_TOKENS: usize = 25_000;
+const SUMMARY_LABEL: &str = "\n\nSummary:\n";
+/// The user row that earlier versions put, with a summary, in the place of the
+/// messages that a compaction deleted.
+pub const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
+                                    conversation that was replaced to save context.";
 const REWIND_NOTICE: &str = "Context rewound. Filesystem and other tool effects remain in effect.";
 
 pub(crate) fn definitions() -> [Tool; 2] {
@@ -55,24 +68,118 @@ pub struct ContextHistory {
 struct Compaction {
     // Count in the rewind-projected history, before inserting the summary.
     elided: usize,
+    // How many rows the session had saved by then.
+    #[serde(default)]
+    rows: usize,
     summary: Message,
 }
 
+/// What the model reads of a session's saved rows.
 #[derive(Default)]
-pub(crate) struct ProjectedHistory {
-    pub(crate) messages: Vec<Message>,
-    pub(crate) latest_operator_input: Option<usize>,
+pub struct ProjectedHistory {
+    pub messages: Vec<Message>,
+    /// The saved row of each message. A summary and a rewind report have none.
+    rows: Vec<Option<usize>>,
+    /// The first message is a summary of rows that are not sent.
+    pub summarized: bool,
 }
 
 impl ProjectedHistory {
-    fn extend_original(&mut self, messages: impl Iterator<Item = Message>) {
-        for message in messages {
-            if matches!(message, Message::User { .. }) && !message.is_runtime_note() {
-                self.latest_operator_input = Some(self.messages.len());
-            }
-            self.messages.push(message);
+    fn extend_original(
+        &mut self,
+        rows: impl Iterator<Item = usize>,
+        copy: &mut impl FnMut(usize) -> Message,
+    ) {
+        for row in rows {
+            self.messages.push(copy(row));
+            self.rows.push(Some(row));
         }
     }
+
+    /// The instruction that the current turn works on, unless the summary stands
+    /// for it.
+    pub(crate) fn latest_operator_input(&self) -> Option<usize> {
+        self.messages
+            .iter()
+            .zip(&self.rows)
+            .rposition(|(message, row)| row.is_some() && is_operator_input(message))
+    }
+
+    /// The latest thing that a person wrote, by `is_request`, if hiding the first
+    /// `prefix` messages would hide it. See [`Self::request_before`].
+    pub fn hidden_request(
+        &self,
+        saved: &[Message],
+        prefix: usize,
+        context_window: u32,
+        is_request: impl Fn(&Message) -> bool,
+    ) -> Option<Message> {
+        let mut kept = self.messages.iter().zip(&self.rows).skip(prefix);
+        if kept.any(|(message, row)| row.is_some() && is_request(message)) {
+            return None;
+        }
+        self.request_before(saved, prefix, context_window as usize, is_request)
+    }
+
+    /// The last thing that a person wrote before message `prefix`. It is read
+    /// from the `saved` rows, because an earlier summary may be all that is left
+    /// of it here. A request that is large for `limit` tokens is shortened, so
+    /// that the summary that repeats it still fits beside the work that follows.
+    fn request_before(
+        &self,
+        saved: &[Message],
+        prefix: usize,
+        limit: usize,
+        is_request: impl Fn(&Message) -> bool,
+    ) -> Option<Message> {
+        let kept = self.rows[prefix..].iter().flatten().next();
+        let saved = &saved[..kept.copied().unwrap_or(saved.len())];
+        let Message::User { content, timestamp } =
+            saved.iter().rev().find(|message| is_request(message))?
+        else {
+            return None;
+        };
+        let mut room = MAX_REQUEST_TOKENS.min(limit / 8);
+        let content = content
+            .iter()
+            .map(|part| {
+                let cost = match part {
+                    Content::Image { data, .. } => image_tokens(data.len(), true),
+                    _ => estimate_tokens_json(part),
+                };
+                if cost <= room {
+                    room -= cost;
+                    return part.clone();
+                }
+                let Content::Text { text } = part else {
+                    return Content::text("[A picture in this request is not repeated here.]");
+                };
+                let mut text = text.clone();
+                cut_text(&mut text, std::mem::take(&mut room) * 4, "request");
+                Content::text(text)
+            })
+            .collect();
+        Some(Message::User {
+            content,
+            timestamp: *timestamp,
+        })
+    }
+}
+
+fn is_operator_input(message: &Message) -> bool {
+    matches!(message, Message::User { .. }) && !message.is_runtime_note()
+}
+
+/// The summary of a session that an earlier version compacted, which is all that
+/// is left of the messages before it.
+pub fn summary_of_deleted_rows(saved: &[Message]) -> Option<&str> {
+    let [Message::User { content, .. }, Message::Assistant(summary), ..] = saved else {
+        return None;
+    };
+    if content.first()?.as_text()? != COMPACTED_NOTICE {
+        return None;
+    }
+    summary.content.iter().find_map(Content::as_text)
 }
 
 impl ContextHistory {
@@ -84,9 +191,18 @@ impl ContextHistory {
         self.rewinds.push(rewind);
     }
 
-    /// Replace the visible prefix with a summary. New rewinds can only cover
+    /// Let one user message stand for the visible prefix: `heading`, which is
+    /// told how many messages are hidden in all, then `request` word for word,
+    /// then `summary`, if any. The `saved_rows` stay. New rewinds can only cover
     /// rows appended by later turns, so the existing prefix count stays valid.
-    pub fn compact(&mut self, visible_prefix: usize, summary: Message) {
+    pub fn compact(
+        &mut self,
+        saved_rows: usize,
+        visible_prefix: usize,
+        heading: impl FnOnce(usize) -> String,
+        request: Option<Message>,
+        summary: &str,
+    ) {
         if visible_prefix == 0 {
             return;
         }
@@ -94,12 +210,34 @@ impl ContextHistory {
             Some(previous) => previous.elided.saturating_add(visible_prefix - 1),
             None => visible_prefix,
         };
-        self.compaction = Some(Compaction { elided, summary });
+        let mut text = heading(elided);
+        let mut content = Vec::new();
+        if let Some(Message::User { content: asked, .. }) = request {
+            text.push_str("\n\nLatest request, word for word:\n");
+            content = asked;
+        }
+        content.insert(0, Content::text(text));
+        if !summary.is_empty() {
+            content.push(Content::text(format!("{SUMMARY_LABEL}{summary}")));
+        }
+        self.compaction = Some(Compaction {
+            elided,
+            rows: saved_rows,
+            summary: Message::User {
+                content,
+                timestamp: now_ms(),
+            },
+        });
     }
 
-    /// Whether a summary stands for the first rows of the projected history.
-    pub fn is_compacted(&self) -> bool {
-        self.compaction.is_some()
+    /// What a model wrote about the messages that are hidden now.
+    pub fn summary_text(&self) -> Option<&str> {
+        match &self.compaction.as_ref()?.summary {
+            Message::User { content, .. } => content.last()?.as_text()?.strip_prefix(SUMMARY_LABEL),
+            // Earlier versions stored the summary as an answer.
+            Message::Assistant(answer) => answer.content.first()?.as_text(),
+            Message::ToolResult(_) => None,
+        }
     }
 
     pub fn project(&self, messages: &[Message]) -> Vec<Message> {
@@ -107,7 +245,7 @@ impl ContextHistory {
             .messages
     }
 
-    pub(crate) fn project_with(
+    pub fn project_with(
         &self,
         messages: &[Message],
         copy: impl FnMut(usize) -> Message,
@@ -123,10 +261,8 @@ impl ContextHistory {
                 projected
                     .messages
                     .splice(..compaction.elided, [compaction.summary.clone()]);
-                projected.latest_operator_input = projected
-                    .latest_operator_input
-                    .and_then(|index| index.checked_sub(compaction.elided))
-                    .map(|index| index + 1);
+                projected.rows.splice(..compaction.elided, [None]);
+                projected.summarized = true;
             }
         }
         projected
@@ -291,11 +427,11 @@ fn project_rewinds(
         if !complete_batches(&messages[rewind.checkpoint..end]) {
             continue;
         }
-        projected.extend_original((cursor..rewind.checkpoint).map(&mut copy));
+        projected.extend_original(cursor..rewind.checkpoint, &mut copy);
         projected.extend_original(
             (rewind.checkpoint..end)
-                .filter(|&index| matches!(messages[index], Message::User { .. }))
-                .map(&mut copy),
+                .filter(|&index| matches!(messages[index], Message::User { .. })),
+            &mut copy,
         );
         // Some providers interpret a final assistant message as prefill. Use
         // a labeled context input and keep its true provenance in the raw rows.
@@ -305,9 +441,10 @@ fn project_rewinds(
             ))],
             timestamp: assistant.timestamp,
         });
+        projected.rows.push(None);
         cursor = end;
     }
-    projected.extend_original((cursor..messages.len()).map(copy));
+    projected.extend_original(cursor..messages.len(), &mut copy);
     projected
 }
 
@@ -356,6 +493,12 @@ mod tests {
         })
     }
 
+    /// Hides `prefix` visible rows behind `text` and returns the summary row.
+    fn summarize(history: &mut ContextHistory, prefix: usize, text: &str) -> Message {
+        history.compact(0, prefix, |hidden| format!("[{hidden} hidden]"), None, text);
+        history.compaction.as_ref().unwrap().summary.clone()
+    }
+
     #[test]
     fn empty_prefix_leaves_history_unprojected() {
         let mut history = ContextHistory::default();
@@ -363,7 +506,7 @@ mod tests {
         assert!(!history.has_projection());
         assert_eq!(json!(history.project(&rows)), json!(rows));
 
-        history.compact(0, Message::user_text("unused summary"));
+        history.compact(0, 0, |_| "unused".into(), None, "summary");
         assert!(!history.has_projection());
         assert_eq!(json!(history.project(&rows)), json!(rows));
     }
@@ -377,8 +520,7 @@ mod tests {
             Message::user_text("second question"),
             assistant_text("second answer"),
         ];
-        let summary = Message::user_text("first summary");
-        history.compact(2, summary.clone());
+        let summary = summarize(&mut history, 2, "first summary");
         assert!(history.has_projection());
         assert_eq!(
             json!(history.project(&rows)),
@@ -386,12 +528,106 @@ mod tests {
         );
 
         rows.push(Message::user_text("third question"));
-        let updated = Message::user_text("second summary");
-        history.compact(2, updated.clone());
+        let updated = summarize(&mut history, 2, "second summary");
+        assert!(json!(updated).to_string().contains("[3 hidden]"));
         assert_eq!(
             json!(history.project(&rows)),
             json!([updated, rows[3], rows[4]])
         );
+    }
+
+    #[test]
+    fn a_summary_repeats_the_request_it_hides_from_the_saved_rows() {
+        let picture = Content::Image {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        };
+        let request_row = Message::User {
+            content: vec![Content::text("  fix \"it\"\n\nnow "), picture],
+            timestamp: 7,
+        };
+        let mut rows = vec![
+            Message::user_text("older question"),
+            assistant_text("answer"),
+            request_row.clone(),
+            request("read", json!({})),
+            result("read", "contents"),
+            Message::runtime_note("3 more rounds."),
+            assistant_text("read it"),
+        ];
+        let mut history = ContextHistory::default();
+        // The second time only the first summary is left of the request.
+        for (prefix, hidden) in [(3, 3), (3, 5)] {
+            let view = history.project_with(&rows, |index| rows[index].clone());
+            let repeated = view
+                .hidden_request(&rows, prefix, 200_000, is_operator_input)
+                .unwrap();
+            assert_eq!(json!(repeated), json!(request_row));
+            history.compact(
+                rows.len(),
+                prefix,
+                |hidden| format!("[{hidden}]"),
+                Some(repeated),
+                "all of it",
+            );
+            let view = history.project_with(&rows, |index| rows[index].clone());
+            assert!(view.summarized);
+            assert_eq!(view.latest_operator_input(), None);
+            let Message::User { content, .. } = &view.messages[0] else {
+                panic!("a summary is sent as a user message");
+            };
+            let Message::User { content: sent, .. } = &request_row else {
+                unreachable!()
+            };
+            assert_eq!(content[1..3], sent[..]);
+            assert_eq!(
+                content[0],
+                Content::text(format!("[{hidden}]\n\nLatest request, word for word:\n"))
+            );
+            assert_eq!(content[3], Content::text("\n\nSummary:\nall of it"));
+        }
+
+        rows.push(Message::user_text("and then?"));
+        let view = history.project_with(&rows, |index| rows[index].clone());
+        let newest = view.messages.len() - 1;
+        assert_eq!(view.latest_operator_input(), Some(newest));
+        assert!(view
+            .hidden_request(&rows, newest, 200_000, is_operator_input)
+            .is_none());
+        assert!(view
+            .hidden_request(&rows, newest + 1, 200_000, is_operator_input)
+            .is_some());
+    }
+
+    #[test]
+    fn a_request_too_large_to_repeat_whole_says_what_is_missing() {
+        let text = format!("START{}END", "x".repeat(400_000));
+        let rows = [Message::User {
+            content: vec![
+                Content::text(text),
+                Content::Image {
+                    data: "A".repeat(4_000),
+                    mime_type: "image/png".into(),
+                },
+            ],
+            timestamp: 0,
+        }];
+        let view = ContextHistory::default().project_with(&rows, |index| rows[index].clone());
+        for (window, tokens) in [(1_000_000, MAX_REQUEST_TOKENS), (32_000, 4_000)] {
+            let Some(Message::User { content, .. }) =
+                view.hidden_request(&rows, 1, window, is_operator_input)
+            else {
+                panic!("the only request is hidden");
+            };
+            let text = content[0].as_text().unwrap();
+            assert!(text.starts_with("STARTx") && text.ends_with("xEND"));
+            assert!(text.contains("of this request's 400008 bytes were cut here"));
+            assert!((tokens * 4..tokens * 4 + 200).contains(&text.len()));
+            assert_eq!(
+                content[1],
+                Content::text("[A picture in this request is not repeated here.]")
+            );
+        }
     }
 
     #[test]
@@ -403,8 +639,13 @@ mod tests {
             result("read", "contents"),
             assistant_text("done"),
         ];
-        history.compact(2, Message::user_text("summary"));
+        summarize(&mut history, 2, "summary");
         assert_eq!(json!(history.project(&rows)), json!(rows));
+        assert!(
+            !history
+                .project_with(&rows, |index| rows[index].clone())
+                .summarized
+        );
     }
 
     #[test]
@@ -417,7 +658,7 @@ mod tests {
         ];
         let projected = ContextHistory::default().project_with(&rows, |index| rows[index].clone());
         assert_eq!(json!(projected.messages), json!(rows));
-        assert_eq!(projected.latest_operator_input, Some(0));
+        assert_eq!(projected.latest_operator_input(), Some(0));
     }
 
     #[test]
@@ -453,7 +694,7 @@ mod tests {
         let projected = context.project_with(&rows, |index| rows[index].clone());
         assert_eq!(projected.messages.len(), 2);
         assert_eq!(
-            projected.latest_operator_input,
+            projected.latest_operator_input(),
             Some(0),
             "the report has a provider user role but is not operator input"
         );
