@@ -17,7 +17,7 @@
 //!
 //! * **Loaders** that index the documented skill sources
 //!   (`docs/LONGHOUSE.md` §"Skill Librarian"):
-//!   - `~/.config/ocean-rs/skills/**` (Ocean's native user library, either
+//!   - `skills/**` in the config folder (Ocean's native user library, either
 //!     format; `OCEAN_SKILLS_DIR` overrides),
 //!   - `~/.spawner/skills/**/skill.yaml` (spawner format),
 //!   - `~/.codex/skills/**/SKILL.md` (codex format, YAML frontmatter),
@@ -121,7 +121,7 @@ impl TurnBrief {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
-    /// `~/.config/ocean-rs/skills/**` — Ocean's own user library (either format).
+    /// `skills/**` in the config folder — Ocean's own user library (either format).
     Ocean,
     /// `~/.spawner/skills/**/skill.yaml`
     Spawner,
@@ -239,7 +239,7 @@ pub struct TurnPrepInspection {
 /// turns with the same roots share one loaded index.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SkillRoots {
-    /// `~/.config/ocean-rs/skills` — Ocean's native user skill library
+    /// `skills` in the config folder — Ocean's native user skill library
     /// (`OCEAN_SKILLS_DIR` overrides). Accepts both `skill.yaml` and `SKILL.md`.
     pub ocean: Option<PathBuf>,
     /// `~/.spawner/skills` — spawner `skill.yaml` files.
@@ -271,7 +271,10 @@ impl Default for SkillRoots {
     /// The documented default roots, with `~` expanded from `$HOME`.
     fn default() -> Self {
         Self {
-            ocean: ocean_root_from(std::env::var_os("OCEAN_SKILLS_DIR")),
+            ocean: ocean_root_from(
+                std::env::var_os("OCEAN_SKILLS_DIR"),
+                ocean_providers::default_config_dir(),
+            ),
             spawner: home_join(".spawner/skills"),
             codex: home_join(".codex/skills"),
             // Repo-local skills are cwd-relative and the daemon supplies the cwd
@@ -300,13 +303,16 @@ fn home_join(rest: &str) -> Option<PathBuf> {
 }
 
 /// Resolve the Ocean-native skill root: an explicit non-empty
-/// `OCEAN_SKILLS_DIR` wins; otherwise `~/.config/ocean-rs/skills`. Pure in its
-/// argument so tests can exercise both branches without touching the process
-/// environment (env mutation races parallel tests).
-fn ocean_root_from(env_override: Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// `OCEAN_SKILLS_DIR` wins; otherwise `skills` in the config folder in use. Pure
+/// in its arguments so tests can exercise both branches without touching the
+/// process environment (env mutation races parallel tests).
+fn ocean_root_from(
+    env_override: Option<std::ffi::OsString>,
+    config_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
     match env_override {
         Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => home_join(".config/ocean-rs/skills"),
+        _ => config_dir.map(|dir| dir.join("skills")),
     }
 }
 
@@ -325,7 +331,7 @@ pub struct SkillIndex {
 
 impl SkillIndex {
     /// Load the index from the documented default roots
-    /// (`~/.config/ocean-rs/skills`, `~/.spawner/skills`, `~/.codex/skills`).
+    /// (`skills` in the config folder, `~/.spawner/skills`, `~/.codex/skills`).
     /// Never errors: missing dirs and malformed files are skipped (the latter
     /// logged at `warn`/`debug`).
     pub fn load() -> Self {
@@ -2129,22 +2135,16 @@ mod tests {
     }
 
     #[test]
-    fn ocean_root_from_env_override_wins_and_falls_back_to_home() {
-        // Explicit non-empty override wins verbatim.
+    fn ocean_root_is_the_override_or_in_the_config_folder() {
+        let config = || Some(PathBuf::from("/data/ocean"));
         assert_eq!(
-            ocean_root_from(Some("/custom/packs".into())),
+            ocean_root_from(Some("/custom/packs".into()), config()),
             Some(PathBuf::from("/custom/packs"))
         );
-        // Empty override falls through to the home default (suffix-checked so
-        // the assertion holds under any $HOME; None only if HOME is unset).
-        for path in [ocean_root_from(Some("".into())), ocean_root_from(None)]
-            .into_iter()
-            .flatten()
-        {
-            assert!(
-                path.ends_with(".config/ocean-rs/skills"),
-                "home fallback must land on the documented dir, got {}",
-                path.display()
+        for unset in [Some("".into()), None] {
+            assert_eq!(
+                ocean_root_from(unset, config()),
+                Some(PathBuf::from("/data/ocean/skills"))
             );
         }
     }
