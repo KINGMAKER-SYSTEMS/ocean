@@ -757,9 +757,10 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     let number = knock.number.to_string();
     let told_number = log
         .replace(folder.path().to_str().unwrap(), "")
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || "(){}[],".contains(c))
+        // A duration and a time can hold any number.
         .filter(|word| !word.starts_with("latency="))
-        .filter(|word| DateTime::parse_from_rfc3339(word.trim_end_matches(',')).is_err())
+        .filter(|word| DateTime::parse_from_rfc3339(word).is_err())
         .any(|word| {
             word.split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|part| part == number)

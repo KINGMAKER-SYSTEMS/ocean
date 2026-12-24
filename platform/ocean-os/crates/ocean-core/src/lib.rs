@@ -572,6 +572,11 @@ pub struct ImageMeta {
 }
 
 /// One display-ready transcript entry derived from a persisted session message.
+///
+/// A `user` entry with neither `text` nor `images` is a note the runtime gave
+/// the model inside a running turn. It keeps its place in
+/// [`SessionDetail::transcript`], where an entry's index is its message's index,
+/// but it is not a prompt: clients show nothing for it and begin no turn at it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTranscriptEntry {
     pub role: String,
