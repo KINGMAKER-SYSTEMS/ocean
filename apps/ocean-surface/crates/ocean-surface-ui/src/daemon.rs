@@ -38,6 +38,7 @@ use crate::agent_events_reset::{
     AgentStreamItem, AGENT_EVENTS_RESET_EVENT,
 };
 use crate::canvas::CanvasContext;
+use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_details, PermissionDetail};
 
@@ -90,12 +91,12 @@ pub(crate) fn encode_path_segment(s: &str) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn now_millis() -> f64 {
+pub(crate) fn now_millis() -> f64 {
     js_sys::Date::now()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn now_millis() -> f64 {
+pub(crate) fn now_millis() -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     SystemTime::now()
@@ -769,12 +770,15 @@ pub enum AgentEvent {
         session_id: String,
         turn_id: String,
         call: ToolCallSummary,
+        #[serde(default)]
+        started_at_ms: Option<u64>,
     },
     ToolCallChunk {
         #[serde(default)]
         session_id: String,
-        turn_id: String,
         call_id: String,
+        #[serde(default)]
+        offset: Option<u64>,
         chunk: String,
     },
     ToolCallFinished {
@@ -7763,7 +7767,8 @@ fn apply_event(
         }
     }
 
-    // Only admitted, unsuppressed mutations invalidate a full-session read.
+    // Only admitted, unsuppressed mutations invalidate a full-session read. Live
+    // output does not: a busy command would keep the session from ever loading.
     // Lifecycle arms below already advance this revision. Permission frames have
     // their own revision/epoch and SurfacePatch is not replaced by this snapshot.
     if matches!(
@@ -7772,7 +7777,6 @@ fn apply_event(
             | AgentEvent::AssistantTextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallChunk { .. }
             | AgentEvent::ToolCallFinished { .. }
             | AgentEvent::ComponentRender { .. }
             | AgentEvent::ComponentUnmount { .. }
@@ -7842,7 +7846,12 @@ fn apply_event(
                 }
             });
         }
-        AgentEvent::ToolCallStarted { turn_id, call, .. } => {
+        AgentEvent::ToolCallStarted {
+            turn_id,
+            call,
+            started_at_ms,
+            ..
+        } => {
             // Mirror live browser actions onto the control indicator: any
             // `browser_*` tool call updates the "last action" label the header
             // shows next to the "driving the browser" cue (OCEAN-92).
@@ -7859,30 +7868,29 @@ fn apply_event(
                     output: String::new(),
                     status: ToolStatus::Running,
                     expanded: false,
+                    live: Some(LiveCall::new(*started_at_ms)),
                 });
             });
         }
         AgentEvent::ToolCallChunk {
-            turn_id,
             call_id,
+            offset,
             chunk,
             ..
         } => {
-            turns.update(|t| {
-                let turn = ensure_assistant_turn(t, turn_id);
-                for block in turn.blocks.iter_mut().rev() {
-                    if let Block::ToolCall {
-                        call_id: id,
-                        output,
-                        ..
-                    } = block
-                    {
-                        if id == call_id {
-                            output.push_str(chunk);
-                            break;
-                        }
-                    }
+            turns.maybe_update(|t| {
+                let blocks = t.iter_mut().rev().flat_map(|turn| &mut turn.blocks);
+                let mut running = blocks.filter_map(|block| match block {
+                    Block::ToolCall {
+                        call_id: id, live, ..
+                    } if id == call_id => live.as_mut(),
+                    _ => None,
+                });
+                match running.next() {
+                    Some(live) => live.add(*offset, chunk),
+                    None => return false,
                 }
+                true
             });
         }
         AgentEvent::ToolCallFinished {
@@ -7899,13 +7907,13 @@ fn apply_event(
                         output,
                         status,
                         expanded,
+                        live,
                         ..
                     } = block
                     {
                         if id == call_id {
-                            if output.is_empty() && !result.output.is_empty() {
-                                output.push_str(&result.output);
-                            }
+                            *output = result.output.clone();
+                            *live = None;
                             *status = if result.ok {
                                 ToolStatus::Ok
                             } else {
@@ -8012,11 +8020,18 @@ fn apply_event(
                         }
                         for block in turn.blocks.iter_mut() {
                             if let Block::ToolCall {
-                                status, expanded, ..
+                                output,
+                                status,
+                                expanded,
+                                live,
+                                ..
                             } = block
                             {
                                 if *status == ToolStatus::Running {
                                     *status = ToolStatus::Err;
+                                    if let Some(live) = live.take() {
+                                        *output = live.shown();
+                                    }
                                     // Match every other error path: pre-expand
                                     // the row (the group itself NEVER auto-opens)
                                     // so opening it lands on the interrupted call.
@@ -8834,6 +8849,7 @@ fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
             output: err,
             status: ToolStatus::Err,
             expanded: true,
+            live: None,
         });
     });
 }
@@ -8980,6 +8996,7 @@ fn turns_from_session_transcript(
                         output: entry.text,
                         status: ToolStatus::Err,
                         expanded: true,
+                        live: None,
                     });
                 } else {
                     turn.blocks.push(Block::Text(entry.text));
@@ -9011,6 +9028,7 @@ fn turns_from_session_transcript(
                     },
                     // Failed tool calls open by default so the error is visible.
                     expanded: is_error,
+                    live: None,
                 });
                 turns.push(turn);
             }
@@ -10613,6 +10631,7 @@ mod tests {
                     name: "bash".to_string(),
                     args_json: serde_json::json!({ "command": "sleep 60" }),
                 },
+                started_at_ms: None,
             },
         );
     }
@@ -10653,6 +10672,83 @@ mod tests {
                 })
             })
             .expect("expected ToolCall block for turn")
+    }
+
+    #[test]
+    fn live_output_shows_until_the_result_replaces_it() {
+        let daemon = wrapper_daemon();
+        daemon.session_id.set(Some("s1".into()));
+        let start = |call_id: &str| AgentEvent::ToolCallStarted {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            call: ToolCallSummary {
+                id: call_id.into(),
+                name: "bash".into(),
+                args_json: serde_json::json!({}),
+            },
+            started_at_ms: Some(1_000),
+        };
+        let piece = |call_id: &str, offset, chunk: &str| AgentEvent::ToolCallChunk {
+            session_id: "s1".into(),
+            call_id: call_id.into(),
+            offset: Some(offset),
+            chunk: chunk.into(),
+        };
+        let shown = |call_id: &str| {
+            daemon.turns.with_untracked(|turns| {
+                turns
+                    .iter()
+                    .flat_map(|turn| &turn.blocks)
+                    .find_map(|block| match block {
+                        Block::ToolCall {
+                            call_id: id,
+                            output,
+                            live,
+                            ..
+                        } if id == call_id => Some((output.clone(), live.clone())),
+                        _ => None,
+                    })
+            })
+        };
+        let live = |call_id: &str| shown(call_id).unwrap().1.unwrap();
+
+        // A reader that joined in the middle does not know the call.
+        apply_test_event(&daemon, piece("c1", 0, "early\n"));
+        assert!(daemon.turns.with_untracked(Vec::is_empty));
+
+        apply_test_event(&daemon, start("c1"));
+        apply_test_event(&daemon, start("c2"));
+        let revision = daemon.activity_revision.get_untracked();
+        apply_test_event(&daemon, piece("c1", 0, "one\n"));
+        apply_test_event(&daemon, piece("c2", 0, "other\n"));
+        apply_test_event(&daemon, piece("c1", 4, "two\n"));
+        assert_eq!(live("c1").shown(), "one\ntwo");
+        assert_eq!(live("c1").started_at_ms, Some(1_000));
+        assert_eq!(live("c2").shown(), "other");
+        apply_test_event(&daemon, piece("c1", 50, "after a gap\n"));
+        assert_eq!(live("c1").shown(), "after a gap");
+        assert_eq!(
+            daemon.activity_revision.get_untracked(),
+            revision,
+            "a busy command must not keep a session from loading"
+        );
+
+        for (ok, output) in [(true, "one\ntwo\n\n[exit 0]"), (false, "late")] {
+            apply_test_event(
+                &daemon,
+                AgentEvent::ToolCallFinished {
+                    session_id: "s1".into(),
+                    turn_id: "t1".into(),
+                    call_id: "c1".into(),
+                    result: ToolResult {
+                        ok,
+                        output: output.into(),
+                    },
+                },
+            );
+            apply_test_event(&daemon, piece("c1", 62, "late\n"));
+            assert_eq!(shown("c1"), Some((output.into(), None)));
+        }
     }
 
     #[test]
@@ -14109,7 +14205,6 @@ mod tests {
             {"type":"thinking_delta","session_id":"s1","turn_id":"t1","delta":"thought"},
             {"type":"tool_call_started","session_id":"s1","turn_id":"t1",
              "call":{"id":"c2","name":"bash","args_json":{}}},
-            {"type":"tool_call_chunk","session_id":"s1","turn_id":"t1","call_id":"c1","chunk":"chunk"},
             {"type":"tool_call_finished","session_id":"s1","turn_id":"t1","call_id":"c1",
              "result":{"ok":true,"output":"finished"}},
             {"type":"component_render","session_id":"s1","component_id":"card","kind":"text",
@@ -14140,6 +14235,7 @@ mod tests {
                         name: "bash".into(),
                         args_json: serde_json::json!({}),
                     },
+                    started_at_ms: None,
                 },
             );
             daemon.pinned_widgets.set(vec![PinnedWidget {
@@ -15605,6 +15701,7 @@ mod tests {
                     name: "bash".into(),
                     args_json: serde_json::json!({}),
                 },
+                started_at_ms: None,
             },
         );
 
@@ -15816,6 +15913,7 @@ mod tests {
             output: String::new(),
             expanded: false,
             status: ToolStatus::Running,
+            live: None,
         });
         daemon.turns.set(vec![turn]);
 
@@ -16130,6 +16228,7 @@ mod tests {
                     name: "read".into(),
                     args_json: serde_json::json!({}),
                 },
+                started_at_ms: None,
             },
         );
 

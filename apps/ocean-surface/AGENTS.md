@@ -226,7 +226,10 @@ Native surface direction:
   session reads claim a separate projection epoch before fetching; only the
   latest read may commit or trigger caller retry/status/poll cleanup, even within
   one SSE generation without a new activity frame. Permission-only reconciliation
-  retains its independent epoch and cannot retire a transcript read. Every admitted
+  retains its independent epoch and cannot retire a transcript read. Live output
+  of a running call (`tool_call_chunk`, `live_output.rs`) does not advance the
+  activity fence: it comes several times a second, is not in a snapshot, and the
+  result replaces it. Every admitted
   session metadata, transcript, tool or pinned-component mutation advances the
   activity fence before changing snapshot-owned state; wrong-session and suppressed
   frames do not. Admitted steering deliveries bypass the ordinary reducer and must

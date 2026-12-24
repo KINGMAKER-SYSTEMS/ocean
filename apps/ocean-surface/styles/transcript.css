@@ -781,6 +781,18 @@
   font-family: var(--mono);
 }
 
+/* ---- Last line of a running call --------------------------------- */
+.transcript-disclosure__live {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  color: var(--fg-4);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- Status ------------------------------------------------------ */
 .transcript-disclosure__status {
   flex: 0 0 auto;
@@ -829,6 +841,12 @@
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
+}
+
+/* The body of a running call stays at its end while text is added */
+.transcript-disclosure--row.is-running > .transcript-disclosure__body {
+  display: flex;
+  flex-direction: column-reverse;
 }
 
 /* Thinking body: italic prose */

@@ -24,6 +24,7 @@ mod host;
 mod icons;
 mod island;
 mod island_dynamic;
+mod live_output;
 mod livekit;
 mod markdown;
 mod markdown_stream;
