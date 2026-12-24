@@ -383,8 +383,9 @@ keep_children = ["~/projects"] # every item directly in it is kept
 ```
 
 Use absolute paths or paths that start with `~/`. An entry that is neither is
-ignored and mentioned in the health reason. When the file cannot be read, the
-built-in protection applies and the reason says so.
+left out and mentioned in the health reason. When the file is not TOML, the
+lists of the last good copy apply and the reason says so. See
+[Mistakes in `ocean.toml`](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml).
 
 To turn the guard off, start the daemon with `OCEAN_DELETE_GUARD=off`. The
 daemon logs a warning, and `/health` reports `off`. Setting it inside a command

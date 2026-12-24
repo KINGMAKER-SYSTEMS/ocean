@@ -7,8 +7,9 @@ use ocean_agent_sdk::{
 };
 
 use crate::{
-    config::{DaemonConfig, ProjectCompatibility, ProjectSource},
+    config::{ProjectCompatibility, ProjectSource},
     project_instruction::ProjectInstructions,
+    Settings,
 };
 
 const MAX_FILES: usize = 128;
@@ -17,14 +18,17 @@ const MAX_ARGUMENTS: usize = 16 * 1024;
 const MAX_EXPANSION: usize = 64 * 1024;
 
 pub fn catalog(cwd: &Path, config_dir: &Path) -> Result<ProjectCommandCatalog> {
-    let grants = DaemonConfig::load(config_dir)?.project_compatibility;
-    Ok(load(cwd, &grants)?.0)
+    let settings = Settings::load(config_dir);
+    let mut catalog = load(cwd, &settings.config.project_compatibility)?.0;
+    let problems = settings.project_problems().map(ToString::to_string);
+    catalog.diagnostics.extend(problems);
+    Ok(catalog)
 }
 
 /// Reload trust, workspace identity and templates on every invocation. A catalog
 /// is not a grant, and a previously valid entry is not an execution capability.
 pub fn expand(cwd: &Path, config_dir: &Path, intent: &ProjectCommandIntent) -> Result<String> {
-    let grants = DaemonConfig::load(config_dir)?.project_compatibility;
+    let grants = Settings::load(config_dir).config.project_compatibility;
     expand_with_grants(cwd, &grants, intent)
 }
 
@@ -264,15 +268,7 @@ mod tests {
             root: root.clone(),
             sources: vec![ProjectSource::Claude],
         }];
-        let config = DaemonConfig {
-            project_compatibility: grants.clone(),
-            ..Default::default()
-        };
-        fs::write(
-            config_dir.join("ocean.toml"),
-            toml::to_string(&config).unwrap(),
-        )
-        .unwrap();
+        grant_claude(&config_dir, &root);
         let intent = ProjectCommandIntent {
             root: root.to_string_lossy().into_owned(),
             name: "/deploy".into(),
@@ -283,6 +279,11 @@ mod tests {
             expand(&root, &config_dir, &intent).unwrap(),
             expand_with_grants(&root, &grants, &intent).unwrap()
         );
+    }
+
+    fn grant_claude(config_dir: &Path, root: &Path) {
+        let grant = format!("[[project_compatibility]]\nroot = {root:?}\nsources = ['claude']\n");
+        fs::write(config_dir.join("ocean.toml"), grant).unwrap();
     }
 
     fn catalog_fixture(temp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -299,18 +300,7 @@ mod tests {
     fn catalog_lists_commands_for_granted_root() {
         let temp = tempfile::tempdir().unwrap();
         let (root, config_dir) = catalog_fixture(temp.path());
-        let config = DaemonConfig {
-            project_compatibility: vec![ProjectCompatibility {
-                root: root.clone(),
-                sources: vec![ProjectSource::Claude],
-            }],
-            ..Default::default()
-        };
-        fs::write(
-            config_dir.join("ocean.toml"),
-            toml::to_string(&config).unwrap(),
-        )
-        .unwrap();
+        grant_claude(&config_dir, &root);
 
         let catalog = catalog(&root, &config_dir).unwrap();
 
@@ -337,25 +327,26 @@ mod tests {
     }
 
     #[test]
-    fn catalog_returns_config_parse_errors() {
+    fn catalog_says_why_a_broken_config_grants_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let (root, config_dir) = catalog_fixture(temp.path());
-        fs::write(config_dir.join("ocean.toml"), "not = [valid").unwrap();
-
-        assert!(catalog(&root, &config_dir).is_err());
-    }
-
-    #[test]
-    fn expand_returns_config_parse_errors() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("ocean.toml"), "not = [valid").unwrap();
-        let intent = ProjectCommandIntent {
-            root: String::new(),
-            name: String::new(),
-            arguments: String::new(),
-        };
-
-        assert!(expand(temp.path(), temp.path(), &intent).is_err());
+        grant_claude(&config_dir, &root);
+        let good = fs::read_to_string(config_dir.join("ocean.toml")).unwrap();
+        for (text, expected) in [
+            (format!("{good}not = [valid"), "ocean.toml"),
+            (good.replace("claude", "clod"), "project_compatibility"),
+        ] {
+            fs::write(config_dir.join("ocean.toml"), text).unwrap();
+            let catalog = catalog(&root, &config_dir).unwrap();
+            assert!(catalog.commands.is_empty());
+            assert!(catalog.diagnostics[0].starts_with(expected));
+            let intent = ProjectCommandIntent {
+                root: catalog.root,
+                name: "/deploy".into(),
+                arguments: String::new(),
+            };
+            assert!(expand(&root, &config_dir, &intent).is_err());
+        }
     }
 
     #[test]

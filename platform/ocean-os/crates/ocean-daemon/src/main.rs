@@ -281,9 +281,7 @@ use ocean_longhouse::LonghouseMode;
 use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
-use model_roles::{
-    load_model_roles, resolve_advisor_alias, resolve_turn_model, voice_default_model,
-};
+use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
@@ -1173,12 +1171,13 @@ async fn main() -> anyhow::Result<()> {
     let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
 
     // Before anything can run a shell command.
-    startup::install_delete_guard(&session_config_dir, short_revision());
+    let settings = startup::load_settings(&session_config_dir);
+    startup::install_delete_guard(&settings, &session_config_dir, short_revision());
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
-        AgentRuntime::from_env()?
+        AgentRuntime::with_settings(session_config_dir, settings)?
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await,
     );
@@ -1232,14 +1231,9 @@ async fn main() -> anyhow::Result<()> {
 
     let config_dir = ocean_agent::config_dir_from_env();
     let room_operator = Arc::new(room_operator::OperatorIdentity::load(&config_dir));
-    let roles = load_model_roles(&config_dir);
-    // The runtime already refused an invalid file, so a failure here means it
-    // changed since; keep the default voice rather than block startup.
-    let voice_tts = ocean_agent::DaemonConfig::load(&config_dir)
-        .map_err(|err| tracing::warn!(error = %err, "failed to load [voice.tts]; using xAI"))
-        .ok()
-        .and_then(|cfg| cfg.voice?.tts)
-        .unwrap_or_default();
+    let roles = runtime.settings().config.roles.clone();
+    let voice_tts = runtime.settings().config.voice.tts.clone();
+    let voice_tts = voice_tts.unwrap_or_else(ocean_agent::VoiceTtsConfig::nobody);
 
     // The lifecycle dispatcher exists before reconciliation so daemon_started is
     // sequence 1 and a late/restarted service can receive the retained boot fact.
@@ -2406,6 +2400,10 @@ struct HealthEnvelope {
     /// Additive, and free of paths because this route needs no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete_guard: Option<ocean_runtime::tools::delete_guard::GuardStatus>,
+    /// What of `ocean.toml` was not in effect when the daemon started. Additive;
+    /// it names a section and a line, never what the file says.
+    #[serde(default)]
+    settings_problems: Vec<ocean_agent::SettingsProblem>,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2435,7 +2433,11 @@ async fn tts_health(cfg: &ocean_agent::VoiceTtsConfig) -> TtsHealth {
         ready,
         chain: chain.iter().map(|name| name.to_string()).collect(),
         reason: (!ready).then(|| {
-            "no XAI_API_KEY in env or Ocean auth file, and no [voice.tts] local_url".into()
+            if chain.is_empty() {
+                voice_speech::NO_TTS.into()
+            } else {
+                "no XAI_API_KEY in env or Ocean auth file, and no [voice.tts] local_url".into()
+            }
         }),
     }
 }
@@ -2504,6 +2506,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
+        settings_problems: state.runtime.settings().problems.clone(),
     })
 }
 
@@ -11361,62 +11364,6 @@ mod tests {
     }
 
     // ── Model roles and advisor resolution ──────────────────────────────────
-
-    #[test]
-    fn model_roles_load_missing_and_malformed_config_fail_open() {
-        let dir = tempfile::tempdir().unwrap();
-
-        assert!(load_model_roles(dir.path()).is_empty());
-
-        std::fs::write(dir.path().join("ocean.toml"), "[roles\nfast = 'model'").unwrap();
-        assert!(load_model_roles(dir.path()).is_empty());
-
-        std::fs::write(
-            dir.path().join("ocean.toml"),
-            r#"
-                [roles]
-                fast = "deepseek/deepseek-chat"
-
-                [offshore]
-                remote_url = "ssh://not-http"
-                ssh_host = "host"
-            "#,
-        )
-        .unwrap();
-        assert!(load_model_roles(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn model_roles_load_preserves_aliases_verbatim() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("ocean.toml"),
-            r#"
-                [roles]
-                fast = "deepseek/deepseek-chat"
-                advisor = "anthropic/claude-sonnet-4"
-                blank = ""
-                " Mixed Role " = "  spaced alias  "
-            "#,
-        )
-        .unwrap();
-
-        let roles = load_model_roles(dir.path());
-        assert_eq!(roles.len(), 4);
-        assert_eq!(
-            roles.get("fast").map(String::as_str),
-            Some("deepseek/deepseek-chat")
-        );
-        assert_eq!(
-            roles.get("advisor").map(String::as_str),
-            Some("anthropic/claude-sonnet-4")
-        );
-        assert_eq!(roles.get("blank").map(String::as_str), Some(""));
-        assert_eq!(
-            roles.get(" Mixed Role ").map(String::as_str),
-            Some("  spaced alias  ")
-        );
-    }
 
     #[test]
     fn model_role_resolution_is_exact_and_does_not_trim_inputs() {
@@ -32254,7 +32201,7 @@ esac
         assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
         assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
         assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
-        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load(config_dir)"));
+        assert!(root_resolver.contains("ocean_agent::Settings::load(config_dir)"));
         assert!(!root_resolver.contains("config_dir_from_env"));
         assert!(root_resolver.contains("add_project_skills("));
         assert!(!root_resolver.contains("current_dir"));

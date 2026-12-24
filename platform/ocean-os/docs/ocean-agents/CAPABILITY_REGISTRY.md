@@ -104,12 +104,12 @@ impl CapabilityRegistry {
   startup or a turn. `connect` returns `Err` only for an unusable *config*
   (stdio with no command).
 
-## Config (`ocean-agent::config` → `<config_dir>/ocean.toml`)
+## Config (`ocean-agent::settings` → `<config_dir>/ocean.toml`)
 
 First real daemon-level config (the daemon previously read only `OCEAN_BIND`).
-**Optional**: absent/empty → built-ins only (zero behaviour change). Malformed →
-logged as an error, daemon continues with built-ins (the agent shouldn't die
-over a bad MCP entry). The `[[mcp.server]]` array is its first content; see
+**Optional**: absent/empty → built-ins only (zero behaviour change). An entry
+that cannot be used is left out and reported in the log and `/health`; the
+others still load. The `[[mcp.server]]` array is its first content; see
 `docs/ocean.toml.example`.
 
 **Secrets are referenced by env-var name only.** A server lists
@@ -121,8 +121,8 @@ and injects the value into the child. The manifest never holds a secret;
 "missing env var" warning), and the daemon logs only the *count* of `tools.env`
 keys loaded.
 
-**Server names are validated at load.** `DaemonConfig::validate` rejects
-duplicate names and names containing `__` or non-`[A-Za-z0-9-]` chars — both
+**Server names are validated at load.** `Settings::load` leaves out every server
+with a duplicate name or a name containing `__` or non-`[A-Za-z0-9-]` chars — both
 would make the `mcp__<name>__<tool>` namespace ambiguous and silently drop
 tools. Surfaced at load (actionable) instead of as a confusing runtime warning.
 

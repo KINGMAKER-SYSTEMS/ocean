@@ -286,7 +286,7 @@ Each stream attempt inside a model round's retry loop is bounded by a per-attemp
 5. Built-in default (`crates/ocean-runtime/src/types.rs`): **`1800` seconds** (`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`) for HTTP provider rounds, or **`7200` seconds** (`AgentConfig::DEFAULT_NATIVE_TURN_TIMEOUT_SECS`) for delegated `native-cli` turns.
 
 - **Per-attempt, not whole-round:** the timeout wraps each individual stream attempt inside the agent loop's round-retry loop (`crates/ocean-runtime/src/agent_loop.rs`). An HTTP attempt that hits the configured ceiling (with no native tool activity observed and no interrupted-round replay used yet) can be replayed once with a fresh ceiling budget plus round-retry backoff (`500` ms base), so a single model round can outlast the configured ceiling. For `native-cli`, replay is also skipped if any stream delta was already emitted.
-- **Zero values in `ocean.toml` do not stop startup:** setting any `[provider_round_timeout_secs]` key to `0` causes `DaemonConfig::load` to reject the entire `ocean.toml`, but startup still succeeds — `AgentRuntime::with_config_dir` falls back to default config and `build_capability_registry` logs an error and runs with built-in tools only, silently dropping all `ocean.toml` timeout overrides, hooks, and MCP/offshore configuration.
+- **A `0` is not in effect:** that key is left out and shown under `settings_problems`; the other keys, and the rest of the file, still count. See [Mistakes in `ocean.toml`](#mistakes-in-oceantoml).
 
 ```toml
 # <config_dir>/ocean.toml
@@ -296,6 +296,36 @@ glm = 1800
 ```
 
 Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+
+### Mistakes in `ocean.toml`
+
+One mistake switches off one thing. The daemon reads every section on its own,
+and every entry of a list or of a table with free names (`mcp.server`, `hooks`,
+`project_compatibility`, `project_mcp`, `delete_guard`, `roles`,
+`provider_round_timeout_secs`, `provider_retry`) on its own. What it cannot use
+is left out, logged, and listed in `/health`:
+
+```bash
+curl -s http://127.0.0.1:4780/health | jq .settings_problems
+# [{"section":"mcp.server","line":12,"reason":"wrong type, expected a string","refuses_turns":false}]
+```
+
+The list is from the last start and never quotes the file. `[]` means that
+everything is in effect.
+
+- A broken section is off, not back at its default. A broken `[browser]` means
+  no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
+  so a mistake cannot send work or text somewhere else.
+- Two servers with one `name`, or two grants for one `root`, are both left out.
+- A file that is not TOML: the daemon uses the last good copy, which it keeps in
+  Ocean's state folder under `settings/`, but not that copy's
+  `[[project_compatibility]]` and `[[project_mcp]]` entries. Without a copy none
+  of the settings are in effect.
+- `on_failure = "block"` on a hook says that no turn may run without it. This
+  version has no hook that can enforce that, so such an entry refuses every turn
+  with `policy_hook_broken` and the reason. The same holds for one with a
+  misspelled event, and for a file that is not TOML and has an `on_failure` that
+  the last good copy does not have. Correct the file and restart the daemon.
 
 ### Browser backend
 
@@ -696,7 +726,7 @@ local_model = "kokoro"     # optional; default "tts-1"
 
 If that server is down, the reply is sent to xAI instead. To keep reply text on
 your own machines, add `providers = ["local"]`. `GET /health` shows the order under
-`tts`. Phone calls still speak through xAI.
+`tts`. When the table has a mistake, nobody speaks until it is corrected. Phone calls still speak through xAI.
 
 ## HTTP API quick reference
 

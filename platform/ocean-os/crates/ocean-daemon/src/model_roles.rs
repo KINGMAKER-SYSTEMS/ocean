@@ -1,31 +1,6 @@
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 use ocean_agent_sdk::AdvisorControl;
-
-// Model roles (oh-my-pi-style indirection) loaded once from `ocean.toml`'s
-// `[roles]` table. A malformed config here is non-fatal for roles — the
-// daemon already validated + loaded the same file for MCP/hooks at runtime
-// construction, so a parse error would have surfaced there; if it somehow
-// doesn't parse now we log and fall back to an empty table (roles + advisor
-// simply off), never blocking startup.
-pub(super) fn load_model_roles(config_dir: &Path) -> HashMap<String, String> {
-    match ocean_agent::DaemonConfig::load(config_dir) {
-        Ok(cfg) => {
-            if !cfg.roles.is_empty() {
-                tracing::info!(
-                    role_count = cfg.roles.len(),
-                    advisor = cfg.advisor_model().is_some(),
-                    "loaded model roles from ocean.toml [roles]"
-                );
-            }
-            cfg.roles
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load [roles] from ocean.toml; roles disabled");
-            HashMap::new()
-        }
-    }
-}
 
 /// Decide which model alias the post-turn advisor runs on, given the per-turn
 /// override and the global `[roles]` table. Precedence:

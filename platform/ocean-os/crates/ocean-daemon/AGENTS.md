@@ -307,13 +307,18 @@ target.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`.
+- `startup::load_settings` reads `ocean.toml` once at the start, and later code
+  takes the values from `runtime.settings()`. Only project grants and approvals
+  are read again for each turn. `/health` lists what is
+  not in effect as `settings_problems`. Verify with
+  `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
   `mv`, `find` and `rsync`. Nothing may run before that call, and a process
   started under one of those names or from a guard folder, also through a link,
   must never become a daemon.
-  `startup::install_delete_guard` installs the guard before
-  `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
+  `startup::install_delete_guard` installs the guard before the runtime is
+  built; `/health` reports `delete_guard` without paths.
   Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
   macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
   command uses a new temporary `HOME` and first checks that it is not the

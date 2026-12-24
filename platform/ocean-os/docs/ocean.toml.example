@@ -1,6 +1,9 @@
 # Ocean daemon config — copy to <config_dir>/ocean.toml to activate.
 #   config_dir = $OCEAN_CONFIG_DIR, else $XDG_CONFIG_HOME/ocean-rs, else ~/.config/ocean-rs
 #
+# One mistake switches off one thing: what the daemon cannot use is left out,
+# logged and listed under `settings_problems` in /health. The rest still counts.
+#
 # This file is OPTIONAL. With no ocean.toml the daemon runs with built-in tools
 # only (read/write/edit/bash/ls/grep/glob/web_fetch/todo/component_*).
 #
@@ -64,9 +67,7 @@ command = "/path/to/any/plugin-or-local-adapter"
 timeout_secs = 15
 
 # Per-attempt provider round timeout ceilings in seconds (positive integers, >= 1).
-# Note: setting any key to 0 invalidates the entire ocean.toml without stopping
-# startup — the daemon logs an error, runs with built-in tools only, and drops
-# all ocean.toml timeout overrides, hooks, and MCP/offshore config.
+# A key set to 0 is left out.
 # Because this ceiling wraps each stream attempt inside the round-retry loop,
 # an interrupted attempt can be replayed once with a fresh budget plus backoff.
 # Resolution order: exact "provider/model" key -> provider key ->

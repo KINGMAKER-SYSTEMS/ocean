@@ -19,14 +19,24 @@ transcripts by session id.
 
 ## Local Contracts
 
-- `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
-  Verify focused changes with `cargo test -p ocean-agent config::tests`.
-- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
-  own, because a mistake elsewhere in that file must not drop protection. It
-  keeps valid entries and describes the rest in `problems` without their
-  values, which `/health` shows. Verify with
-  `cargo test --locked -p ocean-agent --lib delete_guard`.
+- `src/config.rs` owns what the sections of `ocean.toml` can say; a `validate`
+  there never quotes a value. `src/settings.rs` (`Settings::load`) is the only
+  reader. It never fails: it reads each section, and each entry of a list, on
+  its own, and turns what cannot be used into a `SettingsProblem`, which
+  `/health` shows without a credential. Two rules hold for every new section: a
+  broken one is off (never its default, which could allow more than the owner
+  wrote), and a mistake never approves anything. Add the section's name to
+  `SECTIONS`.
+- The daemon reads the file once at the start (`load_at_start`) and hands the
+  result to `AgentRuntime::with_settings`; that keeps the last good copy in the
+  state folder for a file that is not TOML. Project grants and approvals are
+  read again for each turn and never come from the copy.
+- An entry with an `on_failure` other than `continue` that is not in effect
+  makes `Settings::refusal` refuse every turn in `prompt_inner` with
+  `policy_hook_broken`, before anything is saved.
+  Verify all of this with
+  `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
+  and `cargo test --locked -p ocean-daemon --test settings_problems`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.

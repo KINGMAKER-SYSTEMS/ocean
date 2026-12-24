@@ -31,6 +31,9 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// The names `[[hooks.<event>]]` accepts.
+    pub const ALL: [Self; 1] = [HookEvent::Stop];
+
     pub fn as_str(self) -> &'static str {
         match self {
             HookEvent::Stop => "Stop",
@@ -50,13 +53,6 @@ impl HooksConfig {
         match event {
             HookEvent::Stop => &self.stop,
         }
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        for hook in &self.stop {
-            hook.validate(HookEvent::Stop)?;
-        }
-        Ok(())
     }
 
     pub fn count_for(&self, event: HookEvent) -> usize {
@@ -81,13 +77,11 @@ pub struct HookCommand {
 }
 
 impl HookCommand {
-    pub fn validate(&self, event: HookEvent) -> anyhow::Result<()> {
-        if self.command.trim().is_empty() {
-            anyhow::bail!(
-                "invalid [[hooks.{}]]: command cannot be empty",
-                event.as_str()
-            );
-        }
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.command.trim().is_empty(),
+            "`command` must not be empty"
+        );
         Ok(())
     }
 }
@@ -309,9 +303,7 @@ mod tests {
             hooks: HooksConfig,
         }
 
-        const ALL_EVENTS: &[HookEvent] = &[HookEvent::Stop];
-
-        for &event in ALL_EVENTS {
+        for event in HookEvent::ALL {
             let expected_key = match event {
                 HookEvent::Stop => "Stop",
             };
@@ -376,60 +368,18 @@ mod tests {
     }
 
     #[test]
-    fn validates_good_config_and_rejects_empty_command_with_event_name() {
-        assert!(HooksConfig::default().validate().is_ok());
-
-        let good_hook = HookCommand {
-            command: "node".into(),
-            args: vec![],
+    fn a_hook_needs_a_command() {
+        let hook = |command: &str| HookCommand {
+            command: command.into(),
+            args: vec!["--flag".into()],
             timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
             enabled: true,
         };
-        assert!(good_hook.validate(HookEvent::Stop).is_ok());
-
-        let valid = HooksConfig {
-            stop: vec![good_hook.clone()],
-        };
-        assert!(valid.validate().is_ok());
-
-        let invalid_whitespace = HooksConfig {
-            stop: vec![HookCommand {
-                command: "  \t\n ".into(),
-                args: vec![],
-                timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-                enabled: true,
-            }],
-        };
-        let error = invalid_whitespace.validate().unwrap_err().to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
-
-        let invalid_later_entry = HooksConfig {
-            stop: vec![
-                good_hook,
-                HookCommand {
-                    command: "   ".into(),
-                    args: vec!["--flag".into()],
-                    timeout_secs: 5,
-                    enabled: false,
-                },
-            ],
-        };
-        let error = invalid_later_entry.validate().unwrap_err().to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
-
-        let error = HookCommand {
-            command: "".into(),
-            args: vec![],
-            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-            enabled: true,
+        hook("node").validate().unwrap();
+        for blank in ["", "  \t\n "] {
+            let error = hook(blank).validate().unwrap_err().to_string();
+            assert!(error.contains("`command` must not be empty"), "{error}");
         }
-        .validate(HookEvent::Stop)
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
     }
 
     #[test]
