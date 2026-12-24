@@ -262,8 +262,8 @@ pub struct CompactResponse {
     pub ok: bool,
     pub session_id: SessionId,
     pub wall_ms: u64,
-    /// How many transcript messages were replaced by the summary. `0` on
-    /// failure and on the "nothing to compact" no-op.
+    /// How many messages the model now reads as a summary. All of them stay
+    /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
     pub stderr: String,
@@ -694,6 +694,9 @@ pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
 /// plainly that the daemon (not the operator) submitted the turn. Nobody typed
 /// such a message, so it does not count as one.
 pub const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
+/// What a continuation says when it holds the only copy of the request.
+pub const CONTINUATION_IN_FULL: &str =
+    "The request below was never saved to the transcript, so it is quoted in full.";
 
 /// The restart continuation (#635) the startup sweep owes a session whose
 /// ordinary turn it settled as interrupted. Written in the same save that
@@ -843,9 +846,9 @@ pub struct SessionDetail {
 
 /// Names one message of a session's transcript.
 ///
-/// An ordinary session keeps only its newest messages, so a row number alone
-/// comes to mean another message once a turn was saved. The message's own time
-/// finds it again.
+/// Earlier versions kept only the newest messages of a session, so a row number
+/// alone may mean another message than it did. The message's own time finds it
+/// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct TranscriptCursor {

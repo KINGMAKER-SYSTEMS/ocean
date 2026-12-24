@@ -630,7 +630,7 @@ Web surface session UI:
   place while rows land above it, and shows progress and the retry. A
   session's pages are in `daemon/session_pages.rs`, in front of the live
   window in `Daemon.turns`. They are named by the daemon's `transcript_start`,
-  an opaque cursor: row numbers move in a session that drops old messages. A
+  an opaque cursor: row numbers moved in sessions that earlier versions cut. A
   reconnect reads `from` the message the window began with, which keeps the
   pages in front of it; if the daemon begins elsewhere, they are dropped. A live
   component frame reaches those pages too. Clear a transcript only through
