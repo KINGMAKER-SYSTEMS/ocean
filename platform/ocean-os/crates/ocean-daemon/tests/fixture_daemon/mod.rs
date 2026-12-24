@@ -1,35 +1,62 @@
-//! The real daemon on a folder of its own, for one turn of the fake provider.
+//! The real daemon on a folder of its own, with the fake provider.
 
 use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
 };
 
 use serde_json::{json, Value};
 
-struct Daemon(Child);
+pub struct Daemon {
+    process: Child,
+    pub base: String,
+    pub client: reqwest::Client,
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
-/// Start a daemon on `root`, run one turn of the fake provider through it, stop
-/// it normally and return what its output file, `daemon.log`, holds then.
-/// `configure` may change how it starts.
-pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -> String {
+impl Daemon {
+    pub async fn get(&self, path: &str) -> Option<Value> {
+        let response = self.client.get(format!("{}{path}", self.base));
+        let response = response.send().await.ok()?;
+        response.error_for_status().unwrap().json().await.ok()
+    }
+
+    /// Ask the daemon to stop, as a supervisor does, and wait until it ended.
+    pub async fn stop(&mut self) -> ExitStatus {
+        // SAFETY: the daemon is a child that nobody waited for yet.
+        let asked = unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(asked, 0);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(ended) = self.process.try_wait().unwrap() {
+                    break ended;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the daemon never stopped")
+    }
+}
+
+/// Start a daemon on `root` whose output goes to `daemon.log` there, and wait
+/// until it serves. `configure` may change how it starts.
+pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
     drop(reservation);
-    let log = root.join("daemon.log");
     let output = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log)
+        .open(root.join("daemon.log"))
         .unwrap();
     let member = format!("fixture-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
@@ -59,25 +86,22 @@ pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -
         .stdout(output.try_clone().unwrap())
         .stderr(output);
     configure(&mut command);
-    let mut daemon = Daemon(command.spawn().unwrap());
-
-    let base = format!("http://{address}");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let get = async |path: &str| -> Option<Value> {
-        let response = client.get(format!("{base}{path}")).send().await.ok()?;
-        response.error_for_status().unwrap().json().await.ok()
+    let mut daemon = Daemon {
+        process: command.spawn().unwrap(),
+        base: format!("http://{address}"),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap(),
     };
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(
-                daemon.0.try_wait().unwrap().is_none(),
+                daemon.process.try_wait().unwrap().is_none(),
                 "fixture daemon exited"
             );
-            if let Some(identity) = get("/v1/identity").await {
+            if let Some(identity) = daemon.get("/v1/identity").await {
                 assert_eq!(identity["member_id"], member, "not the fixture daemon");
                 break;
             }
@@ -86,10 +110,17 @@ pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -
     })
     .await
     .expect("fixture daemon startup");
-    assert_eq!(get("/health").await.unwrap()["ok"], true);
+    assert_eq!(daemon.get("/health").await.unwrap()["ok"], true);
+    daemon
+}
 
-    let turn: Value = client
-        .post(format!("{base}/v1/agent/turns"))
+/// [`start`] a daemon, run one turn through it, stop it and return what
+/// `daemon.log` holds then.
+pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -> String {
+    let mut daemon = start(root, configure).await;
+    let turn: Value = daemon
+        .client
+        .post(format!("{}/v1/agent/turns", daemon.base))
         .json(&json!({"prompt": "ping", "cwd": root, "client_type": "test"}))
         .send()
         .await
@@ -100,24 +131,15 @@ pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -
     assert_eq!(turn["ok"], true, "{turn}");
     let session = format!("/v1/sessions/{}", turn["session_id"].as_str().unwrap());
     tokio::time::timeout(Duration::from_secs(30), async {
-        while get(&session).await.unwrap()["session"]["last_turn_status"] != "completed" {
+        while daemon.get(&session).await.unwrap()["session"]["last_turn_status"] != "completed" {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the turn never completed");
 
-    // SAFETY: the daemon is a child that nobody waited for yet.
-    let asked = unsafe { libc::kill(daemon.0.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(asked, 0);
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while daemon.0.try_wait().unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the daemon never stopped");
-    std::fs::read_to_string(log).unwrap()
+    daemon.stop().await;
+    std::fs::read_to_string(root.join("daemon.log")).unwrap()
 }
 
 pub fn fixture_root(fixture: &tempfile::TempDir) -> PathBuf {

@@ -2,11 +2,11 @@
 //! and has a watchdog, unless it was started without a supervisor on purpose.
 #![cfg(unix)]
 
-mod one_turn;
+mod fixture_daemon;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-use one_turn::{fixture_root, serve_one_turn};
+use fixture_daemon::{fixture_root, serve_one_turn};
 
 const LOGS: &str = ".local/state/ocean/logs";
 const WATCHED: &str = "watchdog started";
