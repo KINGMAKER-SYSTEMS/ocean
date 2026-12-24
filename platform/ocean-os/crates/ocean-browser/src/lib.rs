@@ -232,7 +232,12 @@ impl BrowserHandle {
                 y: layout.y,
                 width: layout.width,
                 height: layout.height,
-                scale: perception::capture_scale(layout.width, layout.dpr, max_width),
+                scale: perception::capture_scale(
+                    layout.width,
+                    layout.height,
+                    layout.dpr,
+                    max_width,
+                ),
             };
             let params = CaptureScreenshotParams::builder()
                 .format(CaptureScreenshotFormat::Jpeg)

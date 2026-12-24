@@ -27,7 +27,7 @@ use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus,
 };
 pub(crate) use ocean_core::CONTINUATION_MARKER;
-use ocean_core::{PendingContinuation, RequestId, SessionId};
+use ocean_core::{PendingContinuation, RequestId, SessionId, CONTINUATION_IN_FULL};
 use serde_json::json;
 
 use super::{agent_turn_admission, emit_agent, AppState};
@@ -50,7 +50,7 @@ pub(crate) fn continuation_prompt(context: &str, full_request: bool) -> String {
         .replace(CLOSE_TAG, "</interrupted_request_>")
         .replace(OPEN_TAG, "<interrupted_request_>");
     let provenance = if full_request {
-        "The request below was never saved to the transcript, so it is quoted in full."
+        CONTINUATION_IN_FULL
     } else {
         "The request below is an excerpt; the full request is earlier in the transcript."
     };
