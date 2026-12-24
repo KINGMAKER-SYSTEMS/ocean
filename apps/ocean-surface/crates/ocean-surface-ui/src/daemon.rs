@@ -19,7 +19,7 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
 
-use futures_util::future::{abortable, select, AbortHandle, Either, LocalBoxFuture};
+use futures_util::future::{select, Either, LocalBoxFuture};
 use futures_util::{FutureExt, StreamExt};
 use gloo_net::eventsource::futures::EventSource;
 use gloo_net::eventsource::State as EventSourceState;
@@ -39,6 +39,12 @@ use crate::agent_events_reset::{
 };
 use crate::canvas::CanvasContext;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
+use crate::permission::{permission_details, PermissionDetail};
+
+mod session_pages;
+
+pub use session_pages::{fetch_run_turns, OlderTurns};
+use session_pages::{fetch_session, SESSION_PAGE};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -86,22 +92,6 @@ pub(crate) fn encode_path_segment(s: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(target_arch = "wasm32")]
-fn now_millis() -> f64 {
-    js_sys::Date::now()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn now_millis() -> f64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after Unix epoch")
-        .as_secs_f64()
-        * 1000.0
 }
 
 // Browsers cap concurrent HTTP/1.1 connections per origin. Each focused
@@ -1186,8 +1176,10 @@ pub struct PendingPermission {
     pub session_id: String,
     pub tool: String,
     pub reason: String,
-    /// Pretty-printed args summary for display.
-    pub args_summary: String,
+    /// Every field of the call, one entry per line of text.
+    pub details: Vec<String>,
+    /// Only a person who saw the details may allow this one.
+    pub person_required: bool,
     /// True once a decision POST is in flight, so the buttons can disable.
     pub deciding: bool,
     /// The daemon request id that raised this gate. The daemon mints
@@ -1411,8 +1403,8 @@ impl PermissionView {
 /// The control-plane event envelope on `/v1/events`. Unlike `/v1/agent/events`
 /// (which streams `AgentTurnEvent` and serializes only the inner event), this
 /// stream serializes the FULL `EventEnvelope`, so `permission_id` / `session_id`
-/// ride alongside the flattened `OceanEvent`. We only model the two permission
-/// frames; every other `type` falls into `Other` and is ignored.
+/// ride alongside the flattened `OceanEvent`. We only model the frames in
+/// [`CONTROL_EVENT_NAMES`]; every other `type` falls into `Other` and is ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlEvent {
@@ -1431,6 +1423,8 @@ enum ControlEvent {
         reason: String,
         #[serde(default)]
         args: Value,
+        #[serde(default)]
+        person_required: bool,
     },
     PermissionDecision {
         #[serde(default)]
@@ -1438,8 +1432,35 @@ enum ControlEvent {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// Not about one session, so every open page shows it.
+    DeviceChange {
+        what: DeviceChangeKind,
+        name: String,
+        sign_in: String,
+    },
     #[serde(other)]
     Other,
+}
+
+/// The SSE names of the frames [`ControlEvent`] models.
+const CONTROL_EVENT_NAMES: [&str; 3] =
+    ["permission_request", "permission_decision", "device_change"];
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceChangeKind {
+    Waiting,
+    Connected,
+    Removed,
+}
+
+fn device_change_line(what: DeviceChangeKind, name: &str, sign_in: &str) -> String {
+    let happened = match what {
+        DeviceChangeKind::Waiting => "A device asks to connect",
+        DeviceChangeKind::Connected => "Device connected",
+        DeviceChangeKind::Removed => "Device removed",
+    };
+    format!("{happened}: {name}, signed in as {sign_in}")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2251,6 +2272,8 @@ pub struct Daemon {
     /// True only after proxy configuration or the host fallback is resolved.
     pub endpoint_ready: RwSignal<bool>,
     pub turns: RwSignal<Vec<Turn>>,
+    /// The part of a long session before `turns`.
+    pub older_turns: OlderTurns,
     pub streaming: RwSignal<bool>,
     pub session_id: RwSignal<Option<String>>,
     pub status: RwSignal<String>,
@@ -2259,6 +2282,8 @@ pub struct Daemon {
     /// carry the same detail inline (design doc §3 Failure surfaces). The view
     /// shows the tooltip only while `status` equals the stored concise string.
     pub status_detail: RwSignal<Option<(String, String)>>,
+    /// The last thing that happened to a connected device, until dismissed.
+    pub device_notice: RwSignal<Option<String>>,
     pub cwd: RwSignal<String>,
     /// Whether the proxy reports a usable xAI key (voice STT/TTS available).
     /// Rendered independently of the SSE `status` string so it isn't clobbered
@@ -2314,6 +2339,8 @@ pub struct Daemon {
     pub session_title: RwSignal<String>,
     /// Fetched session list from the daemon.
     pub session_list: RwSignal<Vec<SessionSummary>>,
+    /// What it means when that list is empty.
+    pub session_list_state: RwSignal<SessionListState>,
     /// Global newest-request generation shared by the thin refresh spawner and the
     /// sessions-panel A1 poll rail. Only the latest claimant may replace
     /// `session_list`, so overlapping paginated drains cannot land out of order.
@@ -2386,44 +2413,10 @@ pub struct Daemon {
     /// `browser_activity` event itself only carries `{ active }`, so we derive
     /// the action label from the tool-call stream (OCEAN-92).
     pub browser_last_action: RwSignal<Option<String>>,
-    // ── TASK-46: sync_pending — mid-turn content recovery on fresh attach ──────
-    //
-    // When a surface attaches or reconnects during an active turn, we enter
-    // generation+session-scoped sync_pending: committed snapshot renders
-    // immediately, partial active-turn tail is suppressed, and a bounded
-    // abortable detail poll runs until terminal state, then atomically replaces
-    // the transcript. Zero daemon changes. See `.stitchpad/artifacts/`.
-    //
-    /// True while the sync_pending poll is active — the apply_event suppression
-    /// gate and the UI "syncing current turn" affordance both read this.
-    pub sync_pending: RwSignal<bool>,
-    /// Monotonic sync cycle counter, never read from `sse_generation`, never
-    /// decremented. `stop_sync_poll` bumps it; every async write and
-    /// `in_flight` release must match the captured value. ABA-proof.
-    sync_cycle: RwSignal<u64>,
-    /// Poll interval handle (leptos `set_interval_with_handle`). Cleared on
-    /// stop/stalled/switch.
-    sync_interval: RwSignal<Option<IntervalHandle>>,
-    /// Abort handle for the in-flight detail fetch so a switch/close can cancel
-    /// it immediately without waiting for the HTTP request to settle.
-    sync_fetch_abort: RwSignal<Option<AbortHandle>>,
-    /// Prevents overlapping poll ticks. Set before the fetch spawns, cleared
-    /// after the fetch settles (success/error/abort). A tick that sees this
-    /// true skips — the in-flight fetch will release it.
-    sync_in_flight: RwSignal<bool>,
-    /// Absolute deadline (`now_millis()` ms). When the current time
-    /// exceeds this, the poll transitions to stalled and stops ticking.
-    /// Checked BEFORE the `in_flight` guard so a hung fetch cannot block the
-    /// timeout from being observed.
-    pub sync_deadline: RwSignal<Option<f64>>,
     /// Monotonic revision of admitted session metadata, transcript, pinned content
     /// and turn lifecycle mutations. A full snapshot cannot overwrite any frame
     /// admitted after its read began; recovery retries after a quiet window.
     activity_revision: RwSignal<u64>,
-    /// Edge-safe kick counter for the sync poll. Bumped by `TurnFinished` during
-    /// sync_pending so the live SSE frame triggers an immediate detail refetch
-    /// without waiting for the next 2s interval tick. An Effect watches this.
-    sync_poll_kick: RwSignal<u64>,
     /// Permission requests awaiting an allow/deny decision, oldest first. Each
     /// blocks its turn on the daemon until decided. Populated from the
     /// `/v1/events` control stream (`permission_request`) and cleared on
@@ -2689,11 +2682,21 @@ impl SessionRunState {
     }
 }
 
+/// Whether the daemon has told which sessions there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionListState {
+    /// It has not answered yet.
+    Loading,
+    /// It has not, and the last attempt failed.
+    Failed,
+    Loaded,
+}
+
 /// Summary of a session, matching the daemon's AgentSessionSummary. `cwd`,
 /// `workspace_root`, and `owning_project` are all `#[serde(default)]` — an
 /// old daemon serves only `cwd`, and the sessions panel groups on whatever
 /// project signal is present (owning_project first, else root match).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
@@ -2745,6 +2748,17 @@ struct SessionDetail {
     cwd: Option<String>,
     #[serde(default)]
     transcript: Vec<SessionTranscriptEntry>,
+    /// The message `transcript` begins with, in the daemon's own words. Absent
+    /// from a daemon that always sends the whole session.
+    #[serde(default)]
+    transcript_start: Option<String>,
+    /// Whether there are messages before `transcript`.
+    #[serde(default)]
+    has_older: bool,
+    /// Calls behind the components that were drawn before `transcript` and are
+    /// still on screen.
+    #[serde(default)]
+    components: Vec<SessionToolContext>,
     /// Per-message tool-call/result context the daemon derives alongside the
     /// transcript. We read it to recover `component_render` props on reconnect:
     /// `ComponentRender` is an SSE-only side-channel event that is never folded
@@ -2834,6 +2848,27 @@ struct PermissionStatusWire {
     reason: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    person_required: bool,
+}
+
+impl PermissionStatusWire {
+    fn into_card(self, session_id: &str) -> PendingPermission {
+        PendingPermission {
+            permission_id: self.permission_id,
+            session_id: session_id.to_string(),
+            tool: self.tool,
+            reason: self.reason,
+            details: detail_lines(&self.args),
+            person_required: self.person_required,
+            deciding: false,
+            // Carry the originating request id so decision authority can
+            // be resolved per card; `actionable` is stamped on apply from
+            // the local authority map (TASK-44, finding 4).
+            request_id: self.request_id,
+            actionable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2866,17 +2901,6 @@ struct SessionToolContext {
     arguments: Option<serde_json::Value>,
 }
 
-/// Outcome of `commit_session_projection`.
-///
-/// New session projections always return `Terminal` after committing the full
-/// daemon transcript. `Live` remains only for the retired TASK-46 poll cleanup
-/// path; session switches and reconnects no longer enter that quarantine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProjectionOutcome {
-    Terminal,
-    Live,
-}
-
 const SESSION_PROJECTION_RETIRED: &str = "session projection superseded";
 
 const SESSION_PROJECTION_ACTIVITY_CHANGED: &str =
@@ -2905,10 +2929,12 @@ impl Daemon {
             url: RwSignal::new(String::new()),
             endpoint_ready: RwSignal::new(false),
             turns: RwSignal::new(Vec::new()),
+            older_turns: OlderTurns::new(),
             streaming: RwSignal::new(false),
             session_id: RwSignal::new(None),
             status: RwSignal::new("disconnected".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -2932,6 +2958,7 @@ impl Daemon {
             awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
+            session_list_state: RwSignal::new(SessionListState::Loading),
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
@@ -2981,14 +3008,7 @@ impl Daemon {
             project_create_pending: RwSignal::new(false),
             project_create_error: RwSignal::new(None),
             preview_file_intent: RwSignal::new(None),
-            sync_pending: RwSignal::new(false),
-            sync_cycle: RwSignal::new(0),
-            sync_interval: RwSignal::new(None),
-            sync_fetch_abort: RwSignal::new(None),
-            sync_in_flight: RwSignal::new(false),
-            sync_deadline: RwSignal::new(None),
             activity_revision: RwSignal::new(0),
-            sync_poll_kick: RwSignal::new(0),
         };
         match native {
             Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(config)),
@@ -3009,10 +3029,12 @@ impl Daemon {
             url: RwSignal::new("http://127.0.0.1:4780".into()),
             endpoint_ready: RwSignal::new(false),
             turns: RwSignal::new(Vec::new()),
+            older_turns: OlderTurns::new(),
             streaming: RwSignal::new(false),
             session_id: RwSignal::new(None),
             status: RwSignal::new("dummy".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -3036,6 +3058,7 @@ impl Daemon {
             awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
+            session_list_state: RwSignal::new(SessionListState::Loading),
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
@@ -3079,14 +3102,7 @@ impl Daemon {
             project_create_pending: RwSignal::new(false),
             project_create_error: RwSignal::new(None),
             preview_file_intent: RwSignal::new(None),
-            sync_pending: RwSignal::new(false),
-            sync_cycle: RwSignal::new(0),
-            sync_interval: RwSignal::new(None),
-            sync_fetch_abort: RwSignal::new(None),
-            sync_in_flight: RwSignal::new(false),
-            sync_deadline: RwSignal::new(None),
             activity_revision: RwSignal::new(0),
-            sync_poll_kick: RwSignal::new(0),
         }
     }
 
@@ -3254,7 +3270,6 @@ impl Daemon {
         open_streams: impl FnOnce(&Self),
         hydrate: impl FnOnce(&Self, String, u64),
     ) {
-        self.stop_sync_poll();
         open_streams(self);
         if let Some(id) = self.session_id.get_untracked() {
             hydrate(self, id, self.sse_generation.get_untracked());
@@ -3289,8 +3304,6 @@ impl Daemon {
         // restore title/cwd) after a stream gap — see the rehydrate call below.
         let session_title = self.session_title;
         let cwd = self.cwd;
-        let sync_pending = self.sync_pending;
-        let sync_poll_kick = self.sync_poll_kick;
         let activity_revision = self.activity_revision;
         let pinned_widgets = self.pinned_widgets;
         #[cfg(target_arch = "wasm32")]
@@ -3356,21 +3369,11 @@ impl Daemon {
                 // atomic commit either way (TASK-44, finding 3, and the 13:45
                 // Tauri/web split it reproduces).
                 if connected_once {
-                    match daemon
+                    if let Err(error) = daemon
                         .recover_session_projection(&active_session_id, generation)
                         .await
                     {
-                        Ok(ProjectionOutcome::Terminal) => {
-                            // Terminal — nothing to sync.
-                            daemon.stop_sync_poll();
-                        }
-                        Ok(ProjectionOutcome::Live) => {
-                            // Live turn — start the sync_pending poll.
-                            daemon.start_sync_poll(active_session_id.clone(), generation);
-                        }
-                        Err(error) => {
-                            log::warn!("reconnect projection commit skipped: {error}");
-                        }
+                        log::warn!("reconnect projection commit skipped: {error}");
                     }
                     // A session switch can land while the reconnect snapshot is
                     // awaiting HTTP. Do not let that stale task install its old
@@ -3595,6 +3598,7 @@ impl Daemon {
                     apply_event(
                         &evt,
                         turns,
+                        daemon.older_turns,
                         session_id,
                         streaming,
                         status,
@@ -3608,8 +3612,6 @@ impl Daemon {
                         canvas_patches,
                         pinned_widgets,
                         awaiting_session_adoption,
-                        sync_pending,
-                        sync_poll_kick,
                         activity_revision,
                         session_title,
                         cwd,
@@ -3638,12 +3640,13 @@ impl Daemon {
     }
 
     /// Subscribe to the daemon's control stream `/v1/events` for permission
-    /// frames, scoped to `active_session_id` and the current SSE `generation`.
+    /// frames, scoped to `active_session_id` and the current SSE `generation`,
+    /// and for changes to the connected devices.
     ///
     /// `EventSource` delivers frames by their `event:` name, so we subscribe to
-    /// `permission_request` and `permission_decision` by name (the same per-name
-    /// pattern the agent stream uses). The control stream is NOT session-scoped
-    /// server-side, so we drop any frame whose envelope `session_id` isn't ours.
+    /// each of [`CONTROL_EVENT_NAMES`] (the same per-name pattern the agent
+    /// stream uses). The control stream is NOT session-scoped server-side, so we
+    /// drop any permission frame whose envelope `session_id` isn't ours.
     /// When gating is off the daemon never emits these, so this stream just sits
     /// idle — no behavior change for the ungated path.
     fn connect_permission_stream(&self, active_session_id: String, generation: u64) {
@@ -3655,6 +3658,7 @@ impl Daemon {
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
         let decision_authority = self.decision_authority;
+        let device_notice = self.device_notice;
         // Handle for the post-reconnect reconciliation: a reopened control
         // stream has a gap, so a permission_request/decision emitted while it was
         // down is gone. Reconcile the durable /v1/permissions registry after each
@@ -3693,7 +3697,7 @@ impl Daemon {
 
                 let mut subs = Vec::new();
                 let mut sub_err = false;
-                for name in ["permission_request", "permission_decision"] {
+                for name in CONTROL_EVENT_NAMES {
                     match es.subscribe(name) {
                         Ok(s) => subs.push(s),
                         Err(_) => {
@@ -3772,6 +3776,15 @@ impl Daemon {
                     let Ok(evt) = serde_json::from_str::<ControlEvent>(&data) else {
                         continue;
                     };
+                    if let ControlEvent::DeviceChange {
+                        what,
+                        name,
+                        sign_in,
+                    } = &evt
+                    {
+                        device_notice.set(Some(device_change_line(*what, name, sign_in)));
+                        continue;
+                    }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
                     let authority = decision_authority.get_untracked();
                     apply_control_event(&evt, &active_session_id, pending, tombstones, &authority);
@@ -3803,7 +3816,10 @@ impl Daemon {
     /// verify the decision comes from this surface and not a sniffed replay.
     /// On success the entry is removed; the daemon also broadcasts a
     /// `permission_decision` frame which removes it too (whichever lands first).
-    pub fn decide_permission(&self, permission_id: String, allow: bool) {
+    ///
+    /// `by_person` belongs only to a click on the card that shows the whole call:
+    /// the daemon lets nothing else allow a call that needs a person.
+    pub fn decide_permission(&self, permission_id: String, allow: bool, by_person: bool) {
         let url = self.url.get_untracked();
         let status = self.status;
         let pending = self.permission_view;
@@ -3872,12 +3888,7 @@ impl Daemon {
             );
             // Replay the request-bound decision token so the daemon's OCEAN-185
             // gate can verify this decision came from the turn submitter.
-            let decision = if allow { "allow" } else { "deny" };
-            let body = json!({
-                "permission_id": permission_id,
-                "decision": decision,
-                "decision_token": token,
-            });
+            let body = permission_decision_body(&permission_id, allow, by_person, &token);
             let res = Request::post(&post_url)
                 .header("content-type", "application/json")
                 .json(&body);
@@ -4324,11 +4335,10 @@ impl Daemon {
     }
 
     /// Send a voice-orb transcript. Identical to [`send_prompt`] except the turn
-    /// is tagged `client_type="leo-voice"` so the daemon's voice system prompt
-    /// (`voice_surface_prompt`, routed on `client_type == "leo-voice"`) applies —
-    /// concise, speakable replies with no visual components. Without this the
-    /// transcript would be tagged `surface-web`/`surface-extension` like a typed
-    /// message and that voice guidance would be unreachable (OCEAN-181).
+    /// is tagged `client_type="leo-voice"`, so the agent is told that its reply
+    /// is read aloud. Without this the transcript would be tagged
+    /// `surface-web`/`surface-extension` like a typed message and the agent would
+    /// not know (OCEAN-181).
     pub fn send_voice_prompt(&self, prompt: String) {
         if prompt.trim().is_empty() {
             return;
@@ -4760,6 +4770,7 @@ impl Daemon {
                             // and any in-flight publisher is superseded. Does not
                             // touch `turns`, so the prompt is not re-echoed.
                             daemon.retire_permission_state();
+                            daemon.older_turns.meet(None, false);
                             status.set("session expired — starting fresh".into());
                             daemon.dispatch_prompt(prompt, true, client_type);
                             return;
@@ -4830,18 +4841,34 @@ impl Daemon {
         claimed
     }
 
-    /// Replace `session_list` only when `claimed` is still the newest global
-    /// request. This check and write are synchronous on the WASM event loop.
+    /// Take the outcome of a complete list request only when `claimed` is still
+    /// the newest global one. This check and write are synchronous on the WASM
+    /// event loop. A failed request keeps the last list, and one that returns
+    /// the same list redraws nothing.
     pub(crate) fn store_sessions_if_current(
         &self,
         claimed: u64,
-        sessions: Vec<SessionSummary>,
-    ) -> bool {
+        outcome: Result<Vec<SessionSummary>, String>,
+    ) {
         if !session_fetch_ticket_is_current(self.session_fetch_ticket.get_untracked(), claimed) {
-            return false;
+            return;
         }
-        self.session_list.set(sessions);
-        true
+        match outcome {
+            Ok(sessions) => {
+                self.session_list.maybe_update(|list| {
+                    let changed = *list != sessions;
+                    *list = sessions;
+                    changed
+                });
+                self.session_list_state.set(SessionListState::Loaded);
+            }
+            Err(error) => {
+                log::warn!("session list did not load: {error}");
+                if self.session_list_state.get_untracked() == SessionListState::Loading {
+                    self.session_list_state.set(SessionListState::Failed);
+                }
+            }
+        }
     }
 
     /// Fetch the complete session list through the thin refresh spawner. It
@@ -4850,12 +4877,8 @@ impl Daemon {
         let claimed = self.claim_session_fetch_ticket();
         let daemon = self.clone();
         spawn_local(async move {
-            match daemon.fetch_all_sessions().await {
-                Ok(all) => {
-                    let _ = daemon.store_sessions_if_current(claimed, all);
-                }
-                Err(e) => log::warn!("sessions fetch error: {e}"),
-            }
+            let outcome = daemon.fetch_all_sessions().await;
+            daemon.store_sessions_if_current(claimed, outcome);
         });
     }
 
@@ -5344,334 +5367,6 @@ impl Daemon {
         });
     }
 
-    // ── TASK-46: sync_pending helpers ──────────────────────────────────────────
-    //
-    // On first attach/reconnect where detail state is Running/WaitingForPermission/
-    // Cancelling: committed snapshot renders immediately, partial active-turn tail
-    // is suppressed, bounded abortable detail poll runs until terminal state.
-
-    /// Stop the sync_pending poll: abort in-flight fetch, clear interval, bump
-    /// sync_cycle, clear in_flight, clear deadline, clear sync_pending flag.
-    /// Idempotent — safe to call when no poll is active.
-    fn stop_sync_poll(&self) {
-        if let Some(h) = self.sync_fetch_abort.get_untracked() {
-            h.abort();
-            self.sync_fetch_abort.set(None);
-        }
-        if let Some(handle) = self.sync_interval.get_untracked() {
-            handle.clear();
-            self.sync_interval.set(None);
-        }
-        self.sync_cycle.update(|g| *g = g.wrapping_add(1));
-        self.sync_in_flight.set(false);
-        self.sync_deadline.set(None);
-        self.sync_pending.set(false);
-    }
-
-    /// Enter sync_pending mode for `(session_id, sse_generation)`. Commit the
-    /// committed transcript immediately (already done by the caller), set the
-    /// sync_pending flag, and start the bounded abortable detail poll at 2s
-    /// intervals until the turn becomes terminal or the 5-minute deadline is
-    /// reached (→ stalled with explicit refresh affordance).
-    ///
-    /// Must be called ONLY when the caller already committed the quarantined
-    /// projection and the sync_pending flag is false (not already polling).
-    fn start_sync_poll(&self, session_id: String, generation: u64) {
-        // Stop any prior poll first (idempotent — no-op if none active).
-        self.stop_sync_poll();
-
-        let sync_cycle = self.sync_cycle.get_untracked();
-        self.sync_pending.set(true);
-
-        // 5-minute absolute deadline in js_sys milliseconds.
-        let deadline = now_millis() + 300_000.0;
-        self.sync_deadline.set(Some(deadline));
-
-        // Kick counter effect: TurnFinished bumps sync_poll_kick; when it
-        // changes, we fire an immediate poll tick.
-        let kick = self.sync_poll_kick;
-        let sync_pending = self.sync_pending;
-        let d_kick = self.clone();
-        let s_kick = session_id.clone();
-        Effect::new(move |_| {
-            // Read the kick counter — the effect re-runs on change.
-            let _current = kick.get();
-            // Only fire when sync_pending is still active; the effect outlives
-            // the interval and could fire after stop_sync_poll cleared the flag.
-            if !sync_pending.get_untracked() {
-                return;
-            }
-            let d2 = d_kick.clone();
-            let s2 = s_kick.clone();
-            spawn_local(async move {
-                d2.sync_poll_tick(&s2, generation, sync_cycle).await;
-            });
-        });
-
-        // Set up the 2s interval poll.
-        let d_interval = self.clone();
-        let s_interval = session_id.clone();
-        match set_interval_with_handle(
-            move || {
-                let d = d_interval.clone();
-                let s = s_interval.clone();
-                spawn_local(async move {
-                    d.sync_poll_tick(&s, generation, sync_cycle).await;
-                });
-            },
-            std::time::Duration::from_secs(2),
-        ) {
-            Ok(handle) => {
-                self.sync_interval.set(Some(handle));
-            }
-            Err(err) => {
-                log::error!("sync_poll interval creation failed: {err:?}");
-                self.sync_pending.set(false);
-            }
-        }
-    }
-
-    /// Keyed cleanup guard shared by both `sync_poll_tick` completion arms.
-    ///
-    /// Returns `true` iff `(sse_generation, session_id, sync_cycle)` still
-    /// match current — only a *matching* completion may clear the abort
-    /// handle and in-flight flag. A **retired** completion (cycle bumped by
-    /// a `stop_sync_poll` + restart) must leave the newer cycle's signals
-    /// intact.
-    ///
-    /// On match this is the **sole** authority for both
-    /// `sync_fetch_abort` (→ `None`) and `sync_in_flight` (→ `false`).
-    /// There is no separate trailing `sync_in_flight` clear — all callers
-    /// route through this helper.
-    fn release_sync_fetch(&self, session_id: &str, sse_generation: u64, sync_cycle: u64) -> bool {
-        let matched = self.sse_generation.get_untracked() == sse_generation
-            && self.session_id.get_untracked().as_deref() == Some(session_id)
-            && self.sync_cycle.get_untracked() == sync_cycle;
-
-        if !matched {
-            return false; // retired — touch nothing
-        }
-
-        // Matching completion: release both signals.
-        self.sync_fetch_abort.set(None);
-        self.sync_in_flight.set(false);
-        true
-    }
-
-    /// One tick of the sync_poll: fetch the session detail, check guards,
-    /// quarantine if live, atomically commit if terminal. Gen-gated — stale
-    /// generations are rejected.
-    async fn sync_poll_tick(&self, session_id: &str, sse_generation: u64, sync_cycle: u64) {
-        // Guard 1: generation + session match.
-        if self.sse_generation.get_untracked() != sse_generation
-            || self.session_id.get_untracked().as_deref() != Some(session_id)
-            || self.sync_cycle.get_untracked() != sync_cycle
-        {
-            return;
-        }
-
-        // Guard 2: deadline check BEFORE in_flight — a hung fetch cannot block
-        // timeout from being observed.
-        if let Some(deadline) = self.sync_deadline.get_untracked() {
-            if now_millis() > deadline {
-                // Deadline exceeded — transition to stalled.
-                self.stop_sync_poll();
-                self.sync_pending.set(true); // re-enable for stalled affordance
-                self.status
-                    .set("turn still active — refresh available".into());
-                return;
-            }
-        }
-
-        // Guard 3: prevent overlapping ticks.
-        if self.sync_in_flight.get_untracked() {
-            return;
-        }
-        self.sync_in_flight.set(true);
-
-        // Abortable fetch. Capture the activity revision before the await: an
-        // admitted TurnStarted/TurnFinished retires this snapshot even when the
-        // focused session and SSE generation remain unchanged.
-        let snapshot_activity_revision = self.activity_revision.get_untracked();
-        let url = self.url.get_untracked();
-        let get_url = format!(
-            "{}/v1/sessions/{}",
-            url.trim_end_matches('/'),
-            encode_path_segment(session_id)
-        );
-        let (fut, abort_handle) = abortable(Self::fetch_session_detail_for_sync_impl(
-            self.clone(),
-            session_id.to_string(),
-            get_url,
-            sse_generation,
-            sync_cycle,
-            snapshot_activity_revision,
-        ));
-        self.sync_fetch_abort.set(Some(abort_handle));
-
-        match fut.await {
-            Ok(outcome) => {
-                // Keyed guard — only a matching-cycle completion may touch
-                // the abort handle or in_flight. Retired completions return
-                // early, leaving the newer cycle's signals intact.
-                if !self.release_sync_fetch(session_id, sse_generation, sync_cycle) {
-                    return;
-                }
-                match outcome {
-                    ProjectionOutcome::Terminal => {
-                        // Turn finished — atomically replaced by the fetch, clear sync.
-                        self.stop_sync_poll();
-                        self.status.set("connected".into());
-                    }
-                    ProjectionOutcome::Live => {
-                        // Still running — keep polling.
-                    }
-                }
-            }
-            Err(_aborted) => {
-                // Release the handle + in_flight only if this cycle still
-                // matches; a retired abort must not clear the newer cycle's
-                // signals.
-                self.release_sync_fetch(session_id, sse_generation, sync_cycle);
-            }
-        }
-    }
-
-    /// Fetch the session detail and commit with quarantine. Associated fn (not
-    /// `&self` — takes a clone to survive the abortable wrapper). Returns the
-    /// outcome for the tick to act on.
-    async fn fetch_session_detail_for_sync_impl(
-        self,
-        session_id: String,
-        get_url: String,
-        sse_generation: u64,
-        sync_cycle: u64,
-        snapshot_activity_revision: u64,
-    ) -> ProjectionOutcome {
-        let resp = match Request::get(&get_url).send().await {
-            Ok(r) => r,
-            Err(error) => {
-                log::warn!("sync_poll fetch error: {error}");
-                return ProjectionOutcome::Live; // retry next tick
-            }
-        };
-        if !resp.ok() {
-            log::warn!("sync_poll fetch rejected: {}", resp.status());
-            return ProjectionOutcome::Live;
-        }
-        let response = match resp.json::<SessionDetailResponse>().await {
-            Ok(r) => r,
-            Err(error) => {
-                log::warn!("sync_poll decode error: {error}");
-                return ProjectionOutcome::Live;
-            }
-        };
-        if !response.ok {
-            log::warn!("sync_poll daemon error: {:?}", response.error);
-            return ProjectionOutcome::Live;
-        }
-        let Some(detail) = response.session else {
-            log::warn!("sync_poll: session detail missing");
-            return ProjectionOutcome::Live;
-        };
-        if detail.id != session_id {
-            log::warn!("sync_poll: session id mismatch");
-            return ProjectionOutcome::Live;
-        }
-
-        // Final admission happens inside the fetch helper, immediately before
-        // any signal writes. The caller's post-await check is intentionally not
-        // sufficient: this helper used to publish first and discover staleness
-        // only after returning.
-        self.try_commit_sync_snapshot(
-            &detail,
-            &session_id,
-            sse_generation,
-            sync_cycle,
-            snapshot_activity_revision,
-        )
-    }
-
-    /// Admission-gated commit of a parsed sync-poll snapshot. Returns
-    /// [`ProjectionOutcome::Live`] when the snapshot is discarded (stale guard
-    /// values) so the caller retries next tick. Extracted from the fetch helper
-    /// so the production commit seam is independently testable (TASK-46 stage F).
-    fn try_commit_sync_snapshot(
-        &self,
-        detail: &SessionDetail,
-        session_id: &str,
-        sse_generation: u64,
-        sync_cycle: u64,
-        snapshot_activity_revision: u64,
-    ) -> ProjectionOutcome {
-        if admit_sync_snapshot(
-            session_id,
-            sse_generation,
-            sync_cycle,
-            snapshot_activity_revision,
-            self.session_id.get_untracked().as_deref(),
-            self.sse_generation.get_untracked(),
-            self.sync_cycle.get_untracked(),
-            self.activity_revision.get_untracked(),
-        ) == SnapshotAdmission::Discard
-        {
-            return ProjectionOutcome::Live;
-        }
-
-        // TASK-46 rollback: always commit the complete daemon transcript. The
-        // prior live-state branch truncated at the last user entry and started a
-        // detail poll, leaving legitimate long operations behind a "detail
-        // syncing…" quarantine for their entire duration.
-        let active_requests = detail.active_requests.clone();
-
-        // Commit the full transcript atomically.
-        let (rebuilt_turns, rebuilt_pinned) =
-            turns_from_session_transcript(detail.transcript.clone(), &detail.tool_context);
-        // Poll ticks reconcile only live-turn state; the permission view is owned
-        // by the control stream / full projection, so this arm never publishes it
-        // (Fresh(empty) here is discarded — only `active_turn_id`/`streaming` are
-        // consumed below).
-        let projection = build_session_projection(
-            detail.state,
-            &active_requests,
-            SnapshotSettle::Fresh(Vec::new()),
-            &[],
-            &PermissionView::default(),
-            &[],
-            &self.decision_authority.get_untracked(),
-        );
-
-        self.turns.set(rebuilt_turns);
-        self.pinned_widgets.set(rebuilt_pinned);
-        self.active_turn_id.set(projection.active_turn_id);
-        self.streaming.set(projection.streaming);
-        self.session_title.set(detail.title.clone());
-        if let Some(root) = detail.workspace_root.as_ref().or(detail.cwd.as_ref()) {
-            if !root.is_empty() {
-                self.cwd.set((*root).clone());
-            }
-        }
-        if !detail.model.is_empty() {
-            self.model.set(Some(detail.model.clone()));
-        }
-        // A poll tick runs while connected, so it only applies the POSITIVE
-        // steering resolutions (a delivered row disappears, a dropped row
-        // queues once); anything without a record keeps its normal lifecycle —
-        // pining rows unresolved is reserved for the authoritative reconnect
-        // hydration pass (#148).
-        reconcile_steering_rows(
-            self.steering_prompts,
-            self.queued_prompts,
-            self.queued_prompt_seq,
-            self.status,
-            &detail.steering,
-            &active_requests,
-            false,
-        );
-
-        ProjectionOutcome::Terminal
-    }
-
     /// Switch to a different session. Clears the current turns, sets the
     /// session_id, opens the scoped SSE streams, then commits the daemon's
     /// authoritative projection for the new session. SSE is a live tail, not
@@ -5685,7 +5380,6 @@ impl Daemon {
     /// elsewhere lands as a live, cancellable projection rather than a transient
     /// idle screen.
     pub fn switch_session(&self, id: String, title: String) {
-        self.stop_sync_poll();
         self.select_session_state(&id, title);
         self.connect();
         let generation = self.sse_generation.get_untracked();
@@ -5705,15 +5399,9 @@ impl Daemon {
         });
     }
 
-    fn finish_session_projection(
-        &self,
-        id: &str,
-        generation: u64,
-        result: Result<ProjectionOutcome, String>,
-    ) {
+    fn finish_session_projection(&self, id: &str, generation: u64, result: Result<(), String>) {
         match result {
-            Ok(ProjectionOutcome::Terminal) => self.stop_sync_poll(),
-            Ok(ProjectionOutcome::Live) => self.start_sync_poll(id.to_string(), generation),
+            Ok(()) => {}
             Err(error) if error == SESSION_PROJECTION_RETIRED => {}
             Err(error) => {
                 log::warn!("session projection commit skipped: {error}");
@@ -5732,7 +5420,7 @@ impl Daemon {
     }
 
     fn select_session_state(&self, id: &str, title: String) {
-        self.turns.set(Vec::new());
+        self.clear_transcript();
         self.streaming.set(false);
         self.active_turn_id.set(None);
         self.browser_active.set(false);
@@ -5778,11 +5466,7 @@ impl Daemon {
     /// persisted transcript immediately while preserving the daemon-owned live
     /// Stop state. Session switching never enters a client-side detail
     /// quarantine or requires a manual refresh.
-    async fn recover_session_projection(
-        &self,
-        id: &str,
-        generation: u64,
-    ) -> Result<ProjectionOutcome, String> {
+    async fn recover_session_projection(&self, id: &str, generation: u64) -> Result<(), String> {
         self.recover_session_projection_with(
             id,
             generation,
@@ -5802,7 +5486,7 @@ impl Daemon {
         generation: u64,
         mut fetch: F,
         mut quiet_tick: W,
-    ) -> Result<ProjectionOutcome, String>
+    ) -> Result<(), String>
     where
         F: FnMut() -> Fetch,
         Fetch: std::future::Future<Output = Result<(SessionDetail, SnapshotSettle), String>>,
@@ -5853,7 +5537,7 @@ impl Daemon {
         id: &str,
         generation: u64,
         fetch: impl std::future::Future<Output = Result<(SessionDetail, SnapshotSettle), String>>,
-    ) -> Result<ProjectionOutcome, String> {
+    ) -> Result<(), String> {
         if admit_session_snapshot(
             id,
             generation,
@@ -5898,34 +5582,11 @@ impl Daemon {
         id: &str,
         generation: u64,
     ) -> Result<(SessionDetail, SnapshotSettle), String> {
-        let url = self.url.get_untracked();
-        // 1. Authoritative session snapshot (transcript + atomic live-turn state).
-        let get_url = format!(
-            "{}/v1/sessions/{}",
-            url.trim_end_matches('/'),
-            encode_path_segment(id)
-        );
-        let resp = Request::get(&get_url)
-            .send()
-            .await
-            .map_err(|error| format!("session fetch error: {error}"))?;
-        if !resp.ok() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("session fetch rejected: {}", concise_error(&text)));
-        }
-        let response = resp
-            .json::<SessionDetailResponse>()
-            .await
-            .map_err(|error| format!("session decode error: {error}"))?;
-        if !response.ok {
-            return Err(response.error.unwrap_or_else(|| "unknown error".into()));
-        }
-        let detail = response
-            .session
-            .ok_or_else(|| "session snapshot missing".to_string())?;
-        if detail.id != id {
-            return Err("session snapshot id mismatch".into());
-        }
+        // 1. Authoritative session snapshot (transcript + atomic live-turn state),
+        //    from where the loaded turns began if this session was read before.
+        let start = self.older_turns.start();
+        let start = start.as_deref().map(|start| ("from", start));
+        let detail = fetch_session(&self.url.get_untracked(), id, SESSION_PAGE, start).await?;
         if admit_session_snapshot(
             id,
             generation,
@@ -5980,6 +5641,7 @@ impl Daemon {
             cwd: self.cwd,
             model: self.model,
             turns: self.turns,
+            older_turns: self.older_turns,
             pinned_widgets: self.pinned_widgets,
             status: self.status,
             steering_prompts: self.steering_prompts,
@@ -6018,31 +5680,8 @@ impl Daemon {
     }
 
     async fn hydrate_active_session(&self, id: &str) -> Result<Vec<String>, String> {
-        let url = self.url.get_untracked();
-        let get_url = format!(
-            "{}/v1/sessions/{}",
-            url.trim_end_matches('/'),
-            encode_path_segment(id)
-        );
-        let resp = Request::get(&get_url)
-            .send()
-            .await
-            .map_err(|error| format!("session fetch error: {error}"))?;
-        if !resp.ok() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("session fetch rejected: {}", concise_error(&text)));
-        }
-        let response = resp
-            .json::<SessionDetailResponse>()
-            .await
-            .map_err(|error| format!("session decode error: {error}"))?;
-        if !response.ok {
-            return Err(response.error.unwrap_or_else(|| "unknown error".into()));
-        }
-        let detail = response
-            .session
-            .ok_or_else(|| "session snapshot missing".to_string())?;
-        if detail.id != id || self.session_id.get_untracked().as_deref() != Some(id) {
+        let detail = fetch_session(&self.url.get_untracked(), id, SESSION_PAGE, None).await?;
+        if self.session_id.get_untracked().as_deref() != Some(id) {
             return Err("session changed before snapshot hydration completed".into());
         }
         self.session_title.set(detail.title.clone());
@@ -6054,9 +5693,14 @@ impl Daemon {
         if !detail.model.is_empty() {
             self.model.set(Some(detail.model));
         }
-        let (rebuilt_turns, rebuilt_pinned) =
-            turns_from_session_transcript(detail.transcript, &detail.tool_context);
+        let (rebuilt_turns, rebuilt_pinned) = turns_from_session_transcript(
+            detail.transcript,
+            &detail.tool_context,
+            &detail.components,
+        );
         self.turns.set(rebuilt_turns);
+        self.older_turns
+            .meet(detail.transcript_start, detail.has_older);
         self.pinned_widgets.set(rebuilt_pinned);
         self.status.set("session loaded".into());
         Ok(detail.pending_permissions)
@@ -6163,8 +5807,7 @@ impl Daemon {
     }
 
     pub fn new_session(&self) {
-        self.stop_sync_poll();
-        self.turns.set(Vec::new());
+        self.clear_transcript();
         self.streaming.set(false);
         self.active_turn_id.set(None);
         self.browser_active.set(false);
@@ -6701,31 +6344,9 @@ impl Daemon {
                 .update(|pinned| upsert_pinned(pinned, widget));
             return;
         }
-        self.turns.update(|t| {
-            for turn in t.iter_mut() {
-                for block in turn.blocks.iter_mut() {
-                    if let Block::Component {
-                        component_id: id, ..
-                    } = block
-                    {
-                        if *id == component_id {
-                            *block = Block::Component {
-                                component_id: component_id.clone(),
-                                kind: kind.clone(),
-                                props: props.clone(),
-                            };
-                            return;
-                        }
-                    }
-                }
-            }
-            let turn = ensure_component_turn(t);
-            turn.blocks.push(Block::Component {
-                component_id,
-                kind,
-                props,
-            });
-        });
+        self.older_turns.unmount(&component_id);
+        self.turns
+            .update(|turns| draw_component(turns, component_id, kind, props, true));
     }
 
     /// Remove a pinned widget from the rail (the card's unpin affordance).
@@ -6871,24 +6492,10 @@ pub(crate) async fn refresh_voice_relay_notes(daemon: &Daemon, session_id: &str)
     if daemon.session_id.get_untracked().as_deref() != Some(session_id) {
         return None;
     }
-    let get_url = format!(
-        "{}/v1/sessions/{}",
-        daemon.url.get_untracked().trim_end_matches('/'),
-        encode_path_segment(session_id)
-    );
-    let resp = Request::get(&get_url)
-        .send()
+    let base = daemon.url.get_untracked();
+    let detail = fetch_session(&base, session_id, SESSION_PAGE, None)
         .await
-        .ok()
-        .filter(|resp| resp.ok())?;
-    let response = resp.json::<SessionDetailResponse>().await.ok()?;
-    if !response.ok {
-        return None;
-    }
-    let detail = response.session?;
-    if detail.id != session_id {
-        return None;
-    }
+        .ok()?;
     Some(apply_voice_relay_notes(
         daemon,
         session_id,
@@ -7042,35 +6649,6 @@ fn admit_activity_snapshot(
         current_generation,
     ) == SnapshotAdmission::Commit
         && current_activity_revision == snapshot_activity_revision
-    {
-        SnapshotAdmission::Commit
-    } else {
-        SnapshotAdmission::Discard
-    }
-}
-
-/// Poll snapshots additionally belong to one sync cycle. Stopping or replacing
-/// a poll bumps the cycle, so its late fetch can never publish into a newer poll.
-#[allow(clippy::too_many_arguments)]
-fn admit_sync_snapshot(
-    snapshot_session: &str,
-    snapshot_generation: u64,
-    snapshot_cycle: u64,
-    snapshot_activity_revision: u64,
-    current_session: Option<&str>,
-    current_generation: u64,
-    current_cycle: u64,
-    current_activity_revision: u64,
-) -> SnapshotAdmission {
-    if admit_activity_snapshot(
-        snapshot_session,
-        snapshot_generation,
-        snapshot_activity_revision,
-        current_session,
-        current_generation,
-        current_activity_revision,
-    ) == SnapshotAdmission::Commit
-        && current_cycle == snapshot_cycle
     {
         SnapshotAdmission::Commit
     } else {
@@ -7314,6 +6892,7 @@ struct SessionCommitSignals {
     cwd: RwSignal<String>,
     model: RwSignal<Option<String>>,
     turns: RwSignal<Vec<Turn>>,
+    older_turns: OlderTurns,
     pinned_widgets: RwSignal<Vec<PinnedWidget>>,
     status: RwSignal<String>,
     steering_prompts: RwSignal<Vec<SteeringPrompt>>,
@@ -7364,12 +6943,10 @@ fn steering_outcome_names_row_turn(row: &SteeringPrompt, entry: &SteeringOutcome
 ///   its normal lifecycle (a later delivery frame still resolves it).
 /// - **No record and the turn is gone** (or the record names a different
 ///   turn, or carries an unknown status): the outcome is missing/ambiguous.
-///   On an authoritative hydration pass (`gap_pass`) the row is pinned
-///   `unresolved`: it stays visible as pending and is never auto-requeued. A
-///   conservative pass (the sync-poll tick, which runs while connected) only
-///   applies the positive resolutions and leaves rows untouched otherwise.
+///   The row is pinned `unresolved`: it stays visible as pending and is never
+///   auto-requeued.
 /// - **In-flight POST** (no `steer_id` yet): no identity to reconcile
-///   against. A `gap_pass` pins it unresolved — its answer, when it lands,
+///   against. The row is pinned unresolved — its answer, when it lands,
 ///   still settles it (a refusal queues it; an acceptance leaves it pending
 ///   under its id, resolvable by a later frame or record).
 fn reconcile_steering_rows(
@@ -7379,16 +6956,13 @@ fn reconcile_steering_rows(
     status: RwSignal<String>,
     ledger: &[SteeringOutcomeWire],
     active_requests: &[String],
-    gap_pass: bool,
 ) {
     let mut dropped: Vec<SteeringPrompt> = Vec::new();
     steering_prompts.update(|rows| {
         let mut kept: Vec<SteeringPrompt> = Vec::with_capacity(rows.len());
         for mut row in rows.drain(..) {
             let Some(steer_id) = row.steer_id.clone() else {
-                if gap_pass {
-                    row.unresolved = true;
-                }
+                row.unresolved = true;
                 kept.push(row);
                 continue;
             };
@@ -7403,9 +6977,7 @@ fn reconcile_steering_rows(
                 }
                 Some(SteeringOutcomeStatusWire::Dropped) => dropped.push(row),
                 Some(SteeringOutcomeStatusWire::Unknown) => {
-                    if gap_pass {
-                        row.unresolved = true;
-                    }
+                    row.unresolved = true;
                     kept.push(row);
                 }
                 None => {
@@ -7416,14 +6988,10 @@ fn reconcile_steering_rows(
                         Some(turn) => active_requests.iter().any(|live| live == turn),
                         None => !active_requests.is_empty(),
                     };
-                    if turn_still_live {
-                        kept.push(row);
-                    } else if gap_pass {
+                    if !turn_still_live {
                         row.unresolved = true;
-                        kept.push(row);
-                    } else {
-                        kept.push(row);
                     }
+                    kept.push(row);
                 }
             }
         }
@@ -7470,7 +7038,7 @@ fn apply_session_projection(
     permission_epoch_claim: u64,
     detail: SessionDetail,
     settle: SnapshotSettle,
-) -> Result<ProjectionOutcome, String> {
+) -> Result<(), String> {
     // 3. Re-admit after the second await: focus/generation may have moved.
     if admit_session_snapshot(
         id,
@@ -7512,6 +7080,9 @@ fn apply_session_projection(
         workspace_root,
         cwd,
         transcript,
+        transcript_start,
+        has_older,
+        components,
         tool_context,
         state,
         active_requests,
@@ -7531,7 +7102,8 @@ fn apply_session_projection(
         local_turn_finished_in_snapshot,
     );
 
-    let (rebuilt_turns, rebuilt_pinned) = turns_from_session_transcript(transcript, &tool_context);
+    let (rebuilt_turns, rebuilt_pinned) =
+        turns_from_session_transcript(transcript, &tool_context, &components);
     let authority = sig.decision_authority.get_untracked();
     // Publish the two-state permission view through the shared signal seam: reads
     // prior view + tombstones from their signals, folds `detail_ids − tombstones`,
@@ -7572,6 +7144,7 @@ fn apply_session_projection(
         sig.model.set(Some(model));
     }
     sig.turns.set(rebuilt_turns);
+    sig.older_turns.meet(transcript_start, has_older);
     sig.pinned_widgets.set(rebuilt_pinned);
     if preserve_local_live_state {
         sig.active_turn_id.set(local_active_turn_id);
@@ -7598,9 +7171,8 @@ fn apply_session_projection(
         sig.status,
         &detail_steering,
         &active_requests,
-        true,
     );
-    Ok(ProjectionOutcome::Terminal)
+    Ok(())
 }
 
 /// Build the `args_preview` stored on a `ToolCall` block.
@@ -7622,6 +7194,7 @@ fn tool_args_preview(_name: &str, args_json: &Value) -> String {
 fn apply_event(
     event: &AgentEvent,
     turns: RwSignal<Vec<Turn>>,
+    older_turns: OlderTurns,
     session_id: RwSignal<Option<String>>,
     streaming: RwSignal<bool>,
     status: RwSignal<String>,
@@ -7635,12 +7208,6 @@ fn apply_event(
     canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     pinned_widgets: RwSignal<Vec<PinnedWidget>>,
     awaiting_session_adoption: RwSignal<bool>,
-    // TASK-46: sync_pending suppression gate — when true, content-mutating events
-    // are suppressed but state/Stop/permissions/terminal detection still flow.
-    sync_pending: RwSignal<bool>,
-    // TASK-46: kicked by TurnFinished during sync_pending so the poll fires an
-    // immediate detail refetch.
-    sync_poll_kick: RwSignal<u64>,
     // Captured at projection start; bumped by every admitted mutation of fields
     // that a session snapshot replaces, including live transcript and pinned content.
     activity_revision: RwSignal<u64>,
@@ -7662,8 +7229,7 @@ fn apply_event(
     }
 
     // Transient notices (retry, reroute, account switch) clear on the next
-    // progress, turn start or finish. This runs before the legacy sync_pending
-    // gate below, so a suppressed content event still clears a stale notice.
+    // progress, turn start or finish.
     if matches!(
         event,
         AgentEvent::TurnStarted { .. }
@@ -7677,28 +7243,7 @@ fn apply_event(
         clear_transient_status(status);
     }
 
-    // Retired TASK-46 compatibility guard. New session projections never enable
-    // sync_pending, but an already-running legacy poll still suppresses content
-    // until its replacement bundle reloads. State/Stop/permissions/SurfacePatch
-    // continue to flow.
-    let sp = sync_pending.get_untracked();
-    if sp {
-        match event {
-            // Content-mutating events — suppress; the poll will atomically
-            // replace when the turn becomes terminal.
-            AgentEvent::AssistantTextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallChunk { .. }
-            | AgentEvent::ToolCallFinished { .. }
-            | AgentEvent::ComponentRender { .. }
-            | AgentEvent::ComponentUnmount { .. } => return,
-            // State events still flow through.
-            _ => {}
-        }
-    }
-
-    // Only admitted, unsuppressed mutations invalidate a full-session read.
+    // Only admitted mutations invalidate a full-session read.
     // Lifecycle arms below already advance this revision. Permission frames have
     // their own revision/epoch and SurfacePatch is not replaced by this snapshot.
     if matches!(
@@ -7879,14 +7424,9 @@ fn apply_event(
                 streaming.set(false);
                 active_turn_id.set(None);
             }
-            // TASK-46: bump activity revision so stale in-flight projections
+            // Bump the activity revision so stale in-flight projections
             // (fetched while this turn was still live) are rejected at commit.
             activity_revision.update(|r| *r = r.wrapping_add(1));
-            // Kick the sync_poll if active — the detail poll should refetch
-            // immediately on termination instead of waiting for the next 2s tick.
-            if sync_pending.get_untracked() {
-                sync_poll_kick.update(|k| *k = k.wrapping_add(1));
-            }
             // Adoption is session-scoped, not turn-scoped: the frame is already
             // gated to the active session above, so any finish for it resolves a
             // pending adoption regardless of which turn ended.
@@ -7996,50 +7536,22 @@ fn apply_event(
                 pinned_widgets.update(|pinned| upsert_pinned(pinned, widget));
                 return;
             }
-            turns.update(|t| {
-                if *replace {
-                    // Replace existing component with same id.
-                    for turn in t.iter_mut() {
-                        for block in turn.blocks.iter_mut() {
-                            if let Block::Component {
-                                component_id: id, ..
-                            } = block
-                            {
-                                if id == component_id {
-                                    *block = Block::Component {
-                                        component_id: component_id.clone(),
-                                        kind: kind.clone(),
-                                        props: props.clone(),
-                                    };
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Attach to the CURRENT assistant turn (component events carry no
-                // turn_id), not a fresh synthetic turn each time.
-                let turn = ensure_component_turn(t);
-                turn.blocks.push(Block::Component {
-                    component_id: component_id.clone(),
-                    kind: kind.clone(),
-                    props: props.clone(),
-                });
+            if *replace {
+                older_turns.unmount(component_id);
+            }
+            turns.update(|turns| {
+                draw_component(
+                    turns,
+                    component_id.clone(),
+                    kind.clone(),
+                    props.clone(),
+                    *replace,
+                )
             });
         }
         AgentEvent::ComponentUnmount { component_id, .. } => {
-            turns.update(|t| {
-                for turn in t.iter_mut() {
-                    turn.blocks.retain(|block| match block {
-                        Block::Component {
-                            component_id: id, ..
-                        } => id != component_id,
-                        _ => true,
-                    });
-                }
-                // Remove empty turns.
-                t.retain(|turn| !turn.blocks.is_empty());
-            });
+            turns.maybe_update(|turns| unmount_component(turns, component_id));
+            older_turns.unmount(component_id);
             // A pinned widget unmounts from the rail, not the transcript.
             pinned_widgets.update(|pinned| pinned.retain(|w| w.component_id != *component_id));
         }
@@ -8090,7 +7602,7 @@ fn apply_event(
             ..
         } => {
             // Status-only: no transcript content, so it does not bump
-            // activity_revision or join the sync_pending suppression set.
+            // activity_revision.
             if active_turn_id.with_untracked(|a| a.as_deref() == Some(turn_id.as_str())) {
                 status.set(format!("{requested}{REROUTE_STATUS_MARKER}{effective}"));
             }
@@ -8385,19 +7897,7 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
                 .permissions
                 .into_iter()
                 .filter(|permission| permission.session_id.as_deref() == Some(self.session_id))
-                .map(|permission| PendingPermission {
-                    permission_id: permission.permission_id,
-                    session_id: self.session_id.to_string(),
-                    tool: permission.tool,
-                    reason: permission.reason,
-                    args_summary: summarize_args(&permission.args),
-                    deciding: false,
-                    // Carry the originating request id so decision authority can
-                    // be resolved per card; `actionable` is stamped on apply from
-                    // the local authority map (TASK-44, finding 4).
-                    request_id: permission.request_id,
-                    actionable: false,
-                })
+                .map(|permission| permission.into_card(self.session_id))
                 .collect())
         }
         .boxed_local()
@@ -8488,6 +7988,7 @@ fn apply_control_event(
             tool,
             reason,
             args,
+            person_required,
         } => {
             // Hard session isolation, matching the agent stream: a frame must
             // carry exactly the active session id, else drop it.
@@ -8509,7 +8010,8 @@ fn apply_control_event(
                 session_id: active_session_id.to_string(),
                 tool: tool.clone(),
                 reason: reason.clone(),
-                args_summary: summarize_args(args),
+                details: detail_lines(args),
+                person_required: *person_required,
                 deciding: false,
                 request_id: request_id.clone(),
                 actionable,
@@ -8534,7 +8036,7 @@ fn apply_control_event(
                 tombstone_permission(tombstones, id);
             }
         }
-        ControlEvent::Other => {}
+        ControlEvent::DeviceChange { .. } | ControlEvent::Other => {}
     }
 }
 
@@ -8703,25 +8205,25 @@ fn summarize_surface_patch(patch: &SurfacePatch) -> String {
     }
 }
 
-/// Render the tool's args JSON into a compact, human-readable summary for the
-/// approval card. Objects render as `key: value` lines; everything else is
-/// pretty-printed. Kept short so the card stays scannable.
-fn summarize_args(args: &Value) -> String {
-    match args {
-        Value::Null => String::new(),
-        Value::Object(map) if !map.is_empty() => map
-            .iter()
-            .map(|(k, v)| {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                format!("{k}: {val}")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    }
+fn permission_decision_body(
+    permission_id: &str,
+    allow: bool,
+    by_person: bool,
+    token: &str,
+) -> Value {
+    json!({
+        "permission_id": permission_id,
+        "decision": if allow { "allow" } else { "deny" },
+        "decision_token": token,
+        "by_person": by_person,
+    })
+}
+
+fn detail_lines(args: &Value) -> Vec<String> {
+    permission_details(args)
+        .iter()
+        .flat_map(PermissionDetail::lines)
+        .collect()
 }
 
 /// Take back the user row a refused send had just echoed, returning its text.
@@ -8859,9 +8361,13 @@ fn concise_error(err: &str) -> String {
     }
 }
 
+/// Rebuild what a stretch of persisted messages shows: its turns, and the
+/// components pinned at its end. Of the `components` drawn before it, the pinned
+/// ones are still there; the others stand in the older turns that drew them.
 fn turns_from_session_transcript(
     entries: Vec<SessionTranscriptEntry>,
     tool_context: &[SessionToolContext],
+    components: &[SessionToolContext],
 ) -> (Vec<Turn>, Vec<PinnedWidget>) {
     // Index `component_render` tool-CALL args by tool_call_id so a `component_render`
     // tool-RESULT entry in the transcript can recover its props. The transcript
@@ -8891,6 +8397,9 @@ fn turns_from_session_transcript(
 
     let mut turns = Vec::new();
     let mut pinned: Vec<PinnedWidget> = Vec::new();
+    for call in components {
+        replay_component_call(&mut Vec::new(), &mut pinned, call);
+    }
     for entry in entries {
         // A component_render/unmount result carries a non-empty summary text, so
         // route on the tool name BEFORE the empty-text skip below. Only replay a
@@ -8986,15 +8495,7 @@ fn replay_component_call(
     };
 
     if call.tool_name == "component_unmount" {
-        for turn in turns.iter_mut() {
-            turn.blocks.retain(|block| match block {
-                Block::Component {
-                    component_id: id, ..
-                } => id != &component_id,
-                _ => true,
-            });
-        }
-        turns.retain(|turn| !turn.blocks.is_empty());
+        unmount_component(turns, &component_id);
         pinned.retain(|w| w.component_id != component_id);
         return;
     }
@@ -9030,36 +8531,49 @@ fn replay_component_call(
         return;
     }
 
-    // replace:true overwrites the existing block with the same id in place,
-    // matching the live reducer. A render of an id already present (without
-    // replace) still updates it on replay — re-running the original event stream
-    // could only have produced one live block per id anyway.
-    if replace {
-        for turn in turns.iter_mut() {
-            for block in turn.blocks.iter_mut() {
-                if let Block::Component {
-                    component_id: id, ..
-                } = block
-                {
-                    if id == &component_id {
-                        *block = Block::Component {
-                            component_id: component_id.clone(),
-                            kind: kind.clone(),
-                            props: props.clone(),
-                        };
-                        return;
-                    }
-                }
-            }
-        }
-    }
+    draw_component(turns, component_id, kind, props, replace);
+}
 
-    let turn = ensure_component_turn(turns);
-    turn.blocks.push(Block::Component {
+fn is_component(block: &Block, id: &str) -> bool {
+    matches!(block, Block::Component { component_id, .. } if component_id == id)
+}
+
+/// Draw a component: over the block of the same id when it is to `replace` it
+/// and one is there, else in the current assistant turn.
+fn draw_component(
+    turns: &mut Vec<Turn>,
+    component_id: String,
+    kind: String,
+    props: Value,
+    replace: bool,
+) {
+    let drawn = turns
+        .iter_mut()
+        .flat_map(|turn| turn.blocks.iter_mut())
+        .find(|block| replace && is_component(block, &component_id));
+    let component = Block::Component {
         component_id,
         kind,
         props,
+    };
+    match drawn {
+        Some(block) => *block = component,
+        None => ensure_component_turn(turns).blocks.push(component),
+    }
+}
+
+/// Take a component out of the turns, and a turn that showed nothing else with
+/// it. False when none of them shows it.
+fn unmount_component(turns: &mut Vec<Turn>, id: &str) -> bool {
+    let mut shown = false;
+    turns.retain_mut(|turn| {
+        let blocks = turn.blocks.len();
+        turn.blocks.retain(|block| !is_component(block, id));
+        let removed = turn.blocks.len() < blocks;
+        shown |= removed;
+        !(removed && turn.blocks.is_empty())
     });
+    shown
 }
 
 /// Read a component's placement from its payload. `props.placement == "pinned"`
@@ -9180,9 +8694,9 @@ fn parse_data_url(data_url: &str) -> Option<TurnImage> {
     })
 }
 
-/// `client_type` for voice-orb turns. The daemon routes its concise, speakable,
-/// no-visual-components voice system prompt (`voice_surface_prompt`) on exactly
-/// this string, so it must stay in lockstep with the daemon (OCEAN-181).
+/// `client_type` for voice-orb turns. The daemon finds the text about spoken
+/// replies under exactly this name, so it must stay in lockstep with the
+/// daemon's `ocean_core::clients` (OCEAN-181).
 pub(crate) const VOICE_CLIENT_TYPE: &str = "leo-voice";
 
 /// The surface identity sent to the daemon as `client_type`, so the agent's
@@ -9482,29 +8996,6 @@ fn should_restore_session<'a>(persisted: Option<&'a str>, active: Option<&str>) 
     }
 }
 
-/// Load a session's turns for read-only display (room work cards). The
-/// session belongs to this daemon's owner; nothing here crosses federation.
-pub async fn fetch_session_turns(base: &str, session_id: &str) -> Result<Vec<Turn>, String> {
-    let url = format!(
-        "{}/v1/sessions/{}",
-        base.trim_end_matches('/'),
-        encode_path_segment(session_id)
-    );
-    let resp = Request::get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("session fetch error: {e}"))?;
-    let body = resp
-        .json::<SessionDetailResponse>()
-        .await
-        .map_err(|e| format!("session decode error: {e}"))?;
-    let detail = body
-        .session
-        .filter(|_| body.ok)
-        .ok_or_else(|| body.error.unwrap_or_else(|| "session unavailable".into()))?;
-    Ok(turns_from_session_transcript(detail.transcript, &detail.tool_context).0)
-}
-
 /// Pre-flight fetch to verify a persisted session exists on the daemon, then
 /// restore via [`Daemon::switch_session`]. On failure (non-200, decode error,
 /// missing session) the persisted key is cleared and `Missing` is returned so
@@ -9550,32 +9041,15 @@ async fn try_restore_session(daemon: &Daemon, id: &str, boot_intent: u64) -> Ses
     if superseded() {
         return SessionRestore::Superseded;
     }
-    let url = daemon.url.get_untracked();
-    let get_url = format!(
-        "{}/v1/sessions/{}",
-        url.trim_end_matches('/'),
-        encode_path_segment(id)
-    );
-    match Request::get(&get_url).send().await {
-        Ok(resp) => match resp.json::<SessionDetailResponse>().await {
-            Ok(r) if r.ok => {
-                if let Some(detail) = r.session {
-                    // The fetch took a while; the user may not have waited.
-                    if superseded() {
-                        return SessionRestore::Superseded;
-                    }
-                    daemon.switch_session(detail.id, detail.title);
-                    return SessionRestore::Restored;
-                }
-            }
-            Err(err) => {
-                log::error!("session restore decode error: {err}");
-            }
-            _ => {}
-        },
-        Err(err) => {
-            log::error!("session restore fetch error: {err}");
+    let base = daemon.url.get_untracked();
+    match fetch_session(&base, id, 1, None).await {
+        // The fetch took a while; the user may not have waited.
+        Ok(_) if superseded() => return SessionRestore::Superseded,
+        Ok(detail) => {
+            daemon.switch_session(detail.id, detail.title);
+            return SessionRestore::Restored;
         }
+        Err(error) => log::warn!("session {id} did not restore: {error}"),
     }
     // A miss is stale too once the user moved on: the caller would otherwise
     // clear the id the user's own switch just persisted.
@@ -9719,6 +9193,7 @@ pub(crate) fn is_path_prefix(prefix: &str, candidate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::older::OlderRows;
 
     #[test]
     fn only_single_component_writes_have_a_merge_target() {
@@ -10133,7 +9608,7 @@ mod tests {
 
     #[test]
     fn failed_tool_call_hydrates_expanded() {
-        let (turns, _pinned) = turns_from_session_transcript(vec![tool_entry(true)], &[]);
+        let (turns, _pinned) = turns_from_session_transcript(vec![tool_entry(true)], &[], &[]);
         let block = &turns[0].blocks[0];
         match block {
             Block::ToolCall {
@@ -10148,7 +9623,7 @@ mod tests {
 
     #[test]
     fn successful_tool_call_hydrates_collapsed() {
-        let (turns, _pinned) = turns_from_session_transcript(vec![tool_entry(false)], &[]);
+        let (turns, _pinned) = turns_from_session_transcript(vec![tool_entry(false)], &[], &[]);
         let block = &turns[0].blocks[0];
         match block {
             Block::ToolCall {
@@ -10165,6 +9640,7 @@ mod tests {
         apply_event(
             &event,
             daemon.turns,
+            daemon.older_turns,
             daemon.session_id,
             daemon.streaming,
             daemon.status,
@@ -10178,8 +9654,6 @@ mod tests {
             daemon.canvas_patches,
             daemon.pinned_widgets,
             daemon.awaiting_session_adoption,
-            daemon.sync_pending,
-            daemon.sync_poll_kick,
             daemon.activity_revision,
             daemon.session_title,
             daemon.cwd,
@@ -10882,7 +10356,8 @@ mod tests {
             session_id: session.into(),
             tool: "bash".into(),
             reason: "run check".into(),
-            args_summary: String::new(),
+            details: vec![],
+            person_required: false,
             deciding: false,
             request_id: request_id.map(str::to_string),
             actionable: false,
@@ -11018,19 +10493,13 @@ mod tests {
         let images = daemon.pending_images.get_untracked();
         let authority = daemon.decision_authority.get_untracked();
         daemon.sse_generation.set(7);
-        daemon.sync_pending.set(true);
         let intent = daemon.session_intent_generation.get_untracked();
-        let cycle = daemon.sync_cycle.get_untracked();
         let mut hydration = None;
 
         daemon.reconnect_session_with(
-            |daemon| {
-                // The production connect effect advances generation before
-                // launching streams. Old recovery polling must already be retired.
-                assert!(!daemon.sync_pending.get_untracked());
-                assert_eq!(daemon.sync_cycle.get_untracked(), cycle.wrapping_add(1));
-                daemon.sse_generation.update(|value| *value += 1);
-            },
+            // The production connect effect advances generation before
+            // launching streams.
+            |daemon| daemon.sse_generation.update(|value| *value += 1),
             |_, id, generation| hydration = Some((id, generation)),
         );
 
@@ -11131,34 +10600,6 @@ mod tests {
         assert_eq!(
             admit_activity_snapshot("session-a", 5, 9, Some("session-a"), 5, 9),
             SnapshotAdmission::Commit
-        );
-    }
-
-    #[test]
-    fn sync_snapshot_requires_focus_generation_cycle_and_activity() {
-        let admit = |session, generation, cycle, activity| {
-            admit_sync_snapshot("session-a", 5, 7, 11, session, generation, cycle, activity)
-        };
-
-        assert_eq!(
-            admit(Some("session-a"), 5, 7, 11),
-            SnapshotAdmission::Commit
-        );
-        assert_eq!(
-            admit(Some("session-b"), 5, 7, 11),
-            SnapshotAdmission::Discard
-        );
-        assert_eq!(
-            admit(Some("session-a"), 6, 7, 11),
-            SnapshotAdmission::Discard
-        );
-        assert_eq!(
-            admit(Some("session-a"), 5, 8, 11),
-            SnapshotAdmission::Discard
-        );
-        assert_eq!(
-            admit(Some("session-a"), 5, 7, 12),
-            SnapshotAdmission::Discard
         );
     }
 
@@ -11547,7 +10988,7 @@ mod tests {
             }),
         )];
 
-        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context);
+        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context, &[]);
 
         // Text + component fold into the one assistant turn (no synthetic split).
         assert_eq!(turns.len(), 1, "component attaches to the text turn");
@@ -11601,7 +11042,7 @@ mod tests {
             ),
         ];
 
-        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context);
+        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context, &[]);
         let components: Vec<_> = turns
             .iter()
             .flat_map(|t| &t.blocks)
@@ -11646,7 +11087,7 @@ mod tests {
             },
         ];
 
-        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context);
+        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context, &[]);
         assert!(
             !turns
                 .iter()
@@ -11679,7 +11120,7 @@ mod tests {
             serde_json::json!({ "id": "map-1", "kind": "map", "props": {} }),
         )];
 
-        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context);
+        let (turns, _pinned) = turns_from_session_transcript(transcript, &tool_context, &[]);
 
         // No phantom component mounted from the failed call.
         assert!(
@@ -11807,6 +11248,81 @@ mod tests {
             daemon.turns.get_untracked().is_empty(),
             "unmounting the only component must remove the empty synthetic turn"
         );
+    }
+
+    /// A page of turns read back, as `load_older_turns` puts it in front.
+    fn turn_page(start: &str, turns: Vec<Turn>) -> session_pages::TurnPage {
+        session_pages::TurnPage {
+            start: start.into(),
+            turns: ArcRwSignal::new(turns),
+        }
+    }
+
+    /// The component a live frame names can stand in a page read back. Drawn
+    /// again it moves to the live end, unmounted it goes.
+    #[test]
+    fn live_component_events_reach_the_pages_read_back() {
+        let session_id = "session-component-older";
+        let daemon = daemon_with_session(session_id);
+        let component = |id: &str| Block::Component {
+            component_id: id.into(),
+            kind: "progress".into(),
+            props: serde_json::json!({ "value": 0.2 }),
+        };
+        let mut working = Turn::assistant("snapshot-0".into());
+        working.blocks = vec![Block::Text("working".into()), component("status")];
+        let mut toast = Turn::assistant("snapshot-1".into());
+        toast.blocks = vec![component("toast")];
+        let page = turn_page("2-0", vec![working, toast]);
+        daemon.older_turns.pages.set(vec![page.clone()]);
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::ComponentRender {
+                session_id: session_id.to_string(),
+                component_id: "status".to_string(),
+                kind: "progress".to_string(),
+                props: serde_json::json!({ "value": 0.9 }),
+                replace: true,
+            },
+        );
+        apply_test_event(
+            &daemon,
+            AgentEvent::ComponentUnmount {
+                session_id: session_id.to_string(),
+                component_id: "toast".to_string(),
+            },
+        );
+
+        let older = page.turns.get_untracked();
+        assert_eq!(older.len(), 1, "a turn that showed only the toast is gone");
+        assert!(matches!(&older[0].blocks[..], [Block::Text(_)]));
+        let live = daemon.turns.get_untracked();
+        assert_eq!(live.len(), 1);
+        assert!(matches!(
+            &live[0].blocks[..],
+            [Block::Component { component_id, props, .. }]
+                if component_id == "status" && props["value"] == 0.9
+        ));
+    }
+
+    /// Of the components drawn before the messages a session opens with, the
+    /// pinned ones are on the rail and the others in the turns that drew them.
+    #[test]
+    fn a_component_pinned_before_the_window_is_on_the_rail() {
+        let pinned = serde_json::json!({
+            "id": "map", "kind": "map", "props": { "placement": "pinned" }
+        });
+        let inline = serde_json::json!({ "id": "card", "kind": "card", "props": {} });
+        let (turns, pinned) = turns_from_session_transcript(
+            vec![assistant_text("the newest message")],
+            &[],
+            &[render_call("c-1", pinned), render_call("c-2", inline)],
+        );
+        assert_eq!(turns.len(), 1);
+        assert!(matches!(&turns[0].blocks[..], [Block::Text(_)]));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].component_id, "map");
     }
 
     /// Session scoping is load-bearing for multiple web surfaces sharing the
@@ -12480,23 +11996,47 @@ mod tests {
     }
 
     #[test]
+    fn a_device_change_is_heard_and_reads_as_one_line() {
+        assert!(CONTROL_EVENT_NAMES.contains(&"device_change"));
+        for (what, line) in [
+            (
+                "waiting",
+                "A device asks to connect: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "connected",
+                "Device connected: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "removed",
+                "Device removed: iPhone, signed in as ana@example.com",
+            ),
+        ] {
+            let data = serde_json::json!({
+                "id": "evt-3",
+                "at": "2026-12-23T00:00:00Z",
+                "type": "device_change",
+                "what": what,
+                "name": "iPhone",
+                "sign_in": "ana@example.com"
+            })
+            .to_string();
+            match serde_json::from_str(&data).unwrap() {
+                ControlEvent::DeviceChange {
+                    what,
+                    name,
+                    sign_in,
+                } => assert_eq!(device_change_line(what, &name, &sign_in), line),
+                other => panic!("expected DeviceChange, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn control_event_unrelated_type_is_other() {
         let data = r#"{"type":"assistant_delta","text":"hi"}"#;
         let evt: ControlEvent = serde_json::from_str(data).unwrap();
         assert!(matches!(evt, ControlEvent::Other));
-    }
-
-    #[test]
-    fn summarize_args_renders_object_as_key_value_lines() {
-        let args = serde_json::json!({ "path": "/tmp/x", "contents": "hi" });
-        let summary = summarize_args(&args);
-        assert!(summary.contains("path: /tmp/x"));
-        assert!(summary.contains("contents: hi"));
-    }
-
-    #[test]
-    fn summarize_args_null_is_empty() {
-        assert_eq!(summarize_args(&Value::Null), "");
     }
 
     #[test]
@@ -12571,9 +12111,13 @@ mod tests {
         // shape (`POST /v1/agent/sessions/{id}/messages`) is prose, not a call
         // site, and flagging it is the same self-reference trap that has bitten
         // these source-assertion tests repeatedly. Only executable lines count.
-        let src_raw = include_str!("daemon.rs");
+        let src_raw = [
+            include_str!("daemon.rs"),
+            include_str!("daemon/session_pages.rs"),
+        ];
         let src: String = src_raw
-            .lines()
+            .iter()
+            .flat_map(|source| source.lines())
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -12817,11 +12361,10 @@ mod tests {
 
     #[test]
     fn voice_client_type_matches_daemon_routing_string() {
-        // OCEAN-181: the daemon routes its concise/speakable voice system prompt
-        // (`voice_surface_prompt`) on `client_type == "leo-voice"` exactly
-        // (ocean-os crates/ocean-agent/src/lib.rs). If this constant drifts, the
-        // voice prompt silently goes unreachable again — the original bug. Lock
-        // it to the literal the daemon checks.
+        // OCEAN-181: the daemon finds the text about spoken replies under the
+        // name `leo-voice` exactly (ocean-os crates/ocean-core/src/clients.rs).
+        // If this constant drifts, that text silently goes unreachable again —
+        // the original bug. Lock it to the literal in the daemon's table.
         assert_eq!(VOICE_CLIENT_TYPE, "leo-voice");
     }
 
@@ -13326,17 +12869,38 @@ mod tests {
         let panel = daemon.clone();
         let panel_ticket = panel.claim_session_fetch_ticket();
 
-        assert!(!daemon.store_sessions_if_current(thin_spawner_ticket, Vec::new()));
+        daemon.store_sessions_if_current(thin_spawner_ticket, Ok(Vec::new()));
         assert_eq!(daemon.session_list.get_untracked()[0].id, "sentinel");
-        assert!(panel.store_sessions_if_current(panel_ticket, Vec::new()));
+        panel.store_sessions_if_current(panel_ticket, Ok(Vec::new()));
         assert!(daemon.session_list.get_untracked().is_empty());
 
         let panel_ticket = panel.claim_session_fetch_ticket();
         let thin_spawner_ticket = daemon.claim_session_fetch_ticket();
-        assert!(!panel.store_sessions_if_current(panel_ticket, vec![sentinel.clone()]));
+        panel.store_sessions_if_current(panel_ticket, Ok(vec![sentinel.clone()]));
         assert!(panel.session_list.get_untracked().is_empty());
-        assert!(daemon.store_sessions_if_current(thin_spawner_ticket, vec![sentinel]));
+        daemon.store_sessions_if_current(thin_spawner_ticket, Ok(vec![sentinel]));
         assert_eq!(panel.session_list.get_untracked()[0].id, "sentinel");
+    }
+
+    /// "No sessions yet" is a claim about the daemon, so it needs its answer.
+    #[test]
+    fn an_empty_session_list_says_whether_the_daemon_answered() {
+        let daemon = Daemon::dummy();
+        let answer = |outcome| {
+            daemon.store_sessions_if_current(daemon.claim_session_fetch_ticket(), outcome);
+            daemon.session_list_state.get_untracked()
+        };
+        assert_eq!(
+            daemon.session_list_state.get_untracked(),
+            SessionListState::Loading
+        );
+        assert_eq!(answer(Err("refused".into())), SessionListState::Failed);
+        assert_eq!(answer(Ok(Vec::new())), SessionListState::Loaded);
+        assert_eq!(
+            answer(Err("refused".into())),
+            SessionListState::Loaded,
+            "the last list still stands"
+        );
     }
 
     #[test]
@@ -13613,7 +13177,8 @@ mod tests {
                     session_id: "s1".into(),
                     tool: "bash".into(),
                     reason: "test".into(),
-                    args_summary: String::new(),
+                    details: vec![],
+                    person_required: false,
                     deciding: false,
                     request_id: None,
                     actionable: false,
@@ -13793,6 +13358,9 @@ mod tests {
             workspace_root: None,
             cwd: None,
             transcript,
+            transcript_start: None,
+            has_older: false,
+            components: vec![],
             tool_context: vec![],
             pending_permissions: pending,
             state: None, // terminal — no live turn, so the wrapper commits
@@ -13817,6 +13385,7 @@ mod tests {
             tool: "bash".to_string(),
             reason: "run".to_string(),
             args: serde_json::Value::Null,
+            person_required: false,
         }
     }
 
@@ -13833,16 +13402,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_call_that_needs_a_person_says_so_live_and_after_a_reload() {
+        let call = serde_json::json!({
+            "permission_id": "perm-1",
+            "session_id": "s1",
+            "type": "permission_request",
+            "tool": "land_pr",
+            "reason": "permission required for land_pr",
+            "args": { "number": 7, "reason": "all\ngreen" },
+            "person_required": true
+        });
+        let daemon = wrapper_daemon();
+        drive_frame(&daemon, &serde_json::from_value(call.clone()).unwrap());
+        let live = daemon.permission_view.get_untracked().cards()[0].clone();
+        assert!(live.person_required);
+        assert_eq!(
+            live.details,
+            ["number: 7", "The agent says: all", "  green"]
+        );
+        let reloaded: PermissionStatusWire = serde_json::from_value(call).unwrap();
+        assert_eq!(reloaded.into_card("s1"), live);
+
+        let body = permission_decision_body("perm-1", true, true, "token");
+        assert_eq!(body["decision"], "allow");
+        assert_eq!(body["by_person"], true);
+    }
+
     /// Run the real post-fetch commit wrapper with injected fetch results,
     /// claiming a fresh permission epoch (the ordinary single-publisher case).
-    fn run_wrapper(
-        daemon: &Daemon,
-        detail: SessionDetail,
-        settle: SnapshotSettle,
-    ) -> ProjectionOutcome {
+    fn run_wrapper(daemon: &Daemon, detail: SessionDetail, settle: SnapshotSettle) {
         let epoch = daemon.claim_permission_epoch();
         apply_session_projection(&daemon.commit_signals(), "s1", 5, 0, epoch, detail, settle)
             .expect("admission passes for the focused session")
+    }
+
+    /// A reconnect replaces the live window. The pages read back stay in front
+    /// of it while it begins with the same message.
+    #[test]
+    fn a_projection_keeps_the_older_pages_only_while_they_meet_it() {
+        let daemon = wrapper_daemon();
+        let read = |start: &str| SessionDetail {
+            transcript_start: Some(start.into()),
+            has_older: true,
+            ..wrapper_detail(vec![], vec![user_entry("newest")])
+        };
+        run_wrapper(&daemon, read("6-1"), SnapshotSettle::Fresh(Vec::new()));
+        assert_eq!(daemon.older_turns.rows.get_untracked(), OlderRows::Unread);
+        let page = turn_page("2-1", vec![Turn::user("older")]);
+        daemon.older_turns.pages.set(vec![page]);
+
+        run_wrapper(&daemon, read("6-1"), SnapshotSettle::Fresh(Vec::new()));
+        assert_eq!(daemon.older_turns.pages.with_untracked(Vec::len), 1);
+
+        run_wrapper(&daemon, read("9-1"), SnapshotSettle::Fresh(Vec::new()));
+        assert_eq!(daemon.older_turns.pages.with_untracked(Vec::len), 0);
+        assert_eq!(daemon.older_turns.start().as_deref(), Some("9-1"));
+
+        daemon.clear_transcript();
+        assert!(daemon.turns.with_untracked(Vec::is_empty));
+        assert_eq!(daemon.older_turns.rows.get_untracked(), OlderRows::None);
+        assert_eq!(daemon.older_turns.start(), None);
     }
 
     // Drive the same asynchronous claim/fetch/commit boundary used by initial
@@ -13885,7 +13505,7 @@ mod tests {
                 })
                 .now_or_never()
                 .unwrap();
-            assert_eq!(result, Ok(ProjectionOutcome::Terminal));
+            assert_eq!(result, Ok(()));
 
             let mut stale = wrapper_detail(vec![], vec![user_entry("old transcript")]);
             stale.state = Some(SessionRunState::Running);
@@ -13895,8 +13515,8 @@ mod tests {
             } else {
                 Ok((stale, SnapshotSettle::Fresh(vec![])))
             });
-            // A retired result cannot enter callers' Terminal/Live cleanup or
-            // activity-retry/error branches, including stopping a newer poll.
+            // A retired result cannot enter callers' activity-retry or error
+            // branches.
             assert_eq!(
                 old.as_mut().now_or_never().unwrap(),
                 Err(SESSION_PROJECTION_RETIRED.into())
@@ -13948,10 +13568,7 @@ mod tests {
             wrapper_detail(vec![], vec![user_entry("hydrated transcript")]),
             SnapshotSettle::Fresh(vec![]),
         )));
-        assert_eq!(
-            pending.as_mut().now_or_never().unwrap(),
-            Ok(ProjectionOutcome::Terminal)
-        );
+        assert_eq!(pending.as_mut().now_or_never().unwrap(), Ok(()));
         assert!(matches!(&daemon.turns.get_untracked()[0].blocks[..],
             [Block::Text(text)] if text == "hydrated transcript"));
         assert_eq!(
@@ -14136,7 +13753,7 @@ mod tests {
             )
             .now_or_never()
             .unwrap();
-        assert_eq!(result, Ok(ProjectionOutcome::Terminal));
+        assert_eq!(result, Ok(()));
         assert_eq!(reads.get(), 5);
         assert_eq!(ticks.get(), 4);
         assert!(matches!(&daemon.turns.get_untracked()[0].blocks[..],
@@ -14176,7 +13793,7 @@ mod tests {
                             ))
                         })
                         .await;
-                    assert_eq!(newer, Ok(ProjectionOutcome::Terminal));
+                    assert_eq!(newer, Ok(()));
                 },
             )
             .now_or_never()
@@ -14189,7 +13806,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_content_fence_ignores_wrong_session_and_legacy_suppressed_frames() {
+    fn projection_content_fence_ignores_a_frame_of_another_session() {
         let daemon = wrapper_daemon();
         apply_test_event(
             &daemon,
@@ -14200,21 +13817,11 @@ mod tests {
             },
         );
         assert_eq!(daemon.activity_revision.get_untracked(), 0);
-        daemon.sync_pending.set(true);
-        apply_test_event(
-            &daemon,
-            AgentEvent::AssistantTextDelta {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                delta: "suppressed".into(),
-            },
-        );
-        assert_eq!(daemon.activity_revision.get_untracked(), 0);
         assert!(daemon.turns.get_untracked().is_empty());
     }
 
     #[test]
-    fn live_session_projection_commits_full_transcript_without_sync_quarantine() {
+    fn a_live_session_projection_commits_its_persisted_transcript() {
         let daemon = wrapper_daemon();
         let mut detail = wrapper_detail(
             vec![],
@@ -14226,9 +13833,8 @@ mod tests {
         detail.state = Some(SessionRunState::Running);
         detail.active_requests = vec!["turn-live".into()];
 
-        let outcome = run_wrapper(&daemon, detail, SnapshotSettle::Fresh(Vec::new()));
+        run_wrapper(&daemon, detail, SnapshotSettle::Fresh(Vec::new()));
 
-        assert_eq!(outcome, ProjectionOutcome::Terminal);
         assert_eq!(daemon.turns.get_untracked().len(), 2);
         assert!(matches!(
             &daemon.turns.get_untracked()[1].blocks[..],
@@ -14238,10 +13844,6 @@ mod tests {
         assert_eq!(
             daemon.active_turn_id.get_untracked().as_deref(),
             Some("turn-live")
-        );
-        assert!(
-            !daemon.sync_pending.get_untracked(),
-            "session switching must never require client-side detail polling"
         );
     }
 
@@ -15039,7 +14641,7 @@ mod tests {
             tool_name: "browser_navigate".into(),
             arguments: Some(json!({ "url": long_url })),
         }];
-        let (turns, _) = turns_from_session_transcript(entries, &tool_context);
+        let (turns, _) = turns_from_session_transcript(entries, &tool_context, &[]);
         let preview = turns
             .iter()
             .flat_map(|t| &t.blocks)
@@ -15436,77 +15038,6 @@ mod tests {
         assert_eq!(env.reviews[0].reviewer, "alice");
     }
 
-    // ── TASK-46 stage D: sync_pending B-v3 regression matrix ────────────────────
-
-    fn daemon_with_sync(sync_pending: bool, deadline: Option<f64>) -> Daemon {
-        let daemon = Daemon::dummy();
-        daemon.sync_pending.set(sync_pending);
-        daemon.sync_deadline.set(deadline);
-        // Seed sync_cycle so we can distinguish a bump from zero.
-        daemon.sync_cycle.set(1);
-        daemon
-    }
-
-    // ── 1. default state ───────────────────────────────────────────────────────
-
-    #[test]
-    fn sync_pending_fields_default_false_and_none() {
-        let daemon = Daemon::dummy();
-        assert!(!daemon.sync_pending.get_untracked());
-        assert!(daemon.sync_deadline.get_untracked().is_none());
-        assert!(!daemon.sync_in_flight.get_untracked());
-    }
-
-    // ── 2. stop_sync_poll ──────────────────────────────────────────────────────
-
-    #[test]
-    fn stop_sync_poll_clears_all_state_and_bumps_cycle() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.sync_in_flight.set(true);
-        let prev_cycle = daemon.sync_cycle.get_untracked();
-
-        daemon.stop_sync_poll();
-
-        assert!(!daemon.sync_pending.get_untracked());
-        assert!(daemon.sync_deadline.get_untracked().is_none());
-        assert!(!daemon.sync_in_flight.get_untracked());
-        assert_eq!(
-            daemon.sync_cycle.get_untracked(),
-            prev_cycle.wrapping_add(1),
-            "cycle must bump on stop"
-        );
-    }
-
-    // ── 3. suppression gate: content events ────────────────────────────────────
-
-    #[test]
-    fn apply_event_suppresses_tool_call_started_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        // Seed one assistant turn so the tool-call reducer has a target.
-        daemon.turns.set(vec![Turn::assistant("t1".into())]);
-        let before = daemon.turns.with_untracked(|t| t[0].blocks.len());
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::ToolCallStarted {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                call: ToolCallSummary {
-                    id: "c1".into(),
-                    name: "bash".into(),
-                    args_json: serde_json::json!({}),
-                },
-            },
-        );
-
-        let after = daemon.turns.with_untracked(|t| t[0].blocks.len());
-        assert_eq!(
-            after, before,
-            "ToolCallStarted suppressed during sync_pending"
-        );
-    }
-
     fn relay_note_tests_daemon(session_id: &str) -> Daemon {
         daemon_with_session(session_id)
     }
@@ -15603,137 +15134,7 @@ mod tests {
         assert_eq!(legacy.split(), ("openai-api", None));
     }
 
-    #[test]
-    fn apply_event_suppresses_assistant_text_delta_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.turns.set(vec![Turn::assistant("t1".into())]);
-        let before = daemon.turns.with_untracked(|t| t[0].blocks.len());
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::AssistantTextDelta {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                delta: "hello".into(),
-            },
-        );
-
-        let after = daemon.turns.with_untracked(|t| t[0].blocks.len());
-        assert_eq!(
-            after, before,
-            "AssistantTextDelta suppressed during sync_pending"
-        );
-    }
-
-    #[test]
-    fn apply_event_suppresses_thinking_delta_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.turns.set(vec![Turn::assistant("t1".into())]);
-        let before = daemon.turns.with_untracked(|t| t[0].blocks.len());
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::ThinkingDelta {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                delta: "hmm".into(),
-            },
-        );
-
-        let after = daemon.turns.with_untracked(|t| t[0].blocks.len());
-        assert_eq!(
-            after, before,
-            "ThinkingDelta suppressed during sync_pending"
-        );
-    }
-
-    #[test]
-    fn apply_event_suppresses_component_render_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.turns.set(vec![Turn::assistant("t1".into())]);
-        let before = daemon.turns.with_untracked(|t| t[0].blocks.len());
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::ComponentRender {
-                session_id: "s1".into(),
-                component_id: "comp1".into(),
-                kind: "card".into(),
-                props: serde_json::Value::Null,
-                replace: false,
-            },
-        );
-
-        let after = daemon.turns.with_untracked(|t| t[0].blocks.len());
-        assert_eq!(
-            after, before,
-            "ComponentRender suppressed during sync_pending"
-        );
-    }
-
-    #[test]
-    fn apply_event_suppresses_component_unmount_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        let before = daemon.pinned_widgets.with_untracked(|w| w.len());
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::ComponentUnmount {
-                session_id: "s1".into(),
-                component_id: "comp1".into(),
-            },
-        );
-
-        let after = daemon.pinned_widgets.with_untracked(|w| w.len());
-        assert_eq!(
-            after, before,
-            "ComponentUnmount suppressed during sync_pending"
-        );
-    }
-
-    #[test]
-    fn apply_event_suppresses_tool_call_finished_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        // Seed a running tool call block so the reducer has a target.
-        let mut turn = Turn::assistant("t1".into());
-        turn.blocks.push(Block::ToolCall {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            args_preview: "{}".into(),
-            output: String::new(),
-            expanded: false,
-            status: ToolStatus::Running,
-        });
-        daemon.turns.set(vec![turn]);
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::ToolCallFinished {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                call_id: "c1".into(),
-                result: ToolResult {
-                    ok: true,
-                    output: "ok".into(),
-                },
-            },
-        );
-
-        // The block must NOT have transitioned to Ok — suppressed.
-        let state = tool_state(&daemon, "t1", "c1");
-        assert_eq!(
-            state,
-            (ToolStatus::Running, false),
-            "ToolCallFinished suppressed during sync_pending — tool still Running"
-        );
-    }
-
-    // ── 5. suppression gate: state/Stop flow through ───────────────────────────
+    // ── Status notices ─────────────────────────────────────────────────────────
 
     fn notice_frame(json: serde_json::Value) -> AgentEvent {
         // Exact daemon wire shape: internally tagged by `type`.
@@ -15753,7 +15154,7 @@ mod tests {
 
     #[test]
     fn model_rerouted_frame_shows_status_on_active_turn() {
-        let daemon = daemon_with_sync(false, None);
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         daemon.active_turn_id.set(Some("t1".into()));
         daemon.status.set("connected".into());
@@ -15768,7 +15169,7 @@ mod tests {
 
     #[test]
     fn model_rerouted_frame_ignored_for_other_turn() {
-        let daemon = daemon_with_sync(false, None);
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         daemon.active_turn_id.set(Some("t2".into()));
         daemon.status.set("connected".into());
@@ -15780,7 +15181,7 @@ mod tests {
 
     #[test]
     fn account_switched_frame_shows_status_with_reset_time() {
-        let daemon = daemon_with_sync(false, None);
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         daemon.active_turn_id.set(Some("t1".into()));
         apply_test_event(
@@ -15805,7 +15206,7 @@ mod tests {
 
     #[test]
     fn account_switched_frame_without_reset_time_has_no_suffix() {
-        let daemon = daemon_with_sync(false, None);
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         daemon.active_turn_id.set(Some("t1".into()));
         apply_test_event(
@@ -15826,7 +15227,7 @@ mod tests {
 
     #[test]
     fn reroute_notice_clears_on_next_text_delta() {
-        let daemon = daemon_with_sync(false, None);
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         daemon.active_turn_id.set(Some("t1".into()));
         apply_test_event(&daemon, reroute_frame("t1"));
@@ -15845,54 +15246,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_event_passes_turn_started_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::TurnStarted {
-                turn_id: "t1".into(),
-                session_id: "s1".into(),
-                model: None,
-            },
-        );
-
-        // TurnStarted bumps activity_revision even during sync_pending.
-        assert!(daemon.activity_revision.get_untracked() > 0);
-    }
-
-    #[test]
-    fn apply_event_passes_turn_finished_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.active_turn_id.set(Some("t1".into()));
-        let prev_rev = daemon.activity_revision.get_untracked();
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::TurnFinished {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                status: "completed".into(),
-                error: None,
-                wall_ms: Some(100),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: None,
-                tokens_per_second: None,
-            },
-        );
-
-        // Activity revision bumps (terminal track).
-        assert!(daemon.activity_revision.get_untracked() > prev_rev);
-    }
-
-    #[test]
-    fn apply_event_passes_session_created_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
+    fn session_created_names_the_session_in_the_header() {
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
 
         apply_test_event(
@@ -15909,71 +15264,9 @@ mod tests {
         assert!(!daemon.awaiting_session_adoption.get_untracked());
     }
 
-    // ── 6. TurnFinished kick integration ───────────────────────────────────────
-
     #[test]
-    fn turn_finished_kicks_sync_poll_when_sync_pending_true() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        let prev_kick = daemon.sync_poll_kick.get_untracked();
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::TurnFinished {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                status: "completed".into(),
-                error: None,
-                wall_ms: Some(100),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: None,
-                tokens_per_second: None,
-            },
-        );
-
-        assert_eq!(
-            daemon.sync_poll_kick.get_untracked(),
-            prev_kick.wrapping_add(1),
-            "TurnFinished must bump sync_poll_kick when sync_pending"
-        );
-    }
-
-    #[test]
-    fn turn_finished_does_not_kick_when_sync_pending_false() {
-        let daemon = daemon_with_sync(false, None);
-        daemon.session_id.set(Some("s1".into()));
-        let prev_kick = daemon.sync_poll_kick.get_untracked();
-
-        apply_test_event(
-            &daemon,
-            AgentEvent::TurnFinished {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                status: "completed".into(),
-                error: None,
-                wall_ms: Some(100),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: None,
-                tokens_per_second: None,
-            },
-        );
-
-        assert_eq!(
-            daemon.sync_poll_kick.get_untracked(),
-            prev_kick,
-            "kick must not change when sync_pending is false"
-        );
-    }
-
-    #[test]
-    fn turn_finished_bumps_activity_revision_when_sync_pending() {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
+    fn turn_finished_bumps_activity_revision() {
+        let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         let prev_rev = daemon.activity_revision.get_untracked();
 
@@ -16000,39 +15293,7 @@ mod tests {
         );
     }
 
-    // ── 7. suppression gate: non-matching session ──────────────────────────────
-
-    #[test]
-    fn apply_event_suppression_does_not_apply_to_wrong_session() {
-        // sync_pending is true for session "s1", but event targets "s2" — gate
-        // is keyed on event.session_id(), so suppression should not trigger.
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.turns.set(vec![Turn::assistant("t1".into())]);
-        let before = daemon.turns.with_untracked(|t| t[0].blocks.len());
-
-        // Event for a different session — the session_id guard fires first.
-        apply_test_event(
-            &daemon,
-            AgentEvent::ToolCallStarted {
-                session_id: "s2".into(),
-                turn_id: "t2".into(),
-                call: ToolCallSummary {
-                    id: "c2".into(),
-                    name: "read".into(),
-                    args_json: serde_json::json!({}),
-                },
-            },
-        );
-
-        let after = daemon.turns.with_untracked(|t| t[0].blocks.len());
-        assert_eq!(
-            after, before,
-            "event for wrong session dropped before suppression gate"
-        );
-    }
-
-    // ── 8. activity_revision tracking ──────────────────────────────────────────
+    // ── Activity revision ──────────────────────────────────────────────────────
 
     #[test]
     fn turn_started_bumps_activity_revision() {
@@ -16051,8 +15312,6 @@ mod tests {
 
         assert!(daemon.activity_revision.get_untracked() > prev);
     }
-
-    // ── 9. activity_revision race: admission deciders ──────────────────────────
 
     #[test]
     fn admit_activity_snapshot_discards_on_revision_mismatch() {
@@ -16086,99 +15345,6 @@ mod tests {
             admit_activity_snapshot("s1", 1, 3, Some("s1"), 1, 3),
             SnapshotAdmission::Commit,
         );
-    }
-
-    #[test]
-    fn admit_sync_snapshot_discards_on_cycle_mismatch() {
-        // Same session, gen, activity_revision — but sync_cycle bumped (stop+restart).
-        assert_eq!(
-            admit_sync_snapshot("s1", 1, 5, 3, Some("s1"), 1, 7, 3),
-            SnapshotAdmission::Discard,
-            "stale cycle disqualified even when activity_revision matches"
-        );
-    }
-
-    #[test]
-    fn admit_sync_snapshot_discards_on_activity_revision_bump() {
-        // Same session, gen, cycle — but activity_revision bumped mid-fetch.
-        assert_eq!(
-            admit_sync_snapshot("s1", 1, 3, 5, Some("s1"), 1, 3, 7),
-            SnapshotAdmission::Discard,
-            "activity_revision bump during fetch must discard"
-        );
-    }
-
-    #[test]
-    fn admit_sync_snapshot_commits_when_all_three_match() {
-        assert_eq!(
-            admit_sync_snapshot("s1", 1, 3, 5, Some("s1"), 1, 3, 5),
-            SnapshotAdmission::Commit,
-        );
-    }
-
-    #[test]
-    fn activity_revision_bump_via_turn_started_during_sync_pending() {
-        // Simulated race: snapshot captured at rev 0, then TurnStarted bumps
-        // activity_revision. The admission decider must discard.
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-
-        // Phase 1: capture snapshot values before any event.
-        let snap_rev = daemon.activity_revision.get_untracked();
-        let snap_gen = daemon.sse_generation.get_untracked();
-        let snap_cycle = daemon.sync_cycle.get_untracked();
-
-        // Phase 2: TurnStarted bumps activity_revision (simulating concurrent event).
-        apply_test_event(
-            &daemon,
-            AgentEvent::TurnStarted {
-                turn_id: "t1".into(),
-                session_id: "s1".into(),
-                model: None,
-            },
-        );
-        let current_rev = daemon.activity_revision.get_untracked();
-        assert!(
-            current_rev > snap_rev,
-            "TurnStarted must bump activity_revision"
-        );
-
-        // Phase 3: the stale snapshot (snap_rev) must be discarded by admission.
-        assert_eq!(
-            admit_sync_snapshot(
-                "s1",
-                snap_gen,
-                snap_cycle,
-                snap_rev,
-                daemon.session_id.get_untracked().as_deref(),
-                daemon.sse_generation.get_untracked(),
-                daemon.sync_cycle.get_untracked(),
-                current_rev,
-            ),
-            SnapshotAdmission::Discard,
-            "stale snapshot with old activity_revision must be discarded"
-        );
-    }
-
-    // ── 10. production-seam: try_commit_sync_snapshot race ─────────────────────
-
-    /// Minimal terminal session detail with no transcript — enough to exercise
-    /// the admission gate and signal-write path without depending on the daemon.
-    fn minimal_detail() -> SessionDetail {
-        SessionDetail {
-            id: "s1".into(),
-            title: "test session".into(),
-            model: String::new(),
-            workspace_root: None,
-            cwd: None,
-            transcript: vec![],
-            tool_context: vec![],
-            pending_permissions: vec![],
-            state: None, // terminal (no live turn)
-            active_requests: vec![],
-            steering: vec![],
-            finished_requests: vec![],
-        }
     }
 
     // ── Mid-turn steering ────────────────────────────────────────────────
@@ -16643,7 +15809,7 @@ mod tests {
 
     // Companion to regression 2's negative: a row whose steer is still
     // waiting in a LIVE turn's inbox has no record yet — it must stay pending
-    // with its normal lifecycle, not be pinned unresolved by the gap pass.
+    // with its normal lifecycle, not be pinned unresolved.
     #[test]
     fn reg148_live_turn_without_record_stays_pending_unpinned() {
         let daemon = wrapper_daemon();
@@ -16857,302 +16023,6 @@ mod tests {
 
         let mut turns: Vec<Turn> = Vec::new();
         assert_eq!(take_echoed_user_turn(&mut turns), None);
-    }
-
-    /// Sentinel Daemon for production-seam tests: sync_pending active, known
-    /// session, generation, cycle, and a seeded turn to detect writes.
-    fn sentinel_daemon() -> Daemon {
-        let daemon = daemon_with_sync(true, Some(now_millis() + 100_000.0));
-        daemon.session_id.set(Some("s1".into()));
-        daemon.sse_generation.set(1);
-        daemon.sync_cycle.set(5);
-        // Seed a user turn so we can detect overwrites.
-        daemon.turns.set(vec![Turn::user("old turn")]);
-        daemon.streaming.set(false);
-        daemon.session_title.set("old title".into());
-        daemon
-    }
-
-    #[test]
-    fn try_commit_sync_snapshot_discards_on_revision_bump() {
-        let daemon = sentinel_daemon();
-        daemon.activity_revision.set(0);
-
-        // Simulate mid-fetch bump: snapshot captured at rev 0, but a concurrent
-        // TurnStarted bumped activity_revision to 1 before commit.
-        daemon.activity_revision.set(1);
-
-        let detail = minimal_detail();
-        let old_turns = serde_json::to_value(daemon.turns.get_untracked()).unwrap();
-        let old_title = daemon.session_title.get_untracked();
-
-        let outcome = daemon.try_commit_sync_snapshot(
-            &detail, "s1", /* sse_generation */ 1, /* sync_cycle */ 5,
-            /* snapshot_activity_revision (stale) */ 0,
-        );
-
-        assert_eq!(
-            outcome,
-            ProjectionOutcome::Live,
-            "stale activity_revision must discard, not commit"
-        );
-
-        // Zero writes: turns, title, streaming untouched.
-        assert_eq!(
-            serde_json::to_value(daemon.turns.get_untracked()).unwrap(),
-            old_turns,
-            "turns must not change on discard"
-        );
-        assert_eq!(
-            daemon.session_title.get_untracked(),
-            old_title,
-            "title must not change on discard"
-        );
-        assert!(
-            !daemon.streaming.get_untracked(),
-            "streaming must stay false on discard"
-        );
-        // sync_pending must remain true — caller will retry next tick.
-        assert!(
-            daemon.sync_pending.get_untracked(),
-            "sync_pending must remain true after discard (retry next tick)"
-        );
-    }
-
-    #[test]
-    fn try_commit_sync_snapshot_commits_when_guards_match() {
-        let daemon = sentinel_daemon();
-        daemon.activity_revision.set(3);
-
-        let detail = minimal_detail();
-        // Same revision → admission must Commit, writes must apply.
-        let outcome = daemon.try_commit_sync_snapshot(
-            &detail, "s1", /* sse_generation */ 1, /* sync_cycle */ 5,
-            /* snapshot_activity_revision */ 3,
-        );
-
-        assert_eq!(
-            outcome,
-            ProjectionOutcome::Terminal,
-            "matching guards must commit terminal snapshot"
-        );
-
-        // Signal writes applied: turns replaced, title updated.
-        assert_eq!(
-            daemon.session_title.get_untracked(),
-            "test session",
-            "title must be committed"
-        );
-        let committed_turns = daemon.turns.get_untracked();
-        assert!(
-            committed_turns.is_empty(),
-            "old sentinel turn must not survive commit"
-        );
-    }
-
-    #[test]
-    fn try_commit_sync_snapshot_discards_on_session_mismatch() {
-        let daemon = sentinel_daemon();
-        daemon.activity_revision.set(0);
-        // Switch to different session after snapshot captured.
-        daemon.session_id.set(Some("s2".into()));
-
-        let detail = minimal_detail();
-        let old_turns = serde_json::to_value(daemon.turns.get_untracked()).unwrap();
-
-        let outcome = daemon.try_commit_sync_snapshot(
-            &detail, "s1", // snapshot captured for s1, but current is s2
-            1, 5, 0,
-        );
-
-        assert_eq!(outcome, ProjectionOutcome::Live);
-        assert_eq!(
-            serde_json::to_value(daemon.turns.get_untracked()).unwrap(),
-            old_turns,
-            "zero writes on session switch"
-        );
-        assert!(
-            daemon.sync_pending.get_untracked(),
-            "sync_pending stays true"
-        );
-    }
-
-    #[test]
-    fn try_commit_sync_snapshot_discards_on_generation_mismatch() {
-        let daemon = sentinel_daemon();
-        daemon.activity_revision.set(0);
-        // New SSE generation after snapshot captured.
-        daemon.sse_generation.set(2);
-
-        let detail = minimal_detail();
-        let old_turns = serde_json::to_value(daemon.turns.get_untracked()).unwrap();
-
-        let outcome = daemon.try_commit_sync_snapshot(
-            &detail, "s1", 1, // snapshot_gen=1, current=2
-            5, 0,
-        );
-
-        assert_eq!(outcome, ProjectionOutcome::Live);
-        assert_eq!(
-            serde_json::to_value(daemon.turns.get_untracked()).unwrap(),
-            old_turns
-        );
-        assert!(daemon.sync_pending.get_untracked());
-    }
-
-    #[test]
-    fn try_commit_sync_snapshot_discards_on_cycle_mismatch() {
-        let daemon = sentinel_daemon();
-        daemon.activity_revision.set(0);
-        // stop_sync_poll + restart bumped the cycle.
-        daemon.sync_cycle.set(7);
-
-        let detail = minimal_detail();
-        let old_turns = serde_json::to_value(daemon.turns.get_untracked()).unwrap();
-
-        let outcome = daemon.try_commit_sync_snapshot(
-            &detail, "s1", 1, 5, // snapshot_cycle=5, current=7
-            0,
-        );
-
-        assert_eq!(outcome, ProjectionOutcome::Live);
-        assert_eq!(
-            serde_json::to_value(daemon.turns.get_untracked()).unwrap(),
-            old_turns
-        );
-        assert!(daemon.sync_pending.get_untracked());
-    }
-
-    // ── 11. stage G: release_sync_fetch — keyed cleanup helper ─────
-
-    /// Matching completion: `release_sync_fetch` clears both the abort
-    /// handle and in_flight, and returns `true`.
-    #[test]
-    fn release_sync_fetch_matching_clears_both_signals() {
-        let daemon = sentinel_daemon();
-        daemon.session_id.set(Some("s1".into()));
-        daemon.sse_generation.set(1);
-        daemon.sync_cycle.set(5);
-        daemon.sync_in_flight.set(true);
-
-        let (_fut, handle) = abortable(async { ProjectionOutcome::Live });
-        daemon.sync_fetch_abort.set(Some(handle));
-
-        let matched = daemon.release_sync_fetch("s1", 1, 5);
-
-        assert!(matched, "matching must return true");
-        assert!(
-            daemon.sync_fetch_abort.get_untracked().is_none(),
-            "matching must clear abort handle"
-        );
-        assert!(
-            !daemon.sync_in_flight.get_untracked(),
-            "matching must clear in_flight"
-        );
-    }
-
-    /// Mismatched (cycle bumped): `release_sync_fetch` returns `false`
-    /// and leaves BOTH signals untouched.
-    #[test]
-    fn release_sync_fetch_mismatched_leaves_both_signals_intact() {
-        let daemon = sentinel_daemon();
-        daemon.session_id.set(Some("s1".into()));
-        daemon.sse_generation.set(1);
-        daemon.sync_cycle.set(5);
-        daemon.sync_in_flight.set(true);
-
-        let (_fut, handle) = abortable(async { ProjectionOutcome::Live });
-        daemon.sync_fetch_abort.set(Some(handle));
-
-        // Bump the cycle — simulates stop_sync_poll + restart.
-        daemon.sync_cycle.set(7);
-
-        let in_flight_before = daemon.sync_in_flight.get_untracked();
-        let handle_before = daemon.sync_fetch_abort.get_untracked().is_some();
-
-        let matched = daemon.release_sync_fetch("s1", 1, 5);
-
-        assert!(!matched, "mismatched must return false");
-        assert_eq!(
-            daemon.sync_in_flight.get_untracked(),
-            in_flight_before,
-            "mismatched must not clear in_flight"
-        );
-        assert_eq!(
-            daemon.sync_fetch_abort.get_untracked().is_some(),
-            handle_before,
-            "mismatched must not clear abort handle"
-        );
-    }
-
-    /// Retired Ok: stop_sync_poll cleared in_flight before the completion
-    /// runs. `release_sync_fetch` sees a cycle mismatch and leaves both
-    /// signals alone — the handle stays with the newer cycle.
-    #[test]
-    fn release_sync_fetch_retired_ok_leaves_both_signals_intact() {
-        let daemon = sentinel_daemon();
-        daemon.session_id.set(Some("s1".into()));
-        daemon.sse_generation.set(1);
-        daemon.sync_cycle.set(5);
-        // stop_sync_poll already cleared in_flight
-        daemon.sync_in_flight.set(false);
-
-        let (_fut, handle) = abortable(async { ProjectionOutcome::Live });
-        daemon.sync_fetch_abort.set(Some(handle));
-
-        // Cycle bumped by restart.
-        daemon.sync_cycle.set(7);
-
-        let in_flight_before = daemon.sync_in_flight.get_untracked();
-        let handle_before = daemon.sync_fetch_abort.get_untracked().is_some();
-
-        let matched = daemon.release_sync_fetch("s1", 1, 5);
-
-        assert!(!matched, "retired Ok must return false");
-        assert_eq!(
-            daemon.sync_in_flight.get_untracked(),
-            in_flight_before,
-            "retired Ok must not toggle in_flight"
-        );
-        assert_eq!(
-            daemon.sync_fetch_abort.get_untracked().is_some(),
-            handle_before,
-            "retired Ok must not clear abort handle"
-        );
-    }
-
-    /// Retired Aborted: like retired Ok but from the Err(aborted) arm.
-    /// The cycle bump makes completion stale — both signals stay intact.
-    #[test]
-    fn release_sync_fetch_retired_aborted_leaves_both_signals_intact() {
-        let daemon = sentinel_daemon();
-        daemon.session_id.set(Some("s1".into()));
-        daemon.sse_generation.set(1);
-        daemon.sync_cycle.set(5);
-        // stop_sync_poll already cleared in_flight
-        daemon.sync_in_flight.set(false);
-
-        let (_fut, handle) = abortable(async { ProjectionOutcome::Live });
-        daemon.sync_fetch_abort.set(Some(handle));
-
-        // Cycle bumped.
-        daemon.sync_cycle.set(7);
-
-        let in_flight_before = daemon.sync_in_flight.get_untracked();
-        let handle_before = daemon.sync_fetch_abort.get_untracked().is_some();
-
-        daemon.release_sync_fetch("s1", 1, 5);
-
-        assert_eq!(
-            daemon.sync_in_flight.get_untracked(),
-            in_flight_before,
-            "retired Aborted must not change in_flight"
-        );
-        assert_eq!(
-            daemon.sync_fetch_abort.get_untracked().is_some(),
-            handle_before,
-            "retired Aborted must not clear abort handle"
-        );
     }
 
     #[test]

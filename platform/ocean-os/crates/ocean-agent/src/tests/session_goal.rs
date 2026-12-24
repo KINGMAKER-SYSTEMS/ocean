@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 /// Records every request the runtime hands a provider.
 #[derive(Default)]
-struct Requests(Mutex<Vec<Context>>);
+pub(super) struct Requests(pub(super) Mutex<Vec<Context>>);
 
 #[async_trait]
 impl ocean_protocol::Provider for Requests {
@@ -25,7 +25,7 @@ impl ocean_protocol::Provider for Requests {
     }
 }
 
-fn goal_runtime(config_dir: &Path, requests: &Arc<Requests>) -> AgentRuntime {
+pub(super) fn goal_runtime(config_dir: &Path, requests: &Arc<Requests>) -> AgentRuntime {
     let mut rt = runtime_with_env(
         config_dir.to_path_buf(),
         provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
@@ -37,7 +37,7 @@ fn goal_runtime(config_dir: &Path, requests: &Arc<Requests>) -> AgentRuntime {
     rt
 }
 
-async fn turn(rt: &AgentRuntime, id: SessionId, prompt: &str, client: &str) {
+pub(super) async fn turn(rt: &AgentRuntime, id: SessionId, prompt: &str, client: &str) {
     let mut req = prompt_req(prompt, Some(id));
     req.cwd = rt.config_dir.display().to_string();
     req.client_type = Some(client.into());
@@ -58,11 +58,11 @@ fn set(text: &str) -> SessionGoalUpdate {
     SessionGoalUpdate::Set { text: text.into() }
 }
 
-fn bytes<T: serde::Serialize>(value: &[T]) -> String {
+pub(super) fn bytes<T: serde::Serialize>(value: &[T]) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn latest_user_text(ctx: &Context) -> String {
+pub(super) fn latest_user_text(ctx: &Context) -> String {
     match ctx.messages.last() {
         Some(Message::User { content, .. }) => {
             content.iter().filter_map(Content::as_text).collect()

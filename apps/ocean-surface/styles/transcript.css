@@ -1,11 +1,31 @@
 /* Transcript surface — conversation, tool activity, and permission gates. */
 
+/* ── Connected devices: the last thing that happened ─────────────── */
+.ocean-device-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 18px 0;
+  padding: 6px 8px 6px 14px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* ── Permission approval prompts ─────────────────────────────────── */
+/* The cards scroll together, so a long one leaves the composer on screen. */
 .ocean-perms {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 18px 0;
+  max-height: 60%;
+  overflow-y: auto;
+  padding: 12px 18px 4px;
 }
 
 /* TASK-69: "permissions couldn't refresh" affordance. A degraded snapshot no
@@ -123,10 +143,32 @@
   word-break: break-word;
 }
 
+/* A row that a long line wraps to is indented. */
+.call-line {
+  padding-left: 2ch;
+  text-indent: -2ch;
+}
+
 .ocean-perm__actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* A call that needs a person is shown whole, here and on a room's work card. Its
+   buttons follow the last line, and come a second later than the text: a double
+   click on the card before it must not answer it. Nothing moves, so reduced
+   motion does not take the wait away. */
+.needs-person .ocean-perm__args {
+  max-height: none;
+}
+
+.needs-person button {
+  animation: needs-person-buttons 1s step-end !important;
+}
+
+@keyframes needs-person-buttons {
+  from { visibility: hidden; }
 }
 
 .ocean-perm__approve,
@@ -308,6 +350,44 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+/* "Load older messages": one quiet row above the first loaded message, in
+   sessions and rooms. Scrolling up loads them too; the row says that there are
+   more and offers the retry. */
+.transcript-older {
+  appearance: none;
+  flex: none;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg-3);
+  font-family: var(--font);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.transcript-older:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.transcript-older:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.transcript-older:disabled {
+  background: transparent;
+  color: var(--fg-4);
+  cursor: default;
 }
 
 /* ── Turns and prose blocks ──────────────────────────────────────── */

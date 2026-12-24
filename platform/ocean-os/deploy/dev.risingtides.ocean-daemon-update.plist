@@ -8,10 +8,11 @@
        operators had to hand-write the plist, so on most machines the updater
        never ran and the supervised daemon drifted far behind main. This
        template closes that gap; install-ocean-daemon.sh renders and
-       bootstraps it beside the daemon job.
+       bootstraps it beside the daemon job, and install-ocean-daemon-update.sh
+       does the same without touching the daemon.
 
-       NOTE: this file is a TEMPLATE — ops/install-ocean-daemon.sh renders the
-       home placeholder to the operator home at install time (same
+       NOTE: this file is a TEMPLATE — both installers render the home
+       placeholder to the operator home at install time (same
        __OCEAN_HOME__ rendering as the daemon plist), so no machine-specific
        path is committed. -->
   <key>Label</key>
@@ -78,7 +79,8 @@
     <!-- OCEAN_UPDATE_ORIGIN (clone URL) and GITHUB_TOKEN (private forks) are
          deliberately unset: the script's defaults are the public origin, and
          a token is never required for public repositories. Override only to
-         point at a fork. -->
+         point at a fork. install-ocean-daemon-update.sh keeps the variables
+         of an installed job when it refreshes it. -->
   </dict>
 </dict>
 </plist>

@@ -37,6 +37,7 @@ use ocean_core::{
 use ocean_store::{AgentBindingStatus, AuthorizeAgentInput, MemoryScope};
 
 use super::*;
+use crate::device_actions::TEST_HOST_KEY;
 
 /// Where the fixtures live, beside the daemon's other golden files.
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/room-wire");
@@ -337,6 +338,8 @@ fn seeded_runs(root_seq: u64, reply_seq: u64) -> Vec<RoomAgentRun> {
                 permission_id: "perm-1".into(),
                 tool: "bash".into(),
                 tool_label: "Run the test suite".into(),
+                person_required: false,
+                details: Vec::new(),
             }),
             ..base(
                 "run-4-awaiting-permission",
@@ -933,17 +936,21 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
     fixtures.insert("room_agent_preview_empty", empty);
     std::fs::write(
         tmp.path().join("devices.toml"),
-        r#"
+        format!(
+            r#"
 [devices.studio]
-ssh_alias = "private-studio-alias"
+host = "private-studio-host"
+user = "private-studio-user"
+host_key = "{TEST_HOST_KEY}"
 identity_file = "/private/keys/studio"
 [[devices.studio.actions]]
 name = "status"
-argv = ["private-status-command", "--requester", "{requester}"]
+argv = ["private-status-command", "--requester", "{{requester}}"]
 [[devices.studio.actions]]
 name = "restart"
-argv = ["private-restart-command", "--requester", "{requester}"]
-"#,
+argv = ["private-restart-command", "--requester", "{{requester}}"]
+"#
+        ),
     )
     .unwrap();
     let (status, axum::Json(body)) = preview(state.clone()).await;
@@ -965,11 +972,13 @@ argv = ["private-restart-command", "--requester", "{requester}"]
     for value in [&populated, &fixtures["room_agent_preview_devices"]] {
         let wire = value.to_string();
         for secret in [
-            "private-studio-alias",
+            "private-studio-host",
+            "private-studio-user",
+            TEST_HOST_KEY,
             "/private/keys/studio",
             "private-status-command",
             "private-restart-command",
-            "ssh_alias",
+            "host_key",
             "identity_file",
             "argv",
         ] {
@@ -1026,6 +1035,36 @@ argv = ["private-restart-command", "--requester", "{requester}"]
     );
     assert_eq!(last_page["has_more"], json!(false));
     fixtures.insert("room_transcript_last_page", last_page);
+
+    // The same room opened at its newest rows, and the older page behind them.
+    let tail = expect_status(
+        get(&state, &format!("{room_uri}?tail=true&limit=2")).await,
+        StatusCode::OK,
+        "GET room at its newest rows",
+    );
+    let prev_seq = tail["prev_seq"]
+        .as_u64()
+        .expect("a room with older rows carries prev_seq");
+    fixtures.insert("room_get_tail", tail);
+    let older = expect_status(
+        get(
+            &state,
+            &format!("{room_uri}/transcript?before_seq={prev_seq}"),
+        )
+        .await,
+        StatusCode::OK,
+        "GET transcript older page",
+    );
+    assert_eq!(older["prev_seq"], json!(null));
+    fixtures.insert("room_transcript_older_page", older);
+    fixtures.insert(
+        "room_transcript_thread",
+        expect_status(
+            get(&state, &format!("{room_uri}/transcript?thread=2")).await,
+            StatusCode::OK,
+            "GET one thread",
+        ),
+    );
 
     // The rooms list, one room per page: the first page names its cursor, the
     // last page carries the explicit `null` pollers rely on.

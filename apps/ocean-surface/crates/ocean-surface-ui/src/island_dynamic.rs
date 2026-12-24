@@ -325,7 +325,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, false);
+                                                    daemon.get_value().decide_permission(permission_id, false, false);
                                                 }
                                             }
                                         >"Deny"</button>
@@ -335,7 +335,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, true);
+                                                    daemon.get_value().decide_permission(permission_id, true, false);
                                                 }
                                             }
                                         >

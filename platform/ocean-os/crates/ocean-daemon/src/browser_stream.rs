@@ -221,7 +221,7 @@ static SHARED_BROWSER_IN_USE: std::sync::atomic::AtomicBool =
 /// A runtime without a browser provider (embedders, tests) keeps the original
 /// behaviour; otherwise only shared mode uses the shared profile.
 fn shared_browser_in_use(browser: Option<&ocean_runtime::tools::browser::BrowserProvider>) -> bool {
-    browser.is_none_or(|browser| browser.is_shared())
+    browser.is_some_and(|browser| browser.is_shared())
 }
 
 fn note_browser_mode(app: &crate::AppState) {
@@ -1045,8 +1045,8 @@ mod tests {
         use ocean_runtime::tools::browser::{
             BrowserProvider, BrowserProviderConfig, RemoteBrowserConfig, DEFAULT_TAKEOVER_TTL,
         };
-        // No provider (embedders): unchanged behaviour.
-        assert!(shared_browser_in_use(None));
+        // No browser at all.
+        assert!(!shared_browser_in_use(None));
         let shared = BrowserProvider::new("state/chrome-profile".into(), None, None, None);
         assert!(shared_browser_in_use(Some(&shared)));
         let per_session = BrowserProvider::with_config(BrowserProviderConfig::default());

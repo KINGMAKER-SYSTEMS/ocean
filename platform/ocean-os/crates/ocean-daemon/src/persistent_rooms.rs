@@ -35,7 +35,7 @@ use super::room_retirement;
 use super::{
     build_room_prompt_control, core_sid, emit_session_changed, record_prompt_result,
     resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DurableTurnGuard,
-    PermissionDecisionBody, PermissionId, PermissionWaitHook, SSE_KEEPALIVE_INTERVAL,
+    PermissionDecisionBody, PermissionId, SSE_KEEPALIVE_INTERVAL,
 };
 use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
@@ -1905,11 +1905,14 @@ pub(super) async fn room_prefs_put(
     }
 }
 
-/// `GET /v1/rooms/persistent/{key}` — one persistent room (with its transcript
-/// and access projection). Open rooms only; soft-closed rooms return 404.
+/// `GET /v1/rooms/persistent/{key}` — one persistent room, with one page of its
+/// transcript and its access projection. Open rooms only; soft-closed rooms
+/// return 404. Without a query it carries the oldest `MAX_TRANSCRIPT_LIMIT` rows;
+/// `?tail=true&limit=N` opens the room at its newest ones.
 pub(super) async fn room_get(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    Query(q): Query<TranscriptQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -1918,11 +1921,16 @@ pub(super) async fn room_get(
             Json(json!({ "ok": false, "error": "invalid room key; must be non-empty" })),
         );
     }
+    if let Some(refusal) = q.refusal() {
+        return refusal;
+    }
     let key = RoomKey::new(trimmed);
+    let limit = q.limit.unwrap_or(ocean_store::MAX_TRANSCRIPT_LIMIT);
     match with_rooms(&state, |reg| {
-        let Some(record) = reg.get(&key)? else {
+        let Some(room) = reg.load_room(&key, false)? else {
             return Ok(None);
         };
+        let page = q.read(reg, &key, Some(limit))?;
         let access = reg.room_access(&key)?;
         // Which worker owns which agent in THIS room. Adjacent to the roster,
         // never a field on RoomParticipant (the federated design reserves
@@ -1931,16 +1939,17 @@ pub(super) async fn room_get(
         // pre-existing room reports.
         let owners = reg.agent_owners(&key)?;
         let aliases = room_retirement::aliases_projection(reg, &key)?;
-        Ok(Some((record, access, owners, aliases)))
+        Ok(Some((room, page, access, owners, aliases)))
     }) {
-        Ok(Some((rec, access, owners, aliases))) => (
+        Ok(Some((room, page, access, owners, aliases))) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
-                "room": rec.room,
-                "has_more": rec.transcript_has_more,
-                "next_seq": if rec.transcript_has_more { rec.transcript.last().map(|row| row.seq) } else { None },
-                "transcript": projected_transcript(rec.transcript),
+                "room": room,
+                "transcript": page.transcript,
+                "next_seq": page.next_seq,
+                "prev_seq": page.prev_seq,
+                "has_more": page.has_more,
                 "access": access,
                 "aliases": aliases.aliases,
                 "aliases_truncated": aliases.truncated,
@@ -4014,7 +4023,8 @@ fn interrupted_room_result(
     }
 }
 
-fn interrupted_room_result_with_rounds(
+/// The end of a turn that its cancel token stopped.
+fn cancelled_room_result(
     runtime: &ocean_agent::AgentRuntime,
     lease: &ocean_agent::SessionOperationLease,
     request_id: Uuid,
@@ -4022,6 +4032,7 @@ fn interrupted_room_result_with_rounds(
     base_rounds: u32,
 ) -> ocean_core::PromptResponse {
     let mut result = interrupted_room_result(request_id, session_id);
+    result.stop_reason = "cancelled".into();
     result.model_rounds = runtime
         .session_model_rounds_with_lease(lease)
         .unwrap_or(base_rounds)
@@ -4452,21 +4463,6 @@ pub(super) async fn spawn_room_agent_turn(
             Ok(guard) => guard.mint_decision_token(),
             Err(poisoned) => poisoned.into_inner().mint_decision_token(),
         };
-        let hook_tracker = tracker.clone();
-        let wait_hook: PermissionWaitHook = Arc::new(
-            move |pending: Option<(PermissionId, &str, &serde_json::Value)>| {
-                let mut t = match hook_tracker.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match pending {
-                    Some((permission_id, tool, args)) => {
-                        t.awaiting_permission(permission_id.to_string(), tool, args)
-                    }
-                    None => t.permission_resolved(),
-                }
-            },
-        );
         let control = build_room_prompt_control(
             &state,
             request_id,
@@ -4474,7 +4470,7 @@ pub(super) async fn spawn_room_agent_turn(
             permission_mode,
             cancel.clone(),
             decision_token,
-            wait_hook,
+            crate::room_agent_runs::permission_wait_hook(tracker.clone()),
         )
         .with_event_sink(run_sink);
         let control =
@@ -4535,7 +4531,7 @@ pub(super) async fn spawn_room_agent_turn(
             result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => Some(result),
         }
         .unwrap_or_else(|| {
-            interrupted_room_result_with_rounds(
+            cancelled_room_result(
                 &state.runtime,
                 &session_lease,
                 request_id,
@@ -4775,28 +4771,92 @@ pub(super) async fn complete_room_memory_lifetime_fixture(
             && row.kind == RoomMessageKind::Message));
 }
 
-#[derive(serde::Deserialize)]
+/// Which page of a room's transcript to read. The room itself, its `/transcript`
+/// and its `/snapshot` take the same query: forward from the first row or from
+/// `after_seq`, of one `thread` or of the whole room, or, with `tail` or
+/// `before_seq`, backward.
+#[derive(Default, serde::Deserialize)]
 pub(super) struct TranscriptQuery {
-    /// If set, return only entries with `seq > after_seq` (live-tail).
+    /// Only rows with `seq > after_seq` (live-tail).
     #[serde(default)]
     pub(super) after_seq: Option<u64>,
-    /// Max rows to return in this page (OCEAN-249). Omitted ⇒ the store's default
-    /// cap; any value is clamped to `MAX_TRANSCRIPT_LIMIT`. Transcript reads are
-    /// never unbounded — page with the returned `next_seq` cursor.
+    /// The newest rows with `seq < before_seq`.
+    #[serde(default)]
+    pub(super) before_seq: Option<u64>,
+    /// The newest rows of the room, where a long one opens.
+    #[serde(default)]
+    pub(super) tail: bool,
+    /// Only the thread under this top-level row: the row, then its replies.
+    #[serde(default)]
+    pub(super) thread: Option<u64>,
+    /// Max rows to return in this page (OCEAN-249). Omitted ⇒ the route's default;
+    /// any value is clamped to `MAX_TRANSCRIPT_LIMIT`. Transcript reads are never
+    /// unbounded — page with the returned cursor.
     #[serde(default)]
     pub(super) limit: Option<usize>,
 }
 
-/// Read one bounded transcript page for a room, transparently falling back to the
-/// soft-closed audit view (OCEAN-249 + OCEAN-170).
-///
-/// The open path defers to `transcript_page` (the `LIMIT`ed query). For a closed
-/// room — a finished call's frozen transcript that must stay queryable — the audit
-/// getter still returns a (now `MAX_TRANSCRIPT_LIMIT`-bounded) record, so we apply
-/// the same `after_seq` filter and `limit + 1` sentinel paging in memory to hand
-/// back an identical `TranscriptPage` shape regardless of room state. `Ok(None)`
-/// from the audit view (room never existed) is mapped back to `UnknownRoom` so the
-/// handlers preserve their 404.
+/// One page of a room as its reads answer it, oldest row first. `has_more` says
+/// that rows remain in the direction of the read, and that direction's cursor is
+/// set with it: `next_seq` replays as `after_seq`, `prev_seq` as `before_seq`.
+struct RoomTranscriptPage {
+    transcript: Vec<RoomMessage>,
+    next_seq: Option<u64>,
+    prev_seq: Option<u64>,
+    has_more: bool,
+}
+
+impl TranscriptQuery {
+    fn backward(&self) -> bool {
+        self.tail || self.before_seq.is_some()
+    }
+
+    /// The answer to a query that asks for both directions at once.
+    fn refusal(&self) -> Option<(StatusCode, Json<serde_json::Value>)> {
+        (self.backward() && (self.after_seq.is_some() || self.thread.is_some())).then(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "before_seq and tail read backward; they cannot be combined with after_seq or thread",
+                })),
+            )
+        })
+    }
+
+    /// Read the page, from an open room or from the frozen transcript of a closed
+    /// one. The caller has already answered a [`refusal`](Self::refusal).
+    fn read(
+        &self,
+        store: &ocean_store::SqliteRoomStore,
+        key: &RoomKey,
+        limit: Option<usize>,
+    ) -> Result<RoomTranscriptPage, ocean_store::RoomStoreError> {
+        if self.backward() {
+            let page = store.transcript_tail_page_including_closed(key, self.before_seq, limit)?;
+            return Ok(RoomTranscriptPage {
+                transcript: projected_transcript(page.messages),
+                next_seq: None,
+                prev_seq: page.prev_seq,
+                has_more: page.has_more,
+            });
+        }
+        let page = match self.thread {
+            Some(root) => store.thread_page(key, root, self.after_seq, limit)?,
+            None => read_transcript_page(store, key, self.after_seq, limit)?,
+        };
+        Ok(RoomTranscriptPage {
+            transcript: projected_transcript(page.messages),
+            next_seq: page.next_seq,
+            prev_seq: None,
+            has_more: page.has_more,
+        })
+    }
+}
+
+/// Read one bounded transcript page for a room, open or soft-closed (OCEAN-249 +
+/// OCEAN-170): a finished call's frozen transcript stays queryable. A room that
+/// never existed is `UnknownRoom`, which the handlers answer as 404.
 pub(super) fn read_transcript_page(
     reg: &ocean_store::SqliteRoomStore,
     key: &RoomKey,
@@ -4807,13 +4867,15 @@ pub(super) fn read_transcript_page(
 }
 
 /// `GET /v1/rooms/persistent/{key}/transcript?after_seq=N&limit=M` — read one
-/// bounded page of a room's transcript, optionally only entries after a given seq.
+/// bounded page of a room's transcript: from the start of the log, after a row
+/// (`after_seq`), before one (`before_seq`), its newest rows (`tail=true`), or
+/// one thread (`thread=N`).
 ///
 /// Bounded + paginated (OCEAN-249): the read is capped (default cap when `limit`
-/// is omitted, clamped to `MAX_TRANSCRIPT_LIMIT`), and the response carries
-/// additive `next_seq` (cursor to replay as `after_seq`) and `has_more` fields so
-/// a client can page through a long transcript instead of forcing a full-table
-/// read on every call. The `transcript` array shape is unchanged.
+/// is omitted, clamped to `MAX_TRANSCRIPT_LIMIT`), and the response carries the
+/// cursor to go on in the direction read, `next_seq` or `prev_seq`, so a client
+/// can page through a long transcript instead of forcing a full-table read on
+/// every call.
 ///
 /// Falls back to the audit (soft-closed) view when the room is closed: a finished
 /// call closes its room on `CallEnded` (OCEAN-170), but its transcript must stay
@@ -4823,13 +4885,16 @@ pub(super) async fn room_transcript(
     Path(key): Path<String>,
     Query(q): Query<TranscriptQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refusal) = q.refusal() {
+        return refusal;
+    }
     let key = RoomKey::new(key.trim());
     let result = with_rooms(&state, |reg| {
         // `is_open`, never `get`: the page below already reads the rows this
         // response is made of, and `get` would decode the oldest
         // MAX_TRANSCRIPT_LIMIT of them a second time just to report `closed`.
         let closed = !reg.is_open(&key)?;
-        read_transcript_page(reg, &key, q.after_seq, q.limit).map(|page| (page, closed))
+        q.read(reg, &key, q.limit).map(|page| (page, closed))
     });
     match result {
         Ok((page, closed)) => (
@@ -4837,8 +4902,9 @@ pub(super) async fn room_transcript(
             Json(json!({
                 "ok": true,
                 "closed": closed,
-                "transcript": projected_transcript(page.messages),
+                "transcript": page.transcript,
                 "next_seq": page.next_seq,
+                "prev_seq": page.prev_seq,
                 "has_more": page.has_more,
             })),
         ),
@@ -4900,9 +4966,10 @@ pub(super) async fn room_board(
     }
 }
 
-/// `GET /v1/rooms/persistent/{key}/snapshot` — full room hydration in one read:
-/// the room entity (id, name, roster, timestamps, trigger policy), its complete
-/// transcript, and `last_seq` so the caller can immediately tail live updates via
+/// `GET /v1/rooms/persistent/{key}/snapshot` — room hydration in one read: the
+/// room entity (id, name, roster, timestamps, trigger policy), one page of its
+/// transcript, and `last_seq`. With `tail=true` that page ends at the newest row,
+/// so the caller can immediately tail live updates via
 /// `GET /v1/rooms/persistent/{key}/events?after_seq=last_seq`.
 ///
 /// This is the store-backed realization of the collaboration model's "Room
@@ -4910,9 +4977,8 @@ pub(super) async fn room_board(
 /// state, not just subscribe to future events. Persistent rooms carry everything
 /// hydration needs, so this endpoint serves the durable snapshot directly.
 ///
-/// Like `room_get`/`room_transcript`, falls back to the soft-closed audit view so
-/// a finished call's frozen room (closed on `CallEnded`, OCEAN-170) stays
-/// hydratable for replay.
+/// Like `room_transcript`, serves a soft-closed room too, so a finished call's
+/// frozen room (closed on `CallEnded`, OCEAN-170) stays hydratable for replay.
 pub(super) async fn room_snapshot(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -4925,45 +4991,43 @@ pub(super) async fn room_snapshot(
             Json(json!({ "ok": false, "error": "invalid room key; must be non-empty" })),
         );
     }
+    if let Some(refusal) = q.refusal() {
+        return refusal;
+    }
     let key = RoomKey::new(trimmed);
-    // Hydrate room metadata (entity + roster) and the FIRST bounded transcript page
-    // under one lock. The transcript is no longer the room's entire log poured into
-    // one response (OCEAN-249): a long-lived call room would make every hydration a
-    // full-table read. We serve `limit` rows + a `next_seq` cursor so the client
-    // immediately knows whether to page (`/transcript?after_seq=next_seq`) or tail
-    // (`/events?after_seq=last_seq`). Both reads prefer the live room and fall back
-    // to the soft-closed audit view (OCEAN-170). The std mutex guard is dropped
-    // inside `with_rooms`; it is never held across an `.await`.
+    // Hydrate room metadata (entity + roster) and ONE bounded transcript page under
+    // one lock. The transcript is no longer the room's entire log poured into one
+    // response (OCEAN-249): a long-lived call room would make every hydration a
+    // full-table read. We serve `limit` rows + a cursor so the client immediately
+    // knows whether to page (`/transcript`) or tail (`/events?after_seq=last_seq`).
+    // The std mutex guard is dropped inside `with_rooms`; it is never held across
+    // an `.await`.
     let result = with_rooms(&state, |reg| {
-        // Room metadata: live first, then audit for a soft-closed room. The
-        // closed flag is a point lookup; it must not hydrate the open record
-        // only to throw it away when the room turns out to be closed.
         let closed = !reg.is_open(&key)?;
-        let record = reg.get_including_closed(&key)?;
-        let Some(record) = record else {
+        let Some(room) = reg.load_room(&key, true)? else {
             return Ok(None);
         };
-        // First bounded page of the transcript (from the start of the log).
-        let page = read_transcript_page(reg, &key, q.after_seq, q.limit)?;
+        let page = q.read(reg, &key, q.limit)?;
         // Access projection (S2-P1): the room's federated state, outbox, and
         // member roster (Local if no access row exists).
         let access = reg.room_access(&key)?;
         let aliases = room_retirement::aliases_projection(reg, &key)?;
-        Ok(Some((record, page, access, closed, aliases)))
+        Ok(Some((room, page, access, closed, aliases)))
     });
     match result {
-        Ok(Some((rec, page, access, closed, aliases))) => {
-            let last_seq = page.messages.last().map(|m| m.seq);
+        Ok(Some((room, page, access, closed, aliases))) => {
+            let last_seq = page.transcript.last().map(|m| m.seq);
             (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
                     "closed": closed,
-                    "room": rec.room.clone(),
-                    "participants": rec.room.participants,
-                    "transcript": projected_transcript(page.messages),
+                    "participants": room.participants,
+                    "room": room,
+                    "transcript": page.transcript,
                     "last_seq": last_seq,
                     "next_seq": page.next_seq,
+                    "prev_seq": page.prev_seq,
                     "has_more": page.has_more,
                     "access": access,
                     "aliases": aliases.aliases,
@@ -5619,6 +5683,9 @@ pub(super) struct RoomRunPermissionDecisionBody {
     pub(super) tool: Option<String>,
     #[serde(flatten)]
     pub(super) decision: PermissionDecisionBody,
+    /// See [`ocean_core::PermissionDecisionRequest::by_person`].
+    #[serde(default)]
+    pub(super) by_person: bool,
 }
 
 fn stale_permission(error: &'static str) -> (StatusCode, Json<serde_json::Value>) {
@@ -5695,16 +5762,23 @@ pub(super) async fn room_agent_run_permission(
         }
         Some(_) => {}
     }
-    let (status, resp) =
-        resolve_permission_waiter(&state, permission_id, body.decision, Some(&token)).await;
+    let (status, resp) = resolve_permission_waiter(
+        &state,
+        permission_id,
+        body.decision,
+        Some(&token),
+        body.by_person,
+    )
+    .await;
     if status == StatusCode::NOT_FOUND {
         // Lost a race with another decision or a cancellation.
         return stale_permission("permission_already_decided");
     }
-    (
-        status,
-        Json(json!({ "ok": resp.ok, "message": resp.message })),
-    )
+    let mut answer = json!({ "ok": resp.ok, "message": resp.message });
+    if let Some(error) = resp.error {
+        answer["error"] = error.into();
+    }
+    (status, Json(answer))
 }
 
 /// Longest per-room instructions overlay (characters).
@@ -8483,10 +8557,7 @@ mod tests {
         let (status, body) = room_snapshot(
             State(state.clone()),
             Path("floor".into()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -10677,8 +10748,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
 
-        let (status, Json(body)) =
-            room_get(State(state.clone()), Path(key.as_str().to_string())).await;
+        let (status, Json(body)) = room_get(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            Query(TranscriptQuery::default()),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body["agent_owners"],
@@ -11710,6 +11785,7 @@ env = { FIXTURE = "1" }
             permission_id: permission_id.to_string(),
             tool: tool.map(str::to_string),
             decision,
+            by_person: false,
         }
     }
 
@@ -11735,6 +11811,7 @@ env = { FIXTURE = "1" }
                     reason: format!("permission required for {tool}"),
                     args: json!({}),
                     created_at: Utc::now(),
+                    person_required: false,
                 },
                 sender: Some(tx),
                 decision_token: Some(token.into()),
@@ -11749,6 +11826,8 @@ env = { FIXTURE = "1" }
             permission_id: id.to_string(),
             tool: tool.into(),
             tool_label: tool.into(),
+            person_required: false,
+            details: Vec::new(),
         });
         with_rooms(state, |store| store.put_room_agent_run(run)).unwrap();
     }
@@ -11873,6 +11952,30 @@ env = { FIXTURE = "1" }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(third_rx.try_recv().is_err());
         assert!(state.permissions.read().await.contains_key(&third));
+
+        // A call that needs a person waits on until the body says one saw it.
+        if let Some(waiter) = state.permissions.write().await.get_mut(&third) {
+            waiter.status.person_required = true;
+        }
+        let allow = |extra: serde_json::Value| {
+            let mut body = json!({ "permission_id": third, "tool": "bash", "decision": "allow" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<RoomRunPermissionDecisionBody>(body).unwrap()
+        };
+        let (status, Json(answer)) = decide(allow(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"], "needs_person");
+        assert!(answer["message"].as_str().unwrap().contains("A person"));
+        assert!(third_rx.try_recv().is_err());
+        let (status, Json(answer)) = decide(allow(json!({ "by_person": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(answer.get("error").is_none());
+        assert!(matches!(
+            third_rx.try_recv(),
+            Ok(ocean_runtime::PermissionDecision::Allow)
+        ));
     }
 
     #[tokio::test]
@@ -12109,18 +12212,12 @@ env = { FIXTURE = "1" }
         write_agent_fixture(
             &agents_root,
             "asker",
-            "model = 'fake-ok'\ncapabilities = ['web_fetch', 'device:studio:status']\n",
+            "model = 'fake-ok'\ncapabilities = ['web_fetch', 'device:workbench:status']\n",
             None,
         );
         std::fs::write(
             state.runtime.config_dir().join("devices.toml"),
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
+            crate::device_actions::test_devices(),
         )
         .unwrap();
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
@@ -12156,7 +12253,7 @@ argv = ["status", "--requester", "{requester}"]
         let grants = serde_json::from_value(json!({
             "decision_id": Uuid::new_v4().to_string(),
             "activation_policy": "task_and_thread",
-            "room_capability_grants": ["web_fetch", "device:studio:status"],
+            "room_capability_grants": ["web_fetch", "device:workbench:status"],
         }))
         .unwrap();
         let (status, Json(body)) = room_agent_authority::room_agent_reauthorize(
@@ -12993,7 +13090,7 @@ argv = ["status", "--requester", "{requester}"]
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let detail = state.runtime.session_detail(session).unwrap();
-        assert_eq!(detail.last_turn_error.as_deref(), Some("interrupted"));
+        assert_eq!(detail.last_turn_error.as_deref(), Some("cancelled"));
         let marker = detail.durable_turn.unwrap();
         assert_eq!(marker.request_id, request_id);
         assert!(marker.finished_ms.is_some());
@@ -13110,11 +13207,19 @@ argv = ["status", "--requester", "{requester}"]
         ));
         // The synchronous wait hook lands before deltas still queued in the
         // runtime's event channels.
-        tracker.lock().unwrap().awaiting_permission(
-            PermissionId::new_v4().to_string(),
-            "bash",
-            &json!({"command": "rm -rf build"}),
-        );
+        tracker
+            .lock()
+            .unwrap()
+            .awaiting_permission(&ocean_core::PermissionStatus {
+                permission_id: PermissionId::new_v4(),
+                request_id: Uuid::new_v4(),
+                session_id: None,
+                tool: "bash".into(),
+                reason: "permission required for bash".into(),
+                args: json!({"command": "rm -rf build"}),
+                created_at: Utc::now(),
+                person_required: false,
+            });
         let (sink, events) = mpsc::unbounded_channel();
         for event in [
             ocean_runtime::AgentEvent::TextDelta {
@@ -15074,7 +15179,12 @@ argv = ["status", "--requester", "{requester}"]
 
         // 1. Detail 404s. This is the contract `room_get` has always had for a
         //    closed room; until now nothing but a call could produce one.
-        let (status, _) = room_get(State(state.clone()), Path(key.as_str().to_string())).await;
+        let (status, _) = room_get(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            Query(TranscriptQuery::default()),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         // 2. The snapshot answers `closed: true` — the signal a hydrating
@@ -15082,10 +15192,7 @@ argv = ["status", "--requester", "{requester}"]
         let (status, snapshot) = room_snapshot(
             State(state.clone()),
             Path(key.as_str().to_string()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -15120,10 +15227,7 @@ argv = ["status", "--requester", "{requester}"]
         let (status, transcript) = room_transcript(
             State(state.clone()),
             Path(key.as_str().to_string()),
-            Query(TranscriptQuery {
-                after_seq: None,
-                limit: None,
-            }),
+            Query(TranscriptQuery::default()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -15870,16 +15974,10 @@ argv = ["status", "--requester", "{requester}"]
         // so its finalizer still owns the current unfinished request.
         let mut durable =
             DurableTurnGuard::admit(&state.runtime, &lease, &req(request_id, "cancelled")).unwrap();
-        let res = interrupted_room_result_with_rounds(
-            &state.runtime,
-            &lease,
-            request_id,
-            session_id,
-            base,
-        );
+        let res = cancelled_room_result(&state.runtime, &lease, request_id, session_id, base);
         assert_eq!(
             (res.stop_reason.as_str(), res.model_rounds),
-            ("interrupted", 2)
+            ("cancelled", 2)
         );
         durable.finish(&lease, &res);
         let detail = state.runtime.session_detail(core_id).unwrap();
@@ -15889,7 +15987,7 @@ argv = ["status", "--requester", "{requester}"]
                 detail.last_turn_model_rounds,
                 detail.last_turn_error.as_deref()
             ),
-            (3, Some(2), Some("interrupted"))
+            (3, Some(2), Some("cancelled"))
         );
     }
 

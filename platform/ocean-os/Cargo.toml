@@ -34,11 +34,11 @@ members = [
   "crates/ocean-hands",
   "xtask",
 ]
-# ocean-ast is built through ocean-runtime and has an opt-in direct test suite.
-# ocean-minimizer, ocean-walker, ocean-search, and ocean-hands are standalone,
-# unwired libraries; xtask is a dev-only task runner (the cargo-xtask pattern). They compile under
-# workspace commands, but bare `cargo build` / `cargo test` skips them via
-# default-members.
+# ocean-ast, ocean-minimizer, ocean-search and, through it, ocean-walker are
+# built through ocean-runtime and have opt-in direct test suites. ocean-hands is
+# a standalone, unwired library; xtask is a dev-only task runner (the cargo-xtask
+# pattern). They compile under workspace commands, but bare `cargo build` /
+# `cargo test` skips them via default-members.
 # Invoke xtask explicitly:
 #   cargo xtask <cmd>        (alias in /.cargo/config.toml)
 #   cargo run -p xtask -- <cmd>
@@ -105,6 +105,9 @@ ocean-minimizer = { path = "crates/ocean-minimizer" }
 ocean-runtime = { path = "crates/ocean-runtime" }
 ocean-mcp = { path = "crates/ocean-mcp" }
 toml = "0.8"
+# The same release `toml` builds on: `ocean.toml` is read with line numbers and
+# edited without losing comments.
+toml_edit = { version = "0.22", features = ["serde"] }
 semver = "1"
 moka = { version = "0.12", features = ["future"] }
 ocean-agent-sdk = { path = "crates/ocean-agent-sdk" }
@@ -128,6 +131,7 @@ ocean-store = { path = "crates/ocean-store" }
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }
 ocean-extension = { path = "crates/ocean-extension" }
 ocean-plugin = { path = "crates/ocean-plugin" }
+ocean-cli = { path = "crates/ocean-cli" }
 ocean-hooks = { path = "crates/ocean-hooks" }
 regex = "1"
 ocean-context = { path = "crates/ocean-context" }

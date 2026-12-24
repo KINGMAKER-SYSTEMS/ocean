@@ -5,12 +5,13 @@ Status: current public package boundary and direction.
 ## Purpose
 
 `ocean-agents` is the filesystem package layer above Ocean OS. It owns authored
-behavior and declarative package data. Ocean OS owns execution, permissions,
-providers, tools, sessions, memory, and daemon authority.
+package behavior and declarative package data. Ocean OS owns execution,
+permissions, providers, tools, sessions, memory, daemon authority, and what an
+agent is told about the client it runs in.
 
 ```text
 public package data
-  profiles + manifests + SOPs + fixtures
+  manifests + SOPs + fixtures
                     |
                     v
 Ocean daemon/runtime
@@ -32,12 +33,6 @@ generic context capability, but it must remain useful without Bedrock and may
 not embed private namespaces or data.
 
 ## Package classes
-
-### Surface profile
-
-Authored under `assistants/_shared/` and `assistants/_base/<SURFACE>/`, then
-composed into `assistants/<SURFACE>/system.md`. Ocean loads the published profile
-according to the turn's client type.
 
 ### Named assistant
 
@@ -66,7 +61,8 @@ reference.
 
 | Concern | Owner |
 | --- | --- |
-| Profile text, package manifests, package SOPs | `ocean-agents` |
+| Package manifests, package SOPs | `ocean-agents` |
+| Texts about who reads a chat and on what screen | `ocean-os` client table |
 | Tool execution, permission gates, cancellation | `ocean-os` runtime |
 | Sessions, turns, queueing, events | `ocean-daemon` |
 | Provider authentication and model routing | `ocean-os` providers/protocol |
@@ -83,22 +79,10 @@ The machine-readable public build register is
 | Build | Status | Purpose |
 | --- | --- | --- |
 | A1 | filesystem convention | Typed package manifests |
-| A2 | filesystem convention | Composed surface profile catalog |
 | A3 | filesystem convention | Named-assistant reference |
 | A4 | filesystem convention | Courier reference and manifest router |
-| A5 | transitional harness | Composition, syntax, and inventory gates |
+| A5 | transitional harness | Syntax and inventory gates |
 | A6 | proposed | Pure-content cutover after verified Rust replacements |
-
-## Composition invariant
-
-The daemon currently loads one published surface file. The deterministic
-composer joins shared identity, per-surface sources, and optional specialist
-overrides. Generated output and authored source are committed together.
-
-```bash
-make assistants-compose
-make assistants-check
-```
 
 ## Typed direction
 
@@ -106,7 +90,7 @@ Future manifests should declare, without embedding credentials:
 
 - package class and mode;
 - surfaces or routes;
-- profile and working-directory paths;
+- instruction and working-directory paths;
 - requested tool/capability identifiers;
 - input/output contract schemas;
 - retry and closeout semantics; and
@@ -117,14 +101,13 @@ not implement a second runtime or scheduler.
 
 ## Transitional Python
 
-Python currently supplies deterministic composition, manifest discovery, shared
-Slack transport, and reference harnesses. Remove a Python path only after its
+Python currently supplies manifest discovery, shared Slack transport, and
+reference harnesses. Remove a Python path only after its
 Rust replacement has migrated callers and passed parity checks. See
 [`PYTHON_TO_RUST_MIGRATION.md`](PYTHON_TO_RUST_MIGRATION.md).
 
 ## Verification
 
-- `make assistants-check`
 - `python3 couriers/hub/router.py list`
 - compile changed Python files
 - validate changed Markdown links

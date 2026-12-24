@@ -678,6 +678,9 @@ struct TtsError {
     try_next: bool,
 }
 
+/// Why nobody speaks when `[voice.tts]` names no usable provider.
+pub(crate) const NO_TTS: &str = "[voice.tts] in ocean.toml cannot be used";
+
 /// Read `text` aloud with the first `[voice.tts]` provider that can. Errors are
 /// the status and message for the caller; no key or provider body is in them.
 pub(crate) async fn speak(
@@ -688,6 +691,9 @@ pub(crate) async fn speak(
     voice: &str,
 ) -> Result<Speech, (StatusCode, String)> {
     let chain = cfg.effective_providers();
+    if chain.is_empty() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, NO_TTS.into()));
+    }
     if !chain.contains(&"local") && xai_key.is_none() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,

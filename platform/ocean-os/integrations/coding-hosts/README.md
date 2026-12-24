@@ -43,7 +43,9 @@ host to discover its server. This does not auto-approve the server or its tools.
 ## Working together
 
 1. Read the authorized project room and relevant resource metadata before work.
-   Follow `next_seq` when reading messages; a prefix is not the newest history.
+   A read without a cursor holds the newest messages: pass its `prev_seq` as
+   `before_seq` for older ones. To read on from a message you know, pass its
+   `seq` as `after_seq`, then `next_seq`.
 2. Assign one builder per branch/worktree. Other engines review the exact commit;
    sharing context is not permission for concurrent edits in one dirty checkout.
 3. After an explicitly authorized handoff, post the branch, commit, changed paths,

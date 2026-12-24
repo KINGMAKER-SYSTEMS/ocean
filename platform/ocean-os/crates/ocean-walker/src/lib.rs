@@ -1,20 +1,18 @@
 //! Reusable platform directory traversal primitives.
 //!
 //! # Overview
-//! `ocean-walker` owns a standalone native directory-read fast path for future
-//! filesystem consumers. This M1 checkpoint is not wired to runtime grep, glob,
-//! AST scans, shell builtins, or any production capability. The crate exposes
-//! plain Rust types, visitor interfaces, cache policy, and a caller-supplied
-//! heartbeat without importing N-API dependencies.
+//! `ocean-walker` owns a native directory-read fast path. The crate exposes plain
+//! Rust types, visitor interfaces, cache policy, and a caller-supplied heartbeat
+//! without importing N-API dependencies.
 //!
 //! # Security boundary
-//! [`FollowLinks`] and [`WalkOptions::same_file_system`] are snapshot traversal
-//! selection policies, not sandbox or root-confinement controls. M1 does not
-//! authorize adversarial roots. Live runtime adoption requires separate
-//! point-of-use descriptor/handle-relative confinement against rename,
-//! symlink/reparse-point, and cached-candidate swaps on every supported OS.
-//! Cancellation is checked at request entry and periodically during traversal,
-//! but can be deferred while one native directory syscall yields a giant batch.
+//! Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
+//! strict than the grep it replaces. Path authorization for all file tools is
+//! separate work: [`FollowLinks`] and [`WalkOptions::same_file_system`] are
+//! snapshot traversal selection policies, not sandbox or root-confinement
+//! controls. Cancellation is checked at request entry and periodically during
+//! traversal, but can be deferred while one native directory syscall yields a
+//! giant batch.
 
 mod cache;
 
@@ -1277,7 +1275,7 @@ impl WalkRequest {
     }
 }
 
-/// Execute work for regular-file candidates using the centralized walker pool.
+/// Run [`parallel_for_each`] over regular-file candidates.
 pub fn execute_candidates<E>(
     candidates: &[FileCandidate],
     operation: impl Fn(&FileCandidate) -> std::result::Result<(), E> + Send + Sync,
@@ -1288,14 +1286,13 @@ where
     parallel_for_each(candidates, operation)
 }
 
-/// Execute work for regular-file candidates with per-worker state.
+/// Run [`parallel_for_each_init`] over regular-file candidates.
 pub fn execute_candidates_init<S, E>(
     candidates: &[FileCandidate],
     init: impl Fn() -> S + Send + Sync,
     operation: impl Fn(&mut S, &FileCandidate) -> std::result::Result<(), E> + Send + Sync,
 ) -> std::result::Result<(), E>
 where
-    S: Send,
     E: Send,
 {
     parallel_for_each_init(candidates, init, operation)
@@ -1419,6 +1416,7 @@ impl<'a, E, S, H> ParallelWalkShared<'a, E, S, H> {
 thread_local! {
     static PARALLEL_HEARTBEAT_COUNTER: Cell<usize> = const { Cell::new(0) };
     static PARALLEL_SCRATCH_POOL: RefCell<Vec<DirScratch>> = const { RefCell::new(Vec::new()) };
+    static PARALLEL_READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn should_use_parallel_file_candidate_walk(options: WalkOptions) -> bool {
@@ -1440,9 +1438,12 @@ where
     if options.min_depth > options.max_depth {
         return Ok(WalkStatus::Complete);
     }
-    if !should_use_parallel_file_candidate_walk(options) {
+    let pool = should_use_parallel_file_candidate_walk(options)
+        .then(cache::walk_pool)
+        .flatten();
+    let Some(pool) = pool else {
         return run_file_candidate_serial(request, options, sink, heartbeat);
-    }
+    };
 
     options.cache = false;
     let Some(root_entry) = root_entry(&request.root, options.detail, options.follow_links)? else {
@@ -1462,21 +1463,17 @@ where
     }
     if root_entry.file_type == FileType::Dir && options.max_depth > 0 && !shared.should_stop() {
         let root_dir = context.root.clone();
-        cache::with_walk_pool(|| {
-            rayon::scope(|scope| {
-                scope.spawn(|scope| {
-                    walk_parallel_dir(
-                        scope,
-                        &context,
-                        &shared,
-                        root_dir,
-                        String::new(),
-                        0,
-                        root_ignore,
-                        false,
-                    );
-                });
-            });
+        pool.scope(|scope| {
+            walk_parallel_dir(
+                scope,
+                &context,
+                &shared,
+                root_dir,
+                String::new(),
+                0,
+                root_ignore,
+                false,
+            );
         });
     }
 
@@ -1514,7 +1511,7 @@ where
 fn emit_parallel_root_file<E, S, H>(
     context: &ParallelWalkContext,
     shared: &ParallelWalkShared<'_, E, S, H>,
-    root_entry: &RootEntry,
+    root_entry: &EntryStat,
 ) where
     E: Send,
     S: Fn(&FileCandidate) -> std::result::Result<ParallelWalkControl, E> + Sync,
@@ -1627,13 +1624,17 @@ fn walk_parallel_dir<'scope, E, S, H>(
         return;
     }
     let mut scratch = take_parallel_scratch();
-    let ignore_entries = match collect_directory_entries(
-        &dir,
-        context.options.detail,
-        &mut scratch,
-        &context.matcher,
-        derive_ignore_from_entries,
-    ) {
+    let listed = PARALLEL_READ_BUFFER.with_borrow_mut(|read_buffer| {
+        collect_directory_entries(
+            &dir,
+            context.options.detail,
+            read_buffer,
+            &mut scratch,
+            &context.matcher,
+            derive_ignore_from_entries,
+        )
+    });
+    let ignore_entries = match listed {
         Ok(ignore_entries) => ignore_entries,
         Err(ReadDirError::Io(_) | ReadDirError::Walk(WalkError::InvalidData { .. })) => {
             recycle_parallel_scratch(scratch);
@@ -2038,25 +2039,6 @@ enum DirectoryIdentity {
     Generic(std::path::PathBuf),
 }
 
-#[derive(Default)]
-struct SymlinkAncestorStack {
-    stack: Vec<DirectoryIdentity>,
-}
-
-impl SymlinkAncestorStack {
-    fn contains(&self, identity: &DirectoryIdentity) -> bool {
-        self.stack.contains(identity)
-    }
-
-    fn push(&mut self, identity: DirectoryIdentity) {
-        self.stack.push(identity);
-    }
-
-    fn pop(&mut self) {
-        self.stack.pop();
-    }
-}
-
 fn directory_identity(path: &Path) -> io::Result<DirectoryIdentity> {
     #[cfg(unix)]
     {
@@ -2384,7 +2366,6 @@ struct DirScratch {
     entries: Vec<DirEntryRecord>,
     #[cfg(unix)]
     name_bytes: Vec<u8>,
-    read_buffer: Vec<u8>,
 }
 
 impl DirScratch {
@@ -2476,7 +2457,7 @@ fn file_type_from_metadata(metadata: &std::fs::Metadata) -> Option<FileType> {
     }
 }
 
-struct RootEntry {
+struct EntryStat {
     file_type: FileType,
     mtime: Option<f64>,
     size: Option<f64>,
@@ -2486,7 +2467,7 @@ fn root_entry<E>(
     root: &Path,
     detail: WalkDetail,
     follow_links: FollowLinks,
-) -> std::result::Result<Option<RootEntry>, WalkError<E>> {
+) -> std::result::Result<Option<EntryStat>, WalkError<E>> {
     let metadata = if follow_links.follow_at_depth(0) {
         match std::fs::metadata(root) {
             Ok(metadata) => metadata,
@@ -2511,7 +2492,7 @@ fn root_entry<E>(
     Ok(entry_from_metadata(&metadata, detail))
 }
 
-fn entry_from_metadata(metadata: &std::fs::Metadata, detail: WalkDetail) -> Option<RootEntry> {
+fn entry_from_metadata(metadata: &std::fs::Metadata, detail: WalkDetail) -> Option<EntryStat> {
     let file_type = file_type_from_metadata(metadata)?;
     let size = if detail == WalkDetail::Full && file_type == FileType::File {
         Some(metadata.len() as f64)
@@ -2527,7 +2508,7 @@ fn entry_from_metadata(metadata: &std::fs::Metadata, detail: WalkDetail) -> Opti
     } else {
         None
     };
-    Some(RootEntry {
+    Some(EntryStat {
         file_type,
         mtime,
         size,
@@ -2615,35 +2596,56 @@ where
         root_path: root,
         options,
         root_device,
-        symlink_ancestors: SymlinkAncestorStack::default(),
+        symlink_ancestors: Vec::new(),
         matcher,
         absolute_path: root.to_path_buf(),
         relative_path: String::new(),
+        read_buffer: Vec::new(),
         scratch_pool: Vec::new(),
         visited: 0,
         heartbeat,
     };
 
-    context.walk_root(root, &root_ignore, visitor)
+    context.walk_root(&root_ignore, visitor)
 }
 
 struct WalkContext<'a, H> {
     root_path: &'a Path,
     options: WalkOptions,
     root_device: Option<u64>,
-    symlink_ancestors: SymlinkAncestorStack,
+    /// What each open folder is, where known, when links are followed.
+    symlink_ancestors: Vec<Option<DirectoryIdentity>>,
     matcher: FastIgnore,
     absolute_path: PathBuf,
     relative_path: String,
+    read_buffer: Vec<u8>,
     scratch_pool: Vec<DirScratch>,
     visited: usize,
     heartbeat: H,
 }
 
+/// A folder whose entries are being walked.
+struct OpenDir {
+    scratch: DirScratch,
+    next_entry: usize,
+    ignore: Arc<IgnoreState>,
+    /// Length of the relative path without this folder's name.
+    parent_len: usize,
+    /// Given when the folder is visited after its contents.
+    visit_last: Option<EntryStat>,
+}
+
+/// How the walk goes on after an entry.
+enum NextStep {
+    Continue,
+    Stop,
+    /// Enter the folder, and visit it after its contents if its stat is given.
+    Enter(Option<EntryStat>),
+}
+
 impl<H> WalkContext<'_, H> {
     fn walk_root<V>(
         &mut self,
-        root: &Path,
         root_ignore: &Arc<IgnoreState>,
         visitor: &mut V,
     ) -> std::result::Result<WalkStatus, WalkError<V::Error>>
@@ -2651,190 +2653,60 @@ impl<H> WalkContext<'_, H> {
         V: EntryVisitor,
         H: FnMut() -> std::result::Result<(), V::Error>,
     {
-        let root_entry = root_entry(root, self.options.detail, self.options.follow_links)?;
-        let Some(root_entry) = root_entry else {
+        let root = self.root_path;
+        let Some(stat) = root_entry(root, self.options.detail, self.options.follow_links)? else {
             return Ok(WalkStatus::Complete);
         };
-
-        // Seed the ancestor stack only when descendant symlink traversal can loop.
-        if self.options.follow_links == FollowLinks::Always {
-            if let Ok(id) = directory_identity(root) {
-                self.symlink_ancestors.push(id);
-            }
+        let name = root.file_name().unwrap_or(root.as_os_str());
+        match self.offer_entry(name, stat, 0, visitor)? {
+            NextStep::Continue => Ok(WalkStatus::Complete),
+            NextStep::Stop => Ok(WalkStatus::Stopped),
+            NextStep::Enter(visit_last) => self.walk_below_root(root_ignore, visit_last, visitor),
         }
-
-        let meta = EntryMeta {
-            root,
-            absolute_path: Cow::Borrowed(root),
-            display_relative_path: "",
-            file_type: root_entry.file_type,
-            mtime: root_entry.mtime,
-            size: root_entry.size,
-            depth: 0,
-        };
-
-        let decision = visitor
-            .decide_pre_descend(&meta)
-            .map_err(WalkError::Interrupted)?;
-        if decision.stop {
-            return Ok(WalkStatus::Stopped);
-        }
-
-        if !self.options.contents_first
-            && self.options.emit_root
-            && self.options.min_depth == 0
-            && decision.emit
-        {
-            let name = root.file_name().unwrap_or(root.as_os_str());
-            match visitor
-                .visit_pre_decided(Entry {
-                    path: root,
-                    display_relative: "",
-                    name,
-                    file_type: root_entry.file_type,
-                    mtime: root_entry.mtime,
-                    size: root_entry.size,
-                    depth: 0,
-                })
-                .map_err(WalkError::Interrupted)?
-            {
-                WalkControl::Quit => return Ok(WalkStatus::Stopped),
-                WalkControl::SkipDescend => return Ok(WalkStatus::Complete),
-                WalkControl::Continue => {}
-            }
-        }
-
-        let stopped = if root_entry.file_type == FileType::Dir
-            && self.options.max_depth > 0
-            && decision.descend
-        {
-            self.walk_dir(0, root_ignore, false, visitor)?
-        } else {
-            false
-        };
-
-        if stopped {
-            return Ok(WalkStatus::Stopped);
-        }
-
-        if self.options.contents_first
-            && self.options.emit_root
-            && self.options.min_depth == 0
-            && decision.emit
-        {
-            let name = root.file_name().unwrap_or(root.as_os_str());
-            match visitor
-                .visit_pre_decided(Entry {
-                    path: root,
-                    display_relative: "",
-                    name,
-                    file_type: root_entry.file_type,
-                    mtime: root_entry.mtime,
-                    size: root_entry.size,
-                    depth: 0,
-                })
-                .map_err(WalkError::Interrupted)?
-            {
-                WalkControl::Quit => return Ok(WalkStatus::Stopped),
-                WalkControl::SkipDescend | WalkControl::Continue => {}
-            }
-        }
-
-        Ok(WalkStatus::Complete)
     }
 
-    fn take_scratch(&mut self) -> DirScratch {
-        let mut scratch = self.scratch_pool.pop().unwrap_or_default();
-        scratch.clear_listing();
-        scratch
-    }
-
-    fn recycle_scratch(&mut self, mut scratch: DirScratch) {
-        scratch.clear_listing();
-        self.scratch_pool.push(scratch);
-    }
-
-    fn push_entry_path(&mut self, name: &OsStr, name_str: &str) -> usize {
-        let relative_len = self.relative_path.len();
-        self.absolute_path.push(name);
-        push_relative_name(&mut self.relative_path, name_str);
-        relative_len
-    }
-
-    fn pop_entry_path(&mut self, relative_len: usize) {
-        self.relative_path.truncate(relative_len);
-        self.absolute_path.pop();
-    }
-
-    fn walk_dir<V>(
+    /// The folders above the current one wait in a list. A function that calls
+    /// itself for each level would overflow the stack in a deep tree.
+    fn walk_below_root<V>(
         &mut self,
-        depth: usize,
-        ignore_state: &Arc<IgnoreState>,
-        derive_ignore_from_entries: bool,
+        root_ignore: &Arc<IgnoreState>,
+        visit_last: Option<EntryStat>,
         visitor: &mut V,
-    ) -> std::result::Result<bool, WalkError<V::Error>>
+    ) -> std::result::Result<WalkStatus, WalkError<V::Error>>
     where
         V: EntryVisitor,
         H: FnMut() -> std::result::Result<(), V::Error>,
     {
-        if self.options.follow_links == FollowLinks::Always {
-            if let Ok(identity) = directory_identity(&self.absolute_path) {
-                self.symlink_ancestors.push(identity);
-                let result =
-                    self.walk_dir_inner(depth, ignore_state, derive_ignore_from_entries, visitor);
+        let mut parents = Vec::new();
+        let Some(mut dir) = self.enter_dir(root_ignore, false, 0, visit_last, visitor)? else {
+            return Ok(WalkStatus::Stopped);
+        };
+        loop {
+            let Some(entry) = dir.scratch.entries.get(dir.next_entry) else {
                 self.symlink_ancestors.pop();
-                return result;
-            }
-        }
-
-        self.walk_dir_inner(depth, ignore_state, derive_ignore_from_entries, visitor)
-    }
-
-    fn walk_dir_inner<V>(
-        &mut self,
-        depth: usize,
-        ignore_state: &Arc<IgnoreState>,
-        derive_ignore_from_entries: bool,
-        visitor: &mut V,
-    ) -> std::result::Result<bool, WalkError<V::Error>>
-    where
-        V: EntryVisitor,
-        H: FnMut() -> std::result::Result<(), V::Error>,
-    {
-        let mut scratch = self.take_scratch();
-        let ignore_entries = match collect_directory_entries(
-            &self.absolute_path,
-            self.options.detail,
-            &mut scratch,
-            &self.matcher,
-            derive_ignore_from_entries,
-        ) {
-            Ok(ignore_entries) => ignore_entries,
-            Err(err) => {
-                let dir = self.absolute_path.clone();
-                self.recycle_scratch(scratch);
-                return handle_read_dir_error(&dir, err, self.options, visitor);
-            }
-        };
-        if self.options.order == WalkOrder::Path {
-            scratch.sort_by_name();
-        }
-        let dir_ignore = self.matcher.state_from_entries(
-            ignore_state,
-            &self.absolute_path,
-            ignore_entries,
-            derive_ignore_from_entries,
-        );
-
-        for index in 0..scratch.entries.len() {
+                if let Some(stat) = &dir.visit_last {
+                    let path = &self.absolute_path;
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    if self.visit_entry(name, stat, parents.len(), visitor)? == WalkControl::Quit {
+                        return Ok(WalkStatus::Stopped);
+                    }
+                }
+                let Some(parent) = parents.pop() else {
+                    return Ok(WalkStatus::Complete);
+                };
+                self.pop_entry_path(dir.parent_len);
+                self.scratch_pool.push(dir.scratch);
+                dir = parent;
+                continue;
+            };
+            dir.next_entry += 1;
             if self.visited == 0 || self.visited >= HEARTBEAT_INTERVAL {
                 self.visited = 0;
                 (self.heartbeat)().map_err(WalkError::Interrupted)?;
             }
             self.visited += 1;
 
-            let entry = &scratch.entries[index];
-            let name = scratch.name(entry);
+            let name = dir.scratch.name(entry);
             if is_dot_entry(name) {
                 continue;
             }
@@ -2852,262 +2724,226 @@ impl<H> WalkContext<'_, H> {
             if name_str.is_empty() {
                 continue;
             }
-            let next_depth = depth + 1;
-            if next_depth > self.options.max_depth {
-                continue;
-            }
-
-            let relative_len = self.push_entry_path(name, &name_str);
-            let entry_result = self.walk_current_entry(
-                name,
-                hidden,
-                entry.file_type,
-                entry.mtime,
-                entry.size,
-                next_depth,
-                &dir_ignore,
-                visitor,
-            );
-            self.pop_entry_path(relative_len);
-            if entry_result? {
-                self.recycle_scratch(scratch);
-                return Ok(true);
+            let stat = EntryStat {
+                file_type: entry.file_type,
+                mtime: entry.mtime,
+                size: entry.size,
+            };
+            let depth = parents.len() + 1;
+            let parent_len = self.push_entry_path(name, &name_str);
+            match self.walk_entry(name, hidden, stat, depth, &dir.ignore, visitor)? {
+                NextStep::Continue => self.pop_entry_path(parent_len),
+                NextStep::Stop => return Ok(WalkStatus::Stopped),
+                NextStep::Enter(visit_last) => {
+                    let child =
+                        self.enter_dir(&dir.ignore, true, parent_len, visit_last, visitor)?;
+                    let Some(child) = child else {
+                        return Ok(WalkStatus::Stopped);
+                    };
+                    parents.push(std::mem::replace(&mut dir, child));
+                }
             }
         }
-
-        self.recycle_scratch(scratch);
-        Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_current_entry<V>(
+    /// List the folder at the current path. One that cannot be read and is
+    /// passed over counts as empty. `None` means that the visitor ends the walk.
+    fn enter_dir<V>(
         &mut self,
-        name: &OsStr,
-        hidden: bool,
-        entry_file_type: FileType,
-        entry_mtime: Option<f64>,
-        entry_size: Option<f64>,
-        next_depth: usize,
-        dir_ignore: &Arc<IgnoreState>,
+        parent_ignore: &Arc<IgnoreState>,
+        derive_ignore_from_entries: bool,
+        parent_len: usize,
+        visit_last: Option<EntryStat>,
         visitor: &mut V,
-    ) -> std::result::Result<bool, WalkError<V::Error>>
+    ) -> std::result::Result<Option<OpenDir>, WalkError<V::Error>>
     where
         V: EntryVisitor,
-        H: FnMut() -> std::result::Result<(), V::Error>,
     {
-        let mut file_type = entry_file_type;
-        let mut mtime = entry_mtime;
-        let mut size = entry_size;
-        let mut is_dir = entry_file_type == FileType::Dir;
-        let mut descend = is_dir;
-        let mut followed_symlink_dir = false;
-        let followed_metadata = if entry_file_type == FileType::Symlink
-            && self.options.follow_links == FollowLinks::Always
-        {
-            match std::fs::metadata(&self.absolute_path) {
-                Ok(metadata) => Some(metadata),
-                Err(err) => {
-                    if self.options.directory_errors == DirectoryErrorMode::SkipSkippable
-                        && is_skippable_directory_error(&err)
-                    {
-                        return Ok(false);
-                    }
-                    if self.options.directory_errors == DirectoryErrorMode::Visit {
-                        match visitor
-                            .visit_directory_error(DirectoryError {
-                                path: &self.absolute_path,
-                                error: &err,
-                            })
-                            .map_err(WalkError::Interrupted)?
-                        {
-                            WalkControl::Quit => return Ok(true),
-                            WalkControl::SkipDescend | WalkControl::Continue => {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    return Err(WalkError::InvalidData {
-                        path: self.absolute_path.clone(),
-                        message: err.to_string(),
-                    });
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(target_metadata) = followed_metadata.as_ref() {
-            let Some(target_file_type) = file_type_from_metadata(target_metadata) else {
-                return Ok(false);
-            };
-            file_type = target_file_type;
-            if target_file_type == FileType::Dir {
-                is_dir = true;
-                descend = true;
-                followed_symlink_dir = true;
-            } else {
-                is_dir = false;
-                descend = false;
-            }
-            if self.options.detail == WalkDetail::Full {
-                if target_file_type == FileType::File {
-                    size = Some(target_metadata.len() as f64);
-                } else {
-                    size = None;
-                }
-                mtime = target_metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_millis() as f64);
-            }
+        if self.options.follow_links == FollowLinks::Always {
+            let identity = directory_identity(&self.absolute_path).ok();
+            self.symlink_ancestors.push(identity);
         }
-
-        if self
-            .matcher
-            .is_ignored(dir_ignore, &self.absolute_path, is_dir, hidden)
-        {
-            return Ok(false);
-        }
-
-        if !is_effective_path_on_root_file_system(
+        let mut scratch = self.scratch_pool.pop().unwrap_or_default();
+        let listed = collect_directory_entries(
             &self.absolute_path,
-            next_depth,
-            self.options.follow_links,
-            self.root_device,
-            followed_metadata.as_ref(),
-        ) {
-            return Ok(false);
+            self.options.detail,
+            &mut self.read_buffer,
+            &mut scratch,
+            &self.matcher,
+            derive_ignore_from_entries,
+        );
+        let ignore_entries = match listed {
+            Ok(ignore_entries) => ignore_entries,
+            Err(err) => {
+                let step = pass_over_error(&self.absolute_path, err, self.options, visitor)?;
+                if matches!(step, NextStep::Stop) {
+                    return Ok(None);
+                }
+                scratch.clear_listing();
+                IgnoreEntryNames::default()
+            }
+        };
+        if self.options.order == WalkOrder::Path {
+            scratch.sort_by_name();
+        }
+        let ignore = self.matcher.state_from_entries(
+            parent_ignore,
+            &self.absolute_path,
+            ignore_entries,
+            derive_ignore_from_entries,
+        );
+        Ok(Some(OpenDir {
+            scratch,
+            next_entry: 0,
+            ignore,
+            parent_len,
+            visit_last,
+        }))
+    }
+
+    fn push_entry_path(&mut self, name: &OsStr, name_str: &str) -> usize {
+        let relative_len = self.relative_path.len();
+        self.absolute_path.push(name);
+        push_relative_name(&mut self.relative_path, name_str);
+        relative_len
+    }
+
+    fn pop_entry_path(&mut self, relative_len: usize) {
+        self.relative_path.truncate(relative_len);
+        self.absolute_path.pop();
+    }
+
+    fn walk_entry<V>(
+        &self,
+        name: &OsStr,
+        hidden: bool,
+        mut stat: EntryStat,
+        depth: usize,
+        dir_ignore: &Arc<IgnoreState>,
+        visitor: &mut V,
+    ) -> std::result::Result<NextStep, WalkError<V::Error>>
+    where
+        V: EntryVisitor,
+    {
+        let path = self.absolute_path.as_path();
+        let mut target = None;
+        if stat.file_type == FileType::Symlink && self.options.follow_links == FollowLinks::Always {
+            let metadata = match std::fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(err) => return pass_over_error(path, err.into(), self.options, visitor),
+            };
+            let Some(target_stat) = entry_from_metadata(&metadata, self.options.detail) else {
+                return Ok(NextStep::Continue);
+            };
+            stat = target_stat;
+            target = Some(metadata);
         }
 
-        if followed_symlink_dir && descend {
-            match directory_identity(&self.absolute_path) {
-                Ok(target_id) => {
-                    if self.symlink_ancestors.contains(&target_id) {
-                        let loop_err = io::Error::other("filesystem loop detected");
-                        if self.options.directory_errors == DirectoryErrorMode::Visit {
-                            match visitor
-                                .visit_directory_error(DirectoryError {
-                                    path: &self.absolute_path,
-                                    error: &loop_err,
-                                })
-                                .map_err(WalkError::Interrupted)?
-                            {
-                                WalkControl::Quit => return Ok(true),
-                                WalkControl::SkipDescend | WalkControl::Continue => {
-                                    return Ok(false);
-                                }
-                            }
-                        } else if self.options.directory_errors == DirectoryErrorMode::SkipSkippable
-                        {
-                            return Ok(false);
-                        }
-                        return Err(WalkError::InvalidData {
-                            path: self.absolute_path.clone(),
-                            message: "filesystem loop detected".to_string(),
-                        });
-                    }
+        let is_dir = stat.file_type == FileType::Dir;
+        if self.matcher.is_ignored(dir_ignore, path, is_dir, hidden)
+            || !is_effective_path_on_root_file_system(
+                path,
+                depth,
+                self.options.follow_links,
+                self.root_device,
+                target.as_ref(),
+            )
+        {
+            return Ok(NextStep::Continue);
+        }
+
+        if target.is_some() && is_dir {
+            let identity = match directory_identity(path) {
+                Ok(identity) => identity,
+                Err(err) => return pass_over_error(path, err.into(), self.options, visitor),
+            };
+            if self.symlink_ancestors.contains(&Some(identity)) {
+                if self.options.directory_errors == DirectoryErrorMode::SkipSkippable {
+                    return Ok(NextStep::Continue);
                 }
-                Err(err) => {
-                    if self.options.directory_errors == DirectoryErrorMode::SkipSkippable
-                        && is_skippable_directory_error(&err)
-                    {
-                        return Ok(false);
-                    }
-                    if self.options.directory_errors == DirectoryErrorMode::Visit {
-                        match visitor
-                            .visit_directory_error(DirectoryError {
-                                path: &self.absolute_path,
-                                error: &err,
-                            })
-                            .map_err(WalkError::Interrupted)?
-                        {
-                            WalkControl::Quit => return Ok(true),
-                            WalkControl::SkipDescend | WalkControl::Continue => {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    return Err(WalkError::InvalidData {
-                        path: self.absolute_path.clone(),
-                        message: err.to_string(),
-                    });
-                }
+                let err = io::Error::other("filesystem loop detected");
+                return pass_over_error(path, err.into(), self.options, visitor);
             }
         }
+        self.offer_entry(name, stat, depth, visitor)
+    }
 
-        let decision = {
-            let meta = EntryMeta {
+    /// Let the visitor decide about the entry at the current path, and visit it
+    /// unless its contents come first.
+    fn offer_entry<V>(
+        &self,
+        name: &OsStr,
+        stat: EntryStat,
+        depth: usize,
+        visitor: &mut V,
+    ) -> std::result::Result<NextStep, WalkError<V::Error>>
+    where
+        V: EntryVisitor,
+    {
+        let decision = visitor
+            .decide_pre_descend(&EntryMeta {
                 root: self.root_path,
                 absolute_path: Cow::Borrowed(self.absolute_path.as_path()),
                 display_relative_path: &self.relative_path,
-                file_type,
-                mtime,
-                size,
-                depth: next_depth,
-            };
-            visitor
-                .decide_pre_descend(&meta)
-                .map_err(WalkError::Interrupted)?
-        };
+                file_type: stat.file_type,
+                mtime: stat.mtime,
+                size: stat.size,
+                depth,
+            })
+            .map_err(WalkError::Interrupted)?;
         if decision.stop {
-            return Ok(true);
+            return Ok(NextStep::Stop);
         }
-
-        if !self.options.contents_first && decision.emit && next_depth >= self.options.min_depth {
-            match visitor
-                .visit_pre_decided(Entry {
-                    path: self.absolute_path.as_path(),
-                    display_relative: &self.relative_path,
-                    name,
-                    file_type,
-                    mtime,
-                    size,
-                    depth: next_depth,
-                })
-                .map_err(WalkError::Interrupted)?
-            {
-                WalkControl::Quit => return Ok(true),
-                WalkControl::SkipDescend => return Ok(false),
+        let visit = decision.emit
+            && depth >= self.options.min_depth
+            && (depth > 0 || self.options.emit_root);
+        let enter =
+            decision.descend && stat.file_type == FileType::Dir && depth < self.options.max_depth;
+        if enter && self.options.contents_first {
+            return Ok(NextStep::Enter(visit.then_some(stat)));
+        }
+        if visit {
+            match self.visit_entry(name, &stat, depth, visitor)? {
+                WalkControl::Quit => return Ok(NextStep::Stop),
+                WalkControl::SkipDescend => return Ok(NextStep::Continue),
                 WalkControl::Continue => {}
             }
         }
-
-        let child_stopped = if descend && next_depth < self.options.max_depth && decision.descend {
-            self.walk_dir(next_depth, dir_ignore, true, visitor)?
+        Ok(if enter {
+            NextStep::Enter(None)
         } else {
-            false
-        };
+            NextStep::Continue
+        })
+    }
 
-        if child_stopped {
-            return Ok(true);
-        }
-
-        if self.options.contents_first && decision.emit && next_depth >= self.options.min_depth {
-            match visitor
-                .visit_pre_decided(Entry {
-                    path: self.absolute_path.as_path(),
-                    display_relative: &self.relative_path,
-                    name,
-                    file_type,
-                    mtime,
-                    size,
-                    depth: next_depth,
-                })
-                .map_err(WalkError::Interrupted)?
-            {
-                WalkControl::Quit => return Ok(true),
-                WalkControl::SkipDescend | WalkControl::Continue => {}
-            }
-        }
-
-        Ok(false)
+    fn visit_entry<V>(
+        &self,
+        name: &OsStr,
+        stat: &EntryStat,
+        depth: usize,
+        visitor: &mut V,
+    ) -> std::result::Result<WalkControl, WalkError<V::Error>>
+    where
+        V: EntryVisitor,
+    {
+        visitor
+            .visit_pre_decided(Entry {
+                path: &self.absolute_path,
+                display_relative: &self.relative_path,
+                name,
+                file_type: stat.file_type,
+                mtime: stat.mtime,
+                size: stat.size,
+                depth,
+            })
+            .map_err(WalkError::Interrupted)
     }
 }
 
 fn collect_directory_entries<E>(
     dir: &Path,
     detail: WalkDetail,
+    read_buffer: &mut Vec<u8>,
     scratch: &mut DirScratch,
     matcher: &FastIgnore,
     derive_ignore_from_entries: bool,
@@ -3115,18 +2951,16 @@ fn collect_directory_entries<E>(
     scratch.clear_listing();
     let mut ignore_entries = IgnoreEntryNames::default();
     let track_ignore_entries = derive_ignore_from_entries && matcher.use_gitignore;
-    let mut read_buffer = std::mem::take(&mut scratch.read_buffer);
-    let result = platform::read_dir_entries(dir, detail, &mut read_buffer, |entry| {
+    platform::read_dir_entries(dir, detail, read_buffer, |entry| {
         if track_ignore_entries {
             ignore_entries.record(entry.name.as_ref(), entry.file_type, matcher.rules);
         }
         scratch.push(entry);
         Ok(ReadDirControl::Continue)
-    });
-    scratch.read_buffer = read_buffer;
-    result?;
+    })?;
     Ok(ignore_entries)
 }
+
 /// Return whether [`WalkDetail::Full`] provides file sizes without per-entry
 /// metadata syscalls on this platform.
 pub const fn supports_cheap_size_hints() -> bool {
@@ -3141,6 +2975,17 @@ struct IgnoreState {
     has_git: bool,
     chain_has_matchers: bool,
     any_git: bool,
+}
+
+/// A parent that nothing else uses is dropped here, not by a further call for
+/// each level.
+impl Drop for IgnoreState {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(mut state) = parent.and_then(Arc::into_inner) {
+            parent = state.parent.take();
+        }
+    }
 }
 
 struct FastIgnore {
@@ -3513,12 +3358,14 @@ impl FastIgnore {
     }
 }
 
-fn handle_read_dir_error<V>(
-    dir: &Path,
+/// Pass over `path` after an error, unless the visitor or the error mode ends
+/// the walk.
+fn pass_over_error<V>(
+    path: &Path,
     err: ReadDirError<V::Error>,
     options: WalkOptions,
     visitor: &mut V,
-) -> std::result::Result<bool, WalkError<V::Error>>
+) -> std::result::Result<NextStep, WalkError<V::Error>>
 where
     V: EntryVisitor,
 {
@@ -3528,22 +3375,19 @@ where
             if options.directory_errors == DirectoryErrorMode::SkipSkippable
                 && is_skippable_directory_error(&err) =>
         {
-            Ok(false)
+            Ok(NextStep::Continue)
         }
         ReadDirError::Io(err) if options.directory_errors == DirectoryErrorMode::Visit => {
             match visitor
-                .visit_directory_error(DirectoryError {
-                    path: dir,
-                    error: &err,
-                })
+                .visit_directory_error(DirectoryError { path, error: &err })
                 .map_err(WalkError::Interrupted)?
             {
-                WalkControl::Quit => Ok(true),
-                WalkControl::SkipDescend | WalkControl::Continue => Ok(false),
+                WalkControl::Quit => Ok(NextStep::Stop),
+                WalkControl::SkipDescend | WalkControl::Continue => Ok(NextStep::Continue),
             }
         }
         ReadDirError::Io(err) => Err(WalkError::InvalidData {
-            path: dir.to_path_buf(),
+            path: path.to_path_buf(),
             message: err.to_string(),
         }),
     }
@@ -3902,7 +3746,8 @@ mod platform {
     };
 
     use super::{
-        mtime_millis, FileType, RawDirEntry, ReadDirControl, ReadDirError, WalkDetail, WalkError,
+        mtime_millis, EntryStat, FileType, RawDirEntry, ReadDirControl, ReadDirError, WalkDetail,
+        WalkError,
     };
 
     pub const CHEAP_SIZE_HINTS: bool = false;
@@ -3958,12 +3803,6 @@ mod platform {
             // SAFETY: `FdGuard` owns this file descriptor and closes it exactly once.
             unsafe { libc::close(self.0) };
         }
-    }
-
-    struct EntryStat {
-        file_type: FileType,
-        mtime: Option<f64>,
-        size: Option<f64>,
     }
 
     pub fn read_dir_entries<F, E>(
@@ -5555,7 +5394,7 @@ mod tests {
             ..WalkOptions::default()
         };
         // The worker count is process-wide; the options only matter when the
-        // shared pool has more than one worker.
+        // walk may have more than one worker.
         let multi_worker = walk_workers() > 1;
         assert_eq!(should_use_parallel_file_candidate_walk(base), multi_worker);
         for follow_links in [FollowLinks::Roots, FollowLinks::Always] {
