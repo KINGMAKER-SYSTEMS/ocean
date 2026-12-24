@@ -432,8 +432,9 @@ outlines without a browser or canvas.
   must flip the rendered disabled state and label without an identity change,
   and refreshes leave drafts, model overrides and reasoning effort intact.
 - Use additive daemon `effort_levels` metadata for model-specific choices,
-  including max on current models. Older daemons retain the existing fallback
-  vocabulary based on the wire model even for qualified saved ids. Explicit
+  including max on current models. A model that the daemon does not describe gets
+  the general vocabulary from off to xhigh, never a list per model id: the request
+  takes the nearest level that the model has. Explicit
   empty effort metadata remains authoritative; do not synthesize extra choices.
   Model changes clear incompatible overrides; stored max survives
   reload. The default selection comes only from `/v1/models.current`, never
@@ -1977,9 +1978,9 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
 
 `council.rs` loads ready legacy model ids from `GET /v1/models.models`
 (the daemon convene endpoint does not accept provider-qualified `routes` ids).
-The picker limits ready entries to council-supported Chat Completions providers
-(DeepSeek, Kimi, MiniMax, GLM, and OpenAI GPT-4o/GPT-4o Mini); unknown providers
-and Responses, Anthropic, Gemini, coding-plan, and native CLI transports are excluded.
+A seat calls its provider directly with an API key, so the picker offers the ready
+models of the providers that take one. Plans that need an account id or a login,
+native CLIs and unknown providers are excluded.
 Operators explicitly check a nonempty roster before submitting. Admission errors
 in HTTP 200 responses are displayed, and failed requests preserve the question.
 The council unit tests cover the roster and convene helpers as well as display

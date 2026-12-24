@@ -18,9 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{home_dir_with, ProviderId};
+use crate::{home_dir_with, ProviderId, ThinkingLevel};
 
-const STATUS_DEADLINE: Duration = Duration::from_secs(5);
+/// Tests wait longer: a loaded machine can take seconds to start a script.
+const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
 /// How long a probe's result stands. Some CLIs reach their service to answer
 /// (`grok models` takes seconds on a slow link), and the catalog asks once
@@ -99,6 +100,16 @@ pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, Strin
     };
     cache.insert(key, (Instant::now(), models.clone()));
     models
+}
+
+/// The model and the effort in an id of [`antigravity_models`]. `agy` lists one
+/// id per effort (`gemini-4-neon-high`); an id without one is a model of its own.
+pub fn split_antigravity_effort(id: &str) -> Option<(&str, ThinkingLevel)> {
+    let (model, effort) = id.rsplit_once('-')?;
+    let effort = ThinkingLevel::from_name(effort)?;
+    (ThinkingLevel::Low..=ThinkingLevel::Xhigh)
+        .contains(&effort)
+        .then_some((model, effort))
 }
 
 fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
@@ -199,16 +210,20 @@ fn native_cli_status_within(
         _ => return NativeCliStatus::Unavailable,
     };
     let key = (provider.as_str(), executable, vars.get("HOME").cloned());
-    let cached = status_cache()
+    let last = status_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
-        .filter(|(probed_at, _)| probed_at.elapsed() < fresh_for)
-        .map(|&(_, status)| status);
-    if let Some(status) = cached {
+        .copied();
+    if let Some((_, status)) = last.filter(|(probed_at, _)| probed_at.elapsed() < fresh_for) {
         return status;
     }
-    let status = probe_status(provider, &key.1, args);
+    let status = match bounded_cli_output(&key.1, args) {
+        Some(output) => read_status(provider, output),
+        // A missed deadline says that this machine is busy, not that the login
+        // is gone.
+        None => last.map_or(NativeCliStatus::Unavailable, |(_, status)| status),
+    };
     status_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -216,10 +231,10 @@ fn native_cli_status_within(
     status
 }
 
-fn probe_status(provider: &ProviderId, executable: &Path, args: &[&str]) -> NativeCliStatus {
-    let Some((success, stdout, stderr)) = bounded_cli_output(executable, args) else {
-        return NativeCliStatus::Unavailable;
-    };
+fn read_status(
+    provider: &ProviderId,
+    (success, stdout, stderr): (bool, Vec<u8>, Vec<u8>),
+) -> NativeCliStatus {
     let output = format!(
         "{}\n{}",
         String::from_utf8_lossy(&stdout),
@@ -762,6 +777,27 @@ esac"#,
             NativeCliStatus::Unauthenticated,
             "...and the new result is what is reused"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_gives_no_answer_keeps_its_last_status() {
+        let _spawn = spawn_lock();
+        let bin = tempfile::tempdir().unwrap();
+        let grok = bin.path().join("grok");
+        let vars = BTreeMap::from([("PATH".into(), bin.path().display().to_string())]);
+        let probe = || native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO);
+        script(&grok, "");
+        let starts = fs::read_to_string(&grok).unwrap();
+        let cannot_start = starts.replace("/bin/sh", "/no/such/shell");
+        for (program, status) in [
+            (&cannot_start, NativeCliStatus::Unavailable),
+            (&starts, NativeCliStatus::Ready),
+            (&cannot_start, NativeCliStatus::Ready),
+        ] {
+            fs::write(&grok, program).unwrap();
+            assert_eq!(probe(), status, "{program}");
+        }
     }
 
     #[cfg(unix)]

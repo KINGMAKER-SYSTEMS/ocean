@@ -513,15 +513,7 @@ fn options() -> Result<Options, String> {
             "--model" => {
                 let value = value()?;
                 let (url, name) = value.split_once('=').ok_or("--model needs URL=NAME")?;
-                let model = Model {
-                    id: name.into(),
-                    name: name.into(),
-                    api: "openai-completions".into(),
-                    provider: "llama-cpp".into(),
-                    base_url: url.into(),
-                    supports_images: false,
-                    ..Model::anthropic_claude_sonnet_4_6()
-                };
+                let model = Model::openai_compat("llama-cpp", name, url, 16_384, 1_024);
                 let server = Planner::Server {
                     model: Box::new(model),
                     client: OpenAiProvider::new(),

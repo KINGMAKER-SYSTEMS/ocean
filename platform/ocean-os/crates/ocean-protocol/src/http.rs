@@ -40,7 +40,9 @@
 //! We deliberately do **not** set a total `timeout()`, precisely so long
 //! streaming completions are never cut off.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
+
+use futures::{future, Stream, StreamExt};
 
 /// Environment variable overriding the provider connection-establishment cap.
 pub const ENV_CONNECT_TIMEOUT_SECS: &str = "OCEAN_PROVIDER_CONNECT_SECS";
@@ -69,6 +71,11 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(DEFAULT_STALL_TIM
 /// Idle connections kept warm per host. Mirrors the pre-OCEAN-221 Anthropic
 /// client; applied uniformly so every provider shares one connection policy.
 pub const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 4;
+
+/// How long an idle connection waits for the next request. Most rounds of a
+/// turn follow within it, and it is shorter than the five seconds after which
+/// common model servers close theirs.
+pub(crate) const IDLE_CONNECTION: Duration = Duration::from_secs(4);
 
 /// Streaming-provider transport deadlines resolved from the process environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,15 +119,24 @@ fn parse_positive_secs(raw: Option<&str>) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// Build a `reqwest::Client` configured for **streaming** LLM endpoints.
+/// The process's `reqwest::Client` for **streaming** LLM endpoints.
 ///
 /// Applies [`DEFAULT_CONNECT_TIMEOUT`] + [`DEFAULT_READ_TIMEOUT`] (idle) and a
 /// shared connection pool policy. Crucially it sets **no** total request
 /// timeout, so long streaming completions are never truncated.
+///
+/// It is built once. Building one can read the system's certificates, a tenth
+/// of a second on a Mac, and only the same client finds the connection of the
+/// round before still open.
 pub fn streaming_client() -> reqwest::Client {
-    streaming_client_builder()
-        .build()
-        .expect("build streaming reqwest client")
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            streaming_client_builder()
+                .build()
+                .expect("build streaming reqwest client")
+        })
+        .clone()
 }
 
 /// The pre-configured builder behind [`streaming_client`], exposed so a caller
@@ -131,6 +147,15 @@ pub fn streaming_client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(timeouts.connect)
         .read_timeout(timeouts.stall)
         .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(IDLE_CONNECTION)
+}
+
+/// Read what the server still sends after a reply's last event. A connection
+/// serves the next request only when its response was read to the end; one that
+/// does not end within a second is closed.
+pub(crate) fn read_to_end(rest: impl Stream + Send + 'static) {
+    let end = rest.for_each(|_| future::ready(()));
+    tokio::spawn(tokio::time::timeout(Duration::from_secs(1), end));
 }
 
 #[cfg(test)]

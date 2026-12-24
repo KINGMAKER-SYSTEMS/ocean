@@ -1,6 +1,6 @@
 //! Wire types and client for relaying model streams through the Ocean hub.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -28,17 +28,23 @@ pub struct HubProvider {
 
 impl HubProvider {
     pub fn new() -> Self {
-        let connect_timeout = std::env::var(ENV_HUB_CONNECT_TIMEOUT_SECS)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(connect_timeout))
-            .build()
-            .expect("hub HTTP client configuration is valid");
-        Self { client }
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        let client = CLIENT.get_or_init(|| {
+            let connect_timeout = std::env::var(ENV_HUB_CONNECT_TIMEOUT_SECS)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(connect_timeout))
+                .pool_idle_timeout(crate::http::IDLE_CONNECTION)
+                .build()
+                .expect("hub HTTP client configuration is valid")
+        });
+        Self {
+            client: client.clone(),
+        }
     }
 }
 
@@ -155,7 +161,6 @@ impl Provider for HubProvider {
         Ok(stream! {
             let mut chunks = response.bytes_stream();
             let mut pending = Vec::new();
-            let mut terminal = false;
             loop {
                 let next = match cancel.as_ref() {
                     Some(cancel) => tokio::select! {
@@ -176,9 +181,12 @@ impl Provider for HubProvider {
                     rest.truncate(newline);
                     match parse_line(&rest) {
                         Ok(Some(event)) => {
-                            terminal = matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. });
+                            if matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }) {
+                                crate::http::read_to_end(chunks);
+                                yield Ok(event);
+                                return;
+                            }
                             yield Ok(event);
-                            if terminal { return; }
                         }
                         Ok(None) => {}
                         Err(error) => { yield Err(error); return; }
@@ -189,6 +197,7 @@ impl Provider for HubProvider {
                     return;
                 }
             }
+            let mut terminal = false;
             if !pending.is_empty() {
                 match parse_line(&pending) {
                     Ok(Some(event)) => {
@@ -216,6 +225,7 @@ pub struct HubStreamRequest {
     pub model_id: String,
     pub api: String,
     pub base_url: String,
+    /// Whether the model thinks. A hub refuses a request without it.
     pub reasoning: bool,
     pub supports_images: bool,
     pub context_window: u32,
@@ -293,7 +303,7 @@ impl HubStreamRequest {
                 .base_url
                 .clone()
                 .unwrap_or_else(|| model.base_url.clone()),
-            reasoning: model.reasoning,
+            reasoning: !model.thinking.is_empty(),
             supports_images: model.supports_images,
             context_window: model.context_window,
             max_tokens: model.max_tokens,
@@ -352,15 +362,8 @@ mod tests {
 
     fn model(base_url: String) -> Model {
         Model {
-            id: "kimi-k3".into(),
-            name: "Kimi K3".into(),
             api: "ocean-hub".into(),
-            provider: "kimi".into(),
-            base_url,
-            reasoning: true,
-            supports_images: false,
-            context_window: 262_144,
-            max_tokens: 32_768,
+            ..Model::openai_compat("kimi", "kimi-k3", base_url, 262_144, 32_768)
         }
     }
 
@@ -767,17 +770,7 @@ mod tests {
 
     #[test]
     fn hub_request_excludes_local_transport_and_secret_fields() {
-        let model = Model {
-            id: "kimi-k3".into(),
-            name: "Kimi K3".into(),
-            api: "ocean-hub".into(),
-            provider: "kimi".into(),
-            base_url: "https://hub.example".into(),
-            reasoning: true,
-            supports_images: false,
-            context_window: 262_144,
-            max_tokens: 32_768,
-        };
+        let model = model("https://hub.example".into());
         let options = StreamOptions {
             api_key: Some("secret".into()),
             native_cli_authorized: true,
