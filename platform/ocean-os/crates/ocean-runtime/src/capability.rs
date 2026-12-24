@@ -995,7 +995,7 @@ impl AgentTool for SpillingTool {
                     return Ok(ToolExecutionResult::with_projection(result, projection));
                 }
             }
-            result.content.extend(files.notice());
+            files.add_notice(&mut result.content);
             return Ok(ToolExecutionResult::plain(result));
         }
         let tool = self.inner.name().to_string();
@@ -1015,7 +1015,7 @@ impl AgentTool for SpillingTool {
                 other => other,
             })
             .collect();
-        result.content.extend(files.notice());
+        files.add_notice(&mut result.content);
         if let Some(meta) = spill_meta {
             result = result.with_output_meta(meta);
         }

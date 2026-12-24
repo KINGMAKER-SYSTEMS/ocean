@@ -48,14 +48,10 @@ impl McpCallResult {
         }
     }
 
-    /// Concatenated text of all text blocks. Used for the error path (the model
+    /// All text blocks as one text. Used for the error path (the model
     /// surfaces a tool error as a string) and for callers that only want text.
     pub fn text(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(|c| c.as_text())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.content.iter().filter_map(Content::as_text).collect()
     }
 }
 
@@ -125,9 +121,14 @@ impl Mapped {
         let Some(budget) = self.text_budget else {
             return;
         };
+        // Some providers refuse a request with a block that shows nothing.
+        if text.trim().is_empty() {
+            return;
+        }
         if text.len() <= budget {
-            self.text_budget = Some(budget - text.len());
-            self.content.push(Content::text(text));
+            // Also for the line break that `push_line` may put before it.
+            self.text_budget = Some((budget - text.len()).saturating_sub(1));
+            Content::push_line(&mut self.content, text);
             return;
         }
         self.text_budget = None;
@@ -136,10 +137,13 @@ impl Mapped {
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
-        self.content.push(Content::text(&text[..cut]));
-        self.content.push(Content::text(format!(
-            "[MCP result capped at {MAX_TEXT_BYTES_PER_CALL} bytes of text; remainder dropped]"
-        )));
+        Content::push_line(&mut self.content, &text[..cut]);
+        Content::push_line(
+            &mut self.content,
+            format!(
+                "[MCP result capped at {MAX_TEXT_BYTES_PER_CALL} bytes of text; remainder dropped]"
+            ),
+        );
         tracing::warn!("MCP tool text result exceeded the per-call cap; truncated");
     }
 
@@ -222,8 +226,28 @@ mod tests {
         );
         assert_eq!(
             content[1].as_text(),
-            Some("[resource file:///a/notes.md]\nremember")
+            Some("\n[resource file:///a/notes.md]\nremember")
         );
+    }
+
+    #[test]
+    fn every_text_of_a_result_is_on_lines_of_its_own() {
+        let result = McpCallResult::from_wire(
+            "t",
+            &json!({
+                "content": [
+                    {"type": "text", "text": "Found two:"},
+                    {"type": "resource_link", "uri": "https://host/r", "name": "Report"},
+                    {"type": "image", "data": "aGk="},
+                    {"type": "text", "text": "\n"},
+                    {"type": "text", "text": "Done"},
+                ],
+                "structuredContent": {"found": 2},
+            }),
+        );
+        let lines = "Found two:\n[link] Report: https://host/r\nDone\n{\"found\":2}";
+        assert_eq!(result.text(), lines);
+        assert_eq!(result.content.len(), 5, "no block without text");
     }
 
     #[test]
@@ -305,7 +329,7 @@ mod tests {
         let content = content(&blocks);
         assert_eq!(content.len(), 2);
         assert_eq!(content[0].as_text(), Some("hello"));
-        assert_eq!(content[1].as_text(), Some("world"));
+        assert_eq!(content[1].as_text(), Some("\nworld"));
     }
 
     #[test]
@@ -364,11 +388,11 @@ mod tests {
             .as_text()
             .unwrap()
             .contains("video content omitted"));
-        assert_eq!(content[1].as_text(), Some("caption"));
+        assert_eq!(content[1].as_text(), Some("\ncaption"));
     }
 
     #[test]
-    fn call_result_text_accessor_joins_only_text() {
+    fn call_result_text_accessor_takes_only_text() {
         let res = McpCallResult {
             content: vec![
                 Content::text("a"),
@@ -376,7 +400,7 @@ mod tests {
                     data: "x".into(),
                     mime_type: "image/png".into(),
                 },
-                Content::text("b"),
+                Content::text("\nb"),
             ],
             files: Vec::new(),
             is_error: false,
