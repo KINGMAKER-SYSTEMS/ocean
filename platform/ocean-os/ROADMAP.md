@@ -2,7 +2,7 @@
 
 Status: open work only. Implemented behavior belongs in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); completed work belongs in
-[`events.md`](events.md) or retained characterization reports.
+the monorepo-root [`events/`](../../events/) folder or retained characterization reports.
 
 This roadmap is intentionally short. An unchecked item is a direction, not an
 approved design or permission to alter public contracts.
@@ -100,8 +100,12 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
       confinement for adversarial roots, intermediate renames, symlink/reparse swaps, and every
       supported OS. Walker `FollowLinks`/`same_file_system` and search leaf-open controls are not
       a sandbox.
-- [ ] Route isolation, task dispatch, typed yields, joins, budgets, and orchestration policy
-      through the approved extension architecture; do not revive their superseded core placement.
+- [ ] Finish messages and tasks between sessions: build what
+      [`docs/SESSION_MESSAGES.md`](docs/SESSION_MESSAGES.md) marks `planned`, and move the routes and
+      programs that it lists.
+- [ ] Route isolation, typed yields, graphs, joins, budgets, and orchestration policy through the
+      approved extension architecture, which starts its work through session messages; do not add
+      them to core.
 
 ## Reliability and scale
 
