@@ -1,7 +1,7 @@
 use crate::{Cursor, EventEnvelope, RetentionPolicy};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
-use std::{path::Path, sync::Arc, time::Duration};
+use rusqlite::{params, Connection, OpenFlags};
+use std::{path::Path, time::Duration};
 use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -9,6 +9,9 @@ pub enum StoreError {
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// The free space of the disk could not be read.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     /// G1: the projection is destructive (one current row per execution), so
     /// Gate 1 cannot answer a snapshot at an earlier cursor. Refused rather
     /// than answered with current state under an old label.
@@ -46,8 +49,13 @@ pub struct CheckpointReport {
 }
 
 pub struct ObservatoryStore {
-    db: Arc<Mutex<Connection>>,
-    current_cursor: Arc<Mutex<Cursor>>,
+    /// Reads whole tables, so that no append waits for that. Read-only, and
+    /// declared before `db`: the last connection to close writes the WAL
+    /// back, which this one cannot.
+    reader: Mutex<Connection>,
+    /// The only connection that writes or checkpoints.
+    db: Mutex<Connection>,
+    current_cursor: Mutex<Cursor>,
     pub retention_policy: RetentionPolicy,
 }
 #[derive(Debug, Clone)]
@@ -95,19 +103,16 @@ impl ObservatoryStore {
         db.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
         // F2: versioned, idempotent, step-by-step to the §4.1 shape.
         crate::migration::migrate(&mut db)?;
-        // G4: seed from EVERY durable record of how far the log reached, not
-        // only surviving events. A retention pass that prunes every row
-        // followed by a restart would otherwise reissue cursor 1 — a reused
-        // cursor, which the startup rule (§2.3) exists to forbid.
-        let max = db.query_row(
-            "SELECT MAX(COALESCE((SELECT MAX(cursor) FROM observatory_events),0),
-                        COALESCE((SELECT MAX(cursor) FROM watermarks),0))",
-            [],
-            |r| r.get::<_, u64>(0),
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        reader.busy_timeout(BUSY_TIMEOUT)?;
+        let last = last_cursor(&reader)?;
         Ok(Self {
-            db: Arc::new(Mutex::new(db)),
-            current_cursor: Arc::new(Mutex::new(Cursor::new(max))),
+            reader: Mutex::new(reader),
+            db: Mutex::new(db),
+            current_cursor: Mutex::new(last),
             retention_policy,
         })
     }
@@ -186,10 +191,14 @@ impl ObservatoryStore {
     /// truncation to the next pass.
     pub fn checkpoint(&self) -> Result<CheckpointReport> {
         let db = self.db.lock();
-        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
-            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+        // Appends need this connection, so the truncation must not wait here
+        // for a snapshot to end.
+        db.busy_timeout(Duration::ZERO)?;
+        let report = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        });
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = report?;
         Ok(CheckpointReport {
             busy: busy != 0,
             log_frames,
@@ -212,14 +221,13 @@ impl ObservatoryStore {
         )?;
         Ok(Cursor::new(earliest))
     }
-    /// Nonterminal executions (phase `admitted`/`running`) with their current
-    /// phase string. Used by the daemon restart sweep to close out executions
-    /// a previous boot left hanging.
+    /// Unfinished turns with their current phase string. Used by the daemon
+    /// restart sweep to close out turns a previous boot left hanging.
     pub fn nonterminal_executions(&self) -> Result<Vec<(String, String)>> {
         let db = self.db.lock();
-        let mut stmt = db.prepare(
-            "SELECT execution_id, phase FROM execution_nodes WHERE phase IN ('admitted','running')",
-        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT execution_id, phase FROM execution_nodes WHERE {UNFINISHED}"
+        ))?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -310,101 +318,61 @@ impl ObservatoryStore {
             complete: !more,
         })
     }
-    /// Apply the retention policy (G3; manifest §4.2) and record the boundary.
+    /// Apply the retention policy (G3; manifest §4.2), record the boundary, and
+    /// return how many events were pruned.
     ///
     /// Events older than `max_age_days` are pruned, oldest first, and so are
     /// the oldest events while the database's live pages exceed `max_bytes` —
     /// measured from SQLite's page accounting (freelist excluded), not an
-    /// estimate from envelope lengths. Neither rule may cross the first cursor of any non-terminal
-    /// execution: an execution still admitted or running keeps its whole
-    /// history. A non-terminal row written before `first_cursor` existed has
-    /// no recorded start, so it blocks pruning until the restart sweep closes
-    /// it rather than risking its history.
+    /// estimate from envelope lengths. Neither rule reaches the first event of
+    /// an unfinished turn. A row leaves with its last event.
     pub fn apply_retention(&self) -> Result<usize> {
-        let mut db = self.db.lock();
-        let (nonterminal, unknown_start, min_first): (u64, u64, Option<u64>) = db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(first_cursor IS NULL),0), MIN(first_cursor)
-             FROM execution_nodes WHERE phase IN ('admitted','running')",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if unknown_start > 0 {
-            return Ok(0);
-        }
-        let prunable_through = match (nonterminal, min_first) {
-            // SQLite integers are signed; this is "no ceiling".
-            (0, _) | (_, None) => i64::MAX as u64,
-            (_, Some(first)) => first.saturating_sub(1),
-        };
         let cutoff =
             chrono::Utc::now() - chrono::Duration::days(self.retention_policy.max_age_days as i64);
-
-        // Age: scan only timestamps, lazily, stopping at the first non-old
-        // event. Do not load or decode envelopes for the retained tail.
-        let mut boundary = 0;
-        {
-            let mut stmt = db.prepare(
-                "SELECT cursor, created_at FROM observatory_events WHERE cursor <= ?1 ORDER BY cursor",
-            )?;
-            let rows = stmt.query_map([prunable_through], |r| {
-                Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (cursor, created_at) = row?;
-                let old = chrono::DateTime::parse_from_rfc3339(&created_at)
-                    .map(|t| t.with_timezone(&chrono::Utc).lt(&cutoff))
-                    .unwrap_or(false);
-                if !old {
-                    break;
-                }
-                boundary = cursor;
-            }
+        let max_bytes = self.retention_policy.max_bytes;
+        let mut pruned = self.in_steps(|db| prune_aged(db, cutoff))?;
+        if log_is_oversized(&self.reader.lock(), max_bytes)? {
+            pruned += self.in_steps(|db| prune_oversized(db, max_bytes))?;
         }
-        let mut pruned = prune_through(&mut db, boundary, "age")?;
-
-        // Size: while the LIVE pages exceed the bound, prune the next oldest
-        // batch and measure again. Measuring after each delete — rather than
-        // subtracting JSON lengths from a page-measured excess, which ignores
-        // indexes and the never-pruned projection tables — is what keeps one
-        // pass from overshooting the bound. Freed pages go to the freelist
-        // on commit, so `live_bytes` falls as soon as a batch lands.
-        // Floor: the projection (nodes, edges, watermarks, archive) is never
-        // pruned. When it alone is over the bound, no amount of event pruning
-        // gets under it, and the loop would empty the log on every pass.
-        // Size-prune only while the event log is what is over.
-        // Only measured when over the bound: the SUM scans every envelope.
-        // `CAST AS BLOB` makes `length` count bytes, not characters.
-        let live_now = live_bytes(&db)?;
-        let size_bound_reachable = live_now <= self.retention_policy.max_bytes
-            || {
-                let event_bytes: u64 = db.query_row(
-                "SELECT COALESCE(SUM(length(CAST(envelope_json AS BLOB))),0) FROM observatory_events",
-                [],
-                |r| r.get(0),
-            )?;
-                live_now.saturating_sub(event_bytes) < self.retention_policy.max_bytes
-            };
-        while size_bound_reachable && live_bytes(&db)? > self.retention_policy.max_bytes {
-            let batch_end: Option<u64> = db.query_row(
-                "SELECT MAX(cursor) FROM (SELECT cursor FROM observatory_events
-                 WHERE cursor > ?1 AND cursor <= ?2 ORDER BY cursor LIMIT ?3)",
-                params![boundary, prunable_through, RETENTION_BATCH],
-                |r| r.get(0),
-            )?;
-            let Some(end) = batch_end else {
-                break;
-            };
-            pruned += prune_through(&mut db, end, "size")?;
-            boundary = end;
-        }
+        self.in_steps(drop_rows)?;
         Ok(pruned)
     }
-    /// The watermark and retention boundary are read inside the database
-    /// lock held by append_event and apply_retention. The returned projection
-    /// is labelled with that same watermark.
-    pub fn snapshot_at(&self, at: Option<Cursor>) -> Result<Snapshot> {
+    /// Repeat `step` until it finds nothing to do. Every step is its own
+    /// transaction and lets go of the connection, so an append waits for one
+    /// step, never for the whole pass.
+    fn in_steps(&self, step: impl Fn(&mut Connection) -> Result<usize>) -> Result<usize> {
+        let mut total = 0;
+        loop {
+            let done = step(&mut self.db.lock())?;
+            if done == 0 {
+                return Ok(total);
+            }
+            total += done;
+        }
+    }
+    /// Make the file shrink with what is removed from it. Once `auto_vacuum`
+    /// is on, every commit gives the pages it freed back by itself, but an
+    /// existing file only gets that from one full `VACUUM`. Appends wait while
+    /// it runs, so it needs a moment without an unfinished turn, and disk space
+    /// for its two copies of the live pages. `false`: not possible yet.
+    pub fn compact(&self) -> Result<bool> {
         let db = self.db.lock();
-        let watermark = self.latest_cursor();
+        let available = fs2::available_space(db.path().unwrap_or_default())?;
+        turn_on_auto_vacuum(&db, available)
+    }
+    /// The watermark, the retention boundary and the rows come from one read
+    /// transaction, so the projection is labelled with exactly the state it
+    /// shows while appends and retention go on.
+    pub fn snapshot_at(&self, at: Option<Cursor>) -> Result<Snapshot> {
+        let mut reader = self.reader.lock();
+        let db = reader.transaction()?;
+        let watermark = last_cursor(&db)?;
+        {
+            // The append that committed this cursor may not have published it
+            // yet, and the live tail refuses a cursor past `latest_cursor`.
+            let mut current = self.current_cursor.lock();
+            *current = watermark.max(*current);
+        }
         let boundary: u64 = db.query_row(
             "SELECT COALESCE((SELECT cursor FROM watermarks WHERE key='retention_boundary'),0)",
             [],
@@ -430,7 +398,14 @@ impl ObservatoryStore {
                 });
             }
         }
-        let mut s=db.prepare("SELECT execution_id,root_execution_id,parent_execution_id,phase,created_at FROM execution_nodes")?;
+        // A chat or the daemon never finishes (see `UNFINISHED`), so its
+        // stored phase does not mean that anything is at work.
+        let mut s = db.prepare(
+            "SELECT execution_id,root_execution_id,parent_execution_id,
+                    CASE WHEN turn_id='' AND phase IN ('admitted','running') THEN 'finished' ELSE phase END,
+                    created_at
+             FROM execution_nodes",
+        )?;
         let nodes = s
             .query_map([], |r| {
                 Ok(ExecutionNode {
@@ -471,8 +446,30 @@ impl ObservatoryStore {
 /// How long an append or read waits on a competing SQLite lock (F10).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many events or rows one retention step removes.
+const RETENTION_BATCH: u64 = 1_000;
+
 /// How many events one size-bound step removes before measuring again.
-const RETENTION_BATCH: u64 = 64;
+const SIZE_BATCH: u64 = 64;
+
+/// Only a turn can be unfinished. A chat and the daemon itself have rows too,
+/// but no event ever ends those, so their stored phase stays `admitted` or
+/// `running`.
+const UNFINISHED: &str = "phase IN ('admitted','running') AND turn_id <> ''";
+
+/// G4: how far the log ever reached, from EVERY durable record of it, not only
+/// surviving events. A retention pass that prunes every row followed by a
+/// restart would otherwise reissue cursor 1 — a reused cursor, which the
+/// startup rule (§2.3) exists to forbid.
+fn last_cursor(db: &Connection) -> Result<Cursor> {
+    let last = db.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(cursor) FROM observatory_events),0),
+                    COALESCE((SELECT MAX(cursor) FROM watermarks),0))",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Cursor::new(last))
+}
 
 /// Bytes in LIVE database pages. A DELETE returns pages to SQLite's freelist
 /// but not to the filesystem, so `page_count` alone never shrinks after a
@@ -485,6 +482,121 @@ fn live_bytes(db: &Connection) -> Result<u64> {
         [],
         |r| r.get(0),
     )?)
+}
+
+/// Whether the event log is what puts the live pages over `max_bytes`. When
+/// rows and indexes alone are over it, no amount of event pruning gets under
+/// it, and the size rule would empty the log on every pass.
+fn log_is_oversized(db: &Connection, max_bytes: u64) -> Result<bool> {
+    let live = live_bytes(db)?;
+    // Only measured when over the bound: the SUM scans every envelope.
+    // `CAST AS BLOB` makes `length` count bytes, not characters.
+    Ok(live > max_bytes && {
+        let events: u64 = db.query_row(
+            "SELECT COALESCE(SUM(length(CAST(envelope_json AS BLOB))),0) FROM observatory_events",
+            [],
+            |r| r.get(0),
+        )?;
+        live.saturating_sub(events) < max_bytes
+    })
+}
+
+/// The last cursor pruning may reach: the one before the oldest unfinished
+/// turn began. A turn stored before `first_cursor` existed has no recorded
+/// start, so it blocks pruning until the restart sweep closes it rather than
+/// risking its history.
+fn prunable_through(db: &Connection) -> Result<u64> {
+    let first: Option<u64> = db.query_row(
+        &format!("SELECT MIN(COALESCE(first_cursor,0)) FROM execution_nodes WHERE {UNFINISHED}"),
+        [],
+        |r| r.get(0),
+    )?;
+    // SQLite integers are signed; this is "no ceiling".
+    Ok(first.map_or(i64::MAX as u64, |first| first.saturating_sub(1)))
+}
+
+/// Prune the next batch of events recorded before `cutoff`.
+fn prune_aged(db: &mut Connection, cutoff: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+    // Scan only timestamps, lazily, stopping at the first non-old event. Do
+    // not load or decode envelopes for the retained tail.
+    let mut boundary = 0;
+    {
+        let mut stmt = db.prepare(
+            "SELECT cursor, created_at FROM observatory_events WHERE cursor <= ?1 ORDER BY cursor LIMIT ?2",
+        )?;
+        let rows = stmt.query_map([prunable_through(db)?, RETENTION_BATCH], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (cursor, created_at) = row?;
+            let old = chrono::DateTime::parse_from_rfc3339(&created_at)
+                .map(|t| t.with_timezone(&chrono::Utc).lt(&cutoff))
+                .unwrap_or(false);
+            if !old {
+                break;
+            }
+            boundary = cursor;
+        }
+    }
+    prune_through(db, boundary, "age")
+}
+
+/// While the LIVE pages exceed the bound, prune the next oldest batch.
+/// Measuring before each delete — rather than subtracting JSON lengths from a
+/// page-measured excess, which ignores the indexes — is what keeps one pass
+/// from overshooting the bound.
+fn prune_oversized(db: &mut Connection, max_bytes: u64) -> Result<usize> {
+    if live_bytes(db)? <= max_bytes {
+        return Ok(0);
+    }
+    let batch_end: Option<u64> = db.query_row(
+        "SELECT MAX(cursor) FROM (SELECT cursor FROM observatory_events
+         WHERE cursor <= ?1 ORDER BY cursor LIMIT ?2)",
+        [prunable_through(db)?, SIZE_BATCH],
+        |r| r.get(0),
+    )?;
+    prune_through(db, batch_end.unwrap_or(0), "size")
+}
+
+/// Delete the next batch of rows whose last event was pruned, by this pass or
+/// an earlier one, and first the links that reference them. A row written
+/// before `last_cursor` existed goes by its start.
+fn drop_rows(db: &mut Connection) -> Result<usize> {
+    let batch = format!(
+        "SELECT execution_id FROM execution_nodes
+         WHERE COALESCE(last_cursor,first_cursor,0) <=
+               (SELECT cursor FROM watermarks WHERE key='retention_boundary')
+           AND NOT ({UNFINISHED})
+         ORDER BY id LIMIT {RETENTION_BATCH}"
+    );
+    let tx = db.transaction()?;
+    tx.execute(
+        &format!("DELETE FROM execution_edges WHERE child_execution_id IN ({batch})"),
+        [],
+    )?;
+    let count = tx.execute(
+        &format!("DELETE FROM execution_nodes WHERE execution_id IN ({batch})"),
+        [],
+    )?;
+    tx.commit()?;
+    Ok(count)
+}
+
+/// `compact` on a disk with `available` free bytes.
+fn turn_on_auto_vacuum(db: &Connection, available: u64) -> Result<bool> {
+    if db.pragma_query_value(None, "auto_vacuum", |r| r.get(0))? {
+        return Ok(true);
+    }
+    let unfinished: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM execution_nodes WHERE {UNFINISHED})"),
+        [],
+        |r| r.get(0),
+    )?;
+    if unfinished || available < 2 * live_bytes(db)? {
+        return Ok(false);
+    }
+    db.execute_batch("PRAGMA auto_vacuum=FULL; VACUUM;")?;
+    Ok(true)
 }
 
 /// Delete every event at or below `boundary` in one transaction and record
@@ -647,5 +759,19 @@ mod tests {
         assert_eq!(archive(&db), vec![(1, 5, "age".to_string(), 5)]);
         drop(db);
         assert_eq!(store.retention_boundary().unwrap(), Some(Cursor::new(5)));
+    }
+
+    /// The rewrite needs room for two copies of what is in the file.
+    #[test]
+    fn the_rewrite_waits_for_disk_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ObservatoryStore::open(&dir.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+        let db = store.db.lock();
+        let needed = 2 * live_bytes(&db).unwrap();
+        assert!(!turn_on_auto_vacuum(&db, needed - 1).unwrap());
+        assert!(turn_on_auto_vacuum(&db, needed).unwrap());
+        // Done once, it asks for no more room.
+        assert!(turn_on_auto_vacuum(&db, 0).unwrap());
     }
 }

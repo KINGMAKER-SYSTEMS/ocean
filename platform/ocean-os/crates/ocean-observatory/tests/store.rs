@@ -1,4 +1,5 @@
 use ocean_observatory::*;
+use std::{ops::RangeInclusive, path::Path};
 use tempfile::tempdir;
 fn event() -> EventEnvelope {
     EventEnvelope {
@@ -70,6 +71,56 @@ fn event_for(id: &str, execution: &str, days_ago: i64, finished: bool) -> EventE
     e
 }
 
+/// An open chat and the running daemon, both from `days_ago` days in the past.
+/// Neither has a turn, and nothing ever ends them.
+fn chat_and_daemon(days_ago: i64) -> [EventEnvelope; 2] {
+    let mut chat = event_for("chat-1", "chat", days_ago, false);
+    let mut daemon = event_for("daemon-1", "daemon", days_ago, false);
+    daemon.kind = EventKind::DaemonStarted;
+    daemon.payload = EventPayload::DaemonStarted {
+        version: "0.0.0".into(),
+    };
+    chat.topology.turn_id.clear();
+    daemon.topology.turn_id.clear();
+    [chat, daemon]
+}
+
+/// Execution id and phase of every row that a snapshot shows, sorted.
+fn phases(s: &ObservatoryStore) -> Vec<(String, String)> {
+    let mut rows: Vec<_> = s
+        .snapshot_at(None)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|node| (node.execution_id, node.phase))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// One finished turn with a link and one event, 30 days old, for each of
+/// `cursors`. Plain SQL: this many appends would take minutes.
+fn seed_old_turns(path: &Path, cursors: RangeInclusive<u64>) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(&format!(
+        "BEGIN;
+         CREATE TEMP TABLE seed AS
+           WITH RECURSIVE n(i) AS (SELECT {first} UNION ALL SELECT i+1 FROM n WHERE i<{last})
+           SELECT i, 'turn-'||i AS id, '{at}' AS at FROM n;
+         INSERT INTO observatory_events(cursor,event_id,created_at,envelope_json)
+           SELECT i, id, at, '{{}}' FROM seed;
+         INSERT INTO execution_nodes(execution_id,root_execution_id,turn_id,phase,first_cursor,last_cursor,created_at)
+           SELECT id, 'chat', id, 'finished', i, i, at FROM seed;
+         INSERT INTO execution_edges(edge_id,parent_execution_id,child_execution_id,created_at)
+           SELECT 'edge:'||id, 'chat', id, at FROM seed;
+         COMMIT;",
+        first = cursors.start(),
+        last = cursors.end(),
+        at = event_for("", "", 30, true).recorded_at,
+    ))
+    .unwrap();
+}
+
 /// G3: retention actually prunes, and never crosses a live execution's first
 /// event — one stuck `running` row no longer blocks pruning of everything
 /// older than it, and never loses its own history.
@@ -100,6 +151,223 @@ fn retention_prunes_old_events_but_keeps_a_live_executions_history() {
         .map(|e| e.event_id)
         .collect();
     assert_eq!(left, ["live-1", "old-3", "fresh"]);
+    let rows: Vec<String> = phases(&s).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(rows, ["live", "other", "other2"], "`done` left with old-2");
+}
+
+/// Only a turn can be unfinished: neither an open chat nor the daemon's own
+/// row says that something is at work, and the restart sweep gets neither.
+#[test]
+fn an_open_chat_and_the_running_daemon_are_not_unfinished() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    for event in chat_and_daemon(0) {
+        s.append_event(event).unwrap();
+    }
+    s.append_event(event_for("turn-1", "turn", 0, false))
+        .unwrap();
+    assert_eq!(
+        phases(&s),
+        [
+            ("chat".to_string(), "finished".to_string()),
+            ("daemon".to_string(), "finished".to_string()),
+            ("turn".to_string(), "admitted".to_string()),
+        ]
+    );
+    assert_eq!(
+        s.nonterminal_executions().unwrap(),
+        [("turn".to_string(), "admitted".to_string())]
+    );
+}
+
+/// An open chat and the running daemon do not hold history back either: what
+/// is old goes, and their own rows go with it.
+#[test]
+fn an_open_chat_and_the_running_daemon_do_not_stop_retention() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    for event in chat_and_daemon(30) {
+        s.append_event(event).unwrap();
+    }
+    s.append_event(event_for("old", "old", 30, true)).unwrap();
+    s.append_event(event_for("fresh", "fresh", 0, true))
+        .unwrap();
+    assert_eq!(s.apply_retention().unwrap(), 3);
+    assert_eq!(s.retention_boundary().unwrap(), Some(Cursor::new(3)));
+    assert_eq!(phases(&s), [("fresh".to_string(), "finished".to_string())]);
+}
+
+/// A row leaves with its last event and the link to it leaves first, more of
+/// them than one batch holds. So do rows whose events an older Ocean pruned
+/// without them. A turn that has a later event stays, with its link.
+#[test]
+fn rows_and_their_links_leave_with_the_last_event() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    drop(ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap());
+    seed_old_turns(&path, 1..=2_500);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DELETE FROM observatory_events WHERE cursor <= 1200;
+         INSERT INTO watermarks(key,cursor) VALUES('retention_boundary',1200);",
+    )
+    .unwrap();
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    for (id, days_ago, finished) in [("long-1", 30, false), ("long-2", 0, true)] {
+        let mut e = event_for(id, "long", days_ago, finished);
+        e.topology.parent_execution_id = Some("chat".into());
+        e.topology.edge_id = Some("edge:long".into());
+        s.append_event(e).unwrap();
+    }
+
+    assert_eq!(s.apply_retention().unwrap(), 1_301);
+
+    let left = s.snapshot_at(None).unwrap();
+    let nodes: Vec<_> = left.nodes.iter().map(|n| n.execution_id.as_str()).collect();
+    let edges: Vec<_> = left.edges.iter().map(|e| e.edge_id.as_str()).collect();
+    assert_eq!((nodes, edges), (vec!["long"], vec!["edge:long"]));
+    let violations: u32 = db
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+}
+
+/// 100,000 rows and their links: the first pass that finds nothing unfinished
+/// rewrites the file once, and after that it shrinks with what is removed.
+#[test]
+fn the_file_shrinks_with_what_retention_removes() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    let file_len = || std::fs::metadata(&path).unwrap().len();
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    seed_old_turns(&path, 1..=50_000);
+    s.checkpoint().unwrap();
+    let full = file_len();
+    assert_eq!(s.apply_retention().unwrap(), 50_000);
+    assert!(s.compact().unwrap());
+    s.checkpoint().unwrap();
+    assert!(file_len() * 10 < full, "{} of {full} bytes", file_len());
+
+    seed_old_turns(&path, 50_001..=60_000);
+    s.checkpoint().unwrap();
+    let full = file_len();
+    assert_eq!(s.apply_retention().unwrap(), 10_000);
+    s.checkpoint().unwrap();
+    assert!(file_len() * 5 < full, "{} of {full} bytes", file_len());
+}
+
+/// Appends wait for the rewrite, so it waits for a moment without an
+/// unfinished turn. An open chat is not one. The file opens again as before.
+#[test]
+fn the_rewrite_waits_for_an_unfinished_turn() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    let auto_vacuum = || {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "auto_vacuum", |r| r.get::<_, bool>(0))
+            .unwrap()
+    };
+    for event in chat_and_daemon(0) {
+        s.append_event(event).unwrap();
+    }
+    s.append_event(event_for("start", "turn", 0, false))
+        .unwrap();
+    assert!(!s.compact().unwrap());
+    assert!(!auto_vacuum());
+    s.append_event(event_for("end", "turn", 0, true)).unwrap();
+    let rows = phases(&s);
+    assert!(s.compact().unwrap());
+    assert!(auto_vacuum());
+    drop(s);
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    assert_eq!(s.events_after(Cursor::new(0), None).unwrap().len(), 4);
+    assert_eq!(phases(&s), rows);
+}
+
+/// A snapshot of 30,000 rows holds nothing that an append needs: appends go on
+/// finishing while it reads, and it still shows exactly the state that its
+/// watermark names.
+#[test]
+fn appends_finish_during_a_snapshot_of_many_rows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ROWS: u64 = 30_000;
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    drop(ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap());
+    seed_old_turns(&path, 1..=ROWS);
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    let enough = AtomicBool::new(false);
+    let mut during = 0;
+    let mut mixed = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..20_000 {
+                if enough.load(Ordering::Relaxed) {
+                    break;
+                }
+                let id = format!("append-{i}");
+                s.append_event(event_for(&id, &id, 0, true)).unwrap();
+            }
+        });
+        // An append that had to wait for the snapshot would not be in the
+        // store yet when it returns.
+        for _ in 0..100 {
+            let snapshot = s.snapshot_at(None).unwrap();
+            let watermark = snapshot.watermark_cursor.into_inner();
+            during += s.latest_cursor().into_inner() - watermark;
+            // One row for each cursor: the seeded and the appended ones.
+            mixed += usize::from(snapshot.nodes.len() as u64 != watermark);
+            if during >= 10 {
+                break;
+            }
+        }
+        enough.store(true, Ordering::Relaxed);
+    });
+    assert!(during >= 10, "only {during} appends finished meanwhile");
+    assert_eq!(mixed, 0, "a snapshot mixed two states");
+}
+
+/// Retention lets go of the store after every batch, so an append waits for one
+/// batch at most, never for the whole pass.
+#[test]
+fn appends_finish_during_a_retention_pass() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    drop(ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap());
+    seed_old_turns(&path, 1..=20_000);
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    let mut during = 0;
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| s.apply_retention().unwrap());
+        while !pass.is_finished() {
+            let id = format!("append-{during}");
+            s.append_event(event_for(&id, &id, 0, true)).unwrap();
+            during += 1;
+        }
+        assert_eq!(pass.join().unwrap(), 20_000);
+    });
+    assert!(during >= 10, "only {during} appends finished meanwhile");
+}
+
+/// The live tail refuses a cursor past `latest_cursor`, so a snapshot may not
+/// name one, even if it already sees an append that is not published yet. A
+/// second handle stands in for that append.
+#[test]
+fn a_snapshot_never_names_a_cursor_past_the_latest() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    ObservatoryStore::open(&path, RetentionPolicy::default())
+        .unwrap()
+        .append_event(event())
+        .unwrap();
+    let watermark = s.snapshot_at(None).unwrap().watermark_cursor;
+    assert_eq!(watermark, Cursor::new(1));
+    assert_eq!(s.latest_cursor(), watermark);
 }
 
 /// Readers answer 410/reset from `earliest_available_cursor`: 0 on an empty
@@ -218,8 +486,8 @@ fn reopen_after_full_prune_continues_the_cursor() {
 }
 
 /// A finished event of ONE shared execution carrying ~4 KiB of payload, so the
-/// event log — not the never-pruned projection — dominates the database and
-/// a realistic size bound sits above the projection floor.
+/// event log — not the projection — dominates the database and a realistic
+/// size bound sits above the projection floor.
 fn heavy_event(id: &str) -> EventEnvelope {
     let mut e = event_for(id, "heavy", 0, true);
     e.payload = EventPayload::ExecutionFinished {
@@ -319,9 +587,9 @@ fn a_pass_after_the_size_prune_does_not_prune_again() {
     }
     drop(s);
     // A bound between "all rows" and "a few rows" of live data. F2's §4.1
-    // node columns and indexes put the never-pruned projection of these 400
-    // executions near 190 KiB (the whole database near 750 KiB), so the
-    // bound sits above the projection alone.
+    // node columns and indexes put the projection of these 400 executions
+    // near 190 KiB (the whole database near 750 KiB), so the bound sits
+    // above the projection alone.
     let s = ObservatoryStore::open(
         &path,
         RetentionPolicy {
@@ -466,6 +734,25 @@ fn checkpoint_truncates_the_wal() {
     assert_eq!(wal_len(), 0, "TRUNCATE empties the WAL");
 }
 
+/// A checkpoint holds the connection that appends need, so one that meets an
+/// open read gives up at once and leaves the truncation to the next pass.
+#[test]
+fn a_checkpoint_does_not_wait_for_an_open_read() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("obs.db");
+    let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
+    let mut reader = rusqlite::Connection::open(&path).unwrap();
+    let read = reader.transaction().unwrap();
+    read.query_row("SELECT COUNT(*) FROM observatory_events", [], |_| Ok(()))
+        .unwrap();
+    s.append_event(event()).unwrap();
+    let started = std::time::Instant::now();
+    assert!(s.checkpoint().unwrap().busy);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    read.finish().unwrap();
+    assert!(!s.checkpoint().unwrap().busy);
+}
+
 #[test]
 fn replay_rechecks_retention_after_an_intervening_prune() {
     let d = tempdir().unwrap();
@@ -525,7 +812,7 @@ fn replay_after_retention_boundary_returns_the_retained_tail() {
     assert!(page.complete);
 }
 
-/// The restart sweep's input: `nonterminal_executions` lists executions whose
+/// The restart sweep's input: `nonterminal_executions` lists turns whose
 /// latest event left them admitted/running and omits ones closed by a
 /// terminal event.
 #[test]

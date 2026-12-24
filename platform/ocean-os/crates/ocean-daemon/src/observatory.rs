@@ -141,7 +141,8 @@ impl ObservatoryServices {
 /// How often the retention pass runs. Pruning is cheap when nothing is due,
 /// and the Gate 0 bounds are days and gigabytes, so hourly is ample.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// First pass shortly after boot, off the startup critical path.
+/// First pass shortly after boot, off the startup critical path, and the next
+/// pass while the store still waits for a moment to compact its file.
 const RETENTION_FIRST_DELAY: Duration = Duration::from_secs(60);
 
 /// Manifest §4.3 WAL checkpoint cadence.
@@ -174,9 +175,10 @@ pub(crate) async fn run_checkpoints(
     }
 }
 
-/// G3: apply the store's retention policy on a schedule until `cancel`.
-/// Each pass runs on a blocking thread (it reads and deletes SQLite rows);
-/// a failed pass is logged and the next one tries again.
+/// G3: apply the store's retention policy on a schedule until `cancel`, and
+/// let the file shrink with it. Each pass runs on a blocking thread (it reads
+/// and deletes SQLite rows); a failed pass is logged and the next one tries
+/// again.
 pub(crate) async fn run_retention(
     store: Arc<ObservatoryStore>,
     cancel: tokio_util::sync::CancellationToken,
@@ -189,9 +191,21 @@ pub(crate) async fn run_retention(
         }
         delay = RETENTION_INTERVAL;
         let pass_store = Arc::clone(&store);
-        match tokio::task::spawn_blocking(move || pass_store.apply_retention()).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(pruned)) => tracing::info!(pruned, "observatory retention pruned events"),
+        let pass = tokio::task::spawn_blocking(move || {
+            Ok::<_, ocean_observatory::StoreError>((
+                pass_store.apply_retention()?,
+                pass_store.compact()?,
+            ))
+        });
+        match pass.await {
+            Ok(Ok((pruned, compacted))) => {
+                if pruned > 0 {
+                    tracing::info!(pruned, "observatory retention pruned events");
+                }
+                if !compacted {
+                    delay = RETENTION_FIRST_DELAY;
+                }
+            }
             Ok(Err(error)) => tracing::warn!(%error, "observatory retention pass failed"),
             Err(error) => tracing::warn!(%error, "observatory retention pass panicked"),
         }
@@ -267,9 +281,9 @@ fn store_unavailable(headers: HeaderMap) -> Response {
 
 /// Run a store call on Tokio's blocking pool (F1).
 ///
-/// Every `ObservatoryStore` method except `latest_cursor` takes the store's
-/// connection mutex and runs rusqlite, and an append can hold that mutex for
-/// up to the store's busy timeout while it waits on a competing writer. Done
+/// Every `ObservatoryStore` method except `latest_cursor` waits for one of the
+/// store's connections and runs rusqlite, and an append can hold its connection
+/// for up to the busy timeout while it waits on a competing writer. Done
 /// inline, that wait parks an async worker — on a current-thread runtime, the
 /// whole daemon. `spawn_blocking` rather than `block_in_place`: it works on
 /// every runtime flavor (`block_in_place` panics on a current-thread runtime,
@@ -964,9 +978,9 @@ fn matches_filter(envelope: &EventEnvelope, filter: Option<&(&str, String)>) -> 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 /// F1 test support: wedge a store the way production can — an append that
-/// holds the store's connection mutex while it waits (busy timeout) on
-/// another connection's write lock. Anything that then touches the store
-/// blocks until `release`; on the async executor, that would freeze it.
+/// holds the store's writing connection while it waits (busy timeout) on
+/// another program's write lock. Everything else that uses that connection
+/// then blocks until `release`; on the async executor, that would freeze it.
 #[cfg(test)]
 pub(crate) struct StoreWedge {
     blocker: rusqlite::Connection,
@@ -1119,6 +1133,52 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(store.retention_boundary().unwrap(), Some(Cursor::new(1)));
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("retention loop ends on shutdown")
+            .unwrap();
+    }
+
+    /// The loop also lets the file shrink: as long as a turn is unfinished it
+    /// asks again after a minute, not only at the next hourly pass.
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_retention_compacts_the_file_once_no_turn_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("obs.db");
+        let store =
+            Arc::new(ObservatoryStore::open(&path, RetentionPolicy::default()).expect("open"));
+        store
+            .append_event(envelope("turn", EventKind::ExecutionAdmitted))
+            .expect("append");
+        let compacted = || {
+            rusqlite::Connection::open(&path)
+                .expect("open")
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, bool>(0))
+                .expect("auto_vacuum")
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run_retention(Arc::clone(&store), cancel.clone()));
+        // On the paused clock, with some real time for a pass to finish.
+        let ten_seconds = || async {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for _ in 0..30 {
+            ten_seconds().await;
+        }
+        assert!(!compacted(), "a turn runs");
+        store
+            .append_event(envelope("turn", EventKind::ExecutionFinished))
+            .expect("append");
+        // Ends well before the hourly pass.
+        for _ in 0..300 {
+            if compacted() {
+                break;
+            }
+            ten_seconds().await;
+        }
+        assert!(compacted(), "no turn runs");
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -1302,8 +1362,29 @@ mod tests {
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// The cursor in the header and in the body of a 200 snapshot answer.
+    async fn snapshot_cursors(store: &Arc<ObservatoryStore>) -> (String, String) {
+        let request = app(Arc::clone(store)).oneshot(authed("/v1/observatory/snapshot"));
+        let response = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .expect("snapshot completes")
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = response.headers()["x-observatory-cursor"]
+            .to_str()
+            .expect("header string")
+            .to_owned();
+        let body: Value = serde_json::from_str(&body_string(response).await).expect("json");
+        (
+            header,
+            body["watermark_cursor"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// A snapshot needs nothing that a waiting append holds: it answers with
+    /// the state before that append.
     #[tokio::test]
-    async fn snapshot_success_headers_match_projection_after_concurrent_append() {
+    async fn snapshot_answers_while_an_append_waits() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("obs.db");
         let store =
@@ -1311,31 +1392,33 @@ mod tests {
         store
             .append_event(envelope("e-1", EventKind::ExecutionAdmitted))
             .expect("seed");
-        let router = app(Arc::clone(&store));
         let wedge = StoreWedge::engage(
             &path,
             &store,
             envelope("e-1", EventKind::ExecutionPhaseChanged),
         );
-        let request = tokio::spawn(router.oneshot(authed("/v1/observatory/snapshot")));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cursors = snapshot_cursors(&store).await;
         wedge.release();
-        let response = tokio::time::timeout(Duration::from_secs(10), request)
-            .await
-            .expect("snapshot completes")
-            .expect("task")
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let header_cursor = response
-            .headers()
-            .get("x-observatory-cursor")
-            .expect("cursor header")
-            .to_str()
-            .expect("header string")
-            .to_owned();
-        let body: Value = serde_json::from_str(&body_string(response).await).expect("json");
-        assert_eq!(header_cursor, body["watermark_cursor"].as_str().unwrap());
-        assert_eq!(header_cursor, "2");
+        assert_eq!(cursors, ("1".to_owned(), "1".to_owned()));
+    }
+
+    /// The header names the watermark of the projection, not the cursor the
+    /// request started at. A second handle on the file stands in for an append
+    /// that lands in between.
+    #[tokio::test]
+    async fn snapshot_success_headers_match_projection_after_concurrent_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("obs.db");
+        let open = || ObservatoryStore::open(&path, RetentionPolicy::default()).expect("open");
+        let store = Arc::new(open());
+        open()
+            .append_event(envelope("e-1", EventKind::ExecutionAdmitted))
+            .expect("append");
+        assert_eq!(store.latest_cursor(), Cursor::new(0));
+        assert_eq!(
+            snapshot_cursors(&store).await,
+            ("1".to_owned(), "1".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -1669,8 +1752,8 @@ mod tests {
         assert!(body["earliest_available"].is_string(), "{body}");
     }
     /// F1: snapshot, replay and the SSE tail do their store work on the
-    /// blocking pool. With the store wedged behind a writer, all three
-    /// requests wait — and the (current-thread) executor keeps running.
+    /// blocking pool. With the store wedged behind a writer, replay and the
+    /// tail wait — and the (current-thread) executor keeps running.
     #[tokio::test]
     async fn store_calls_do_not_stall_the_executor() {
         let dir = tempfile::tempdir().expect("tempdir");

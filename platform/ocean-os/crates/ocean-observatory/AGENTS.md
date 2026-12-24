@@ -34,15 +34,29 @@ manifest (`docs/specs/2026-07-17-observatory-gate1-implementation-manifest.md`).
   transaction as the event: event `kind`/`producer_id`/`visibility`/
   `schema_version`/`created_at`, node `last_cursor` on every event and
   `finished_at` exactly while the phase is terminal.
-- No foreign key may reference `observatory_events`: retention prunes events
-  while nodes, edges, and watermarks outlive them. The v2 deviations from
+- No foreign key may reference `observatory_events`: a node outlives its early
+  events, and watermarks outlive all of them. The v2 deviations from
   manifest §4.1 (and why) are documented on `SCHEMA_V2` and in the Task 9
   review doc's "F2 migration (2026-09-25)" section.
-- Retention never crosses the `first_cursor` of an admitted/running
-  execution; a NULL `first_cursor` on such a row blocks pruning.
+- Only a row with a `turn_id` can be unfinished (`UNFINISHED` in
+  `src/store.rs`). Chats and the daemon have rows that nothing ever ends:
+  they hold no history back, the restart sweep does not get them, and a
+  snapshot reports them as `finished`.
+- Retention never crosses the `first_cursor` of an unfinished turn; a NULL
+  `first_cursor` on such a row blocks pruning. Every other row leaves once its
+  last event is pruned, the edge to it first.
 - Age retention lazily scans only `cursor`/`created_at` through the prunable
   ceiling and stops at the first fresh or invalid timestamp; it never decodes
-  event envelopes or collects the retained tail. Size retention is unchanged.
+  event envelopes or collects the retained tail.
+- Appends must not wait for long. Retention works in batches, each its own
+  transaction with the connection free in between; snapshots and the size
+  measurement use the second, read-only connection; a checkpoint that meets an
+  open read gives up until the next pass. Everything that writes or
+  checkpoints stays on the first connection.
+- `compact` is the only `VACUUM`: once per file, to turn on `auto_vacuum`, and
+  only while no turn is unfinished and the disk has room for two copies of the
+  live pages. From then on every commit gives back the pages it freed; the
+  file gets shorter at the next checkpoint. `open` does not change the mode.
 - On Unix, secret and token files are published by write → `sync_all` → link/rename
   → fsync of the parent directory; a new entry is not durable without the
   last step. Token claims need `expires_at > issued_at`.
@@ -60,7 +74,7 @@ manifest (`docs/specs/2026-07-17-observatory-gate1-implementation-manifest.md`).
   database lock. Replay cursors are exclusive: equality with the last-pruned
   boundary resumes at the retained tail; only a cursor below it crosses a gap.
   Snapshot cursor validation, retention boundary, projection watermark, and
-  projected rows share the same database lock; callers must use the returned
+  projected rows come from one read transaction; callers must use the returned
   projection watermark for successful response headers.
 
 ## Work Guidance

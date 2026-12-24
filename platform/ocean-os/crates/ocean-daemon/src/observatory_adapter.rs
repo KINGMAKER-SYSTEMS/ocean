@@ -270,9 +270,9 @@ impl ObservatoryAdapter {
         )
     }
 
-    /// Fixed interruption sweep for restart safety: every execution left in a
+    /// Fixed interruption sweep for restart safety: every turn left in a
     /// nonterminal phase by the previous boot is closed as canceled. Returns
-    /// the number of executions marked.
+    /// the number of turns marked.
     ///
     /// Gate 0 decision 7 calls this state `interrupted`; the §3 wire enum has
     /// no such phase, so the sweep writes `canceled` (Task 9 F12, recorded in
@@ -785,6 +785,61 @@ mod tests {
         assert_eq!(adapter.mark_interrupted(&store), 0);
     }
 
+    /// A chat has no turn of its own and nothing ever ends it. A restart
+    /// interrupts the turns that were running, not the chats that were open.
+    #[test]
+    fn restart_sweep_leaves_a_finished_chat_alone() {
+        let previous_boot = adapter();
+        let store = store();
+        let (chat, busy_chat) = (session_id(), session_id());
+        let (finished, running) = (turn_id(), turn_id());
+        store
+            .append_event(previous_boot.daemon_started("0.0.0"))
+            .expect("append");
+        for (session, turn, ends) in [(chat, finished, true), (busy_chat, running, false)] {
+            let mut events = vec![
+                AgentTurnEvent::SessionCreated {
+                    session_id: session,
+                    title: "t".to_owned(),
+                    cwd: "/x".to_owned(),
+                },
+                AgentTurnEvent::TurnStarted {
+                    turn_id: turn,
+                    session_id: session,
+                    model: None,
+                },
+            ];
+            if ends {
+                events.push(turn_finished(session, turn));
+            }
+            for event in events {
+                let envelope = previous_boot.adapt(&event).expect("mapped");
+                store.append_event(envelope).expect("append");
+            }
+        }
+
+        let next_boot = ObservatoryAdapter::new(OBS_ID.to_owned(), "next-boot".to_owned());
+        assert_eq!(next_boot.mark_interrupted(&store), 1);
+
+        let phases: HashMap<String, String> = store
+            .snapshot_at(None)
+            .expect("snapshot")
+            .nodes
+            .into_iter()
+            .map(|node| (node.execution_id, node.phase))
+            .collect();
+        assert_eq!(
+            phases,
+            HashMap::from([
+                (DAEMON_ID.to_owned(), "finished".to_owned()),
+                (chat.to_string(), "finished".to_owned()),
+                (finished.to_string(), "finished".to_owned()),
+                (busy_chat.to_string(), "finished".to_owned()),
+                (running.to_string(), "canceled".to_owned()),
+            ])
+        );
+    }
+
     /// F12: the restart sweep's "interrupted" is `canceled` on the wire (no
     /// `interrupted` phase exists), told apart from a cancelled turn by its
     /// event: `execution_phase_changed` from the new boot, not
@@ -884,6 +939,25 @@ mod tests {
         assert!(text.contains("id: 1"), "{text}");
     }
 
+    fn turn_finished(session_id: AgentSessionId, turn_id: AgentTurnId) -> AgentTurnEvent {
+        AgentTurnEvent::TurnFinished {
+            session_id,
+            turn_id,
+            status: AgentTurnStatus::Completed,
+            error: None,
+            stop_reason: None,
+            model_rounds: None,
+            wall_ms: Some(7),
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+            context_usage: None,
+        }
+    }
+
     #[test]
     fn end_to_end_turn_flow_projects_nodes_and_phases() {
         let adapter = adapter();
@@ -901,22 +975,7 @@ mod tests {
                 session_id: session,
                 model: None,
             },
-            AgentTurnEvent::TurnFinished {
-                session_id: session,
-                turn_id: turn,
-                status: AgentTurnStatus::Completed,
-                error: None,
-                stop_reason: None,
-                model_rounds: None,
-                wall_ms: Some(7),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-            },
+            turn_finished(session, turn),
         ] {
             let envelope = adapter.adapt(&event).expect("mapped");
             store.append_event(envelope).expect("append");
