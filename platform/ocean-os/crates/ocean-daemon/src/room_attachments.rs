@@ -116,14 +116,7 @@ const MAX_FILENAME_LEN: usize = 128;
 /// per request — the same TASK-58 rule the runtime config dir already follows,
 /// so parallel tests can inject a tempdir instead of racing on process env.
 pub(super) fn room_attachments_root() -> std::path::PathBuf {
-    let db = crate::persistent_rooms::room_db_path();
-    match db.parent() {
-        Some(parent) => parent.join("room-attachments"),
-        // `room_db_path()` always has a parent in practice; a bare relative file
-        // name is the only way here, and a relative sibling directory is the
-        // right answer for it.
-        None => std::path::PathBuf::from("room-attachments"),
-    }
+    ocean_store::places::room_attachments(&ocean_agent::config_dir_from_env())
 }
 
 /// Where one room's blobs live: `<root>/<hex sha256 of the room key>`.
