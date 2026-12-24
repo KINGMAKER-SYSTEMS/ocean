@@ -1,10 +1,9 @@
 //! JSON-RPC 2.0 message types, as used by MCP over any transport.
 //!
 //! Only the subset MCP needs: client→server requests and notifications, and
-//! server→client responses. We don't model server→client requests (sampling,
-//! roots) because this client doesn't advertise those capabilities yet.
+//! whatever a server sends back (answers, notifications and its own requests).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -67,10 +66,9 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-/// A message read from the server. The stdio transport reads one JSON object
-/// per line; it may be a response to one of our requests (has `id`) or a
-/// server-initiated notification (has `method`, no `id`). We only act on
-/// responses; notifications are logged and dropped for now.
+/// A message read from the server: an answer to one of our requests (`id` with
+/// `result` or `error`), a request of its own (`id` with `method`) or a
+/// notification (`method` alone).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Incoming {
     #[allow(dead_code)]
@@ -83,20 +81,34 @@ pub struct Incoming {
     pub id: Option<Value>,
     #[serde(default)]
     pub method: Option<String>,
-    #[serde(default)]
+    /// `Some(Null)` for an explicit `"result": null`, which is still an answer.
+    #[serde(default, deserialize_with = "present")]
     pub result: Option<Value>,
     #[serde(default)]
     pub error: Option<RpcError>,
 }
 
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+/// The messages in one received frame. Protocol version 2025-03-26 lets a
+/// server send several at once as an array.
+pub(crate) fn parse_frame(raw: &str) -> serde_json::Result<Vec<Incoming>> {
+    if raw.trim_start().starts_with('[') {
+        serde_json::from_str(raw)
+    } else {
+        serde_json::from_str(raw).map(|message| vec![message])
+    }
+}
+
 impl Incoming {
-    /// True when this is a response (carries an id) rather than a
-    /// server-initiated notification. Discriminating on `id` alone is the
-    /// spec-correct test: a response MUST have an id, a notification MUST NOT —
-    /// `method` may also be present on some non-strict servers' responses, so we
-    /// don't gate on its absence.
+    /// True for an answer: an id with a `result` or an `error`. The id alone
+    /// does not decide it, because a server numbers its own requests as it
+    /// likes and may use a number that we are waiting on. `method` does not
+    /// decide it either: some servers repeat it in their answers.
     pub fn is_response(&self) -> bool {
-        self.id.is_some()
+        self.id.is_some() && (self.result.is_some() || self.error.is_some())
     }
 
     /// Whether this message's id matches the numeric id we sent (accepting a
@@ -145,9 +157,28 @@ mod tests {
     }
 
     #[test]
+    fn a_server_request_with_our_id_is_not_a_response() {
+        let msg = parse(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        assert!(!msg.is_response());
+    }
+
+    #[test]
+    fn a_null_result_is_an_answer() {
+        assert!(parse(r#"{"jsonrpc":"2.0","id":7,"result":null}"#).is_response());
+        assert!(!parse(r#"{"jsonrpc":"2.0","id":7}"#).is_response());
+    }
+
+    #[test]
+    fn a_frame_holds_one_message_or_an_array_of_them() {
+        assert_eq!(parse_frame(r#"{"id":1,"result":{}}"#).unwrap().len(), 1);
+        let batch = parse_frame(r#" [{"id":1,"result":{}},{"method":"ping","id":"a"}]"#).unwrap();
+        assert!(batch[0].is_response());
+        assert_eq!(batch[1].method.as_deref(), Some("ping"));
+    }
+
+    #[test]
     fn response_with_method_present_is_still_a_response() {
-        // Non-strict servers sometimes echo `method` on responses; the id is the
-        // discriminator, not the absence of method.
+        // Some servers repeat `method` in their answers.
         let msg = parse(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","result":{}}"#);
         assert!(msg.is_response());
         assert!(msg.matches_id(3));

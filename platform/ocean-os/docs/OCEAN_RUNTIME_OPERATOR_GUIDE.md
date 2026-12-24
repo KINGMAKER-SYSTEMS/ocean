@@ -274,6 +274,7 @@ The same `OCEAN_`-prefixed-first precedence holds for the other providers:
 - Anthropic: `OCEAN_ANTHROPIC_API_KEY` → `ANTHROPIC_API_KEY`
 - MiniMax: `OCEAN_MINIMAX_API_KEY` → `MINIMAX_API_KEY`
 - Kimi / Moonshot: `OCEAN_MOONSHOT_API_KEY` → `MOONSHOT_API_KEY` → `KIMI_API_KEY`
+- Kimi Code plan: `OCEAN_KIMI_CODING_KEY` → `KIMI_CODING_API_KEY`. Ocean uses Kimi's address for China. With an account from elsewhere, set `OCEAN_KIMI_CODING_BASE_URL=https://api.kimi.ai/coding`.
 - Google / Gemini: `OCEAN_GOOGLE_API_KEY` → `GOOGLE_API_KEY` → `GEMINI_API_KEY`
 - OpenAI Codex: no env API key — uses the OAuth token from the `openai-codex` block of the auth file
 
@@ -356,17 +357,18 @@ curl -s http://127.0.0.1:4780/health | jq .settings_problems
 # [{"section":"mcp.server","line":12,"reason":"wrong type, expected a string","refuses_turns":false}]
 ```
 
-The list is from the last start and never quotes the file. `[]` means that
-everything is in effect.
+The list never quotes the file. It is from the last start, except that problems
+with `mcp.server` are those the last turn found. `[]` means that everything is in
+effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
   so a mistake cannot send work or text somewhere else.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
-- A file that is not TOML: the daemon uses the last good copy, which it keeps in
-  Ocean's state folder under `settings/`, but not that copy's
-  `[[project_compatibility]]` and `[[project_mcp]]` entries. Without a copy none
-  of the settings are in effect.
+- A file that is not TOML when the daemon starts: it uses the last good copy, but
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  Without a copy none of the settings are in effect. The daemon renews the copy at
+  each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that no turn may run without it. This
   version has no hook that can enforce that, so such an entry refuses every turn
   with `policy_hook_broken` and the reason, before any model or tool runs. The
@@ -374,8 +376,9 @@ everything is in effect.
   misspelled event, and for a file that is not TOML and has an `on_failure` that
   the last good copy does not have. Correct the file and restart the daemon.
 
-`TurnEnd` and `Notification` hooks are read again each time they are needed, so
-a change to them counts without a restart. [Hooks](HOOKS.md) describes them.
+`TurnEnd` and `Notification` hooks and `[[mcp.server]]` entries are read again
+each time they are needed, so a change to them counts without a restart.
+[Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
 
@@ -402,6 +405,29 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
+
+### Tool servers (MCP)
+
+Each `[[mcp.server]]` entry in `<config_dir>/ocean.toml` connects one server; its tools appear as `mcp__<name>__<tool>`.
+
+```toml
+[[mcp.server]]
+name = "tracker"                                  # ASCII letters, digits and "-"
+url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
+headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
+# env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# timeout_secs = 1800                             # one call; default 600
+# tools = ["get_*"]                               # offer only these
+# deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
+# enabled = false
+```
+
+- Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run. `settings_problems` in `/health` and in the list of servers says what is wrong and in which line, and a refused server with a usable name is listed as `down`.
+- Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
+- A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
+- A changed `ocean.toml` counts from the next turn. A changed entry for the same server keeps its tools until the server lists them anew. While the file is not TOML, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
+- `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_problems":[{"section","line","reason","refuses_turns"}]}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`. A `reason` never holds a command or the path of an address.
 
 ### Session/config directory
 
@@ -1121,6 +1147,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 
 # Debug adapter snapshots
 POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required

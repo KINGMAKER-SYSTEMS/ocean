@@ -26,12 +26,13 @@
 //! says when a peer stops answering and when it answers again.
 
 use ocean_protocol::local_context::{
-    canonical_ollama_name, configured_ollama_context, listed_context, llama_cpp_context,
-    llama_cpp_props, llama_cpp_vision, metadata, ollama_runner_context, ollama_runner_matches,
-    ollama_running_models, served_ollama_quantization, token_count,
+    canonical_ollama_name, configured_ollama_context, llama_cpp_context, llama_cpp_props,
+    llama_cpp_vision, metadata, ollama_runner_context, ollama_runner_matches,
+    ollama_running_models, served_ollama_quantization,
 };
 use ocean_providers::{
-    DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
+    token_count, DiscoveredLocalModels, ListedModel, LocalModelSource, LocalModelState, MeshPeer,
+    ProviderId,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -173,6 +174,7 @@ struct Listing {
     served_quants: BTreeMap<String, String>,
     reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
+    listed: BTreeMap<String, ListedModel>,
     configured_contexts: BTreeMap<String, u32>,
     /// Listed models this listing neither routes nor found without tools.
     unverified: Vec<String>,
@@ -357,6 +359,7 @@ impl Listing {
             ollama_tags: self.ollama_tags,
             served_quants: self.served_quants,
             local: self.local,
+            listed: self.listed,
             configured_contexts: self.configured_contexts,
             unverified: self.unverified,
             reachable,
@@ -1041,12 +1044,12 @@ pub(super) fn key(source: &LocalModelSource) -> SourceKey {
 }
 
 #[derive(serde::Deserialize)]
-struct ListedModels {
-    data: Vec<ListedModel>,
+struct ModelList {
+    data: Vec<ListEntry>,
 }
 
 #[derive(serde::Deserialize)]
-struct ListedModel {
+struct ListEntry {
     id: String,
     /// OpenAI-style creation time; Ollama moves it when a model is re-pulled.
     #[serde(default)]
@@ -1094,7 +1097,7 @@ async fn fetch_tool_capable_models(
             .ok()?
             .error_for_status()
             .ok()?
-            .json::<ListedModels>()
+            .json::<ModelList>()
             .await
             .ok()
     };
@@ -1103,12 +1106,17 @@ async fn fetch_tool_capable_models(
     };
     let mut models: Vec<(String, Option<i64>)> = Vec::new();
     let mut local = BTreeMap::new();
+    let mut facts = BTreeMap::new();
     for model in listed.data {
         if ocean_providers::is_local_model_name(&model.id)
             && !models.iter().any(|(id, _)| *id == model.id)
         {
-            if let Some(state) = listed_model_state(&model.metadata, &source.provider) {
+            let listed = ListedModel::read(&model.metadata);
+            if let Some(state) = listed_model_state(&model.metadata, &listed, &source.provider) {
                 local.insert(model.id.clone(), state);
+            }
+            if listed != ListedModel::default() {
+                facts.insert(model.id.clone(), listed);
             }
             models.push((model.id, model.created));
         }
@@ -1116,6 +1124,7 @@ async fn fetch_tool_capable_models(
     let unfiltered = || Listing {
         models: models.iter().map(|(id, _)| id.clone()).collect(),
         local: local.clone(),
+        listed: facts.clone(),
         ..Listing::default()
     };
 
@@ -1397,6 +1406,7 @@ async fn fetch_tool_capable_models(
     }
     let mut listing = Listing {
         local,
+        listed: facts,
         ..Listing::default()
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
@@ -1477,7 +1487,11 @@ async fn ollama_tags(
     Some(tags)
 }
 
-fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelState> {
+fn listed_model_state(
+    info: &Value,
+    listed: &ListedModel,
+    provider: &ProviderId,
+) -> Option<LocalModelState> {
     let loaded = match provider {
         ProviderId::LlamaCpp => {
             info["loaded"]
@@ -1498,11 +1512,12 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
         size_bytes: info["size_bytes"]
             .as_u64()
             .or_else(|| info["meta"]["size"].as_u64()),
-        context_window: listed_context(info),
+        context_window: listed.context_window,
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
             .flatten(),
-        vision: None,
+        vision: listed.images,
+        price: listed.price,
     };
     (state != LocalModelState::default()).then_some(state)
 }
@@ -2305,26 +2320,42 @@ pub(super) mod tests {
         server.abort();
     }
 
-    /// A relay that only serves `/v1/models` still reports context: the
-    /// metadata on each listed entry is what a OpenAI-only relay knows.
+    /// An endpoint that only serves `/v1/models` still says there what its models
+    /// can do.
     #[tokio::test]
-    async fn listed_model_metadata_reports_max_model_len() {
+    async fn a_listed_model_is_what_its_entry_says() {
         let stub = StubEndpoint::listing_stub(json!({
             "object": "list",
             "data": [
                 {"id": "seatC", "object": "model", "max_model_len": 131072},
                 {"id": "other", "object": "model", "context_length": 8192},
-                {"id": "bare", "object": "model"}
+                {"id": "bare", "object": "model"},
+                {"id": "vendor/sees", "architecture": {"input_modalities": ["text", "image"]},
+                    "reasoning": {"mandatory": true, "supported_efforts": ["high", "low"]},
+                    "pricing": {"prompt": "0.0000005", "completion": "0.000002"}}
             ]
         }))
         .await;
         let compatible = [source(ProviderId::OpenAiCompatible, &stub.base_url)];
         let found = cache(Duration::from_secs(60)).discovered(&compatible).await;
-        assert_eq!(found[0].models, ["seatC", "other", "bare"]);
+        assert_eq!(found[0].models, ["seatC", "other", "bare", "vendor/sees"]);
         assert_eq!(found[0].local["seatC"].context_window, Some(131_072));
         assert_eq!(found[0].local["other"].context_window, Some(8_192));
         // A model with no context metadata reports nothing rather than a guess.
         assert!(!found[0].local.contains_key("bare"));
+        let sees = &found[0].local["vendor/sees"];
+        assert_eq!(sees.vision, Some(true));
+        let price = sees.price.map(|price| (price.input, price.output));
+        assert_eq!(price, Some((0.5, 2.0)));
+
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars
+            .insert("OCEAN_OPENAI_BASE_URL".into(), stub.base_url.clone());
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        for (model, levels) in [("bare", &[][..]), ("vendor/sees", &["low", "high"])] {
+            let route = routes.iter().find(|route| route.model_id == model);
+            assert_eq!(route.expect(model).effort_levels, levels, "{model}");
+        }
     }
 
     fn source(provider: ProviderId, base_url: &str) -> LocalModelSource {
@@ -3117,6 +3148,7 @@ pub(super) mod tests {
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
                 local: sight_of_the_stub_models(),
+                listed: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3181,6 +3213,7 @@ pub(super) mod tests {
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
                 local: sight_of_the_stub_models(),
+                listed: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3293,8 +3326,7 @@ pub(super) mod tests {
                 },
             )]),
             configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
-            unverified: Vec::new(),
-            without_tools: Vec::new(),
+            ..Listing::default()
         };
         let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
             digest: digest.map(str::to_string),
