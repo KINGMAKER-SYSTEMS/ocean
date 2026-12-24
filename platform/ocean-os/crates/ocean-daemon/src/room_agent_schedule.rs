@@ -55,8 +55,9 @@ pub(super) enum TickSkip {
 pub(super) enum TickOutcome {
     /// The binding should wake: its turn is queued by [`fire`].
     Woken,
-    /// Left for a later pass. Once initialized, its stored position is unchanged,
-    /// so a deferred wake is never silently dropped.
+    /// Not woken. Once initialized, its stored position is unchanged, so a
+    /// deferred wake is never silently dropped. Only a wake whose agent folder
+    /// does not load moves on, and the room says why.
     Skipped(TickSkip),
 }
 
@@ -181,9 +182,10 @@ pub(super) async fn agent_is_busy(state: &AppState, room: &RoomKey, agent_member
 /// turn for each due wake and persist its next position.
 ///
 /// New positions are persisted before evaluation; existing positions advance
-/// only after the turn was handed off, so a wake the
-/// binding gate refuses (suspended, stale, missing package) is retried on the
-/// next pass rather than consumed, and the daily cap counts wakes that ran.
+/// once the turn was handed off, and the daily cap counts wakes that ran. A
+/// refused wake, for example on a full daemon, is retried on the next pass. An
+/// agent folder that does not load needs a repair first, so it is next tried
+/// one cadence later: each try adds a refusal row to the room.
 pub(super) async fn run_pass(
     state: &AppState,
     now: DateTime<Utc>,
@@ -245,6 +247,14 @@ async fn wake(
         Err(error) => {
             tracing::info!(room = %agent.room_id, agent = %agent.agent_member_id,
                 reason = error.code(), "scheduled room-agent admission refused");
+            // Refused until somebody repairs the folder, whatever the next passes do.
+            if room_agent_authority::resolve_package(&package_id).is_err() {
+                let after = SchedulePosition {
+                    next_due_at: now + cadence(&agent.schedule),
+                    ..position.clone()
+                };
+                store_position(state, agent, &after);
+            }
             return TickOutcome::Skipped(TickSkip::AgentBusy);
         }
     };
@@ -267,20 +277,20 @@ async fn wake(
         return TickOutcome::Skipped(TickSkip::AgentBusy);
     }
     let after = position_after_wake(&agent.schedule, now, position);
-    let persisted = persistent_rooms::with_rooms(state, |store| {
+    store_position(state, agent, &after);
+    TickOutcome::Woken
+}
+
+/// Persist where the schedule stands after a wake. A schedule or binding that
+/// changed since `agent` was read owns its new deadline: the store keeps it.
+fn store_position(state: &AppState, agent: &ScheduledRoomAgent, after: &SchedulePosition) {
+    let stored = persistent_rooms::with_rooms(state, |store| {
         store.put_room_agent_schedule_state(agent, after.next_due_at, &after.day, after.fired_today)
     });
-    match persisted {
-        Ok(Some(_)) => {}
-        // A changed schedule/binding owns its new deadline. Never erase or
-        // overwrite it using the snapshot from the turn we just queued.
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id, error = %error,
-                "room agent scheduler could not persist the next wake");
-        }
+    if let Err(error) = stored {
+        tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id, error = %error,
+            "room agent scheduler could not persist the next wake");
     }
-    TickOutcome::Woken
 }
 
 /// The room roster's `Agent` participant for a bound agent, which is the shape
@@ -465,6 +475,65 @@ mod tests {
         agent.generation += 1;
         assert!(position_at(&mut store, &agent, now).unwrap().is_none());
         assert!(store.scheduled_room_agents().unwrap()[0].state.is_none());
+    }
+
+    /// An hourly agent whose `agent.toml` has an unknown key.
+    #[tokio::test]
+    async fn a_folder_that_does_not_load_is_refused_once_per_planned_wake() {
+        use crate::tests::{
+            isolated_room_fixture_state, process_env_guard_async, write_agent_fixture,
+            TestEnvRestore,
+        };
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let agents = tmp.path().join("agents");
+        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+        write_agent_fixture(&agents, "helper", "permissions = 'ask'", None);
+
+        let start = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let hour = chrono::Duration::hours(1);
+        let room =
+            persistent_rooms::with_rooms(&state, |store| seed_schedule(store, start)).room_id;
+        // The refusal rows in the room and the schedule's position after a pass.
+        let pass = |at: DateTime<Utc>| {
+            let (state, room) = (&state, &room);
+            async move {
+                run_pass(state, at).await;
+                persistent_rooms::with_rooms(state, |store| {
+                    let refusals = store.transcript(room, None).unwrap().into_iter();
+                    let refusals = refusals.filter(|row| row.body.contains("\"refused\""));
+                    let position = store
+                        .scheduled_room_agents()
+                        .unwrap()
+                        .remove(0)
+                        .state
+                        .unwrap();
+                    (refusals.count(), position.next_due_at, position.fired_today)
+                })
+            }
+        };
+        assert_eq!(pass(start).await, (0, start + hour, 0));
+        for seconds in [0, 15, 30] {
+            let at = start + hour + chrono::Duration::seconds(seconds);
+            assert_eq!(pass(at).await, (1, start + hour * 2, 0), "{seconds}");
+        }
+        assert_eq!(pass(start + hour * 2).await, (2, start + hour * 3, 0));
+
+        // A full daemon has room again soon, so this wake stays due.
+        write_agent_fixture(&agents, "helper", "", None);
+        let turns = state.turn_limiter.clone();
+        let every = turns.available_permits() as u32;
+        let _full = turns.acquire_many_owned(every).await.unwrap();
+        assert_eq!(pass(start + hour * 3).await, (3, start + hour * 3, 0));
     }
 
     #[test]

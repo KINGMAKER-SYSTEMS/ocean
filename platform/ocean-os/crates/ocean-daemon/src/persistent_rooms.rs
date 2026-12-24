@@ -1095,20 +1095,34 @@ pub(super) fn resolve_named_agent(
     })
 }
 
-fn resolve_agent_registration(name: &str) -> Option<(String, PublicAgentDescriptor)> {
-    let def = ocean_agent::agentdir::resolve(&super::agents_root(), name).ok()?;
-    let skills_count = u32::try_from(def.skills.len()).ok()?;
-    let canonical = def.name.clone();
-    Some((
-        canonical.clone(),
+fn resolve_agent_registration(
+    name: &str,
+) -> Result<(String, PublicAgentDescriptor), ocean_agent::agentdir::ResolveError> {
+    let def = ocean_agent::agentdir::resolve(&super::agents_root(), name)?;
+    Ok((
+        def.name.clone(),
         PublicAgentDescriptor {
-            display_name: canonical,
-            description: def.config.description.clone(),
-            model_alias: def.config.model.clone(),
-            skills_count,
-            subagent_names: def.subagents.clone(),
+            display_name: def.name,
+            description: def.config.description,
+            model_alias: def.config.model,
+            skills_count: u32::try_from(def.skills.len()).unwrap_or(u32::MAX),
+            subagent_names: def.subagents,
         },
     ))
+}
+
+/// 400 with the reason a named agent cannot be added to a room.
+fn agent_unresolved_response(
+    error: ocean_agent::agentdir::ResolveError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "ok": false,
+            "code": "agent_unresolved",
+            "error": error.to_string(),
+        })),
+    )
 }
 
 fn registration_key(instance_id: &str, room: &RoomKey, agent_name: &str) -> String {
@@ -2268,14 +2282,7 @@ pub(super) async fn room_join(
     // are unaffected — only `kind == Agent` is bound to a real AgentDef.
     if matches!(req.kind, RoomParticipantKind::Agent) {
         if let Err(error) = resolve_named_agent(&req.id) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "ok": false,
-                    "code": "agent_unresolved",
-                    "error": error.to_string(),
-                })),
-            );
+            return agent_unresolved_response(error);
         }
     }
     // An owner is only meaningful for an Agent. Refuse it elsewhere rather than
@@ -3222,9 +3229,6 @@ async fn resume_parked_room_agent(
     let Some(agent) = resolve_agent_participant(roster, agent_id) else {
         return false;
     };
-    if resolve_named_agent(&agent.id).is_err() {
-        return false;
-    }
     let Ok((admission, turn_permit)) = room_agent_authority::admit_room_agent(
         state,
         key,
@@ -3573,8 +3577,9 @@ pub(super) async fn room_register_agents(
         if requested.trim().is_empty() {
             return invalid_request_response();
         }
-        let Some((agent_name, descriptor)) = resolve_agent_registration(&requested) else {
-            return invalid_request_response();
+        let (agent_name, descriptor) = match resolve_agent_registration(&requested) {
+            Ok(agent) => agent,
+            Err(error) => return agent_unresolved_response(error),
         };
         if !seen.insert(agent_name.clone()) {
             return invalid_request_response();
@@ -11140,6 +11145,25 @@ mod tests {
             .expect("room lookup")
             .expect("room exists");
         assert!(room.room.participants.is_empty());
+
+        // A shared room gives the same answer.
+        let shared = RoomKey::new("missing-register");
+        with_rooms(&state, |store| {
+            let human = "11111111-1111-4111-8111-111111111111";
+            store.create(shared.clone(), "Shared", None, Utc::now())?;
+            store.install_room_credential(&shared, "private-bearer", human)?;
+            store.update_room_access_safe(&shared, Some(RoomAccessState::Live), None, None)
+        })
+        .unwrap();
+        let (status, Json(refusal)) = room_register_agents(
+            State(state),
+            Path(shared.as_str().to_string()),
+            Ok(Json(RegisterAgentsBody {
+                agent_names: vec!["phantom".into()],
+            })),
+        )
+        .await;
+        assert_eq!((status, refusal), (StatusCode::BAD_REQUEST, body));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12369,6 +12393,13 @@ argv = ["status", "--requester", "{requester}"]
         );
         assert_eq!(after_refusal.answer_seq, None, "claim released");
         assert_eq!(run_count(), 1, "no successor");
+        assert!(
+            with_rooms(&state, |store| store.transcript(&key, None))
+                .unwrap()
+                .iter()
+                .any(|row| row.body.contains("agent_package_not_found")),
+            "the room says why"
+        );
 
         // Another answer holds the claim (a concurrent reply in flight): this
         // reply is refused and starts nothing.
