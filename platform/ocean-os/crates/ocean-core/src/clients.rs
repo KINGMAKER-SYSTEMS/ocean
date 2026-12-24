@@ -114,6 +114,11 @@ pub const CLIENTS: &[Client] = &[
     Client { name: "ocean-room", text: include_str!("clients/ocean-room.md"), ..PROGRAM },
     Client { name: "heartbeat", text: include_str!("clients/heartbeat.md"), ..PROGRAM },
     Client { name: "heartbeat-cron", text: include_str!("clients/heartbeat.md"), ..PROGRAM },
+    // The bridge writes for a teammate, who answers with the next text.
+    Client { name: "ocean-imessage", answers: true, text: include_str!("clients/ocean-imessage.md"), ..PROGRAM },
+    Client { name: "ocean-subagent", text: include_str!("clients/ocean-subagent.md"), ..PROGRAM },
+    Client { name: "grokbot", answers: true, text: include_str!("clients/grokbot.md"), ..PROGRAM },
+    Client { name: "crew-demo", text: include_str!("clients/crew-demo.md"), ..PROGRAM },
     // Ocean's own name for a new chat whose sender gave none.
     Client { name: "headless", text: "", ..UNKNOWN },
     // Older daemons gave this name to every chat they continued after a restart.
@@ -228,6 +233,22 @@ mod tests {
         assert!(is_interactive_session(Some(call.name), 0, "/tmp/project"));
     }
 
+    /// The plugin and the integrations of this repository. Their chats stay
+    /// background work, and only two of them can bring an answer back.
+    #[test]
+    fn programs_that_ship_with_ocean_are_known() {
+        for (name, answers) in [
+            ("ocean-imessage", true),
+            ("grokbot", true),
+            ("ocean-subagent", false),
+            ("crew-demo", false),
+        ] {
+            let program = client(Some(name));
+            assert_eq!((program.name, program.answers), (name, answers));
+            assert!(!program.person && program.kind == Some(Headless), "{name}");
+        }
+    }
+
     #[test]
     fn agentsworld_names_tell_a_person_from_its_background_work() {
         let [chat, thread, wake, before] = [
@@ -277,6 +298,8 @@ mod tests {
             let words = row.text.split_whitespace().count();
             assert!((1..=150).contains(&words), "{name}: {words} words");
             assert_ne!(row.text, UNKNOWN.text, "{name}");
+            // A checkout with CRLF would give another text and another hash.
+            assert!(!row.text.contains('\r'), "{name}");
             let again = CLIENTS[..at].iter().any(|other| other.text == row.text);
             assert_eq!(again, name == "heartbeat-cron", "{name}");
             for order in ["unknown client", "fetch,", "without asking"] {

@@ -247,6 +247,5 @@ Ocean OS does not currently claim:
 
 - sandbox-grade isolation beyond its documented permission/cwd/process controls;
 - bounded live per-turn MPSC memory;
-- runtime composition of Ocean Agents `_shared`/`_base` profile sources;
 - a distinct `surface-tauri` effective harness profile beyond the shared Web profile;
 - shared cloud storage authority (Ocean Bedrock owns that plane).
