@@ -417,10 +417,6 @@ fn antigravity_routes(
     collapse_antigravity_efforts(ocean_providers::antigravity_models(vars))
 }
 
-/// Effort suffixes `agy models` lists one id per (`gemini-4-neon-high`), in
-/// the order they are offered.
-const ANTIGRAVITY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-
 /// One route per Antigravity model instead of one per effort. `agy` lists
 /// `gemini-4-neon-low`, `-medium`, `-high`, `-xhigh` as separate models; they
 /// become `antigravity/gemini-4-neon-high` (the default, else the highest
@@ -428,69 +424,57 @@ const ANTIGRAVITY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 /// native CLI encoder swaps the suffix for the effort picked on a turn.
 /// Ids without an effort suffix stay as listed.
 fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_providers::ModelRoute> {
-    let split = |id: &str| {
-        ANTIGRAVITY_EFFORTS.iter().find_map(|effort| {
-            id.strip_suffix(effort)
-                .and_then(|base| base.strip_suffix('-'))
-                .map(|base| (base.to_owned(), *effort))
-        })
-    };
-    // base -> (label without the effort, listed efforts), in first-seen order.
-    let mut order: Vec<String> = Vec::new();
-    let mut found: std::collections::HashMap<String, (String, Vec<&str>)> =
-        std::collections::HashMap::new();
+    use ocean_providers::{ThinkingLevel, ThinkingLevels};
+    // The model, its label without the effort and the listed efforts, in
+    // first-seen order.
+    let mut found: Vec<(String, String, ThinkingLevels)> = Vec::new();
     for (model_id, label) in models {
-        let label = ocean_providers::model_display_label(&label);
-        let (base, effort, label) = match split(&model_id) {
-            Some((base, effort)) => {
-                let trimmed = label
-                    .rsplit_once(" (")
-                    .filter(|(_, tail)| tail.trim_end_matches(')').eq_ignore_ascii_case(effort))
-                    .map_or(label, |(head, _)| head);
-                (base, Some(effort), trimmed)
-            }
-            None => (model_id.clone(), None, label),
-        };
-        let entry = found.entry(base.clone()).or_insert_with(|| {
-            order.push(base.clone());
-            (
-                ocean_providers::model_display_label(label).to_owned(),
-                Vec::new(),
-            )
-        });
-        if let Some(effort) = effort {
-            entry.1.push(effort);
+        let mut label = ocean_providers::model_display_label(&label);
+        let split = ocean_providers::split_antigravity_effort(&model_id);
+        if let Some((_, effort)) = split {
+            label = label
+                .rsplit_once(" (")
+                .filter(|(_, tail)| {
+                    let name = tail.trim_end_matches(')');
+                    name.eq_ignore_ascii_case(effort.as_str())
+                })
+                .map_or(label, |(head, _)| head);
+        }
+        let model = split.map_or(model_id.as_str(), |(model, _)| model);
+        let at = found
+            .iter()
+            .position(|(seen, ..)| seen == model)
+            .unwrap_or_else(|| {
+                let label = ocean_providers::model_display_label(label);
+                found.push((model.into(), label.into(), ThinkingLevels::default()));
+                found.len() - 1
+            });
+        if let Some((_, effort)) = split {
+            found[at].2 = found[at].2.with(effort);
         }
     }
-    order
+    found
         .into_iter()
-        .filter_map(|base| {
-            let (label, efforts) = found.remove(&base)?;
-            let efforts: Vec<&str> = ANTIGRAVITY_EFFORTS
-                .into_iter()
-                .filter(|effort| efforts.contains(effort))
-                .collect();
-            let default = if efforts.contains(&"high") {
-                Some("high")
-            } else {
-                efforts
-                    .iter()
-                    .rev()
-                    .find(|e| **e != "xhigh")
-                    .or(efforts.last())
-                    .copied()
+        .map(|(model, label, efforts)| {
+            let default = efforts
+                .iter()
+                .filter(|effort| *effort <= ThinkingLevel::High)
+                .last()
+                .or_else(|| efforts.iter().next());
+            let model_id = match default {
+                Some(effort) => format!("{model}-{}", effort.as_str()),
+                None => model,
             };
-            let model_id = default.map_or(base.clone(), |effort| format!("{base}-{effort}"));
-            Some(ocean_providers::ModelRoute {
+            ocean_providers::ModelRoute {
                 id: format!("antigravity/{model_id}"),
                 model_id,
                 provider: "antigravity".into(),
                 label,
                 ready: true,
                 unready: Default::default(),
-                effort_levels: efforts.into_iter().map(str::to_owned).collect(),
+                effort_levels: efforts.names(),
                 aliases: Vec::new(),
-            })
+            }
         })
         .collect()
 }
@@ -634,10 +618,9 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
                 .to_string(),
             ready: true,
             unready: Default::default(),
-            effort_levels: ocean_providers::model_effort_levels(&model.slug)
-                .iter()
-                .map(|level| (*level).into())
-                .collect(),
+            effort_levels: ocean_providers::model_facts("openai-chatgpt", &model.slug)
+                .thinking
+                .names(),
             aliases: Vec::new(),
         })
         .collect()

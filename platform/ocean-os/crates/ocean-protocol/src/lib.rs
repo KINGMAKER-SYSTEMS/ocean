@@ -9,6 +9,7 @@ pub mod error;
 pub mod failure;
 pub mod http;
 pub mod local_context;
+mod model_list;
 pub mod oauth;
 pub mod prompt_capture;
 pub mod providers;
@@ -21,6 +22,8 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
+pub use local_context::WindowLookup;
+pub use model_list::listed_model;
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,
@@ -28,9 +31,9 @@ pub use providers::{
 pub use readiness::{ReadinessObservation, ReadinessObserver, ReadinessReason};
 pub use stream::AssistantMessageEventStream;
 pub use types::{
-    now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
-    DynamicToolDeclaration, Message, Model, StopReason, StreamOptions, ThinkingLevel, Tool,
-    ToolChoice, ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
+    is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
+    DynamicToolDeclaration, Message, Model, PromptCache, StopReason, StreamOptions, ThinkingLevel,
+    ThinkingLevels, Tool, ToolChoice, ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
 
 /// Entry point that mirrors `streamSimple()` in ocean-protocol TS: pick the provider
@@ -61,7 +64,7 @@ pub async fn stream_simple(
         && !model.supports_dynamic_tools_via_hub()
     {
         return Err(Error::UnsupportedProvider(format!(
-            "dynamic tool declarations require exact kimi-k3 route, got {}/{}",
+            "dynamic tool declarations require a Kimi K3 route, got {}/{}",
             model.provider, model.id
         )));
     }

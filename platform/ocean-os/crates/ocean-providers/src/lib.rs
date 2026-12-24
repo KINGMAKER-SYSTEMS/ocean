@@ -6,6 +6,8 @@
 
 mod auth_file;
 mod login_hub;
+mod model_list;
+mod models;
 mod native_claude;
 mod native_cli;
 mod operator_key;
@@ -19,9 +21,16 @@ pub use operator_key::validate_operator_key_file;
 pub use operator_key::{read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use model_list::{token_count, ListedModel};
+pub use models::{
+    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
+    ThinkingLevel, ThinkingLevels,
+};
+use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
-    antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
+    antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
+    NativeCliStatus,
 };
 
 pub use refusals::{
@@ -37,54 +46,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-const DEEPSEEK_FLASH_MODEL: &str = "deepseek-flash";
-const DEEPSEEK_FLASH_ALIASES: &[&str] = &[
-    DEEPSEEK_FLASH_MODEL,
-    // A bare provider name means the cheap model: pro costs ~5x per token and
-    // must be asked for by name (deepseek-v4-pro / deepseek-pro).
-    "deepseek",
-    "deepseek-v4",
-    "deepseek-v4.1-flash",
-    "deepseek-v4-1-flash",
-    "deepseek-v4-flash",
-    "deepseek-v4-flash-vision-exp",
-    "deepseek-pro-flash",
-    "deepseek-chat",
-    "deepseek-reasoner",
-    "deepseek-r1",
-];
 const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
-// DeepSeek V4 capacity. Both V4 models carry a 1M context window; the output cap
-// is the API's own hard ceiling, reported verbatim in its 400 on an over-large
-// request (verified live 2026-07-12: "the valid range of max_tokens is
-// [1, 393216]"). These replaced a hardcoded 64k/8k, which was V3-era and made
-// `compact_history` start eliding at 6% of the real window — throwing away
-// context, and paying to re-summarize it, for no reason.
-//
-// `max_output_tokens` doubles as the headroom `trim_to_context_window` reserves
-// for the reply, so it is deliberately NOT the 393,216 ceiling — reserving 38% of
-// the window for an output that never comes would defeat the point. 64k is a
-// generous reply budget that leaves ~936k for context.
-const DEEPSEEK_CONTEXT_WINDOW: u32 = 1_000_000;
-const DEEPSEEK_MAX_OUTPUT_TOKENS: u32 = 65_536;
 const XAI_BASE_URL: &str = "https://api.x.ai/v1";
-const XAI_MODELS: [(&str, &str, u32); 4] = [
-    ("grok-4.7", "Grok 4.7", 500_000),
-    ("grok-4.6", "Grok 4.6", 500_000),
-    ("grok-4.5", "Grok 4.5", 500_000),
-    ("grok-4.3", "Grok 4.3", 1_000_000),
-];
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-// OpenAI-compatible chat-completions endpoints. Both expose `/chat/completions`
-// under these bases and stream reasoning separately (MiniMax via `<think>`
-// tags / `reasoning_split`, Kimi via a thinking channel), so they ride the
-// same streaming path as DeepSeek's reasoner models.
-// MiniMax INTERNATIONAL platform. John's key is an intl key: verified live
-// 2026-07-08 — 200 OK on api.minimax.io, 401 "invalid api key (2049)" on the
-// mainland api.minimaxi.com host. Override with `OCEAN_MINIMAX_BASE_URL`
-// (see `minimax_base_url`) to point back at the mainland platform.
+// MiniMax's international platform. A key works on one platform only: the
+// mainland one (api.minimaxi.com) answers an international key with 401.
+// Override with `OCEAN_MINIMAX_BASE_URL`.
 const MINIMAX_BASE_URL: &str = "https://api.minimax.io/v1";
 const MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai/v1";
 // Kimi CODING SUBSCRIPTION endpoint (the "kimi code" plan). Unlike the raw
@@ -92,12 +61,9 @@ const MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai/v1";
 // (verified live: POST {base}/v1/messages, x-api-key auth, returns signed
 // thinking) and bills against the subscription, not per-token balance. This is
 // what fixes the "insufficient balance" 429 for plan users (TASK-19).
+// Kimi gives this address for China and https://api.kimi.ai/coding for the rest
+// of the world. Override with `OCEAN_KIMI_CODING_BASE_URL`.
 const KIMI_CODING_BASE_URL: &str = "https://api.kimi.com/coding";
-// Kimi K3's published context window is 1M tokens. Moonshot permits up to 1M
-// completion tokens, but Ocean intentionally keeps its conservative 8K output
-// reservation so one turn cannot consume the entire shared context by default.
-const KIMI_K3_CONTEXT_WINDOW: u32 = 1_000_000;
-const KIMI_MAX_OUTPUT_TOKENS: u32 = 8_192;
 // Google Generative AI (Gemini). Routed through ocean-protocol's
 // `google-generative-ai` provider, which targets the v1beta surface under
 // this base — not an OpenAI-compatible endpoint.
@@ -247,12 +213,15 @@ fn local_model_name(name: &str) -> bool {
             .any(|character| character.is_whitespace() || character.is_control())
 }
 
+/// The provider and model of a selection on a local engine or the configured
+/// OpenAI-compatible endpoint. Their own ids may hold `/` and `@`.
 fn qualified_local_model(spec: &str) -> Option<(&str, &str)> {
     let (provider, name) = spec.split_once('/')?;
-    LOCAL_PROVIDERS
-        .iter()
-        .any(|(id, _, _, _)| id.as_str() == provider)
-        .then_some((provider, name))
+    let local = provider == OPENAI_COMPATIBLE
+        || LOCAL_PROVIDERS
+            .iter()
+            .any(|(id, _, _, _)| id.as_str() == provider);
+    local.then_some((provider, name))
 }
 
 fn local_model_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
@@ -273,7 +242,7 @@ fn local_model_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
                     label: format!("{name} ({})", provider.as_str()),
                     ready: false,
                     unready: Default::default(),
-                    effort_levels: Vec::new(),
+                    effort_levels: effort_levels(provider.as_str(), name),
                     aliases: Vec::new(),
                 });
             }
@@ -289,11 +258,6 @@ const OPENAI_COMPATIBLE: &str = "openai-compatible";
 /// backend. Ids are otherwise opaque: case, tags and slashes are preserved.
 pub fn is_local_model_name(name: &str) -> bool {
     local_model_name(name)
-}
-
-/// The model name of a qualified `openai-compatible/<name>` selection.
-fn qualified_openai_compatible_model(spec: &str) -> Option<&str> {
-    spec.strip_prefix(OPENAI_COMPATIBLE)?.strip_prefix('/')
 }
 
 /// Env var naming model servers on other machines that this daemon may route
@@ -677,13 +641,8 @@ pub struct LocalModelSource {
 /// llama.cpp once the operator has named a base URL or a model list for them.
 /// An unconfigured local provider is never probed at its default address.
 pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
-    let set = |name: &str| {
-        env.get(name)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
     let mut sources = Vec::new();
-    if let Some(base_url) = set("OCEAN_OPENAI_BASE_URL") {
+    if let Some(base_url) = env.setting("OCEAN_OPENAI_BASE_URL") {
         sources.push(LocalModelSource {
             provider: ProviderId::OpenAiCompatible,
             base_url: base_url.to_string(),
@@ -694,12 +653,12 @@ pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
         });
     }
     for (provider, models_var, url_var, default_url) in LOCAL_PROVIDERS {
-        if set(url_var).is_none() && set(models_var).is_none() {
+        if env.setting(url_var).is_none() && env.setting(models_var).is_none() {
             continue;
         }
         sources.push(LocalModelSource {
             provider,
-            base_url: set(url_var).unwrap_or(default_url).to_string(),
+            base_url: env.setting(url_var).unwrap_or(default_url).to_string(),
             bearer: None,
         });
     }
@@ -715,7 +674,7 @@ pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
 }
 
 /// Serving metadata reported by a local backend.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct LocalModelState {
     /// Catalog endpoint identity: `local` on this machine or the mesh peer name.
     pub endpoint: Option<String>,
@@ -726,10 +685,13 @@ pub struct LocalModelState {
     /// Whether the model takes images; absent when nothing says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
+    /// What a gateway lists as the model's price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<Price>,
 }
 
 /// Models one [`LocalModelSource`] reported as served and able to call tools.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscoveredLocalModels {
     pub provider: String,
     pub base_url: String,
@@ -739,6 +701,8 @@ pub struct DiscoveredLocalModels {
     /// Quantization levels reported by the serving backend, keyed by model id.
     pub served_quants: BTreeMap<String, String>,
     pub local: BTreeMap<String, LocalModelState>,
+    /// What the endpoint's own list says about its models.
+    pub listed: BTreeMap<String, ListedModel>,
     pub configured_contexts: BTreeMap<String, u32>,
     /// Models the endpoint lists whose capability lookup has not completed.
     /// They are not routed, and selecting one is unverified rather than
@@ -751,6 +715,13 @@ pub struct DiscoveredLocalModels {
 }
 
 impl DiscoveredLocalModels {
+    /// What is known about one of the models: the table's facts for this kind of
+    /// endpoint, with what the endpoint itself lists in their place.
+    pub fn facts(&self, model: &str) -> ModelFacts {
+        let listed = self.listed.get(model).copied().unwrap_or_default();
+        model_facts(&self.provider, model).listed_as(&listed)
+    }
+
     /// How many entries the model picker shows for this source: tags that
     /// serve the same weights (one Ollama digest and serving context) count once.
     pub fn picker_model_count(&self) -> usize {
@@ -921,7 +892,7 @@ pub fn configured_discovered_routes(
                 label,
                 ready: *ready && (!mesh || source.reachable),
                 unready: *unready,
-                effort_levels: Vec::new(),
+                effort_levels: source.facts(name).thinking.names(),
                 aliases: Vec::new(),
             });
         }
@@ -977,7 +948,7 @@ pub fn configured_discovered_models(
                 },
                 ready: ready && (!mesh || source.reachable),
                 unready,
-                effort_levels: Vec::new(),
+                effort_levels: source.facts(name).thinking.names(),
                 credential_source,
             });
         }
@@ -999,10 +970,10 @@ pub enum BareLocalModel {
     NeedsQualifiedId(Vec<String>),
 }
 
-/// Resolve a bare model id that [`catalog_model`] does not know to the pair a
-/// session pin stores. `GET /v1/models` lists a discovered model with a bare
-/// `id` (`<name>`, or `<name>@<peer>` on a mesh peer), so a client may send
-/// that id back.
+/// Resolve a bare model id that [`catalog_model`] does not know, or a qualified
+/// one that is no [`model_routes`] id, to the pair a session pin stores.
+/// `GET /v1/models` lists a discovered model with a bare `id` (`<name>`, or
+/// `<name>@<peer>` on a mesh peer), so a client may send that id back.
 ///
 /// The bare id is pinned only as the local route [`resolve_model_selection`]
 /// already gives it in `env`, which is also where a turn carrying the same
@@ -1188,9 +1159,7 @@ fn openai_env_key_belongs_to_compatible_endpoint(
 ) -> bool {
     matches!(source, Some(CredentialSource::Env { .. }))
         && env
-            .get("OCEAN_OPENAI_BASE_URL")
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
+            .setting("OCEAN_OPENAI_BASE_URL")
             .is_some_and(|url| base_url_host(url) != base_url_host(OPENAI_BASE_URL))
 }
 
@@ -1282,6 +1251,16 @@ pub struct ModelSelection {
     pub base_url: String,
     pub context_window: u32,
     pub max_output_tokens: u32,
+}
+
+impl ModelSelection {
+    /// Whether `spec`, which this is the selection of, names a model that its
+    /// provider shut down, so that another one runs in its place.
+    pub fn took_the_place_of(&self, spec: &str) -> bool {
+        let name = spec.rsplit_once('/').map_or(spec, |(_, name)| name);
+        named_model(Some(self.provider.as_str()), &self.model)
+            .is_some_and(|(_, named)| named.took_the_place_of(name))
+    }
 }
 
 /// Full runtime provider config for Ocean callers.
@@ -1513,6 +1492,13 @@ impl ProviderEnv {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
     }
+
+    /// The trimmed value of an operator setting. A blank one counts as unset.
+    fn setting(&self, key: &str) -> Option<&str> {
+        self.get(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
 }
 
 /// Resolve full provider config from the current process environment.
@@ -1610,7 +1596,7 @@ pub fn resolve_openai_realtime_api_key() -> Option<String> {
 
 fn resolve_openai_realtime_api_key_from_env(env: &ProviderEnv) -> Option<String> {
     for name in ["OCEAN_OPENAI_REALTIME_API_KEY", "OPENAI_REALTIME_API_KEY"] {
-        if let Some(key) = env.get(name).map(str::trim).filter(|key| !key.is_empty()) {
+        if let Some(key) = env.setting(name) {
             return Some(key.to_string());
         }
     }
@@ -1630,11 +1616,7 @@ pub fn resolve_browser_pool_token() -> Option<String> {
 }
 
 fn resolve_browser_pool_token_from_env(env: &ProviderEnv) -> Option<String> {
-    if let Some(token) = env
-        .get("OCEAN_BROWSER_POOL_TOKEN")
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    {
+    if let Some(token) = env.setting("OCEAN_BROWSER_POOL_TOKEN") {
         return Some(token.to_string());
     }
     let json = read_auth_json(env.auth_file.as_ref()?).ok()?;
@@ -1709,12 +1691,12 @@ pub const ENV_PROVIDER_FALLBACK: &str = "OCEAN_PROVIDER_FALLBACK";
 /// (`gpt-5.4` is refused for ChatGPT-account Codex, which is how an Anthropic
 /// rate limit surfaced as "The 'gpt-5.4' model is not supported").
 pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
-    "claude-sonnet-5-6", // claude-code oauth
-    "gpt-6-astra",       // openai-codex
-    "deepseek-flash",    // deepseek: the cheap model; pro is opt-in only
-    "gemini-4-hydrogen", // google
-    "kimi-k2.6",         // kimi
-    "MiniMax-M2.7",      // minimax
+    "claude-sonnet-5-6",  // claude-code oauth
+    "gpt-6-astra",        // openai-codex
+    "deepseek-flash",     // deepseek: the cheap model; pro is opt-in only
+    "gemini-4-hydrogen",  // google
+    "kimi-k3.1-pro",      // kimi
+    "MiniMax-M3.1-Flash", // minimax
 ];
 
 /// Parse the configured fallback order into a list of model aliases.
@@ -1749,8 +1731,7 @@ pub fn has_claude_fallback(env: &ProviderEnv, primary: &ModelSelection) -> bool 
 }
 
 /// Check for a renewable Claude fallback that the turn permits. A Claude
-/// primary and any local route (named local engines, mesh, or an
-/// `openai-compatible` loopback server) never has one.
+/// primary and any local route (see [`is_local_selection`]) never has one.
 pub fn has_claude_fallback_matching(
     env: &ProviderEnv,
     primary: &ModelSelection,
@@ -1853,22 +1834,24 @@ fn fallback_candidates_matching(
 /// comma-separated: e.g. `mesh/qwen4:35b@studio,ollama/qwen4:35b`. A local or
 /// mesh turn never falls back to a hosted model (its history stays on the
 /// operator's machines), so without this a stuck local engine only fails.
-/// Entries that resolve to anything but Ollama, llama.cpp, a mesh peer or a
-/// loopback `openai-compatible` server are ignored, so a hosted route can never be named here by mistake.
+/// Entries that are not a local route (see [`is_local_selection`]) are ignored,
+/// so a hosted route can never be named here by mistake.
 pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
 
-fn is_local_provider(provider: &ProviderId) -> bool {
-    matches!(
-        provider,
-        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
-    )
+/// Whether a route is served from the operator's own machines: the named local
+/// engines, the mesh, and an `openai-compatible` server on their own network.
+pub fn is_local_route(provider: &str, base_url: &str) -> bool {
+    match provider {
+        "mesh" | "ollama" | "llama-cpp" => true,
+        OPENAI_COMPATIBLE => own_network_url(base_url),
+        _ => false,
+    }
 }
 
-/// True when `base_url` points at this machine. Same rule as the model gate in
-/// `ocean-protocol` (parsed host, so `127.1`, `0x7f.0.0.1` and `[::1]` count
-/// and `localhost.` or `127.0.0.1.nip.io` do not), so a route the gate treats
-/// as local is never sent to a hosted model.
-pub fn loopback_url(base_url: &str) -> bool {
+/// Whether `base_url` is a server on the operator's own network: this machine,
+/// a private, link-local or tailnet address, or a name that public DNS does not
+/// serve.
+fn own_network_url(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
         return false;
     };
@@ -1876,19 +1859,44 @@ pub fn loopback_url(base_url: &str) -> bool {
         return false;
     };
     // The parser has already normalised numeric spellings; brackets remain on IPv6.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => own_network_ipv4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => own_network_ipv4(ip),
+            None => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
+        Err(_) => {
+            let name = host.trim_end_matches('.');
+            !name.contains('.')
+                || [
+                    ".localhost",
+                    ".local",
+                    ".lan",
+                    ".internal",
+                    ".home.arpa",
+                    ".ts.net",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        }
     }
 }
 
-/// A route that stays on this machine or its mesh: the named local engines,
-/// plus an `openai-compatible` server on a loopback URL. Its history must
-/// never be sent to a hosted model.
+fn own_network_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    // The shared address space of RFC 6598, which tailnets use.
+    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0b1100_0000 == 0b0100_0000;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || shared
+}
+
+/// [`is_local_route`] for a selection. The history of such a route must never be
+/// sent to a hosted model.
 pub fn is_local_selection(selection: &ModelSelection) -> bool {
-    is_local_provider(&selection.provider)
-        || (selection.provider == ProviderId::OpenAiCompatible && loopback_url(&selection.base_url))
+    is_local_route(selection.provider.as_str(), &selection.base_url)
 }
 
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
@@ -2289,153 +2297,26 @@ pub fn model_display_label(name: &str) -> &str {
     }
 }
 
-/// The catalogue of models the daemon knows how to route, for clients that
-/// render a model picker. Kept in sync with the alias arms in
-/// `resolve_model_selection`. (Availability still depends on the relevant
-/// provider credential being present; this is the menu, not a guarantee.)
+/// The models a client offers in a picker. (Availability still depends on the
+/// provider's credential; this is the menu, not a guarantee.)
 ///
-/// Every entry here MUST be routable by [`resolve_model_selection`] — the
-/// `known_models_are_all_routable` test enforces that. The list deliberately
-/// covers exactly the *production* (credential-backed) canonical model ids the
-/// resolver recognizes; the keyless `fake`/`fake-ok`/`fake-tool`/`fake-surface`
-/// test providers and the `openai-compatible` catch-all are intentionally
-/// omitted so they never surface in the public `GET /v1/models` menu. The
-/// `id` used here is the exact string the matching arm emits as
-/// `selection.model` (i.e. what `GET /v1/models` reports as `current.model`
-/// after that model is selected). Use a qualified route for Antigravity
-/// because Cursor also uses the wire ID `auto`. ocean-acp builds the advertised mode ids from these
-/// `id`s but sets the *selected* mode from `current.model`; if the two diverged
-/// (e.g. a lowercase `minimax-m2` id vs the API-cased `MiniMax-M2` the resolver
-/// returns) the selected mode would not appear in the advertised list and the
-/// ACP/Zed picker would break. The `known_models_id_equals_resolved_model` test
-/// enforces this invariant.
+/// An entry's `id` is what [`resolve_model_selection`] returns for it, which
+/// `GET /v1/models` reports as `current.model`: ACP clients match the selected
+/// mode against this list, so the two must not differ even in case. Select
+/// Antigravity by its qualified route, because Cursor also uses the id `auto`.
+/// The keyless `fake*` models and the `openai-compatible` catch-all never
+/// appear here.
 pub fn known_models() -> Vec<KnownModel> {
-    let m = |id: &str, provider: &str, label: &str| KnownModel {
-        id: id.to_string(),
-        provider: provider.to_string(),
-        label: label.to_string(),
-    };
-    let mut models = vec![
-        // Safe local CLI discovery; no inference/entitlement claim.
-        m("grok-4.7", "grok", "Grok 4.7"),
-        m("grok-4.7-build-fast", "grok", "Grok 4.7 Build Fast"),
-        m("grok-4.6", "grok", "Grok 4.6"),
-        m("grok-4.5", "grok", "Grok 4.5"),
-        m("auto", "cursor", "Cursor"),
-        m("auto", "antigravity", "Antigravity"),
-        // The live DeepSeek API serves exactly these two (verified against
-        // GET /models 2026-07-12). `deepseek-chat` / `deepseek-reasoner` were
-        // advertised here until DeepSeek scheduled them for hard retirement on
-        // 2026-07-24 — they stay routable as forward aliases onto v4-flash in
-        // `resolve_model_selection`, but the picker must stop offering models that
-        // are about to stop existing.
-        m("deepseek-v4-pro", "deepseek", "DeepSeek V4 Pro"),
-        // Legacy Flash ids resolve forward but are omitted from the picker.
-        m(DEEPSEEK_FLASH_MODEL, "deepseek", "DeepSeek V4.1 Flash"),
-        m("gpt-6.3-astra", "openai-codex", "GPT-6.3 Astra"),
-        m("gpt-6.2-sol", "openai-codex", "GPT-6.2 Sol"),
-        m("gpt-6.2-astra", "openai-codex", "GPT-6.2 Astra"),
-        m("gpt-6.1-sol", "openai-codex", "GPT-6.1 Sol"),
-        m("gpt-6.1-terra", "openai-codex", "GPT-6.1 Terra"),
-        m("gpt-6-sol", "openai-codex", "GPT-6 Sol"),
-        m("gpt-6-luna", "openai-codex", "GPT-6 Luna"),
-        m("gpt-6-astra", "openai-codex", "GPT-6 Astra"),
-        m("gpt-5.6-sol", "openai-codex", "GPT-5.6 Sol"),
-        m("gpt-5.6-terra", "openai-codex", "GPT-5.6 Terra"),
-        m("gpt-5.6-luna", "openai-codex", "GPT-5.6 Luna"),
-        m("gpt-reserve", "openai-codex", "GPT-Reserve"),
-        m("codex-auto-review", "openai-codex", "Codex Auto Review"),
-        // `gpt-5.5` left the menu 2026-11-13: the Codex catalog no longer lists
-        // it and the backend answers 400 "not supported when using Codex with a
-        // ChatGPT account" (verified live). It stays routable as a legacy arm.
-        // `gpt-5.4`, `gpt-5.4-mini` and `gpt-5.3-codex-spark` are retired from
-        // the menu: the Codex backend answers 400 "not supported when using
-        // Codex with a ChatGPT account" for all three (verified live
-        // 2026-10-02; they still answered on 2026-09-04). They stay routable as
-        // legacy arms in `resolve_model_selection` so sessions pinned to them
-        // keep resolving — and then fail over at selection like any other
-        // degraded primary — but the picker must stop offering them.
-        m("gpt-4o", "openai", "GPT-4o"),
-        m("gpt-4o-mini", "openai", "GPT-4o Mini"),
-        // Current Claude generation (verified against api.anthropic.com
-        // 2026-07-08: all ids recognized on subscription OAuth; the old
-        // 4-6/4-7 ids are retired from the menu but stay routable as legacy
-        // arms so pinned sessions keep resolving). The plain ids route through
-        // `ProviderId::ClaudeCode` — they assume the Claude Code OAuth login,
-        // not a direct Anthropic API key. `claude-code-*` aliases are dropped
-        // from the menu because they resolve to the same models. Fable 5.1
-        // uses its Anthropic wire id in the menu, matching the other
-        // current Claude models. Legacy Fable 5 ids stay resolver-only so
-        // persisted sessions continue to replay.
-        // 2026-11-13 refresh (verified live against GET /v1/models and a real
-        // turn on subscription OAuth): Fable 5.2 and Haiku 5.5 joined; Haiku
-        // 4.5 left the menu and stays routable for pinned sessions.
-        m("claude-fable-5-2", "claude-code", "Claude Fable 5.2"),
-        m("claude-fable-5-1", "claude-code", "Claude Fable 5.1"),
-        // 2026-12-21 refresh (verified live against GET /v1/models and a real
-        // turn on subscription OAuth): Opus 5.6 and Sonnet 5.6 joined, 1M/128K,
-        // adaptive thinking only. The bare aliases now track 5.6.
-        m("claude-opus-5-6", "claude-code", "Claude Opus 5.6"),
-        m("claude-sonnet-5-6", "claude-code", "Claude Sonnet 5.6"),
-        m("claude-opus-5-5", "claude-code", "Claude Opus 5.5"),
-        m("claude-sonnet-5-5", "claude-code", "Claude Sonnet 5.5"),
-        m("claude-haiku-5-5", "claude-code", "Claude Haiku 5.5"),
-        // MiniMax ids use the API casing the resolver returns as current.model
-        // (`MiniMax-M2`, not the lowercase alias), so `id == current.model`
-        // holds for every entry — ACP/Zed match the selected mode id against the
-        // advertised list, and a lowercase alias here would never match. The
-        // resolver lowercases the lookup key, so these still route correctly.
-        // M3 / M3.1 Flash: ids from MiniMax's own docs (2026-11-13). The local
-        // MiniMax key was revoked when the refresh ran, so not live-verified.
-        m("MiniMax-M3", "minimax", "MiniMax M3"),
-        m("MiniMax-M3.1-Flash", "minimax", "MiniMax M3.1 Flash"),
-        m("MiniMax-M2.7", "minimax", "MiniMax M2.7"),
-        m("MiniMax-M2", "minimax", "MiniMax M2"),
-        m("k3.1-pro", "kimi-coding", "Kimi K3.1 Pro"),
-        m(
-            "k3.1-pro-highspeed",
-            "kimi-coding",
-            "Kimi K3.1 Pro Highspeed",
-        ),
-        m("kimi-for-coding", "kimi-coding", "Kimi K2.8 Preview"),
-        m(
-            "kimi-for-coding-highspeed",
-            "kimi-coding",
-            "Kimi K2.7 Code Highspeed",
-        ),
-        // K3.1 Pro (+ highspeed): Moonshot's current flagship per its docs
-        // (2026-11-13); the local Moonshot key was revoked, so docs-verified.
-        m("kimi-k3.1-pro", "kimi", "Kimi K3.1 Pro"),
-        m("kimi-k3.1-pro-highspeed", "kimi", "Kimi K3.1 Pro Highspeed"),
-        m("kimi-k3", "kimi", "Kimi K3"),
-        m("kimi-k2.6", "kimi", "Kimi K2.6"),
-        m("kimi-k2", "kimi", "Kimi K2"),
-        m("glm-5.4", "glm", "GLM 5.4"),
-        m("glm-5.3-flash", "glm", "GLM 5.3 Flash"),
-        m("glm-5.3", "glm", "GLM 5.3"),
-        m("glm-5.2", "glm", "GLM 5.2"),
-        m("glm-5.1", "glm", "GLM 5.1"),
-        m("glm-5-turbo", "glm", "GLM 5 Turbo"),
-        m("glm-5", "glm", "GLM 5"),
-        m("glm-4.7", "glm", "GLM 4.7"),
-        m("glm-4.6", "glm", "GLM 4.6"),
-        m("glm-4.5", "glm", "GLM 4.5"),
-        m("glm-4.5-air", "glm", "GLM 4.5 Air"),
-        m("glm-4.5-flash", "glm", "GLM 4.5 Flash"),
-        // Gemini text models verified against Google's model list on 2026-12-11.
-        m("gemini-4-neon", "google", "Gemini 4 Neon"),
-        m("gemini-4-hydrogen", "google", "Gemini 4 Hydrogen"),
-        m("gemini-4-carbon", "google", "Gemini 4 Carbon"),
-        m("gemini-4-helium", "google", "Gemini 4 Helium"),
-        m("gemini-3.8-flash", "google", "Gemini 3.8 Flash"),
-    ];
+    let mut models: Vec<KnownModel> = menu_rows(false).collect();
     // Models the Codex CLI's own catalog knows about join the Codex menu after
-    // the static entries. Only ids the resolver routes back to the same id
-    // are advertised (see `known_models_id_equals_resolved_model`).
+    // the named ones. Only ids the resolver routes back to the same id are
+    // advertised (see `known_models_id_equals_resolved_model`).
     let extras: Vec<KnownModel> = discovered_codex_models()
         .iter()
         .filter(|found| {
-            !STATIC_CODEX_IDS.contains(&found.slug.as_str())
+            !models
+                .iter()
+                .any(|model| model.provider == "openai-codex" && model.id == found.slug)
                 && resolve_model_selection(&ProviderEnv {
                     vars: BTreeMap::from([("OCEAN_MODEL".to_string(), found.slug.clone())]),
                     ..ProviderEnv::default()
@@ -2458,25 +2339,22 @@ pub fn known_models() -> Vec<KnownModel> {
     models
 }
 
-/// Ids of the static `openai-codex` menu entries in `known_models`.
-const STATIC_CODEX_IDS: &[&str] = &[
-    "gpt-6.3-astra",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6-sol",
-    "gpt-6-luna",
-    "gpt-6-astra",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-    "gpt-reserve",
-    "codex-auto-review",
-];
-
-/// Legacy Codex ids that keep hard-coded limits and efforts though off the menu.
-const LEGACY_CODEX_IDS: &[&str] = &["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"];
+/// The models on the menu: those that their bare id selects, or those that need
+/// their provider in front of it.
+fn menu_rows(need_provider: bool) -> impl Iterator<Item = KnownModel> {
+    NAMED_MODELS.iter().flat_map(move |(provider, models)| {
+        models
+            .iter()
+            .filter(move |model| model.needs_provider == need_provider)
+            .filter_map(|model| {
+                Some(KnownModel {
+                    id: model.id.into(),
+                    provider: provider.as_str().into(),
+                    label: model.label?.into(),
+                })
+            })
+    })
+}
 
 const MAX_DISCOVERED_CODEX_MODELS: usize = 50;
 const MAX_CODEX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
@@ -2486,9 +2364,7 @@ const MAX_CODEX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 struct DiscoveredCodexModel {
     slug: String,
     display_name: String,
-    context: Option<u32>,
-    /// `None` when the entry lists no usable efforts (the default list applies).
-    efforts: Option<&'static [&'static str]>,
+    listed: ListedModel,
 }
 
 #[cfg(test)]
@@ -2521,23 +2397,6 @@ fn codex_models_cache_path() -> Option<PathBuf> {
     .map(|home| home.join(".codex/models_cache.json"))
 }
 
-/// Intern an effort list so discovered lists can be handed out as `'static`.
-fn intern_efforts(levels: Vec<&'static str>) -> &'static [&'static str] {
-    use std::sync::{Mutex, OnceLock};
-    static POOL: OnceLock<Mutex<Vec<&'static [&'static str]>>> = OnceLock::new();
-    let mut pool = POOL
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = pool.iter().find(|known| **known == levels.as_slice()) {
-        return found;
-    }
-    // At most one leak per distinct list, drawn from 7 fixed names.
-    let leaked: &'static [&'static str] = Box::leak(levels.into_boxed_slice());
-    pool.push(leaked);
-    leaked
-}
-
 /// How long one parse of the Codex catalog is trusted while the file's size
 /// and modification time stay the same. A rewrite to the same size within one
 /// coarse timestamp tick looks unchanged; this bounds how long it can go unseen.
@@ -2545,10 +2404,9 @@ const CODEX_CATALOG_REUSE_FOR: std::time::Duration = std::time::Duration::from_s
 
 /// The Codex CLI catalog, parsed again when the file changes (its path, size
 /// or modification time) or the last parse is older than
-/// [`CODEX_CATALOG_REUSE_FOR`]. Catalog lookups ask for it once per known
-/// model (`model_routes` → `model_effort_levels`), and `models_cache.json`
-/// runs to hundreds of kilobytes: parsed per call, one `GET /v1/models` parsed
-/// it thousands of times and took over 20 seconds of CPU.
+/// [`CODEX_CATALOG_REUSE_FOR`]. Catalog lookups ask for it many times, and
+/// `models_cache.json` runs to hundreds of kilobytes: parsed per call, one
+/// `GET /v1/models` parsed it thousands of times and took over 20 seconds of CPU.
 fn discovered_codex_models() -> std::sync::Arc<Vec<DiscoveredCodexModel>> {
     type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
     type Parsed = BTreeMap<
@@ -2624,59 +2482,24 @@ fn parse_codex_models(path: &Path) -> Vec<DiscoveredCodexModel> {
             .filter(|name| !name.is_empty() && name.len() <= 128)
             .unwrap_or(slug)
             .to_string();
-        let context = entry
-            .get("context_window")
-            .and_then(|v| v.as_u64())
-            .filter(|n| *n > 0)
-            .and_then(|n| u32::try_from(n).ok());
-        let efforts = entry
-            .get("supported_reasoning_levels")
-            .and_then(|v| v.as_array())
-            .map(|levels| {
-                const NAMES: [&str; 7] =
-                    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-                let mut kept: Vec<&'static str> = Vec::new();
-                for level in levels {
-                    let name = level
-                        .get("effort")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| level.as_str());
-                    if let Some(known) = name.and_then(|n| NAMES.iter().find(|k| **k == n)) {
-                        if !kept.contains(known) {
-                            kept.push(known);
-                        }
-                    }
-                }
-                kept
-            })
-            .filter(|kept| !kept.is_empty())
-            .map(intern_efforts);
         out.push(DiscoveredCodexModel {
             slug: slug.to_string(),
             display_name,
-            context,
-            efforts,
+            listed: ListedModel::read(entry),
         });
     }
     out
 }
 
-/// A discovered Codex model that has no hard-coded arm of its own.
+/// A discovered Codex model that this build does not know by name.
 fn discovered_codex_model(id: &str) -> Option<DiscoveredCodexModel> {
-    if STATIC_CODEX_IDS.contains(&id) || LEGACY_CODEX_IDS.contains(&id) || id.starts_with("gpt-5.6")
-    {
+    if named_model(Some("openai-codex"), id).is_some() {
         return None;
     }
     discovered_codex_models()
         .iter()
         .find(|found| found.slug == id)
         .cloned()
-}
-
-fn discovered_codex_context(id: &str) -> u32 {
-    discovered_codex_model(id)
-        .and_then(|found| found.context)
-        .unwrap_or(400_000)
 }
 
 /// A known model plus whether its provider credential is actually present in
@@ -2698,93 +2521,6 @@ pub struct ReadyModel {
     pub unready: UnreadyDetails,
 }
 
-/// Effort choices supported by Ocean's current wire encoder for this model.
-/// This is additive catalog metadata; older clients can ignore it.
-///
-/// A level is listed only when choosing it changes the request: levels the
-/// encoder folds into another level are left out, and a route whose encoder
-/// sends no effort parameter gets an empty list, which clients render as no
-/// effort control. `off` appears only where the encoder can turn thinking off.
-pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
-    if let Some(levels) = discovered_codex_model(id).and_then(|m| m.efforts) {
-        return levels;
-    }
-    match id {
-        "xai/grok-4.7" | "xai/grok-4.6" => {
-            return &["low", "medium", "high", "xhigh"];
-        }
-        "xai/grok-4.5" => return &["low", "medium", "high"],
-        "xai/grok-4.3" => return &["off", "low", "medium"],
-        _ => {}
-    }
-    if matches!(
-        id,
-        "auto" | "grok-4.7" | "grok-4.7-build-fast" | "grok-4.6" | "grok-4.5"
-    ) {
-        return &[];
-    }
-    if matches!(
-        id,
-        "gpt-6.3-astra"
-            | "gpt-6.2-sol"
-            | "gpt-6.2-astra"
-            | "gpt-reserve"
-            | "codex-auto-review"
-            | "gpt-6-astra"
-            | "gpt-6.1-sol"
-            | "claude-fable-5-2"
-            | "claude-fable-5-1"
-            | "claude-opus-5-6"
-            | "claude-sonnet-5-6"
-            | "claude-opus-5-5"
-    ) {
-        &["low", "medium", "high", "xhigh", "max"]
-    } else if matches!(
-        id,
-        "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-    ) || id.starts_with("gpt-5.6")
-    {
-        &["off", "low", "medium", "high", "xhigh", "max"]
-    } else if id.starts_with("deepseek-") {
-        // DeepSeek has an explicit off and two efforts.
-        &["off", "high", "max"]
-    } else if id == "kimi-k3" {
-        // K3 accepts only `max`; leaving effort unset sends nothing.
-        &["max"]
-    } else if id == "claude-haiku-4-5" {
-        // Budgets above `high` clamp to the same value under the 16K output cap.
-        &["off", "minimal", "low", "medium", "high"]
-    } else if matches!(
-        id,
-        "gpt-5.5" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.3-codex-spark"
-    ) {
-        // These reason by default, cannot be switched off, and top out at `high`.
-        &["minimal", "low", "medium", "high"]
-    } else if id.starts_with("glm-") {
-        // Z.AI: `thinking: disabled` for off, top-level `reasoning_effort` for
-        // the rest. Low measured the same as off and nothing exceeded high, so
-        // only the three distinct settings are offered (see
-        // `glm_reasoning_effort` in ocean-protocol's OpenAI encoder).
-        &["off", "medium", "high"]
-    } else if id.starts_with("gemini-3")
-        || id.starts_with("gemini-4")
-        || id.starts_with("gemini-helium")
-    {
-        // Gemini 3+ thinks by `thinkingLevel` and cannot switch thinking off
-        // (see `gemini_thinking_level` in ocean-protocol's Google encoder).
-        &["low", "medium", "high"]
-    } else if id.starts_with("MiniMax-")
-        || id.starts_with("gemini-")
-        || id.starts_with("kimi-k3.1")
-        || matches!(id, "kimi-k2.6" | "kimi-k2" | "gpt-4o" | "gpt-4o-mini")
-    {
-        // No effort parameter is sent on these routes.
-        &[]
-    } else {
-        &["off", "minimal", "low", "medium", "high", "xhigh"]
-    }
-}
-
 /// Per-model readiness for `GET /v1/models`: resolve each distinct provider's
 /// credential once (env vars → Ocean auth file → Codex CLI fallback — the same
 /// chain a real turn's selection uses) and stamp every model of that provider.
@@ -2804,37 +2540,27 @@ pub fn configured_models(env: &ProviderEnv) -> Vec<ReadyModel> {
     let mut by_provider = BTreeMap::new();
     known_models()
         .into_iter()
-        .chain(XAI_MODELS.map(|(id, label, _)| KnownModel {
-            id: format!("xai/{id}"),
-            provider: "xai".into(),
-            label: label.into(),
-        }))
-        .map(|m| {
+        .map(|model| (model.id.clone(), model))
+        .chain(menu_rows(true).map(|model| (format!("{}/{}", model.provider, model.id), model)))
+        .map(|(id, model)| {
             let (ready, credential_source, unready) = by_provider
-                .entry(m.provider.clone())
-                .or_insert_with(|| {
-                    let mut probe = env.clone();
-                    probe.vars.remove("OCEAN_PROVIDER");
-                    let spec = if m.provider == "antigravity" {
-                        format!("{}/{}", m.provider, m.id)
-                    } else {
-                        m.id.clone()
-                    };
-                    provider_ready(&probe, &spec)
-                })
+                .entry(model.provider.clone())
+                .or_insert_with(|| provider_ready(env, &format!("{}/{}", model.provider, model.id)))
                 .clone();
             ReadyModel {
-                effort_levels: model_effort_levels(&m.id)
-                    .iter()
-                    .map(|level| (*level).into())
-                    .collect(),
-                model: m,
+                effort_levels: effort_levels(&model.provider, &model.id),
+                model: KnownModel { id, ..model },
                 ready,
                 credential_source,
                 unready,
             }
         })
         .collect()
+}
+
+/// The names of the thinking levels a client offers for a model.
+fn effort_levels(provider: &str, model: &str) -> Vec<String> {
+    model_facts(provider, model).thinking.names()
 }
 
 /// Additive picker entries with an unambiguous provider-qualified selection id.
@@ -2872,17 +2598,22 @@ impl ModelRoute {
                 Internal
             }
             ("openai-codex" | "openai" | "openai-chatgpt", id)
-                if id.starts_with("gpt-5.6-") || id.starts_with("gpt-4o") =>
+                if id.starts_with("gpt-5") || id.starts_with("gpt-4") =>
             {
                 Legacy
             }
-            ("glm", id) if id.starts_with("glm-4.") || matches!(id, "glm-5" | "glm-5.2") => Legacy,
+            ("glm", id)
+                if id.starts_with("glm-4.")
+                    || matches!(id, "glm-5" | "glm-5-turbo" | "glm-5.1" | "glm-5.2") =>
+            {
+                Legacy
+            }
             ("kimi" | "kimi-coding", id) if id.starts_with("kimi-k2") => Legacy,
             ("kimi-coding", "kimi-for-coding" | "kimi-for-coding-highspeed") => Legacy,
             ("kimi-coding", id) if id.starts_with("k2") => Legacy,
 
             ("openai-codex" | "openai" | "openai-chatgpt", "gpt-6.3-astra" | "gpt-6.2-sol")
-            | ("openai" | "openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
+            | ("openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
             | (
                 "claude-code" | "anthropic",
                 "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6",
@@ -2891,8 +2622,8 @@ impl ModelRoute {
             | ("glm", "glm-5.4")
             | ("kimi", "kimi-k3.1-pro")
             | ("kimi-coding", "k3.1-pro")
-            | ("minimax", "MiniMax-M3" | "MiniMax-M3.1-Flash")
-            | ("deepseek", "deepseek-v4-pro" | DEEPSEEK_FLASH_MODEL)
+            | ("minimax", "MiniMax-M4" | "MiniMax-M3.1-Flash")
+            | ("deepseek", "deepseek-v4-pro" | "deepseek-flash")
             | ("grok" | "xai", "grok-4.7")
             | ("cursor" | "antigravity", "auto") => Featured,
             _ => Standard,
@@ -2902,113 +2633,67 @@ impl ModelRoute {
 
 /// Pure catalog; readiness is resolved separately from the caller's environment.
 pub fn model_routes() -> Vec<ModelRoute> {
-    let legacy = known_models();
+    let route = |provider: &str, model_id: &str, label: &str, aliases: Vec<String>| ModelRoute {
+        id: format!("{provider}/{model_id}"),
+        model_id: model_id.into(),
+        provider: provider.into(),
+        label: label.into(),
+        ready: false,
+        unready: Default::default(),
+        effort_levels: effort_levels(provider, model_id),
+        aliases,
+    };
+    let menu = known_models();
     let mut routes = Vec::new();
-    for model in &legacy {
-        routes.push(ModelRoute {
-            id: format!("{}/{}", model.provider, model.id),
-            model_id: model.id.clone(),
-            provider: model.provider.clone(),
-            label: model.label.clone(),
-            ready: false,
-            unready: Default::default(),
-            effort_levels: model_effort_levels(&model.id)
-                .iter()
-                .map(|s| (*s).into())
-                .collect(),
-            aliases: if model.provider == "grok" && model.id == "grok-4.7" {
-                vec!["grok".into(), "grok-auto".into(), model.id.clone()]
-            } else if model.provider == "cursor" {
-                vec!["cursor".into(), "cursor-auto".into(), model.id.clone()]
-            } else if model.provider == "antigravity" {
-                vec!["antigravity".into(), "antigravity-auto".into()]
-            } else if model.provider == "deepseek" && model.id == DEEPSEEK_FLASH_MODEL {
-                DEEPSEEK_FLASH_ALIASES
-                    .iter()
-                    .flat_map(|alias| [alias.to_string(), format!("deepseek/{alias}")])
-                    .collect()
-            } else {
-                vec![model.id.clone()]
-            },
-        });
+    for model in &menu {
+        let provider = &model.provider;
+        let mut aliases: Vec<String> = named_model(Some(provider), &model.id)
+            .into_iter()
+            .flat_map(|(_, named)| named.other_names())
+            .flat_map(|name| [name.to_string(), format!("{provider}/{name}")])
+            .collect();
+        // A bare `auto` is Cursor's.
+        if provider != "antigravity" {
+            aliases.push(model.id.clone());
+        }
+        routes.push(route(provider, &model.id, &model.label, aliases));
     }
-    for model in legacy {
-        // The December additions were verified on Codex subscription auth only.
+    for model in &menu {
+        // The reserve and review models exist on a Codex plan only.
         let api_provider = if model.provider == "openai-codex"
             && openai_uses_responses(&model.id)
-            && !matches!(
-                model.id.as_str(),
-                "gpt-6.3-astra"
-                    | "gpt-6.2-sol"
-                    | "gpt-6.2-astra"
-                    | "gpt-reserve"
-                    | "codex-auto-review"
-            ) {
+            && !matches!(model.id.as_str(), "gpt-reserve" | "codex-auto-review")
+        {
             "openai"
         } else if model.provider == "claude-code" {
             "anthropic"
         } else {
             continue;
         };
-        routes.push(ModelRoute {
-            id: format!("{api_provider}/{}", model.id),
-            effort_levels: model_effort_levels(&model.id)
-                .iter()
-                .map(|s| (*s).into())
-                .collect(),
-            model_id: model.id,
-            provider: api_provider.into(),
-            label: model.label,
-            ready: false,
-            unready: Default::default(),
-            aliases: Vec::new(),
-        });
+        routes.push(route(api_provider, &model.id, &model.label, Vec::new()));
     }
-    for (model_id, label, _) in XAI_MODELS {
-        let id = format!("xai/{model_id}");
-        routes.push(ModelRoute {
-            effort_levels: model_effort_levels(&id)
-                .iter()
-                .map(|level| (*level).into())
-                .collect(),
-            id,
-            model_id: model_id.into(),
-            provider: "xai".into(),
-            label: label.into(),
-            ready: false,
-            unready: Default::default(),
-            aliases: Vec::new(),
-        });
+    for model in menu_rows(true) {
+        routes.push(route(&model.provider, &model.id, &model.label, Vec::new()));
     }
     // ChatGPT-plan choices must stay qualified: the same GPT ids also route
     // through Codex and the metered OpenAI API, so adding them to `known_models`
     // would make its bare-id contract ambiguous.
-    for (model_id, label) in [
-        ("gpt-6.1-sol", "GPT-6.1 Sol"),
-        ("gpt-6.1-terra", "GPT-6.1 Terra"),
-        ("gpt-6-sol", "GPT-6 Sol"),
-        ("gpt-6-luna", "GPT-6 Luna"),
-        ("gpt-6-astra", "GPT-6 Astra"),
-    ] {
-        routes.push(ModelRoute {
-            id: format!("openai-chatgpt/{model_id}"),
-            model_id: model_id.to_string(),
-            provider: "openai-chatgpt".into(),
-            label: label.into(),
-            ready: false,
-            unready: Default::default(),
-            effort_levels: model_effort_levels(model_id)
-                .iter()
-                .map(|level| (*level).into())
-                .collect(),
-            aliases: Vec::new(),
-        });
+    for model in menu.iter().filter(|model| {
+        model.provider == "openai-codex"
+            && matches!(
+                model.id.as_str(),
+                "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra"
+            )
+    }) {
+        routes.push(route("openai-chatgpt", &model.id, &model.label, Vec::new()));
     }
     routes
 }
 
-/// Catalog-only membership check for both legacy and qualified selection ids.
-/// Returns the durable wire-model/provider pair without accessing credentials.
+/// Catalog-only membership check for bare and qualified selection ids, on the
+/// menu or not. Returns the durable wire-model/provider pair without accessing
+/// credentials. It knows every qualified id that [`resolve_model_selection`]
+/// takes, so a session pin keeps its provider.
 pub fn catalog_model(spec: &str) -> Option<KnownModel> {
     model_routes()
         .into_iter()
@@ -3018,36 +2703,26 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
             provider: route.provider,
             label: route.label,
         })
-        .or_else(|| chatgpt_account_model(spec))
-        .or_else(|| antigravity_catalog_model(spec))
+        .or_else(|| unlisted_catalog_model(spec))
         .or_else(|| mesh_catalog_model(spec))
-        .or_else(|| {
-            let (provider, name) = qualified_local_model(spec)
-                .or_else(|| Some((OPENAI_COMPATIBLE, qualified_openai_compatible_model(spec)?)))
-                .filter(|(_, name)| local_model_name(name))?;
-            Some(KnownModel {
-                id: name.into(),
-                provider: provider.into(),
-                label: name.into(),
-            })
-        })
 }
 
-/// A qualified `antigravity/<id>` route that `agy models` listed. Antigravity
-/// ids are discovered per signed-in account and passed to `agy` verbatim (see
-/// `resolve_model_selection`), so like the ChatGPT plan only the shape is
-/// checked here; without this a session pinned on a listed Gemini model is
-/// refused at creation.
-fn antigravity_catalog_model(spec: &str) -> Option<KnownModel> {
-    let id = spec.strip_prefix("antigravity/")?;
-    let valid = !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    valid.then(|| KnownModel {
-        id: id.to_string(),
-        provider: ProviderId::Antigravity.as_str().into(),
-        label: id.to_string(),
+/// A model that no menu route carries: one that is off the menu, a name spelled
+/// another way, or a qualified id that this build does not know and
+/// [`resolve_model_selection`] sends as written. The provider's own list can be
+/// newer than this build, and a session on such a model must stay on its provider.
+fn unlisted_catalog_model(spec: &str) -> Option<KnownModel> {
+    let (provider, name) = match spec.split_once('/') {
+        Some((provider, name)) => (provider_named(&provider.to_ascii_lowercase())?, name),
+        None => (named_model(None, spec)?.0.clone(), spec),
+    };
+    // The canned test models are in no catalog.
+    let id = model_id_at(&provider, name).filter(|_| provider != ProviderId::Fake)?;
+    let label = named_model(Some(provider.as_str()), id).and_then(|(_, named)| named.label);
+    Some(KnownModel {
+        id: id.into(),
+        provider: provider.as_str().into(),
+        label: label.unwrap_or(id).into(),
     })
 }
 
@@ -3061,24 +2736,6 @@ fn mesh_catalog_model(spec: &str) -> Option<KnownModel> {
         id: id.to_string(),
         provider: ProviderId::Mesh.as_str().into(),
         label: local_model_label(model, peer),
-    })
-}
-
-/// ChatGPT-plan exposes an account-scoped catalog, so newly listed slugs
-/// cannot be bundled into this binary's static catalog. A qualified
-/// `openai-chatgpt/<slug>` route is still an explicit catalog selection: session
-/// pins and route reconstruction must keep it on the ChatGPT-plan provider
-/// instead of degrading to a bare id that routes through Codex or the API key.
-fn chatgpt_account_model(spec: &str) -> Option<KnownModel> {
-    let model = spec.strip_prefix("openai-chatgpt/")?;
-    let valid = !model.is_empty()
-        && model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    valid.then(|| KnownModel {
-        id: model.to_string(),
-        provider: "openai-chatgpt".into(),
-        label: model.to_string(),
     })
 }
 
@@ -3106,25 +2763,6 @@ pub fn configured_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
 
 /// Resolve model selection without reading credential values.
 pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
-    let mut selection = resolve_model_selection_inner(env)?;
-    // Point the Codex subscription route at another server, for a local
-    // stand-in when testing account failover or a proxy. Unset in production.
-    if selection.provider == ProviderId::OpenAiCodex {
-        if let Some(base) = env
-            .get(ENV_CODEX_BASE_URL)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            selection.base_url = base.to_string();
-        }
-    }
-    Ok(selection)
-}
-
-/// Overrides the Codex subscription endpoint (`chatgpt.com/backend-api/codex`).
-pub const ENV_CODEX_BASE_URL: &str = "OCEAN_CODEX_BASE_URL";
-
-fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
     // No hardcoded model. The operator's choice flows in as OCEAN_MODEL (set
     // explicitly, or injected from the persisted last-used selection). A cold
     // machine with no choice anywhere may set OCEAN_DEFAULT_MODEL in its env —
@@ -3138,37 +2776,9 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
     let Some(chosen) = chosen else {
         return Err(ProviderConfigError::NoModelSelected);
     };
-    // Native Antigravity model IDs are passed to agy verbatim.
-    if let Some((provider, id)) = chosen.split_once('/') {
-        if provider.eq_ignore_ascii_case("antigravity") && !id.is_empty() {
-            return model_for_explicit_provider("antigravity", id, env);
-        }
-    }
-    // A qualified ChatGPT-plan route is an explicit provider selection. Resolve
-    // it before ambient OCEAN_PROVIDER so a saved ChatGPT-plan choice cannot be
-    // silently routed through Codex or a metered API key. Other qualified
-    // routes keep the bare-alias path below: some providers (e.g. kimi-coding)
-    // have no `model_for_explicit_provider` arm.
-    if chosen.contains('/') {
-        if let Some(route) =
-            catalog_model(chosen).filter(|route| route.provider == "openai-chatgpt")
-        {
-            return model_for_explicit_provider(&route.provider, &route.id, env);
-        }
-    }
+    // Ahead of mesh routes, because a local server's own ids may contain `@`.
     if let Some((provider, model)) = qualified_local_model(chosen) {
         return model_for_explicit_provider(provider, model, env);
-    }
-    // A qualified OpenAI-compatible route names the endpoint's own model id.
-    // Like the local providers it is sent as written: these ids are
-    // case-sensitive and may contain underscores and slashes.
-    if let Some(model) = qualified_openai_compatible_model(chosen) {
-        if !local_model_name(model) {
-            return Err(ProviderConfigError::UnknownModel {
-                model: chosen.to_string(),
-            });
-        }
-        return model_for_explicit_provider(OPENAI_COMPATIBLE, model, env);
     }
     // A model on a mesh peer, as `mesh/<model>@<peer>` or `<model>@<peer>`.
     // The selection keeps the peer in its model id; see `mesh_wire_model`.
@@ -3179,16 +2789,7 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             });
         }
         let id = format!("{model}@{}", peer.name);
-        let context_window =
-            configured_local_context_window(env, ProviderId::Mesh.as_str(), &id, 2_048)
-                .unwrap_or(16_384);
-        return Ok(model_selection(
-            ProviderId::Mesh,
-            id,
-            peer.base_url,
-            context_window,
-            2_048,
-        ));
+        return Ok(selection(env, ProviderId::Mesh, id, peer.base_url));
     }
     if chosen.starts_with("mesh/") {
         // No configured peer by that name (see OCEAN_MESH_PEERS).
@@ -3196,614 +2797,41 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             provider: ProviderId::Mesh.as_str().to_string(),
         });
     }
-    // Model ids are case-sensitive in local backends and may contain slashes.
-    if let Some(provider) = env.get("OCEAN_PROVIDER").map(str::trim) {
-        if !chosen.contains('/')
-            && local_model_name(chosen)
-            && (provider == OPENAI_COMPATIBLE
-                || LOCAL_PROVIDERS
-                    .iter()
-                    .any(|(id, _, _, _)| id.as_str() == provider))
-        {
-            return model_for_explicit_provider(provider, chosen, env);
-        }
+    // A qualified route outranks an ambient provider pin, which outranks the
+    // provider that a bare name belongs to.
+    let (provider, model) = match chosen.split_once('/') {
+        Some((provider, model)) => (Some(provider), model),
+        None => (env.setting("OCEAN_PROVIDER"), chosen),
+    };
+    if let Some(provider) = provider {
+        return model_for_explicit_provider(&provider.to_ascii_lowercase(), model, env);
     }
-    let model = normalize_model_id(chosen);
-    if let Some((provider, id)) = model.split_once('/') {
-        if provider.is_empty() || id.is_empty() || id.contains('/') {
-            return Err(ProviderConfigError::UnknownModel { model });
-        }
-        // An explicit picker route outranks an ambient provider pin. First
-        // preserve canonical bare-route aliases/limits, then use explicit auth.
-        let mut bare = env.clone();
-        bare.vars.remove("OCEAN_PROVIDER");
-        bare.vars.insert("OCEAN_MODEL".into(), id.into());
-        if let Ok(selection) = resolve_model_selection(&bare) {
-            if selection.provider.as_str() == provider {
-                return Ok(selection);
-            }
-        }
-        return model_for_explicit_provider(provider, id, env);
+    if let Some((provider, named)) = named_model(None, model) {
+        return model_for_explicit_provider(provider.as_str(), named.id, env);
     }
-    let provider_override = env.get("OCEAN_PROVIDER").map(str::trim);
-
-    if let Some(provider) = provider_override {
-        return model_for_explicit_provider(provider, model.as_str(), env);
-    }
-
-    match model.as_str() {
-        alias if DEEPSEEK_FLASH_ALIASES.contains(&alias) => Ok(model_selection(
-            ProviderId::DeepSeek,
-            DEEPSEEK_FLASH_MODEL,
-            DEEPSEEK_BASE_URL,
-            DEEPSEEK_CONTEXT_WINDOW,
-            DEEPSEEK_MAX_OUTPUT_TOKENS,
-        )),
-        "deepseek-v4-pro" | "deepseek-pro" | "v4-pro" => Ok(model_selection(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            DEEPSEEK_BASE_URL,
-            DEEPSEEK_CONTEXT_WINDOW,
-            DEEPSEEK_MAX_OUTPUT_TOKENS,
-        )),
-        "gpt-4o" => Ok(model_selection(
-            ProviderId::OpenAi,
-            "gpt-4o",
-            OPENAI_BASE_URL,
-            128_000,
-            16_384,
-        )),
-        "gpt-4o-mini" => Ok(model_selection(
-            ProviderId::OpenAi,
-            "gpt-4o-mini",
-            OPENAI_BASE_URL,
-            128_000,
-            16_384,
-        )),
-        "gpt-6.2-sol" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            &model,
-            CODEX_BASE_URL,
-            500_000,
-            128_000,
-        )),
-        // Codex catalog (live 2026-11-13) serves the 6.1 generation at 500k.
-        "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-1-sol" | "gpt-6-1-terra" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            model.replace("gpt-6-1-", "gpt-6.1-"),
-            CODEX_BASE_URL,
-            500_000,
-            128_000,
-        )),
-        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra"
-        | "gpt-reserve" | "codex-auto-review" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            &model,
-            CODEX_BASE_URL,
-            272_000,
-            128_000,
-        )),
-        "gpt-5.6-sol" | "gpt-5-6-sol" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.6-sol",
-            CODEX_BASE_URL,
-            272_000,
-            128_000,
-        )),
-        "gpt-5.6-terra" | "gpt-5-6-terra" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.6-terra",
-            CODEX_BASE_URL,
-            272_000,
-            128_000,
-        )),
-        "gpt-5.6-luna" | "gpt-5-6-luna" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.6-luna",
-            CODEX_BASE_URL,
-            272_000,
-            128_000,
-        )),
-        "gpt-5.5" | "gpt-5-5" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.5",
-            CODEX_BASE_URL,
-            // Served limit (Codex backend), not the advertised 400k.
-            272_000,
-            128_000,
-        )),
-        // LEGACY Codex ids — off the menu (see `known_models`), kept routable
-        // for pinned sessions.
-        "gpt-5.4" | "gpt-5-4" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.4",
-            CODEX_BASE_URL,
-            400_000,
-            128_000,
-        )),
-        "gpt-5.4-mini" | "gpt-5-4-mini" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.4-mini",
-            CODEX_BASE_URL,
-            400_000,
-            128_000,
-        )),
-        "gpt-5.3-codex-spark" | "gpt-5-3-codex-spark" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-5.3-codex-spark",
-            CODEX_BASE_URL,
-            400_000,
-            128_000,
-        )),
-        // Current Claude generation (2026-07 refresh; verified live). These
-        // route through `ProviderId::ClaudeCode` — i.e. they assume the Claude
-        // Code OAuth login (CLAUDE_CODE_ACCESS_TOKEN / the auth-file
-        // `claude-code` block), NOT a direct Anthropic API key. Same Anthropic
-        // Messages wire + base URL; only the auth header differs (Bearer vs
-        // x-api-key). The convenience aliases ("sonnet", "opus", "haiku") track
-        // the newest ids. Explicit OCEAN_PROVIDER=anthropic selects API-key
-        // auth; bare ids retain the Claude Code subscription route.
-        "claude-sonnet-5-6"
-        | "claude-code-sonnet-5-6"
-        | "claude-sonnet"
-        | "sonnet"
-        | "claude-code-sonnet"
-        | "cc-sonnet" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-sonnet-5-6",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-sonnet-5-5" | "claude-code-sonnet-5-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-sonnet-5-5",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-sonnet-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-sonnet-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-opus-5-6"
-        | "claude-code-opus-5-6"
-        | "claude-opus"
-        | "opus"
-        | "claude-code-opus"
-        | "cc-opus" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-opus-5-6",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-opus-5-5" | "claude-code-opus-5-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-opus-5-5",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-opus-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-opus-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-haiku-5-5"
-        | "claude-code-haiku-5-5"
-        | "claude-haiku"
-        | "haiku"
-        | "claude-code-haiku"
-        | "cc-haiku" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-haiku-5-5",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-haiku-4-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-haiku-4-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        // LEGACY Claude ids — retired from the menu, kept routable so sessions
-        // pinned before the refresh still resolve. Also OAuth (ClaudeCode).
-        "claude-opus-4-8" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-opus-4-8",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-sonnet-4-6" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-sonnet-4-6",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-opus-4-7" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-opus-4-7",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        // Claude Code (Anthropic Messages wire protocol, OAuth bearer auth).
-        // Current convenience aliases track Fable 5.1 and resolve directly to
-        // its Anthropic API id. The old menu/wire ids remain routable below:
-        // session records persist `Model.id`, so removing either would brick
-        // Fable 5 sessions on their next turn (the 2026-07-29 outage pattern).
-        "claude-fable-5-2"
-        | "claude-code-fable-5-2"
-        | "claude-fable"
-        | "claude-code-fable"
-        | "cc-fable"
-        | "fable" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-fable-5-2",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-fable-5-1" | "claude-code-fable-5-1" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-fable-5-1",
-            ANTHROPIC_BASE_URL,
-            1_000_000,
-            128_000,
-        )),
-        "claude-code-fable-5" | "claude-fable-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-fable-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-code-opus-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-opus-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-code-opus-4-8" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-opus-4-8",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-code-sonnet-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-sonnet-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-code-haiku-4-5" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-haiku-4-5",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        // LEGACY claude-code ids (see the anthropic legacy block above).
-        "claude-code-sonnet-4-6" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-sonnet-4-6",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        "claude-code-opus-4-7" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            "claude-code-opus-4-7",
-            ANTHROPIC_BASE_URL,
-            200_000,
-            16_384,
-        )),
-        // MiniMax M2 family. `normalize_model_id` lowercases the lookup key, but
-        // MiniMax's API expects the original `MiniMax-…` casing, so the value we
-        // pass through preserves it.
-        "minimax" | "minimax-m2" => Ok(model_selection(
-            ProviderId::MiniMax,
-            "MiniMax-M2",
-            minimax_base_url(env),
-            200_000,
-            8_192,
-        )),
-        "minimax-m3" => Ok(model_selection(
-            ProviderId::MiniMax,
-            "MiniMax-M3",
-            minimax_base_url(env),
-            1_000_000,
-            8_192,
-        )),
-        "minimax-m3.1-flash" | "minimax-m3-1-flash" => Ok(model_selection(
-            ProviderId::MiniMax,
-            "MiniMax-M3.1-Flash",
-            minimax_base_url(env),
-            200_000,
-            8_192,
-        )),
-        "minimax-m2.7" | "minimax-m2-7" => Ok(model_selection(
-            ProviderId::MiniMax,
-            "MiniMax-M2.7",
-            minimax_base_url(env),
-            200_000,
-            8_192,
-        )),
-        // Kimi Code uses the subscription's Anthropic-messages endpoint.
-        // IDs and context windows were verified via GET /coding/v1/models on
-        // 2026-12-11. Live turns remain unverified: the lapsed plan returned 403.
-        "kimi-coding"
-        | "kimi-code"
-        | "k3.1-pro"
-        | "k3.1-pro-highspeed"
-        | "kimi-for-coding"
-        | "kimi-for-coding-highspeed"
-        | "k3"
-        | "k3-256k" => {
-            let id = match model.as_str() {
-                "kimi-coding" | "kimi-code" => "k3.1-pro",
-                id => id,
-            };
-            let context_window = match id {
-                "k3-256k" | "kimi-for-coding-highspeed" => 262_144,
-                _ => 1_048_576,
-            };
-            Ok(model_selection(
-                ProviderId::KimiCoding,
-                id,
-                KIMI_CODING_BASE_URL,
-                context_window,
-                131_072,
-            ))
+    match normalize_model_id(model).as_str() {
+        // Keyless test models: `fake-tool` makes one tool call and
+        // `fake-surface` one `surface_patch` call through the real agent loop.
+        "fake" => model_for_explicit_provider("fake", "fake-ok", env),
+        fake @ ("fake-ok" | "fake-tool" | "fake-surface") => {
+            model_for_explicit_provider("fake", fake, env)
         }
-        // Metered Moonshot AI uses the OpenAI-compatible API. Keep the bare
-        // `kimi` alias on K2.6 for backward compatibility.
-        "kimi-k3.1-pro"
-        | "kimi-k3-1-pro"
-        | "kimi-k3.1-pro-highspeed"
-        | "kimi-k3-1-pro-highspeed" => Ok(model_selection(
-            ProviderId::Kimi,
-            model.replace("kimi-k3-1-", "kimi-k3.1-"),
-            MOONSHOT_BASE_URL,
-            KIMI_K3_CONTEXT_WINDOW,
-            KIMI_MAX_OUTPUT_TOKENS,
-        )),
-        "kimi-k3" => Ok(model_selection(
-            ProviderId::Kimi,
-            "kimi-k3",
-            MOONSHOT_BASE_URL,
-            KIMI_K3_CONTEXT_WINDOW,
-            KIMI_MAX_OUTPUT_TOKENS,
-        )),
-        "kimi" | "kimi-k2.6" | "kimi-k2-6" => Ok(model_selection(
-            ProviderId::Kimi,
-            "kimi-k2.6",
-            MOONSHOT_BASE_URL,
-            256_000,
-            KIMI_MAX_OUTPUT_TOKENS,
-        )),
-        "kimi-k2" | "moonshot-v1" => Ok(model_selection(
-            ProviderId::Kimi,
-            "kimi-k2",
-            MOONSHOT_BASE_URL,
-            128_000,
-            8_192,
-        )),
-        // Z.AI / Zhipu GLM family (OpenAI-compatible chat-completions). The
-        // base defaults to the Z.AI coding plan; `glm_base_url(env)` applies an
-        // `OCEAN_GLM_BASE_URL` override (non-empty wins, else the default), so
-        // every GLM route — bare alias, explicit provider, and any fallback
-        // alias — honors the same override.
-        "glm" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-5.3",
-            glm_base_url(env),
-            1_000_000,
-            128_000,
-        )),
-        "glm-4.6" | "glm-4-6" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-4.6",
-            glm_base_url(env),
-            200_000,
-            8_192,
-        )),
-        "glm-4.7" | "glm-4-7" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-4.7",
-            glm_base_url(env),
-            200_000,
-            8_192,
-        )),
-        // Live-verified on the coding plan 2026-11-13. `glm-5.3-flashx` is
-        // listed by the API but the plan answers 1311 "does not yet include
-        // access", so it stays off the menu.
-        "glm-5.1" | "glm-5-1" | "glm-5" | "glm-5-turbo" | "glm-4.5-air" | "glm-4-5-air" => {
-            Ok(model_selection(
-                ProviderId::Glm,
-                model
-                    .replace("glm-5-1", "glm-5.1")
-                    .replace("glm-4-5-air", "glm-4.5-air"),
-                glm_base_url(env),
-                200_000,
-                8_192,
-            ))
+        _ if env.setting("OCEAN_OPENAI_BASE_URL").is_some() => {
+            model_for_explicit_provider(OPENAI_COMPATIBLE, model, env)
         }
-        "glm-5.2" | "glm-5-2" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-5.2",
-            glm_base_url(env),
-            200_000,
-            8_192,
-        )),
-        // GLM 5.4: newest GLM (verified live 2026-11-26: z.ai answers model
-        // "glm-5.4"; there is no 5.4 flash or air tier). Same base and limits as 5.3.
-        "glm-5.4" | "glm-5-4" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-5.4",
-            glm_base_url(env),
-            1_000_000,
-            128_000,
-        )),
-        "glm-5.3" | "glm-5-3" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-5.3",
-            glm_base_url(env),
-            1_000_000,
-            128_000,
-        )),
-        "glm-5.3-flash" | "glm-5-3-flash" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-5.3-flash",
-            glm_base_url(env),
-            1_000_000,
-            128_000,
-        )),
-        "glm-4.5" | "glm-4-5" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-4.5",
-            glm_base_url(env),
-            200_000,
-            8_192,
-        )),
-        "glm-4.5-flash" | "glm-4-5-flash" => Ok(model_selection(
-            ProviderId::Glm,
-            "glm-4.5-flash",
-            glm_base_url(env),
-            200_000,
-            8_192,
-        )),
-        // Google Gemini family. Routed through ocean-protocol's
-        // `google-generative-ai` provider (not OpenAI-compatible). Model ids
-        // are lowercase, so casing survives normalization as-is.
-        "gemini" => Ok(model_selection(
-            ProviderId::Google,
-            "gemini-4-hydrogen",
-            GOOGLE_BASE_URL,
-            1_000_000,
-            8_192,
-        )),
-        "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-4-argon"
-        | "gemini-4-helium" | "gemini-helium" | "gemini-3.8-flash" | "gemini-3-8-flash" => {
-            Ok(model_selection(
-                ProviderId::Google,
-                model
-                    .replace("gemini-3-8-", "gemini-3.8-")
-                    .replace("gemini-helium", "gemini-4-helium"),
-                GOOGLE_BASE_URL,
-                1_000_000,
-                8_192,
-            ))
+        slug if discovered_codex_model(slug).is_some() => {
+            model_for_explicit_provider("openai-codex", slug, env)
         }
-        "gemini-2.0-flash" | "gemini-2-0-flash" => Ok(model_selection(
-            ProviderId::Google,
-            "gemini-2.0-flash",
-            GOOGLE_BASE_URL,
-            1_000_000,
-            8_192,
-        )),
-        "grok" | "grok-auto" | "grok-4.7" => Ok(model_selection(
-            ProviderId::Grok,
-            "grok-4.7",
-            "native-cli://grok",
-            200_000,
-            16_384,
-        )),
-        "grok-4.7-build-fast" => Ok(model_selection(
-            ProviderId::Grok,
-            "grok-4.7-build-fast",
-            "native-cli://grok",
-            200_000,
-            16_384,
-        )),
-        "grok-4.6" => Ok(model_selection(
-            ProviderId::Grok,
-            "grok-4.6",
-            "native-cli://grok",
-            200_000,
-            16_384,
-        )),
-        "grok-4.5" => Ok(model_selection(
-            ProviderId::Grok,
-            "grok-4.5",
-            "native-cli://grok",
-            200_000,
-            16_384,
-        )),
-        "auto" | "cursor" | "cursor-auto" => Ok(model_selection(
-            ProviderId::Cursor,
-            "auto",
-            "native-cli://cursor",
-            200_000,
-            16_384,
-        )),
-        "antigravity" | "antigravity-auto" => {
-            model_for_explicit_provider("antigravity", "auto", env)
-        }
-        "fake" | "fake-ok" => Ok(model_selection(
-            ProviderId::Fake,
-            "fake-ok",
-            "fake://local",
-            1_000,
-            1_000,
-        )),
-        // OCEAN-130: a keyless Fake variant that deterministically emits ONE
-        // tool call, so the permission gate's release path (block→decide→
-        // proceed) can be live-tested over HTTP with no external LLM key. Like
-        // `fake-ok` it needs no credential; the model id is preserved as
-        // `fake-tool` so the agent layer can route it through the real loop with
-        // an injected `FakeToolProvider`.
-        "fake-tool" => Ok(model_selection(
-            ProviderId::Fake,
-            "fake-tool",
-            "fake://local",
-            1_000,
-            1_000,
-        )),
-        // OCEAN-150: a keyless Fake variant that deterministically emits ONE
-        // `surface_patch` tool call, so the daemon's SurfacePatch SSE bridge
-        // (runtime side effect → `AgentTurnEvent::SurfacePatch` on
-        // `/v1/agent/events`) can be live-tested over HTTP with no external key.
-        "fake-surface" => Ok(model_selection(
-            ProviderId::Fake,
-            "fake-surface",
-            "fake://local",
-            1_000,
-            1_000,
-        )),
-        other if env.get("OCEAN_OPENAI_BASE_URL").is_some() => Ok(model_selection(
-            ProviderId::OpenAiCompatible,
-            other,
-            env.get("OCEAN_OPENAI_BASE_URL").unwrap_or(OPENAI_BASE_URL),
-            configured_local_context_window(env, "openai-compatible", other, 16_384)
-                .unwrap_or(128_000),
-            16_384,
-        )),
-        other if discovered_codex_model(other).is_some() => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            other,
-            CODEX_BASE_URL,
-            discovered_codex_context(other),
-            128_000,
-        )),
-        other => Err(ProviderConfigError::UnknownModel {
-            model: other.to_string(),
+        _ => Err(ProviderConfigError::UnknownModel {
+            model: model.to_string(),
         }),
     }
 }
+
+/// Overrides the Codex subscription endpoint (`chatgpt.com/backend-api/codex`)
+/// with another server: a local stand-in when testing account failover, or a
+/// proxy. Unset in production.
+pub const ENV_CODEX_BASE_URL: &str = "OCEAN_CODEX_BASE_URL";
 
 fn normalize_model_id(model: &str) -> String {
     model
@@ -3814,93 +2842,15 @@ fn normalize_model_id(model: &str) -> String {
         .collect()
 }
 
-/// Restore MiniMax's case-sensitive API model id from a lowercased alias:
-/// `minimax-m2` -> `MiniMax-M2`, `minimax-m2.7` -> `MiniMax-M2.7`. Anything that
-/// doesn't match the `minimax-m…` shape passes through unchanged.
-fn minimax_api_casing(model: &str) -> String {
-    // `minimax-m3.1-flash` -> `MiniMax-M3.1-Flash`: the version token is
-    // upper-cased, any suffix word is title-cased.
-    let lower = model.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("minimax-m") else {
-        return model.to_string();
-    };
-    let mut parts = rest.split('-');
-    let mut out = format!(
-        "MiniMax-M{}",
-        parts.next().unwrap_or("").to_ascii_uppercase()
-    );
-    for word in parts {
-        let mut chars = word.chars();
-        out.push('-');
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            out.push_str(chars.as_str());
-        }
-    }
-    out
-}
-
-/// Resolve the GLM base URL for the current environment: a non-empty
-/// `OCEAN_GLM_BASE_URL` override wins, otherwise the Z.AI coding plan default
-/// ([`GLM_BASE_URL`]). Mirrors how `OCEAN_OPENAI_BASE_URL` threads through
-/// resolution — a set-but-blank value is treated as unset so a misconfigured
-/// override can never yield an empty base URL and break a turn.
-fn glm_base_url(env: &ProviderEnv) -> &str {
-    match env
-        .get("OCEAN_GLM_BASE_URL")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(override_url) => override_url,
-        None => GLM_BASE_URL,
-    }
-}
-
-/// Resolve the MiniMax base URL: a non-empty `OCEAN_MINIMAX_BASE_URL` override
-/// wins, otherwise the international platform default ([`MINIMAX_BASE_URL`]).
-/// Same blank-is-unset rule as [`glm_base_url`].
-fn minimax_base_url(env: &ProviderEnv) -> &str {
-    match env
-        .get("OCEAN_MINIMAX_BASE_URL")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(override_url) => override_url,
-        None => MINIMAX_BASE_URL,
-    }
-}
-
-/// Direct API-key routes for current GPT families use Responses for tool calls.
-/// Keep this selection predicate shared with the runtime/history factory.
+/// Whether OpenAI gets a model's requests on the Responses API: GPT-5 and
+/// later. Chat Completions refuses tools to these models while they reason, so
+/// only the GPT-4 family and fine-tunes are left on it.
 pub fn openai_uses_responses(model: &str) -> bool {
-    matches!(
-        model,
-        "gpt-6.3-astra"
-            | "gpt-6.2-sol"
-            | "gpt-6.2-astra"
-            | "gpt-6.1-sol"
-            | "gpt-6.1-terra"
-            | "gpt-6-sol"
-            | "gpt-6-luna"
-            | "gpt-6-astra"
-            | "gpt-5.6"
-            | "gpt-5.6-sol"
-            | "gpt-5.6-terra"
-            | "gpt-5.6-luna"
-            | "gpt-reserve"
-            | "codex-auto-review"
-    )
-}
-
-fn explicit_claude_limits(model: &str) -> (u32, u32) {
-    match model
-        .strip_prefix("claude-code-")
-        .unwrap_or(model.strip_prefix("claude-").unwrap_or(model))
-    {
-        "fable-5-2" | "fable-5-1" | "opus-5-6" | "sonnet-5-6" | "opus-5-5" | "sonnet-5-5"
-        | "haiku-5-5" => (1_000_000, 128_000),
-        _ => (200_000, 16_384),
-    }
+    let generation = model
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split(['.', '-']).next()?.parse::<u32>().ok());
+    generation.is_some_and(|generation| generation >= 5)
+        || matches!(model, "gpt-reserve" | "codex-auto-review")
 }
 
 /// Explicit context for an exact provider-qualified local or compatible route.
@@ -3939,216 +2889,116 @@ pub fn configured_local_vision(env: &ProviderEnv, provider: &str, model: &str) -
     vision.get(format!("{provider}/{model}"))?.as_bool()
 }
 
+/// The provider that a qualified route or `OCEAN_PROVIDER` names, in lower case.
+/// A mesh route also names a peer, so it has a syntax of its own.
+fn provider_named(name: &str) -> Option<ProviderId> {
+    Some(match name {
+        "deepseek" => ProviderId::DeepSeek,
+        "openai" => ProviderId::OpenAi,
+        "openai-chatgpt" => ProviderId::OpenAiChatGpt,
+        "openai-codex" | "codex" => ProviderId::OpenAiCodex,
+        "anthropic" => ProviderId::Anthropic,
+        "claude-code" => ProviderId::ClaudeCode,
+        "minimax" => ProviderId::MiniMax,
+        "kimi-coding" => ProviderId::KimiCoding,
+        "kimi" | "moonshot" => ProviderId::Kimi,
+        "glm" | "zhipu" | "zhipuai" => ProviderId::Glm,
+        "google" | "gemini" => ProviderId::Google,
+        "xai" => ProviderId::Xai,
+        "grok" => ProviderId::Grok,
+        "cursor" => ProviderId::Cursor,
+        "antigravity" => ProviderId::Antigravity,
+        "fake" => ProviderId::Fake,
+        "ollama" => ProviderId::Ollama,
+        "llama-cpp" => ProviderId::LlamaCpp,
+        OPENAI_COMPATIBLE => ProviderId::OpenAiCompatible,
+        _ => return None,
+    })
+}
+
+/// The id to send `provider` for `model`: the one it stands for, or for a model
+/// that Ocean does not know by name, `model` as written. `None` when the provider
+/// cannot have such a model.
+fn model_id_at<'a>(provider: &ProviderId, model: &'a str) -> Option<&'a str> {
+    if let Some((_, named)) = named_model(Some(provider.as_str()), model) {
+        return Some(named.id);
+    }
+    let plain = local_model_name(model) && !model.contains('/');
+    let sent_as_written = match provider {
+        // xAI's list is complete, and Kimi Code answers an id that it does not
+        // know with an older model instead of an error.
+        ProviderId::Xai | ProviderId::KimiCoding => false,
+        ProviderId::OpenAiCompatible | ProviderId::Ollama | ProviderId::LlamaCpp => {
+            local_model_name(model)
+        }
+        // The other vendors' models are no use on these two protocols.
+        ProviderId::Anthropic | ProviderId::ClaudeCode => plain && model.starts_with("claude-"),
+        ProviderId::Google => plain && model.starts_with("gemini-"),
+        _ => plain,
+    };
+    sent_as_written.then_some(model)
+}
+
+/// Resolve `model` on `provider`.
 fn model_for_explicit_provider(
     provider: &str,
     model: &str,
     env: &ProviderEnv,
 ) -> Result<ModelSelection, ProviderConfigError> {
-    if let Some((id, _, url_var, default_url)) = LOCAL_PROVIDERS
-        .into_iter()
-        .find(|(id, _, _, _)| id.as_str() == provider)
-    {
-        if !local_model_name(model) {
-            return Err(ProviderConfigError::UnknownModel {
-                model: format!("{provider}/{model}"),
-            });
+    let unknown = || ProviderConfigError::UnknownModel {
+        model: format!("{provider}/{model}"),
+    };
+    let id = provider_named(provider).ok_or_else(unknown)?;
+    let url = |name: &str, default: &'static str| env.setting(name).unwrap_or(default);
+    let base_url = match id {
+        ProviderId::DeepSeek => DEEPSEEK_BASE_URL,
+        ProviderId::OpenAi | ProviderId::OpenAiChatGpt => OPENAI_BASE_URL,
+        ProviderId::OpenAiCodex => url(ENV_CODEX_BASE_URL, CODEX_BASE_URL),
+        ProviderId::Anthropic | ProviderId::ClaudeCode => ANTHROPIC_BASE_URL,
+        ProviderId::MiniMax => url("OCEAN_MINIMAX_BASE_URL", MINIMAX_BASE_URL),
+        ProviderId::KimiCoding => url("OCEAN_KIMI_CODING_BASE_URL", KIMI_CODING_BASE_URL),
+        ProviderId::Kimi => MOONSHOT_BASE_URL,
+        ProviderId::Glm => url("OCEAN_GLM_BASE_URL", GLM_BASE_URL),
+        ProviderId::Google => GOOGLE_BASE_URL,
+        ProviderId::Xai => url("OCEAN_XAI_BASE_URL", XAI_BASE_URL),
+        ProviderId::Grok => "native-cli://grok",
+        ProviderId::Cursor => "native-cli://cursor",
+        ProviderId::Antigravity => "native-cli://antigravity",
+        ProviderId::Fake => "fake://local",
+        ProviderId::OpenAiCompatible => env.setting("OCEAN_OPENAI_BASE_URL").ok_or_else(|| {
+            ProviderConfigError::MissingBaseUrl {
+                provider: provider.into(),
+            }
+        })?,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh => {
+            let (_, _, url_var, default_url) = LOCAL_PROVIDERS
+                .into_iter()
+                .find(|(local, _, _, _)| *local == id)
+                .ok_or_else(unknown)?;
+            url(url_var, default_url)
         }
-        let url = env
-            .get(url_var)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .unwrap_or(default_url);
-        let context_window =
-            configured_local_context_window(env, provider, model, 2_048).unwrap_or(16_384);
-        return Ok(model_selection(id, model, url, context_window, 2_048));
-    }
-
-    match provider {
-        "xai" => XAI_MODELS
-            .iter()
-            .find(|(id, _, _)| *id == model)
-            .map(|(_, _, context)| {
-                let base_url = env
-                    .get("OCEAN_XAI_BASE_URL")
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                    .unwrap_or(XAI_BASE_URL);
-                model_selection(ProviderId::Xai, model, base_url, *context, 128_000)
-            })
-            .ok_or_else(|| ProviderConfigError::UnknownModel {
-                model: format!("xai/{model}"),
-            }),
-        "deepseek" => Ok(model_selection(
-            ProviderId::DeepSeek,
-            if DEEPSEEK_FLASH_ALIASES.contains(&model) {
-                DEEPSEEK_FLASH_MODEL
-            } else {
-                model
-            },
-            DEEPSEEK_BASE_URL,
-            DEEPSEEK_CONTEXT_WINDOW,
-            DEEPSEEK_MAX_OUTPUT_TOKENS,
-        )),
-        "openai" => Ok(model_selection(
-            ProviderId::OpenAi,
-            model,
-            OPENAI_BASE_URL,
-            if openai_uses_responses(model) {
-                1_050_000
-            } else {
-                128_000
-            },
-            if openai_uses_responses(model) {
-                128_000
-            } else {
-                16_384
-            },
-        )),
-        "openai-codex" | "codex" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            model,
-            CODEX_BASE_URL,
-            if matches!(model, "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra") {
-                500_000
-            } else {
-                discovered_codex_context(model)
-            },
-            128_000,
-        )),
-        "openai-chatgpt" => Ok(model_selection(
-            ProviderId::OpenAiChatGpt,
-            model,
-            OPENAI_BASE_URL,
-            1_050_000,
-            128_000,
-        )),
-        "anthropic" => Ok(model_selection(
-            ProviderId::Anthropic,
-            model,
-            ANTHROPIC_BASE_URL,
-            explicit_claude_limits(model).0,
-            explicit_claude_limits(model).1,
-        )),
-        "claude-code" => Ok(model_selection(
-            ProviderId::ClaudeCode,
-            model,
-            ANTHROPIC_BASE_URL,
-            explicit_claude_limits(model).0,
-            explicit_claude_limits(model).1,
-        )),
-        // MiniMax's API is case-sensitive on model ids (`MiniMax-M2`), but `model`
-        // arrives lowercased (normalize_model_id). Restore the API casing for
-        // known forms so the explicit-provider path matches the bare-alias path —
-        // without this, `OCEAN_PROVIDER=minimax OCEAN_MODEL=minimax-m2` sends
-        // `minimax-m2` and MiniMax rejects it, while the bare alias works.
-        "minimax" => Ok(model_selection(
-            ProviderId::MiniMax,
-            minimax_api_casing(model),
-            minimax_base_url(env),
-            if model == "minimax-m3" {
-                1_000_000
-            } else {
-                200_000
-            },
-            8_192,
-        )),
-        "kimi" | "moonshot" => {
-            let context_window = if model == "kimi-k3" || model.starts_with("kimi-k3.1") {
-                KIMI_K3_CONTEXT_WINDOW
-            } else {
-                256_000
-            };
-            Ok(model_selection(
-                ProviderId::Kimi,
-                model,
-                MOONSHOT_BASE_URL,
-                context_window,
-                KIMI_MAX_OUTPUT_TOKENS,
-            ))
-        }
-        "glm" | "zhipu" | "zhipuai" => {
-            let (context_window, max_output_tokens) = match model {
-                "glm-5.4" | "glm-5.3" | "glm-5.3-flash" => (1_000_000, 128_000),
-                _ => (200_000, 8_192),
-            };
-            Ok(model_selection(
-                ProviderId::Glm,
-                model,
-                glm_base_url(env),
-                context_window,
-                max_output_tokens,
-            ))
-        }
-        "google" | "gemini" => Ok(model_selection(
-            ProviderId::Google,
-            match model {
-                "gemini" => "gemini-4-hydrogen".to_string(),
-                "gemini-helium" => "gemini-4-helium".to_string(),
-                other => other.to_string(),
-            },
-            GOOGLE_BASE_URL,
-            1_000_000,
-            8_192,
-        )),
-        "grok" => Ok(model_selection(
-            ProviderId::Grok,
-            model,
-            "native-cli://grok",
-            200_000,
-            16_384,
-        )),
-        "cursor" => Ok(model_selection(
-            ProviderId::Cursor,
-            model,
-            "native-cli://cursor",
-            200_000,
-            16_384,
-        )),
-        "antigravity" => Ok(model_selection(
-            ProviderId::Antigravity,
-            model,
-            "native-cli://antigravity",
-            1_000_000,
-            65_536,
-        )),
-        "openai-compatible" => {
-            let base = env.get("OCEAN_OPENAI_BASE_URL").ok_or_else(|| {
-                ProviderConfigError::MissingBaseUrl {
-                    provider: provider.into(),
-                }
-            })?;
-            Ok(model_selection(
-                ProviderId::OpenAiCompatible,
-                model,
-                base,
-                configured_local_context_window(env, provider, model, 16_384).unwrap_or(128_000),
-                16_384,
-            ))
-        }
-        "fake" => Ok(model_selection(
-            ProviderId::Fake,
-            model,
-            "fake://local",
-            1_000,
-            1_000,
-        )),
-        other => Err(ProviderConfigError::UnknownModel {
-            model: format!("{other}:{model}"),
-        }),
-    }
+    };
+    let model = model_id_at(&id, model).ok_or_else(unknown)?.to_owned();
+    Ok(selection(env, id, model, base_url.into()))
 }
 
-fn model_selection(
+/// The selection of `model`, with its limits.
+fn selection(
+    env: &ProviderEnv,
     provider: ProviderId,
-    model: impl Into<String>,
-    base_url: impl Into<String>,
-    context_window: u32,
-    max_output_tokens: u32,
+    model: String,
+    base_url: String,
 ) -> ModelSelection {
+    let facts = model_facts(provider.as_str(), &model);
+    let max_output_tokens = facts.max_output_tokens;
+    // The operator knows what a local server was started with.
+    let context_window =
+        configured_local_context_window(env, provider.as_str(), &model, max_output_tokens)
+            .unwrap_or(facts.context_window);
     ModelSelection {
         provider,
-        model: model.into(),
-        base_url: base_url.into(),
+        model,
+        base_url,
         context_window,
         max_output_tokens,
     }
@@ -4467,32 +3317,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn minimax_api_casing_restores_case_sensitive_id() {
-        // The explicit-provider path must send the API-cased id (the bare-alias
-        // path already does), or MiniMax rejects the request.
-        assert_eq!(minimax_api_casing("minimax-m2"), "MiniMax-M2");
-        assert_eq!(minimax_api_casing("MiniMax-M2"), "MiniMax-M2");
-        assert_eq!(minimax_api_casing("minimax-m2.7"), "MiniMax-M2.7");
-        // Non-minimax shapes pass through unchanged.
-        assert_eq!(minimax_api_casing("something-else"), "something-else");
-    }
-
-    #[test]
-    fn gpt_5_5_resolves_with_codex_backend_served_limit() {
-        // The Codex backend serves a 272k default window, not the 400k the
-        // registry used to advertise — a session trusting the old number can
-        // overfill and fail. Pin both spellings to the served limit.
-        for alias in ["gpt-5.5", "gpt-5-5"] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.provider, ProviderId::OpenAiCodex, "{alias}");
-            assert_eq!(s.model, "gpt-5.5", "{alias}");
-            assert_eq!(s.base_url, CODEX_BASE_URL, "{alias}");
-            assert_eq!(s.context_window, 272_000, "{alias}");
-            assert_eq!(s.max_output_tokens, 128_000, "{alias}");
-        }
-    }
-
     fn env(vars: &[(&str, &str)]) -> ProviderEnv {
         ProviderEnv {
             vars: vars
@@ -4504,186 +3328,383 @@ mod tests {
         }
     }
 
+    fn select(vars: &[(&str, &str)]) -> ModelSelection {
+        resolve_model_selection(&env(vars)).unwrap_or_else(|error| panic!("{vars:?}: {error}"))
+    }
+
     #[test]
-    fn deepseek_flash_aliases_resolve_to_the_current_wire_id() {
-        for alias in DEEPSEEK_FLASH_ALIASES {
-            let qualified = format!("deepseek/{alias}");
-            for env in [
-                env(&[("OCEAN_MODEL", alias)]),
-                env(&[("OCEAN_MODEL", alias), ("OCEAN_PROVIDER", "deepseek")]),
-                env(&[("OCEAN_MODEL", &qualified), ("OCEAN_PROVIDER", "openai")]),
-            ] {
-                let selection = resolve_model_selection(&env).unwrap();
-                assert_eq!(selection.provider, ProviderId::DeepSeek);
-                assert_eq!(selection.model, DEEPSEEK_FLASH_MODEL);
-                assert_eq!(selection.base_url, DEEPSEEK_BASE_URL);
+    fn every_name_of_a_model_selects_it() {
+        let pair = |known: KnownModel| (known.provider, known.id);
+        for (provider, models) in NAMED_MODELS {
+            let provider = provider.as_str();
+            for model in *models {
+                let expected = (provider.to_owned(), model.id.to_owned());
+                let route = format!("{provider}/{}", model.id);
+                // A qualified route outranks the operator's provider pin.
+                let selection = select(&[("OCEAN_MODEL", &route), ("OCEAN_PROVIDER", "fake")]);
+                assert_eq!(selection.provider.as_str(), provider);
+                assert_eq!(selection.model, model.id);
+                for name in [model.id].into_iter().chain(model.other_names()) {
+                    for name in [
+                        name.to_string(),
+                        name.to_uppercase(),
+                        name.replace(['-', '.'], " "),
+                    ] {
+                        let qualified = format!("{provider}/{name}");
+                        assert_eq!(select(&[("OCEAN_MODEL", &qualified)]), selection);
+                        assert_eq!(pair(catalog_model(&qualified).unwrap()), expected);
+                        let pinned = [("OCEAN_MODEL", &*name), ("OCEAN_PROVIDER", provider)];
+                        assert_eq!(select(&pinned), selection);
+                        // Without a provider, `auto` is Cursor's.
+                        if (provider == "antigravity" && name.eq_ignore_ascii_case("auto"))
+                            || model.needs_provider
+                        {
+                            continue;
+                        }
+                        assert_eq!(select(&[("OCEAN_MODEL", &name)]), selection);
+                        assert_eq!(pair(catalog_model(&name).unwrap()), expected);
+                    }
+                }
             }
-            assert_eq!(catalog_model(&qualified).unwrap().id, DEEPSEEK_FLASH_MODEL);
-        }
-        assert!(!known_models()
-            .iter()
-            .any(|model| model.id == "deepseek-v4-flash"));
-    }
-
-    #[test]
-    fn bare_deepseek_means_flash_and_pro_only_by_name() {
-        for alias in ["deepseek", "deepseek-v4"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(selection.model, DEEPSEEK_FLASH_MODEL, "{alias}");
-        }
-        for alias in ["deepseek-v4-pro", "deepseek-pro", "v4-pro"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(selection.model, "deepseek-v4-pro", "{alias}");
-        }
-        assert!(DEFAULT_FALLBACK_ORDER.contains(&DEEPSEEK_FLASH_MODEL));
-        assert!(!DEFAULT_FALLBACK_ORDER.contains(&"deepseek-v4-pro"));
-    }
-
-    // The registry's capacity numbers feed `compact_history` / `trim_to_context_window`.
-    // They were 64k/8k (V3-era) against a model that holds 1M and emits up to 393,216
-    // tokens — so history was being elided at 6% of the real window.
-    #[test]
-    fn deepseek_advertises_v4_capacity_not_v3() {
-        let selection =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "deepseek-v4-pro")])).unwrap();
-        assert_eq!(selection.context_window, 1_000_000);
-        // Reply headroom, deliberately well under the API's 393,216 hard ceiling.
-        assert_eq!(selection.max_output_tokens, 65_536);
-        assert!(
-            selection.max_output_tokens < 393_216,
-            "max_output_tokens is reserved headroom, not the API ceiling"
-        );
-    }
-
-    #[test]
-    fn maps_deepseek_v4_pro_to_official_deepseek_model() {
-        let selection =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "deepseek-v4-pro")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::DeepSeek);
-        assert_eq!(selection.model, "deepseek-v4-pro");
-        assert_eq!(selection.base_url, DEEPSEEK_BASE_URL);
-    }
-
-    #[test]
-    fn normalizes_spaced_deepseek_v4_pro_alias_to_pro_not_flash() {
-        let selection =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "DeepSeek V4 Pro")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::DeepSeek);
-        assert_eq!(selection.model, "deepseek-v4-pro");
-    }
-
-    #[test]
-    fn maps_kimi_k3_to_moonshot_with_published_context_and_conservative_output() {
-        let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", "kimi-k3")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::Kimi);
-        assert_eq!(selection.model, "kimi-k3");
-        assert_eq!(selection.base_url, MOONSHOT_BASE_URL);
-        assert_eq!(selection.context_window, 1_000_000);
-        assert_eq!(selection.max_output_tokens, 8_192);
-
-        let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "kimi")])).unwrap();
-        assert_eq!(
-            legacy.model, "kimi-k2.6",
-            "bare alias remains backward compatible"
-        );
-        assert_eq!(legacy.context_window, 256_000);
-    }
-
-    #[test]
-    fn maps_gemini_2_0_flash_to_google_provider() {
-        let selection =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "gemini-2.0-flash")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::Google);
-        assert_eq!(selection.model, "gemini-2.0-flash");
-        assert_eq!(selection.base_url, GOOGLE_BASE_URL);
-        assert_eq!(selection.context_window, 1_000_000);
-        assert_eq!(selection.max_output_tokens, 8_192);
-    }
-
-    #[test]
-    fn gemini_alias_routes_to_google_provider() {
-        let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", "gemini")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::Google);
-        assert_eq!(selection.model, "gemini-4-hydrogen");
-
-        let pinned = resolve_model_selection(&env(&[
-            ("OCEAN_MODEL", "gemini"),
-            ("OCEAN_PROVIDER", "google"),
-        ]))
-        .unwrap();
-        assert_eq!(pinned.provider, ProviderId::Google);
-        assert_eq!(pinned.model, "gemini-4-hydrogen");
-
-        for id in ["gemini-4-argon", "gemini-2.0-flash"] {
-            let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(legacy.provider, ProviderId::Google);
-            assert_eq!(legacy.model, id);
         }
     }
 
     #[test]
-    fn gemini_helium_resolves_and_canonicalizes_to_gemini_4_helium() {
-        for spec in [
-            "gemini-4-helium",
-            "google/gemini-4-helium",
-            "gemini-helium",
-            "google/gemini-helium",
+    fn a_name_without_a_version_means_the_current_model() {
+        for (name, route) in [
+            ("fable", "claude-code/claude-fable-5-2"),
+            ("opus", "claude-code/claude-opus-5-6"),
+            ("claude-code-sonnet", "claude-code/claude-sonnet-5-6"),
+            ("haiku", "claude-code/claude-haiku-5-5"),
+            // The cheap model, unless pro is asked for by name.
+            ("deepseek", "deepseek/deepseek-flash"),
+            ("DeepSeek V4 Pro", "deepseek/deepseek-v4-pro"),
+            ("gemini", "google/gemini-4-hydrogen"),
+            ("glm", "glm/glm-5.4"),
+            ("grok", "grok/grok-4.7"),
+            ("kimi", "kimi/kimi-k3.1-pro"),
+            ("kimi-coding", "kimi-coding/k3.1-pro"),
+            ("minimax", "minimax/MiniMax-M3.1-Flash"),
+            // Retired. Each provider names the model that took its place.
+            ("gpt-5.6-sol", "openai-codex/gpt-6.2-sol"),
+            ("gpt-5.6-terra", "openai-codex/gpt-6.1-terra"),
+            ("codex/gpt-5.5", "openai-codex/gpt-6.2-sol"),
+            ("gpt-5.4", "openai-codex/gpt-6-sol"),
+            ("GPT-5.4 mini", "openai-codex/gpt-6-luna"),
+            ("deepseek-reasoner", "deepseek/deepseek-flash"),
+            ("gemini-2.0-flash", "google/gemini-3.6-flash"),
+            ("gemini-4-argon", "google/gemini-4-carbon"),
+            ("kimi-k2", "kimi/kimi-k3.1-pro"),
+            ("MiniMax-M2.7", "minimax/MiniMax-M3.1-Flash"),
         ] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", spec)])).unwrap();
-            assert_eq!(selection.provider, ProviderId::Google, "{spec}");
-            assert_eq!(selection.model, "gemini-4-helium", "{spec}");
-            assert_eq!(selection.base_url, GOOGLE_BASE_URL, "{spec}");
-            assert_eq!(selection.context_window, 1_000_000, "{spec}");
-            assert_eq!(selection.max_output_tokens, 8_192, "{spec}");
-        }
-        // Effort levels key off the bare id (qualified specs strip to the same
-        // bare id at selection time).
-        for id in ["gemini-4-helium", "gemini-helium"] {
-            assert_eq!(model_effort_levels(id), &["low", "medium", "high"], "{id}");
-        }
-
-        // Explicit provider pins canonicalize the bare alias too.
-        for pin in ["google", "gemini"] {
-            let pinned = resolve_model_selection(&env(&[
-                ("OCEAN_MODEL", "gemini-helium"),
-                ("OCEAN_PROVIDER", pin),
-            ]))
-            .unwrap();
-            assert_eq!(pinned.provider, ProviderId::Google, "{pin}");
-            assert_eq!(pinned.model, "gemini-4-helium", "{pin}");
-            assert_eq!(pinned.context_window, 1_000_000, "{pin}");
-            assert_eq!(pinned.max_output_tokens, 8_192, "{pin}");
+            let expected = select(&[("OCEAN_MODEL", route)]);
+            assert_eq!(select(&[("OCEAN_MODEL", name)]), expected, "{name}");
         }
     }
 
     #[test]
-    fn gemini_neon_routes_with_hydrogen_limits() {
-        for id in ["gemini-4-neon", "google/gemini-4-neon"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(selection.provider, ProviderId::Google);
-            assert_eq!(selection.model, "gemini-4-neon");
-            assert_eq!(selection.context_window, 1_000_000);
-            assert_eq!(selection.max_output_tokens, 8_192);
+    fn a_model_off_the_menu_still_runs() {
+        let menu = known_models();
+        for id in [
+            "openai/gpt-5.5",
+            "claude-opus-4-8",
+            "claude-code-haiku-4-5",
+            "gemini-3.6-flash",
+            "glm-5.2",
+            "k3-256k",
+            "kimi-k2.6",
+        ] {
+            let selection = select(&[("OCEAN_MODEL", id)]);
+            assert!(!menu.iter().any(|model| model.id == selection.model));
+        }
+        // An API key is another way to pay, so a pinned session keeps it, and
+        // the model that a plan has dropped.
+        for (provider, id) in [("anthropic", "claude-opus-4-8"), ("openai", "gpt-5.6-sol")] {
+            let pinned = catalog_model(&format!("{provider}/{id}")).unwrap();
+            assert_eq!((&*pinned.provider, &*pinned.id), (provider, id));
         }
     }
 
     #[test]
-    fn google_catalog_lists_current_models_in_order() {
-        let models: Vec<_> = known_models()
-            .into_iter()
-            .filter(|model| model.provider == "google")
-            .map(|model| model.id)
-            .collect();
-        assert_eq!(
-            models,
-            [
-                "gemini-4-neon",
-                "gemini-4-hydrogen",
-                "gemini-4-carbon",
-                "gemini-4-helium",
-                "gemini-3.8-flash"
-            ]
-        );
+    fn each_provider_has_its_own_endpoint_whatever_it_is_called() {
+        for (routes, base_url) in [
+            (
+                &["claude-code/claude-opus-5-6", "anthropic/claude-opus-5-6"][..],
+                "https://api.anthropic.com",
+            ),
+            (
+                &["codex/gpt-6.1-sol", "openai-codex/gpt-6.1-sol"],
+                "https://chatgpt.com/backend-api/codex",
+            ),
+            (
+                &["openai/gpt-6.1-sol", "openai-chatgpt/gpt-6.1-sol"],
+                "https://api.openai.com/v1",
+            ),
+            (
+                &["gemini/gemini-4-neon", "google/gemini-4-neon"],
+                "https://generativelanguage.googleapis.com",
+            ),
+            // A plan's login gets "insufficient balance" from the metered API.
+            (&["kimi-coding/k3.1-pro"], "https://api.kimi.com/coding"),
+            (
+                &["moonshot/kimi-k3.1-pro", "kimi/kimi-k3.1-pro"],
+                "https://api.moonshot.ai/v1",
+            ),
+            (
+                &["zhipu/glm-5.4", "zhipuai/glm-5.4", "glm/glm-5.4"],
+                "https://api.z.ai/api/coding/paas/v4",
+            ),
+        ] {
+            for route in routes {
+                let selection = select(&[("OCEAN_MODEL", route)]);
+                assert_eq!(selection.base_url, base_url, "{route}");
+            }
+        }
+    }
+
+    #[test]
+    fn limits_are_the_ones_each_provider_publishes() {
+        let limits = [
+            (
+                &["deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"][..],
+                (1_000_000, 65_536),
+            ),
+            (
+                &["openai-codex/gpt-6.2-sol", "codex/gpt-6.1-terra"],
+                (500_000, 128_000),
+            ),
+            (
+                &[
+                    "openai-codex/gpt-6.3-astra",
+                    "openai-codex/gpt-6-sol",
+                    "codex/gpt-next",
+                ],
+                (272_000, 128_000),
+            ),
+            (
+                &[
+                    "openai/gpt-5.4-mini",
+                    "openai/gpt-5.2",
+                    "openai/gpt-5.2-pro",
+                    "openai/gpt-5.1",
+                    "openai/gpt-5.1-codex",
+                    "openai/gpt-5-mini",
+                ],
+                (400_000, 128_000),
+            ),
+            (
+                &[
+                    "openai/gpt-6.3-astra",
+                    "openai/gpt-5.6",
+                    "openai/gpt-5.5",
+                    "openai/gpt-5.5-pro",
+                    "openai/gpt-5.4-2026-03-05",
+                    "openai-chatgpt/gpt-6.1-sol",
+                    "openai-chatgpt/gpt-next",
+                ],
+                (1_050_000, 128_000),
+            ),
+            (&["openai/gpt-4o"], (128_000, 16_384)),
+            (
+                &["claude-code/claude-opus-5-6", "anthropic/claude-opus-4-7"],
+                (1_000_000, 128_000),
+            ),
+            (
+                &["claude-code/claude-haiku-4-5", "anthropic/claude-haiku-4-5"],
+                (200_000, 64_000),
+            ),
+            (
+                &["minimax/MiniMax-M4", "minimax/MiniMax-M3.1-Flash"],
+                (1_000_000, 131_072),
+            ),
+            (&["minimax/MiniMax-M3"], (1_000_000, 65_536)),
+            (
+                &[
+                    "kimi/kimi-k3.1-pro",
+                    "kimi/kimi-k3",
+                    "kimi-coding/k3.1-pro",
+                    "kimi-coding/kimi-for-coding",
+                ],
+                (1_048_576, 131_072),
+            ),
+            (
+                &[
+                    "kimi-coding/k3-256k",
+                    "kimi-coding/kimi-for-coding-highspeed",
+                ],
+                (262_144, 131_072),
+            ),
+            (&["kimi/kimi-k2.6"], (262_144, 32_768)),
+            (
+                &["glm/glm-5.4", "glm/glm-5.3-flash", "glm/glm-5.2"],
+                (1_000_000, 65_536),
+            ),
+            (
+                &["glm/glm-5.1", "glm/glm-5", "glm/glm-4.6"],
+                (200_000, 65_536),
+            ),
+            (&["glm/glm-4.5", "glm/glm-4.5-air"], (128_000, 32_768)),
+            (
+                &["google/gemini-4-hydrogen", "google/gemini-helium"],
+                (1_048_576, 65_536),
+            ),
+            (&["xai/grok-4.7"], (500_000, 128_000)),
+            (&["xai/grok-4.3"], (1_000_000, 128_000)),
+        ];
+        with_codex_cache(None, || {
+            for (routes, expected) in limits {
+                for route in routes {
+                    let selection = select(&[("OCEAN_MODEL", route)]);
+                    let found = (selection.context_window, selection.max_output_tokens);
+                    assert_eq!(found, expected, "{route}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn openai_answers_newer_models_on_the_responses_api() {
+        for (id, responses) in [
+            ("gpt-6.3-astra", true),
+            ("gpt-11-next", true),
+            ("gpt-5.6", true),
+            ("gpt-5.4", true),
+            ("gpt-reserve", true),
+            ("gpt-4o", false),
+            ("gpt-4.1", false),
+            ("ft:gpt-4.1:team::id", false),
+            ("custom-gpt-model", false),
+        ] {
+            assert_eq!(openai_uses_responses(id), responses, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_base_url_setting_moves_its_provider() {
+        for (route, setting) in [
+            ("codex/gpt-6.2-sol", ENV_CODEX_BASE_URL),
+            ("minimax/MiniMax-M4", "OCEAN_MINIMAX_BASE_URL"),
+            ("kimi-coding/k3.1-pro", "OCEAN_KIMI_CODING_BASE_URL"),
+            ("glm/glm-5.4", "OCEAN_GLM_BASE_URL"),
+            ("xai/grok-4.7", "OCEAN_XAI_BASE_URL"),
+        ] {
+            let address = "https://elsewhere.example/v1";
+            let selection = select(&[("OCEAN_MODEL", route), (setting, address)]);
+            assert_eq!(selection.base_url, address, "{route}");
+        }
+    }
+
+    #[test]
+    fn a_blank_setting_counts_as_unset() {
+        let blank = [
+            ("OCEAN_PROVIDER", " "),
+            ("OCEAN_OPENAI_BASE_URL", ""),
+            ("OCEAN_GLM_BASE_URL", " "),
+        ];
+        for model in ["glm-5.4", "opus"] {
+            let mut vars = blank.to_vec();
+            vars.push(("OCEAN_MODEL", model));
+            assert_eq!(select(&vars), select(&[("OCEAN_MODEL", model)]));
+        }
+        let mut vars = blank.to_vec();
+        vars.push(("OCEAN_MODEL", "not-a-known-model"));
+        assert!(resolve_model_selection(&env(&vars)).is_err());
+    }
+
+    #[test]
+    fn an_id_that_ocean_does_not_know_is_sent_as_written() {
+        for (vars, provider) in [
+            (
+                &[
+                    ("OCEAN_MODEL", "Org-Model_7B"),
+                    ("OCEAN_OPENAI_BASE_URL", "https://models.example/v1"),
+                ][..],
+                ProviderId::OpenAiCompatible,
+            ),
+            (
+                &[
+                    ("OCEAN_MODEL", "Org-Model_7B"),
+                    ("OCEAN_PROVIDER", "openai"),
+                ],
+                ProviderId::OpenAi,
+            ),
+            (&[("OCEAN_MODEL", "glm/Org-Model_7B")], ProviderId::Glm),
+        ] {
+            let selection = select(vars);
+            assert_eq!(selection.provider, provider);
+            assert_eq!(selection.model, "Org-Model_7B");
+        }
+    }
+
+    /// The provider's list can be newer than this build. A session on such a model
+    /// stays there, also where a bare id would go to another server.
+    #[test]
+    fn an_id_that_ocean_does_not_know_keeps_its_provider() {
+        with_codex_cache(None, || {
+            for (provider, id) in [
+                ("anthropic", "claude-opus-7"),
+                ("claude-code", "claude-opus-7"),
+                ("google", "gemini-9"),
+                ("deepseek", "deepseek-v9"),
+                ("openai", "gpt-7"),
+                ("openai-codex", "gpt-7"),
+                ("openai-chatgpt", "gpt-7"),
+                ("minimax", "MiniMax-M9"),
+                ("kimi", "kimi-k9"),
+                ("glm", "glm-9"),
+                ("grok", "grok-9"),
+                ("cursor", "composer-9"),
+                ("antigravity", "gemini-4-neon-high"),
+                ("ollama", "org/qwen:9b"),
+                ("llama-cpp", "qwen:9b"),
+                ("openai-compatible", "org/model@9"),
+            ] {
+                let route = format!("{provider}/{id}");
+                let known = catalog_model(&route).unwrap_or_else(|| panic!("{route}"));
+                assert_eq!((&*known.provider, &*known.id), (provider, id));
+                let selection = select(&[
+                    ("OCEAN_MODEL", &route),
+                    ("OCEAN_OPENAI_BASE_URL", "https://models.example/v1"),
+                ]);
+                assert_eq!(selection.provider.as_str(), provider);
+                assert_eq!(selection.model, id);
+            }
+            for spec in [
+                "claude-opus-7",
+                "anthropic/gpt-7",
+                "google/claude-opus-7",
+                "xai/grok-9",
+                "kimi-coding/k9",
+                "openai/../models",
+                "openai/",
+                "fake/fake-ok",
+                "elsewhere/gpt-7",
+            ] {
+                assert!(catalog_model(spec).is_none(), "{spec}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_model_that_took_the_place_of_another_says_so() {
+        for (spec, replaced) in [
+            ("openai-codex/gpt-5.6-sol", true),
+            ("gpt-5.6-sol", true),
+            ("GPT 5.4 mini", true),
+            ("kimi/moonshot-v1", true),
+            ("minimax/MiniMax-M2.7", true),
+            ("deepseek-reasoner", true),
+            // OpenAI's API still has it.
+            ("openai/gpt-5.6-sol", false),
+            // DeepSeek itself answers this id with its current Flash model.
+            ("deepseek-v4-flash", false),
+            ("openai-codex/gpt-6.2-sol", false),
+            ("opus", false),
+            ("ollama/kimi-k2", false),
+        ] {
+            let selection = select(&[("OCEAN_MODEL", spec)]);
+            assert_eq!(selection.took_the_place_of(spec), replaced, "{spec}");
+        }
     }
 
     #[test]
@@ -4748,20 +3769,16 @@ mod tests {
         for (id, tier) in [
             ("openai-codex/codex-auto-review", Internal),
             ("openai-codex/gpt-reserve", Internal),
-            ("openai-codex/gpt-5.6-sol", Legacy),
-            ("openai/gpt-5.6-terra", Legacy),
+            ("openai-codex/gpt-5.6-luna", Legacy),
+            ("openai/gpt-5.6-luna", Legacy),
             ("openai/gpt-4o", Legacy),
             ("openai/gpt-4o-mini", Legacy),
-            ("glm/glm-4.5-air", Legacy),
-            ("glm/glm-5", Legacy),
-            ("glm/glm-5.2", Legacy),
-            ("glm/glm-5-turbo", Standard),
-            ("glm/glm-5.1", Standard),
-            ("kimi/kimi-k2.6", Legacy),
             ("kimi-coding/kimi-for-coding", Legacy),
             ("kimi-coding/kimi-for-coding-highspeed", Legacy),
             ("openai-codex/gpt-6.3-astra", Featured),
-            ("openai/gpt-6.1-sol", Featured),
+            ("openai/gpt-6.3-astra", Featured),
+            ("openai/gpt-6.1-sol", Standard),
+            // The newest models that a ChatGPT plan has.
             ("openai-chatgpt/gpt-6.1-sol", Featured),
             ("anthropic/claude-fable-5-2", Featured),
             ("claude-code/claude-sonnet-5-6", Featured),
@@ -4769,9 +3786,12 @@ mod tests {
             ("claude-code/claude-sonnet-5-5", Standard),
             ("google/gemini-4-neon", Featured),
             ("glm/glm-5.4", Featured),
+            ("glm/glm-5.3", Standard),
             ("kimi/kimi-k3.1-pro", Featured),
             ("kimi-coding/k3.1-pro", Featured),
+            ("minimax/MiniMax-M4", Featured),
             ("minimax/MiniMax-M3.1-Flash", Featured),
+            ("minimax/MiniMax-M3", Standard),
             ("deepseek/deepseek-flash", Featured),
             ("grok/grok-4.7", Featured),
             ("xai/grok-4.7", Featured),
@@ -4793,6 +3813,9 @@ mod tests {
         for (provider, wire, expected) in [
             ("openai-chatgpt", "gpt-5.6-preview", ModelTier::Legacy),
             ("kimi-coding", "k2.8", ModelTier::Legacy),
+            ("glm", "glm-4.5-air", ModelTier::Legacy),
+            ("glm", "glm-5-turbo", ModelTier::Legacy),
+            ("glm", "glm-5.2", ModelTier::Legacy),
             ("glm", "glm-5.20", ModelTier::Standard),
             ("minimax", "minimax-m3", ModelTier::Standard),
             ("ollama", "gpt-reserve", ModelTier::Standard),
@@ -4833,6 +3856,9 @@ mod tests {
             "openai/",
             "openai/x/y",
             "foreign/gpt-6-astra",
+            "xai/grok-4",
+            // The plan would answer a wrong id with an older model.
+            "kimi-coding/k9",
         ] {
             assert!(resolve_model_selection(&env(&[("OCEAN_MODEL", invalid)])).is_err());
         }
@@ -4884,79 +3910,18 @@ mod tests {
     }
 
     #[test]
-    fn current_explicit_claude_auth_routes_use_current_limits() {
-        for provider in ["anthropic", "claude-code"] {
-            for id in ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"] {
-                let selection = resolve_model_selection(&env(&[
-                    ("OCEAN_PROVIDER", provider),
-                    ("OCEAN_MODEL", id),
-                ]))
-                .unwrap();
-                assert_eq!(selection.model, id);
-                assert_eq!(
-                    (selection.context_window, selection.max_output_tokens),
-                    (1_000_000, 128_000)
-                );
-            }
-        }
-        assert_eq!(
-            explicit_claude_limits("claude-code-opus-5-5"),
-            (1_000_000, 128_000)
-        );
-        assert_eq!(explicit_claude_limits("claude-opus-5"), (200_000, 16_384));
-    }
-
-    #[test]
-    fn current_openai_api_routes_keep_api_auth_and_published_limits() {
-        for id in [
-            "gpt-6.1-sol",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-6-astra",
-            "gpt-5.6",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-        ] {
-            let selection =
-                resolve_model_selection(&env(&[("OCEAN_PROVIDER", "openai"), ("OCEAN_MODEL", id)]))
-                    .unwrap();
-            assert_eq!(selection.provider, ProviderId::OpenAi);
-            assert_eq!(selection.model, id);
-            assert_eq!(selection.base_url, OPENAI_BASE_URL);
-            assert_eq!(
-                (selection.context_window, selection.max_output_tokens),
-                (1_050_000, 128_000)
-            );
-        }
-        assert!(!openai_uses_responses("gpt-4o"));
-        assert!(!openai_uses_responses("custom-gpt-model"));
-    }
-
-    #[test]
-    fn explicit_google_provider_routes_to_google() {
-        let selection = resolve_model_selection(&env(&[
-            ("OCEAN_PROVIDER", "google"),
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
-        ]))
-        .unwrap();
-        assert_eq!(selection.provider, ProviderId::Google);
-        assert_eq!(selection.base_url, GOOGLE_BASE_URL);
-    }
-
-    #[test]
     fn gemini_resolves_full_config_with_google_credential() {
         // A gemini model id (provider="google") must resolve to a ready
         // ProviderConfig: the Gemini-targeting api host plus a credential drawn
         // from the Google key env. This is the end-to-end registry guarantee
         // OCEAN-169 was about — without it, a Gemini turn fails at runtime.
         let config = resolve_provider_config(&env(&[
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
+            ("OCEAN_MODEL", "gemini-4-hydrogen"),
             ("GOOGLE_API_KEY", "g-secret"),
         ]))
         .unwrap();
         assert_eq!(config.selection.provider, ProviderId::Google);
-        assert_eq!(config.selection.model, "gemini-2.0-flash");
+        assert_eq!(config.selection.model, "gemini-4-hydrogen");
         assert_eq!(config.selection.base_url, GOOGLE_BASE_URL);
         let credential = config
             .credential
@@ -4982,7 +3947,7 @@ mod tests {
         // with only GEMINI_API_KEY set fails preflight and Gemini is silently
         // unroutable despite the provider being able to authenticate.
         let config = resolve_provider_config(&env(&[
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
+            ("OCEAN_MODEL", "gemini-4-hydrogen"),
             ("GEMINI_API_KEY", "gemini-secret"),
         ]))
         .unwrap();
@@ -5088,107 +4053,6 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_base_url_has_no_version_suffix() {
-        // ocean-protocol's Anthropic provider appends `/v1/messages`; the
-        // registry base must therefore be the host root, not `/v1`.
-        let selection =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-sonnet-4-6")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::ClaudeCode);
-        assert_eq!(selection.base_url, "https://api.anthropic.com");
-
-        let claude_code =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-code-sonnet-4-6")])).unwrap();
-        assert_eq!(claude_code.provider, ProviderId::ClaudeCode);
-        assert_eq!(claude_code.base_url, "https://api.anthropic.com");
-    }
-
-    #[test]
-    fn opus_aliases_track_5_6_and_pinned_ids_stay_routable() {
-        // The convenience aliases follow the newest Opus generation.
-        for alias in [
-            "opus",
-            "claude-opus",
-            "claude-opus-5-6",
-            "claude-code-opus-5-6",
-        ] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
-            assert_eq!(
-                (s.context_window, s.max_output_tokens),
-                (1_000_000, 128_000)
-            );
-        }
-        for alias in ["claude-code-opus", "cc-opus"] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
-        }
-        // Opus 5.5 stays selectable by its exact id.
-        for id in ["claude-opus-5-5", "claude-code-opus-5-5"] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(s.model, "claude-opus-5-5", "{id}");
-        }
-        // Pinned sessions on the retired ids keep resolving (off the menu).
-        let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-opus-4-8")])).unwrap();
-        assert_eq!(legacy.provider, ProviderId::ClaudeCode);
-        assert_eq!(legacy.model, "claude-opus-4-8");
-        let legacy_cc =
-            resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-code-opus-4-8")])).unwrap();
-        assert_eq!(legacy_cc.model, "claude-code-opus-4-8");
-    }
-
-    #[test]
-    fn sonnet_aliases_track_5_6_and_pinned_ids_stay_routable() {
-        for id in ["claude-sonnet-5-5", "claude-code-sonnet-5-5"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(selection.model, "claude-sonnet-5-5", "{id}");
-        }
-        for alias in [
-            "sonnet",
-            "claude-sonnet",
-            "claude-sonnet-5-6",
-            "cc-sonnet",
-            "claude-code-sonnet",
-            "claude-code-sonnet-5-6",
-        ] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(selection.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(selection.model, "claude-sonnet-5-6", "{alias}");
-            assert_eq!(selection.context_window, 1_000_000);
-            assert_eq!(selection.max_output_tokens, 128_000);
-        }
-        for id in ["claude-sonnet-5", "claude-code-sonnet-5"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(selection.model, id);
-        }
-    }
-
-    #[test]
-    fn fable_aliases_track_5_2_and_legacy_ids_stay_routable() {
-        for (alias, want) in [
-            ("claude-fable-5-2", "claude-fable-5-2"),
-            ("claude-code-fable-5-2", "claude-fable-5-2"),
-            ("claude-fable", "claude-fable-5-2"),
-            ("claude-code-fable", "claude-fable-5-2"),
-            ("cc-fable", "claude-fable-5-2"),
-            ("fable", "claude-fable-5-2"),
-            ("claude-fable-5-1", "claude-fable-5-1"),
-            ("claude-code-fable-5-1", "claude-fable-5-1"),
-        ] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(s.model, want, "{alias}");
-            assert_eq!(s.context_window, 1_000_000, "{alias}");
-            assert_eq!(s.max_output_tokens, 128_000, "{alias}");
-        }
-        for legacy in ["claude-code-fable-5", "claude-fable-5"] {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", legacy)])).unwrap();
-            assert_eq!(s.provider, ProviderId::ClaudeCode, "{legacy}");
-            assert_eq!(s.model, "claude-code-fable-5", "{legacy}");
-        }
-    }
-
-    #[test]
     fn ocean_auth_file_can_supply_key() {
         let dir = std::env::temp_dir().join(format!("ocean-providers-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -5230,7 +4094,7 @@ mod tests {
         .unwrap();
 
         let config = resolve_provider_config(&ProviderEnv {
-            vars: BTreeMap::from([("OCEAN_MODEL".into(), "gpt-5.5".into())]),
+            vars: BTreeMap::from([("OCEAN_MODEL".into(), "gpt-6.2-sol".into())]),
             auth_file: Some(path.clone()),
             codex_auth_file: None,
         })
@@ -5238,23 +4102,10 @@ mod tests {
         let credential = config.credential.expect("oauth token should resolve");
         assert_eq!(credential.secret.expose(), "oauth-bearer-token");
         assert_eq!(config.selection.provider, ProviderId::OpenAiCodex);
-        assert_eq!(config.selection.model, "gpt-5.5");
+        assert_eq!(config.selection.model, "gpt-6.2-sol");
         assert_eq!(config.selection.base_url, CODEX_BASE_URL);
         assert_eq!(config.account_id.as_deref(), Some("acct-123"));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn gpt_6_astra_routes_to_codex_with_current_limits() {
-        for id in ["gpt-6-astra", "gpt-6.3-astra"] {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)]))
-                .expect("GPT-6 Astra should route");
-            assert_eq!(selection.provider, ProviderId::OpenAiCodex, "{id}");
-            assert_eq!(selection.model, id);
-            assert_eq!(selection.base_url, CODEX_BASE_URL);
-            assert_eq!(selection.context_window, 272_000, "{id}");
-            assert_eq!(selection.max_output_tokens, 128_000, "{id}");
-        }
     }
 
     #[test]
@@ -5292,7 +4143,7 @@ mod tests {
         // not, and the flat serde shape keeps id/provider/label at top level.
         let env = env(&[("DEEPSEEK_API_KEY", "sk-test")]);
         let listed = known_models_with_readiness(&env);
-        assert_eq!(listed.len(), known_models().len() + XAI_MODELS.len());
+        assert_eq!(listed.len(), known_models().len() + menu_rows(true).count());
         for entry in &listed {
             let expect = entry.model.provider == "deepseek";
             assert_eq!(
@@ -5304,125 +4155,6 @@ mod tests {
         let json = serde_json::to_value(&listed[0]).unwrap();
         assert!(json.get("id").is_some(), "flatten keeps id top-level");
         assert!(json.get("ready").is_some());
-    }
-
-    #[test]
-    fn kimi_coding_routes_to_the_subscription_endpoint() {
-        // TASK-19: the coding-plan aliases must route to the api.kimi.com/coding
-        // Anthropic endpoint, NOT the raw metered Moonshot API (that mis-route is
-        // what returns "insufficient balance" for subscription users).
-        for (alias, id, context_window) in [
-            ("kimi-coding", "k3.1-pro", 1_048_576),
-            ("kimi-code", "k3.1-pro", 1_048_576),
-            ("k3.1-pro", "k3.1-pro", 1_048_576),
-            ("k3.1-pro-highspeed", "k3.1-pro-highspeed", 1_048_576),
-            ("kimi-for-coding", "kimi-for-coding", 1_048_576),
-            (
-                "kimi-for-coding-highspeed",
-                "kimi-for-coding-highspeed",
-                262_144,
-            ),
-            ("k3", "k3", 1_048_576),
-            ("k3-256k", "k3-256k", 262_144),
-            ("kimi-coding/k3", "k3", 1_048_576),
-            ("kimi-coding/k3-256k", "k3-256k", 262_144),
-        ] {
-            let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)]))
-                .unwrap_or_else(|e| panic!("{alias} not routable: {e}"));
-            assert_eq!(sel.provider, ProviderId::KimiCoding, "alias {alias}");
-            assert_eq!(sel.model, id, "alias {alias}");
-            assert_eq!(sel.context_window, context_window, "alias {alias}");
-            assert_eq!(sel.max_output_tokens, 131_072, "alias {alias}");
-            assert_eq!(sel.base_url, "https://api.kimi.com/coding", "alias {alias}");
-        }
-        // The raw metered path stays on Moonshot, unchanged.
-        let raw = resolve_model_selection(&env(&[("OCEAN_MODEL", "kimi-k3")])).unwrap();
-        assert_eq!(raw.provider, ProviderId::Kimi);
-        assert_eq!(raw.base_url, "https://api.moonshot.ai/v1");
-    }
-
-    #[test]
-    fn kimi_coding_catalog_lists_only_current_models() {
-        let models: Vec<_> = known_models()
-            .into_iter()
-            .filter(|model| model.provider == "kimi-coding")
-            .map(|model| model.id)
-            .collect();
-        assert_eq!(
-            models,
-            [
-                "k3.1-pro",
-                "k3.1-pro-highspeed",
-                "kimi-for-coding",
-                "kimi-for-coding-highspeed"
-            ]
-        );
-    }
-
-    #[test]
-    fn current_catalog_efforts_match_model_constraints() {
-        for id in [
-            "gpt-6.3-astra",
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "claude-fable-5-1",
-            "claude-opus-5-5",
-        ] {
-            let levels = model_effort_levels(id);
-            assert!(levels.contains(&"max"));
-            assert!(!levels.contains(&"off"));
-            assert!(!levels.contains(&"minimal"));
-        }
-        for id in ["gpt-6-sol", "gpt-6-luna", "claude-sonnet-5-5"] {
-            assert!(model_effort_levels(id).contains(&"off"));
-            assert!(model_effort_levels(id).contains(&"max"));
-        }
-        assert!(!model_effort_levels("claude-haiku-4-5").contains(&"max"));
-        // Levels the encoder folds together, or cannot honour, are not offered.
-        assert_eq!(
-            model_effort_levels("claude-haiku-4-5"),
-            ["off", "minimal", "low", "medium", "high"]
-        );
-        assert_eq!(
-            model_effort_levels("deepseek-v4-pro"),
-            ["off", "high", "max"]
-        );
-        assert_eq!(model_effort_levels("kimi-k3"), ["max"]);
-        for id in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"] {
-            assert_eq!(
-                model_effort_levels(id),
-                ["minimal", "low", "medium", "high"],
-                "{id}"
-            );
-        }
-        // GLM offers exactly the three settings that behave differently.
-        for id in [
-            "glm-5.4",
-            "glm-5.3",
-            "glm-5.3-flash",
-            "glm-4.6",
-            "glm-4.5-flash",
-        ] {
-            assert_eq!(model_effort_levels(id), ["off", "medium", "high"], "{id}");
-        }
-        // Routes whose encoder sends no effort parameter offer no control.
-        for id in [
-            "MiniMax-M2.7",
-            "kimi-k2.6",
-            "kimi-k2",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gemini-2.0-flash",
-        ] {
-            assert!(model_effort_levels(id).is_empty(), "{id}");
-        }
-        let catalog = known_models_with_readiness(&ProviderEnv::default());
-        let sol = catalog
-            .iter()
-            .find(|model| model.model.id == "gpt-6.1-sol")
-            .unwrap();
-        assert!(sol.effort_levels.iter().any(|level| level == "max"));
-        assert!(!sol.ready);
     }
 
     const STUDIO_OLLAMA: &str = "http://127.0.0.1:11434/v1";
@@ -5443,6 +4175,7 @@ mod tests {
             ollama_tags: BTreeMap::new(),
             served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
+            listed: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             unverified: Vec::new(),
             reachable: true,
@@ -5465,6 +4198,7 @@ mod tests {
             ollama_tags: BTreeMap::new(),
             served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
+            listed: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             unverified: Vec::new(),
             reachable,
@@ -5493,6 +4227,7 @@ mod tests {
                     ..Default::default()
                 },
             )]),
+            listed: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             unverified: Vec::new(),
             reachable: true,
@@ -5531,6 +4266,7 @@ mod tests {
                 (llama.to_string(), "Q4_K_M".to_string()),
             ]),
             local: BTreeMap::new(),
+            listed: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             unverified: Vec::new(),
             reachable: true,
@@ -5565,6 +4301,7 @@ mod tests {
             ollama_tags: BTreeMap::from([(tagged.to_string(), "sha256:abc".to_string())]),
             served_quants: BTreeMap::from([(tagged.to_string(), "Q4_K_M".to_string())]),
             local: BTreeMap::new(),
+            listed: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             unverified: Vec::new(),
             reachable: true,
@@ -6106,13 +4843,13 @@ mod tests {
         assert!(fallback_candidates_for(&unset, &failed).is_empty());
     }
 
-    const LOOPBACK_GATEWAY: &str = "http://127.0.0.1:8110/v1";
+    const OWN_SERVER: &str = "http://192.168.1.20:8110/v1";
 
-    fn loopback_env(extra: &[(&str, &str)]) -> ProviderEnv {
+    fn own_server_env(extra: &[(&str, &str)]) -> ProviderEnv {
         let mut vars = vec![
             ("OCEAN_PROVIDER", "openai-compatible"),
             ("OCEAN_MODEL", "qwen4"),
-            ("OCEAN_OPENAI_BASE_URL", LOOPBACK_GATEWAY),
+            ("OCEAN_OPENAI_BASE_URL", OWN_SERVER),
             ("OCEAN_OPENAI_API_KEY", "local"),
             ("DEEPSEEK_API_KEY", "sk-test"),
             (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
@@ -6122,25 +4859,30 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_openai_compatible_route_never_falls_back_to_a_hosted_model() {
-        let env = loopback_env(&[]);
-        let failed = resolve_provider_config(&env).unwrap().selection;
-        assert_eq!(failed.provider, ProviderId::OpenAiCompatible);
-        assert!(is_local_selection(&failed));
-        assert!(fallback_candidates_for(&env, &failed).is_empty());
-        // A remote openai-compatible route is hosted and keeps hosted failover.
-        let remote = ModelSelection {
-            base_url: "https://api.example.com/v1".into(),
-            ..failed
-        };
-        assert!(!is_local_selection(&remote));
-        assert!(!fallback_candidates_for(&env, &remote).is_empty());
+    fn a_server_on_the_operators_network_never_falls_back_to_a_hosted_model() {
+        let env = own_server_env(&[]);
+        let configured = resolve_provider_config(&env).unwrap().selection;
+        assert_eq!(configured.provider, ProviderId::OpenAiCompatible);
+        for (base_url, local) in [
+            (OWN_SERVER, true),
+            ("http://127.0.0.1:8110/v1", true),
+            ("http://studio.example.ts.net:8110/v1", true),
+            ("https://api.example.com/v1", false),
+        ] {
+            let failed = ModelSelection {
+                base_url: base_url.into(),
+                ..configured.clone()
+            };
+            assert_eq!(is_local_selection(&failed), local, "{base_url}");
+            let hosted = fallback_candidates_for(&env, &failed);
+            assert_eq!(hosted.is_empty(), local, "{base_url}");
+        }
     }
 
     #[test]
-    fn a_loopback_openai_compatible_server_can_be_a_local_fallback_target() {
+    fn a_server_on_the_operators_network_can_be_a_local_fallback_target() {
         let env = env(&[
-            ("OCEAN_OPENAI_BASE_URL", LOOPBACK_GATEWAY),
+            ("OCEAN_OPENAI_BASE_URL", OWN_SERVER),
             ("OCEAN_OPENAI_API_KEY", "local"),
             ("DEEPSEEK_API_KEY", "sk-test"),
             (
@@ -6170,32 +4912,77 @@ mod tests {
             vec![(
                 ProviderId::OpenAiCompatible,
                 "qwen4".to_string(),
-                LOOPBACK_GATEWAY.to_string()
+                OWN_SERVER.to_string()
             )]
         );
-        // The failed loopback route itself is never its own fallback.
-        let same = resolve_provider_config(&loopback_env(&[(
-            ENV_LOCAL_FALLBACK,
-            "openai-compatible/qwen4",
-        )]))
-        .unwrap();
-        assert!(fallback_candidates_for(
-            &loopback_env(&[(ENV_LOCAL_FALLBACK, "openai-compatible/qwen4")]),
-            &same.selection
-        )
-        .is_empty());
+        // The failed route itself is never its own fallback.
+        let itself = own_server_env(&[(ENV_LOCAL_FALLBACK, "openai-compatible/qwen4")]);
+        let failed = resolve_provider_config(&itself).unwrap().selection;
+        assert!(fallback_candidates_for(&itself, &failed).is_empty());
+    }
+
+    #[test]
+    fn a_route_is_local_on_the_operators_own_machines() {
+        for provider in ["ollama", "mesh", "llama-cpp"] {
+            for url in ["http://127.0.0.1:11434", "https://models.example.com/v1"] {
+                assert!(is_local_route(provider, url), "{provider} on {url}");
+            }
+        }
+        for provider in ["openai", "anthropic"] {
+            for url in ["http://127.0.0.1:8080/v1", "https://api.openai.com/v1"] {
+                assert!(!is_local_route(provider, url), "{provider} on {url}");
+            }
+        }
+        for (url, local) in [
+            ("http://127.0.0.1:1234/v1", true),
+            ("http://127.1/v1", true),
+            ("http://2130706433/v1", true),
+            ("http://0x7f.0.0.1:11434/v1", true),
+            ("http://0.0.0.0:8000/v1", true),
+            ("http://[::1]:1234/v1", true),
+            ("http://[::ffff:192.168.1.20]:8000/v1", true),
+            ("http://[fd00::20]:8000/v1", true),
+            ("http://[fe80::1]:8000/v1", true),
+            ("http://LocalHost:1234/v1", true),
+            ("http://localhost./v1", true),
+            ("http://10.0.0.5:8000/v1", true),
+            ("http://172.31.0.5:8000/v1", true),
+            ("http://192.168.1.20:8000/v1", true),
+            ("http://169.254.10.1/v1", true),
+            ("http://studio:8000/v1", true),
+            ("http://studio.local/v1", true),
+            ("http://gpu.lan/v1", true),
+            ("https://gpu.example.ts.net/v1", true),
+            ("https://api.example.com/v1", false),
+            ("http://203.0.113.7:8000/v1", false),
+            ("http://172.32.0.1/v1", false),
+            ("http://[2001:db8::1]/v1", false),
+            ("http://[::ffff:203.0.113.7]/v1", false),
+            ("http://127.0.0.1.nip.io/v1", false),
+            ("https://local.example.com/v1", false),
+            ("not a url", false),
+            ("", false),
+        ] {
+            assert_eq!(is_local_route(OPENAI_COMPATIBLE, url), local, "{url}");
+        }
+        // The shared address space, and one address on each side of it.
+        for (second, local) in [(63, false), (64, true), (127, true), (128, false)] {
+            let ip = std::net::Ipv4Addr::new(100, second, 0, 7);
+            let url = format!("http://{ip}:8000/v1");
+            assert_eq!(is_local_route(OPENAI_COMPATIBLE, &url), local, "{url}");
+        }
     }
 
     #[test]
     fn a_local_route_with_a_login_hub_never_widens_to_hosted_logins() {
-        let env = loopback_env(&[
+        let env = own_server_env(&[
             (LOGIN_HUB_URL_ENV, "http://127.0.0.1:9"),
             (LOGIN_HUB_KEY_ENV, "operator-test-key"),
             ("XAI_API_KEY", "local-xai-key"),
         ]);
         let failed = resolve_provider_config(&env).unwrap();
         assert!(turn_fallback_candidates(&env, &failed, |_| true).is_empty());
-        let listed = loopback_env(&[
+        let listed = own_server_env(&[
             (LOGIN_HUB_URL_ENV, "http://127.0.0.1:9"),
             (LOGIN_HUB_KEY_ENV, "operator-test-key"),
             ("XAI_API_KEY", "local-xai-key"),
@@ -6209,45 +4996,6 @@ mod tests {
             routes.iter().all(|p| *p == ProviderId::Ollama),
             "{routes:?}"
         );
-    }
-
-    #[test]
-    fn loopback_hosts_are_recognised() {
-        for url in [
-            "http://127.0.0.1:8110/v1",
-            "http://localhost:11434/v1",
-            "http://LocalHost/v1",
-            "http://[::1]:8080/v1",
-            "http://127.1/v1",
-        ] {
-            assert!(loopback_url(url), "{url}");
-        }
-        for url in [
-            "https://api.openai.com/v1",
-            "http://100.64.0.7:11434/v1",
-            "http://0.0.0.0:8080/v1",
-            "not a url",
-            "",
-        ] {
-            assert!(!loopback_url(url), "{url}");
-        }
-    }
-
-    /// Mirrors `ocean-protocol`'s gate test: the same spellings, the same answers.
-    #[test]
-    fn loopback_check_matches_the_gate_on_normalised_spellings() {
-        for (url, local) in [
-            ("http://127.1/v1", true),
-            ("http://2130706433/v1", true),
-            ("http://0x7f.0.0.1:11434/v1", true),
-            ("http://[::ffff:127.0.0.1]/v1", false),
-            ("http://[0:0:0:0:0:0:0:1]:8080/v1", true),
-            ("http://LocalHost/v1", true),
-            ("http://localhost./v1", false),
-            ("http://127.0.0.1.nip.io/v1", false),
-        ] {
-            assert_eq!(loopback_url(url), local, "{url}");
-        }
     }
 
     #[test]
@@ -6404,13 +5152,12 @@ mod tests {
             assert_eq!(selection.provider.as_str(), model.model.provider);
         }
 
-        // Without the pin the catch-all normalizes ids, so only an id that
-        // survives normalization unchanged keeps the contract.
+        // The endpoint also gets every unknown name when nothing is pinned.
         let mut unpinned = env.clone();
         unpinned.vars.remove("OCEAN_PROVIDER");
         let models = discovered_ready_models(&unpinned, &found);
         let ids: Vec<_> = models.iter().map(|model| model.model.id.as_str()).collect();
-        assert_eq!(ids, ["qwen3.8:27b-nvfp4"]);
+        assert_eq!(ids, ["qwen3.8:27b-nvfp4", "seatC"]);
     }
 
     #[test]
@@ -6711,33 +5458,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn known_models_are_all_routable() {
-        // Every model the public picker advertises must actually route through
-        // resolve_model_selection (passed as OCEAN_MODEL, the way a client
-        // round-trips a picked id), and reach the provider the menu declares.
-        // Otherwise GET /v1/models lists a model that fails the moment it's
-        // selected.
-        for known in known_models() {
-            let spec = if known.provider == "antigravity" {
-                format!("{}/{}", known.provider, known.id)
-            } else {
-                known.id.clone()
-            };
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &spec)]))
-                .unwrap_or_else(|e| panic!("known model {spec:?} is not routable: {e}"));
-            assert_eq!(
-                selection.provider.as_str(),
-                known.provider,
-                "known model {:?} routed to provider {} but the menu declares {}",
-                known.id,
-                selection.provider.as_str(),
-                known.provider,
-            );
-        }
-    }
-
-    fn with_codex_cache<R>(body: Option<&str>, f: impl FnOnce() -> R) -> R {
+    pub(crate) fn with_codex_cache<R>(body: Option<&str>, f: impl FnOnce() -> R) -> R {
         let dir = tempfile::tempdir().unwrap();
         if let Some(body) = body {
             std::fs::write(dir.path().join("models_cache.json"), body).unwrap();
@@ -6840,7 +5561,8 @@ mod tests {
         let cache = r#"{"models":[{"slug":"gpt-9-test","display_name":"GPT-9 Test (Codex)",
             "visibility":"hide","context_window":300000,
             "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},
-            {"effort":"high"},{"effort":"ultra"}]}]}"#;
+            {"effort":"high"},{"effort":"ultra"}]},
+            {"slug":"gpt-5.2","supported_reasoning_levels":["low","high","max"]}]}"#;
         with_codex_cache(Some(cache), || {
             let added = known_models()
                 .into_iter()
@@ -6854,10 +5576,12 @@ mod tests {
                 assert_eq!(sel.model, "gpt-9-test");
                 assert_eq!(sel.context_window, 300_000);
             }
-            assert_eq!(
-                model_effort_levels("gpt-9-test"),
-                &["low", "medium", "high"]
-            );
+            for (id, levels) in [
+                ("gpt-9-test", ["low", "medium", "high"]),
+                ("gpt-5.2", ["low", "high", "max"]),
+            ] {
+                assert_eq!(effort_levels("openai-codex", id), levels);
+            }
         });
     }
 
@@ -6873,8 +5597,8 @@ mod tests {
             let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", "gpt-6.2-sol")])).unwrap();
             assert_eq!(sel.context_window, 500_000);
             assert_eq!(
-                model_effort_levels("gpt-6.2-sol"),
-                &["low", "medium", "high", "xhigh", "max"]
+                effort_levels("openai-codex", "gpt-6.2-sol"),
+                ["low", "medium", "high", "xhigh", "max"]
             );
         });
     }
@@ -6882,7 +5606,6 @@ mod tests {
     #[test]
     fn codex_cache_bad_input_leaves_static_catalog() {
         let baseline = with_codex_cache(None, codex_ids);
-        assert_eq!(baseline.len(), STATIC_CODEX_IDS.len());
         let long = format!(r#"{{"models":[{{"slug":"{}"}}]}}"#, "a".repeat(65));
         let bad = [
             "not json".to_string(),
@@ -6903,8 +5626,9 @@ mod tests {
             .map(|i| format!(r#"{{"slug":"gpt-x-{i}"}}"#))
             .collect();
         let cache = format!(r#"{{"models":[{}]}}"#, models.join(","));
+        let baseline = with_codex_cache(None, codex_ids);
         let ids = with_codex_cache(Some(&cache), codex_ids);
-        assert_eq!(ids.len(), STATIC_CODEX_IDS.len() + 50);
+        assert_eq!(ids.len(), baseline.len() + 50);
     }
 
     #[test]
@@ -6932,8 +5656,6 @@ mod tests {
                 "gpt-6-sol",
                 "gpt-6-luna",
                 "gpt-6-astra",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
                 "gpt-5.6-luna",
                 "gpt-reserve",
                 "codex-auto-review",
@@ -6947,9 +5669,7 @@ mod tests {
             };
             let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &spec)]))
                 .unwrap_or_else(|e| panic!("known model {spec:?} is not routable: {e}"));
-            if known.provider == "antigravity" {
-                assert_eq!(selection.provider, ProviderId::Antigravity);
-            }
+            assert_eq!(selection.provider.as_str(), known.provider, "{spec}");
             assert_eq!(
                 selection.model, known.id,
                 "known_models() id {:?} != resolve_model_selection's current.model {:?} \
@@ -7018,111 +5738,6 @@ mod tests {
         assert!(!model_routes()
             .iter()
             .any(|route| route.id == "openai-chatgpt/gpt-next-preview"));
-    }
-
-    #[test]
-    fn no_routable_production_model_is_missing_from_known_models() {
-        // The inverse guard: enumerate every production (credential-backed)
-        // canonical model id resolve_model_selection can route via its bare-alias
-        // arms, and assert the public picker lists each one. Keyless `fake*`
-        // variants and the `openai-compatible` catch-all are intentionally
-        // excluded from the menu and so are not listed here. If a new production
-        // arm is added to resolve_model_selection, add it here AND to
-        // known_models() — this test is the tripwire that forces that.
-        let routable_production_ids = [
-            "grok-4.7",
-            "grok-4.7-build-fast",
-            "grok-4.6",
-            "grok-4.5",
-            "auto", // native CLI routes
-            // `deepseek-chat` / `deepseek-reasoner` are absent for the same reason
-            // the retired Claude 4-6/4-7 ids are: DeepSeek retires them 2026-07-24,
-            // so they stay ROUTABLE as forward aliases onto v4-flash (pinned
-            // sessions survive the cutover) but must not be in the menu.
-            "deepseek-flash",
-            "deepseek-v4-pro",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "gpt-reserve",
-            "codex-auto-review",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "gpt-6.1-terra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            // Current Claude generation (2026-07 refresh + Opus 5 release).
-            // The retired 4-6/4-7/4-8 ids stay ROUTABLE (legacy arms, pinned
-            // sessions) but are deliberately NOT in the menu, so they're
-            // absent here too.
-            "claude-fable-5-2",
-            "claude-fable-5-1",
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            // API-cased ids: `resolve_model_selection` returns these as
-            // current.model, and known_models() advertises the same string.
-            "MiniMax-M3",
-            "MiniMax-M3.1-Flash",
-            "MiniMax-M2",
-            "MiniMax-M2.7",
-            // K3 and K3-256k are legacy Kimi Code routes for pinned sessions.
-            "k3.1-pro",
-            "k3.1-pro-highspeed",
-            "kimi-for-coding",
-            "kimi-for-coding-highspeed",
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-            "kimi-k3",
-            "kimi-k2.6",
-            "kimi-k2",
-            "glm-5.4",
-            "glm-5.3-flash",
-            "glm-5.3",
-            "glm-5.2",
-            "glm-5.1",
-            "glm-5-turbo",
-            "glm-5",
-            "glm-4.7",
-            "glm-4.6",
-            "glm-4.5",
-            "glm-4.5-air",
-            "glm-4.5-flash",
-            "gemini-4-neon",
-            "gemini-4-hydrogen",
-            "gemini-4-carbon",
-            "gemini-4-helium",
-            "gemini-3.8-flash",
-        ];
-        let listed: std::collections::BTreeSet<String> =
-            known_models().into_iter().map(|m| m.id).collect();
-        for id in routable_production_ids {
-            // Sanity: each really is routable (canonical id round-trips).
-            resolve_model_selection(&env(&[("OCEAN_MODEL", id)]))
-                .unwrap_or_else(|e| panic!("expected {id:?} to be routable: {e}"));
-            assert!(
-                listed.contains(id),
-                "routable production model {id:?} is missing from known_models()"
-            );
-        }
-        // Every listed id must be one of the enumerated production ids — catches
-        // a fake/test variant accidentally leaking into the public menu.
-        let production: std::collections::BTreeSet<&str> =
-            routable_production_ids.into_iter().collect();
-        for id in &listed {
-            assert!(
-                production.contains(id.as_str()),
-                "known_models() lists {id:?}, which is not an enumerated production model \
-                 (a fake/test variant must never appear in the public picker)"
-            );
-        }
     }
 
     #[test]
@@ -7280,7 +5895,7 @@ mod tests {
         // → the first ready alternate is ClaudeCode, and the candidate list holds
         // at most one entry per provider.
         let e = env(&[
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
+            ("OCEAN_MODEL", "gemini-4-hydrogen"),
             ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
             ("OCEAN_DEEPSEEK_API_KEY", "ds-secret"),
         ]);
@@ -7306,7 +5921,7 @@ mod tests {
         // are ready; primary = google. The override must put deepseek first even
         // though the default order leads with anthropic.
         let e = env(&[
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
+            ("OCEAN_MODEL", "gemini-4-hydrogen"),
             (
                 "OCEAN_PROVIDER_FALLBACK",
                 "deepseek-v4-pro, claude-opus-4-7",
@@ -7332,16 +5947,13 @@ mod tests {
             ProviderId::MiniMax,
         ];
         assert_eq!(DEFAULT_FALLBACK_ORDER.len(), expected.len());
-        for (alias, provider) in DEFAULT_FALLBACK_ORDER.iter().zip(expected) {
-            let e = env(&[("OCEAN_MODEL", alias)]);
-            let config = resolve_provider_config(&e)
-                .unwrap_or_else(|err| panic!("{alias} must resolve: {err:?}"));
-            assert_eq!(config.selection.provider, provider, "{alias}");
-            assert!(catalog_model(alias).is_some(), "{alias} is in the catalog");
+        let menu = known_models();
+        for (id, provider) in DEFAULT_FALLBACK_ORDER.iter().zip(expected) {
+            assert_eq!(select(&[("OCEAN_MODEL", id)]).provider, provider, "{id}");
+            assert!(menu.iter().any(|model| model.id == *id), "{id}");
         }
-        assert!(!DEFAULT_FALLBACK_ORDER
-            .iter()
-            .any(|a| a.starts_with("gpt-5.4")));
+        // Nobody asked for the model that costs five times as much.
+        assert!(!DEFAULT_FALLBACK_ORDER.contains(&"deepseek-v4-pro"));
     }
 
     #[test]
@@ -7362,7 +5974,7 @@ mod tests {
         // A typo'd alias in the override is skipped; the next valid+ready entry
         // still wins.
         let e = env(&[
-            ("OCEAN_MODEL", "gemini-2.0-flash"),
+            ("OCEAN_MODEL", "gemini-4-hydrogen"),
             ("OCEAN_PROVIDER_FALLBACK", "not-a-model, claude-opus-4-7"),
             ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
         ]);
@@ -7397,17 +6009,6 @@ mod tests {
         assert_eq!(fallback_order(&e), vec!["a".to_string(), "b".to_string()]);
     }
 
-    #[test]
-    fn is_local_provider_covers_only_ollama_llamacpp_and_mesh() {
-        // Local engines keep their session history on the operator's machines,
-        // so a failed local route never fails over to a hosted model.
-        for local in [ProviderId::Ollama, ProviderId::LlamaCpp, ProviderId::Mesh] {
-            assert!(is_local_provider(&local), "{local:?}");
-        }
-        for hosted in [ProviderId::ClaudeCode, ProviderId::DeepSeek] {
-            assert!(!is_local_provider(&hosted), "{hosted:?}");
-        }
-    }
     // ---- GLM provider (Zhipu AI) -----------------------------------------
 
     #[test]
@@ -7422,8 +6023,6 @@ mod tests {
         assert_eq!(config.selection.provider, ProviderId::Glm);
         assert_eq!(config.selection.model, "glm-4.6");
         assert_eq!(config.selection.base_url, GLM_BASE_URL);
-        assert_eq!(config.selection.context_window, 200_000);
-        assert_eq!(config.selection.max_output_tokens, 8_192);
         let credential = config
             .credential
             .as_ref()
@@ -7431,14 +6030,6 @@ mod tests {
         assert_eq!(credential.secret.expose(), "glm-secret");
         assert_eq!(credential.kind, CredentialKind::ApiKey);
         assert!(config.readiness().ok);
-    }
-
-    #[test]
-    fn glm_45_flash_routes_to_glm_provider() {
-        let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", "glm-4.5-flash")])).unwrap();
-        assert_eq!(selection.provider, ProviderId::Glm);
-        assert_eq!(selection.model, "glm-4.5-flash");
-        assert_eq!(selection.base_url, GLM_BASE_URL);
     }
 
     #[test]
@@ -7520,39 +6111,6 @@ mod tests {
     }
 
     #[test]
-    fn current_glm_models_route_and_round_trip_through_known_models() {
-        for (id, hyphen, context, output) in [
-            ("glm-4.7", "glm-4-7", 200_000, 8_192),
-            ("glm-5.2", "glm-5-2", 200_000, 8_192),
-            ("glm-5.4", "glm-5-4", 1_000_000, 128_000),
-            ("glm-5.3", "glm-5-3", 1_000_000, 128_000),
-            ("glm-5.3-flash", "glm-5-3-flash", 1_000_000, 128_000),
-        ] {
-            let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(sel.provider, ProviderId::Glm);
-            assert_eq!(sel.model, id);
-            assert_eq!(sel.base_url, GLM_BASE_URL);
-            assert_eq!(sel.context_window, context);
-            assert_eq!(sel.max_output_tokens, output);
-            let hyphenated = resolve_model_selection(&env(&[("OCEAN_MODEL", hyphen)])).unwrap();
-            assert_eq!(hyphenated.model, id);
-            assert_eq!(hyphenated.provider, ProviderId::Glm);
-        }
-        let latest = resolve_model_selection(&env(&[("OCEAN_MODEL", "glm")])).unwrap();
-        assert_eq!(latest.model, "glm-5.3");
-        let listed: std::collections::BTreeSet<String> =
-            known_models().into_iter().map(|m| m.id).collect();
-        assert!(listed.contains("glm-4.7"), "glm-4.7 must be in the picker");
-        assert!(listed.contains("glm-5.2"), "glm-5.2 must be in the picker");
-        assert!(listed.contains("glm-5.4"), "glm-5.4 must be in the picker");
-        assert!(listed.contains("glm-5.3"), "glm-5.3 must be in the picker");
-        assert!(
-            listed.contains("glm-5.3-flash"),
-            "glm-5.3-flash must be in the picker"
-        );
-    }
-
-    #[test]
     fn glm_env_order_picks_glm_api_key_over_zai_api_key() {
         // credential_env_names order is OCEAN_GLM_API_KEY, GLM_API_KEY,
         // ZAI_API_KEY, ZHIPUAI_API_KEY, BIGMODEL_API_KEY. When both GLM_API_KEY
@@ -7580,7 +6138,7 @@ mod tests {
     // ---- Claude Code provider (Anthropic Messages + OAuth bearer) --------
 
     #[test]
-    fn claude_code_alias_routes_with_oauth_and_is_listed() {
+    fn claude_code_alias_routes_with_oauth() {
         let dir =
             std::env::temp_dir().join(format!("ocean-claude-code-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -7599,9 +6157,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(config.selection.provider, ProviderId::ClaudeCode);
-        // selection.model preserves the public alias id; ocean-agent maps it to
-        // the real Anthropic API model id.
-        assert_eq!(config.selection.model, "claude-code-sonnet-5");
+        assert_eq!(config.selection.model, "claude-sonnet-5");
         assert_eq!(config.selection.base_url, ANTHROPIC_BASE_URL);
         let credential = config
             .credential
@@ -7610,18 +6166,6 @@ mod tests {
         assert_eq!(credential.secret.expose(), "cc-bearer-token");
         assert_eq!(credential.kind, CredentialKind::OAuthBearer);
         assert!(config.readiness().ok);
-
-        // The public Claude aliases are advertised in the model picker. The plain
-        // ids (claude-fable-5-1, claude-sonnet-5, etc.) are the menu entries;
-        // claude-code-* aliases remain routable but stay off the menu.
-        let listed: std::collections::BTreeSet<String> =
-            known_models().into_iter().map(|m| m.id).collect();
-        assert!(listed.contains("claude-fable-5-2"));
-        assert!(listed.contains("claude-fable-5-1"));
-        assert!(listed.contains("claude-sonnet-5-5"));
-        assert!(listed.contains("claude-opus-5-5"));
-        assert!(listed.contains("claude-haiku-5-5"));
-        assert!(!listed.contains("claude-haiku-4-5"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7635,209 +6179,6 @@ mod tests {
         );
         assert!(catalog_model("antigravity/").is_none());
         assert!(catalog_model("antigravity/../x").is_none());
-    }
-
-    #[test]
-    fn november_2026_refresh_routes_new_ids_with_wire_casing_and_limits() {
-        let cases = [
-            (
-                "gpt-6.1-terra",
-                ProviderId::OpenAiCodex,
-                "gpt-6.1-terra",
-                500_000,
-            ),
-            (
-                "gpt-6.1-sol",
-                ProviderId::OpenAiCodex,
-                "gpt-6.1-sol",
-                500_000,
-            ),
-            (
-                "haiku",
-                ProviderId::ClaudeCode,
-                "claude-haiku-5-5",
-                1_000_000,
-            ),
-            (
-                "claude-haiku-4-5",
-                ProviderId::ClaudeCode,
-                "claude-haiku-4-5",
-                200_000,
-            ),
-            (
-                "deepseek-flash",
-                ProviderId::DeepSeek,
-                "deepseek-flash",
-                DEEPSEEK_CONTEXT_WINDOW,
-            ),
-            (
-                "minimax-m3.1-flash",
-                ProviderId::MiniMax,
-                "MiniMax-M3.1-Flash",
-                200_000,
-            ),
-            ("MiniMax-M3", ProviderId::MiniMax, "MiniMax-M3", 1_000_000),
-            (
-                "kimi-k3.1-pro",
-                ProviderId::Kimi,
-                "kimi-k3.1-pro",
-                KIMI_K3_CONTEXT_WINDOW,
-            ),
-            ("glm-5-1", ProviderId::Glm, "glm-5.1", 200_000),
-            (
-                "gemini-3-8-flash",
-                ProviderId::Google,
-                "gemini-3.8-flash",
-                1_000_000,
-            ),
-        ];
-        for (alias, provider, model, window) in cases {
-            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.provider, provider, "{alias}");
-            assert_eq!(s.model, model, "{alias}");
-            assert_eq!(s.context_window, window, "{alias}");
-        }
-        assert_eq!(
-            minimax_api_casing("minimax-m3.1-flash"),
-            "MiniMax-M3.1-Flash"
-        );
-        assert_eq!(minimax_api_casing("minimax-m2.7"), "MiniMax-M2.7");
-        let pinned = resolve_model_selection(&env(&[
-            ("OCEAN_PROVIDER", "minimax"),
-            ("OCEAN_MODEL", "MiniMax-M3"),
-        ]))
-        .unwrap();
-        assert_eq!(pinned.model, "MiniMax-M3");
-        assert_eq!(pinned.context_window, 1_000_000);
-        assert!(openai_uses_responses("gpt-6.1-terra"));
-        assert_eq!(
-            model_effort_levels("gpt-6.1-terra"),
-            &["off", "low", "medium", "high", "xhigh", "max"]
-        );
-        assert_eq!(
-            model_effort_levels("claude-fable-5-2"),
-            &["low", "medium", "high", "xhigh", "max"]
-        );
-        assert_eq!(
-            model_effort_levels("gemini-4-argon"),
-            &["low", "medium", "high"]
-        );
-
-        let routes = model_routes();
-        for (id, window) in [
-            ("gpt-6.3-astra", 272_000),
-            ("gpt-6.2-sol", 500_000),
-            ("gpt-6.2-astra", 272_000),
-            ("gpt-reserve", 272_000),
-            ("codex-auto-review", 272_000),
-        ] {
-            let qualified = format!("openai-codex/{id}");
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &qualified)])).unwrap();
-            assert_eq!(selection.provider, ProviderId::OpenAiCodex);
-            assert_eq!(selection.model, id);
-            assert_eq!(selection.base_url, CODEX_BASE_URL);
-            assert_eq!(
-                (selection.context_window, selection.max_output_tokens),
-                (window, 128_000)
-            );
-            let pinned = resolve_model_selection(&env(&[
-                ("OCEAN_PROVIDER", "openai-codex"),
-                ("OCEAN_MODEL", id),
-            ]))
-            .unwrap();
-            assert_eq!(
-                pinned.context_window,
-                if window == 500_000 { 500_000 } else { 400_000 }
-            );
-            assert!(openai_uses_responses(id), "{id}");
-            assert_eq!(
-                model_effort_levels(id),
-                &["low", "medium", "high", "xhigh", "max"]
-            );
-            let mut matching = routes.iter().filter(|route| route.model_id == id);
-            let route = matching.next().unwrap();
-            assert_eq!(route.id, qualified);
-            assert_eq!(
-                route.effort_levels,
-                ["low", "medium", "high", "xhigh", "max"]
-            );
-            assert!(matching.next().is_none());
-        }
-    }
-
-    #[test]
-    fn codex_provider_pins_preserve_gpt_6_1_catalog_limits() {
-        for model in ["gpt-6.1-sol", "gpt-6.1-terra"] {
-            let bare = resolve_model_selection(&env(&[("OCEAN_MODEL", model)])).unwrap();
-            assert_eq!(
-                (bare.context_window, bare.max_output_tokens),
-                (500_000, 128_000)
-            );
-            let qualified = format!("openai-codex/{model}");
-            assert_eq!(
-                resolve_model_selection(&env(&[("OCEAN_MODEL", &qualified)])).unwrap(),
-                bare
-            );
-            for provider in ["openai-codex", "codex"] {
-                let pinned = resolve_model_selection(&env(&[
-                    ("OCEAN_PROVIDER", provider),
-                    ("OCEAN_MODEL", model),
-                ]))
-                .unwrap();
-                assert_eq!(pinned, bare, "{provider}/{model}");
-            }
-            for (provider, expected) in [
-                ("openai", ProviderId::OpenAi),
-                ("openai-chatgpt", ProviderId::OpenAiChatGpt),
-            ] {
-                let pinned = resolve_model_selection(&env(&[
-                    ("OCEAN_PROVIDER", provider),
-                    ("OCEAN_MODEL", model),
-                ]))
-                .unwrap();
-                assert_eq!(pinned.provider, expected);
-                assert_eq!(pinned.model, model);
-                assert_eq!(
-                    (pinned.context_window, pinned.max_output_tokens),
-                    (1_050_000, 128_000)
-                );
-            }
-        }
-        for provider in ["openai-codex", "codex"] {
-            for model in ["gpt-6-sol", "gpt-5.6-sol", "future-model"] {
-                let pinned = resolve_model_selection(&env(&[
-                    ("OCEAN_PROVIDER", provider),
-                    ("OCEAN_MODEL", model),
-                ]))
-                .unwrap();
-                assert_eq!(pinned.provider, ProviderId::OpenAiCodex);
-                assert_eq!(pinned.model, model);
-                assert_eq!(
-                    (pinned.context_window, pinned.max_output_tokens),
-                    (400_000, 128_000)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn retired_codex_ids_stay_routable_but_leave_the_menu_and_fallback() {
-        // Codex rejects these three for ChatGPT accounts (400, verified live
-        // 2026-10-02). A session pinned to one must still resolve — the
-        // selection-time failover then routes it — but the picker and the
-        // default fallback order must not steer anyone onto a dead id.
-        let listed: std::collections::BTreeSet<String> =
-            known_models().into_iter().map(|m| m.id).collect();
-        for id in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"] {
-            let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
-            assert_eq!(sel.provider, ProviderId::OpenAiCodex, "{id}");
-            assert_eq!(sel.model, id);
-            assert!(!listed.contains(id), "{id} must be off the menu");
-        }
-        assert!(listed.contains("gpt-6.1-terra"));
-        assert!(listed.contains("gpt-6-astra"));
-        assert!(DEFAULT_FALLBACK_ORDER.contains(&"gpt-6-astra"));
-        assert!(!DEFAULT_FALLBACK_ORDER.contains(&"gpt-5.4"));
     }
 
     #[test]
