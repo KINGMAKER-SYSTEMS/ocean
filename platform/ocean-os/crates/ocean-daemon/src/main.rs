@@ -20758,7 +20758,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let mut state = isolated_room_fixture_state(&tmp);
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
-        std::env::set_var("OCEAN_YOLO", "0");
+        let _approvals_on = yolo_settings::YoloEnvHere::set("0");
         let file = tmp.path().join("written.txt");
         Arc::get_mut(&mut state.runtime)
             .expect("runtime not yet shared")
@@ -22168,13 +22168,13 @@ esac
     #[tokio::test]
     async fn voice_turn_without_token_and_no_yolo_fails_fast_not_hang() {
         let _guard = process_env_guard_async().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_YOLO"]);
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR"]);
 
         // Force operator policy OFF: no persisted file (fresh config dir) and
-        // OCEAN_YOLO explicitly off, so `effective_yolo()` is false.
+        // OCEAN_YOLO off for this test, so `effective_yolo()` is false.
         let tmp = tempfile::tempdir().unwrap();
         env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        env::set_var("OCEAN_YOLO", "0");
+        let _yolo_off = yolo_settings::YoloEnvHere::set("0");
         assert!(!effective_yolo(), "test precondition: yolo must be off");
 
         let state = permission_test_state();
