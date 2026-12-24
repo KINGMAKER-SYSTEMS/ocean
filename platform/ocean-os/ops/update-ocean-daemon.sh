@@ -2,16 +2,19 @@
 # Keep the supervised Ocean daemon current with reviewed main (#499).
 #
 # Runs from launchd or a systemd --user timer.
-# Each run is idempotent and fails closed: nothing is restarted unless main is
-# ahead of the installed revision AND its required checks are green AND a
+# Each run is idempotent and fails closed: no new version is installed unless main
+# is ahead of the installed revision AND its required checks are green AND a
 # release binary actually builds AND the daemon is idle (or fully unreachable). A failed build or
 # promotion rejects that sha. A failed promotion also attempts verified rollback.
+# A finished build waits up to a day for an idle daemon; a newer main does not replace it.
+# A dead daemon is restarted on the installed version when no new one can be built.
 #
 # Install layout (shared with ops/install-ocean-daemon.sh):
 #   ~/.local/libexec/ocean-daemon/ocean-daemon-<full-sha>   immutable artifacts
 #   ~/.local/libexec/ocean-daemon/current                    -> artifact
 #   ~/.local/libexec/ocean-daemon/launch.sh                  exec's current
 #   ~/.local/libexec/ocean-daemon/update/state.json          last update result
+#   ~/.local/libexec/ocean-daemon/update/pending             last finished build, until it is installed or dropped
 #   ~/.local/libexec/ocean-daemon/update/log                 rolling updater log
 set -euo pipefail
 umask 077
@@ -22,6 +25,7 @@ LIBEXEC="$HOME/.local/libexec/ocean-daemon"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE_DIR="$LIBEXEC/update"
 STATUS="$STATE_DIR/state.json"
+PENDING="$STATE_DIR/pending"
 LOG="$STATE_DIR/log"
 # The SAME lock ops/install-ocean-daemon.sh holds. Both entry points promote,
 # restart, roll back and retire the same `current` selection, so they must be
@@ -30,12 +34,13 @@ LOG="$STATE_DIR/log"
 LOCK="$LIBEXEC/.install-lock"
 # Serialises checkout, checks and artifact preparation, then releases before idle.
 RUN_LOCK="$STATE_DIR/.lock"
-REPO="${OCEAN_UPDATE_REPO:-$HOME/dev/ocean}"   # private source checkout, never the daemon's cwd
+REPO="${OCEAN_UPDATE_REPO:-$HOME/.local/share/ocean-daemon/src}"   # private source checkout, never the daemon's cwd
 SOURCE_URL="${OCEAN_UPDATE_ORIGIN:-https://github.com/KINGMAKER-SYSTEMS/ocean.git}"
 # Optional: `owner/repo` for the GitHub status API. Defaults from the origin URL.
 # A token is never required for public repositories; set GITHUB_TOKEN in the
 # plist EnvironmentVariables block for a private fork.
-BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
+MIN_AGE="${OCEAN_UPDATE_MIN_AGE:-21600}"              # seconds after an update before the next build
+MIN_FREE_KB=$((10 * 1024 * 1024))                     # free space a build needs
 IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-900}"    # seconds to wait for idle: the floor drains a host 15 min at most
 HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"    # seconds to come up healthy
 GUARD_TIMEOUT="${OCEAN_UPDATE_GUARD_TIMEOUT:-150}"     # longer than the delete guard's own self-test limit
@@ -56,7 +61,12 @@ if [[ ! -f "$HELPER" || ! -r "$HELPER" ]]; then
   exit 69
 fi
 source "$HELPER"
-ALLOW_UNREACHABLE_RECOVERY=1
+# curl: connection refused, empty reply, reset. Nothing serves the address.
+DEAD="7 52 56"
+# A timeout (28) can also be an overloaded daemon in the middle of a turn. It may
+# get a new version, or a restart when main is installed already, but it is left
+# alone while a newer main cannot be built.
+UNREACHABLE="$DEAD 28"
 
 mkdir -p "$STATE_DIR"
 if ! mkdir "$RUN_LOCK" 2>/dev/null; then
@@ -113,6 +123,17 @@ installed_sha() {
   basename "$target" | sed -n 's/^ocean-daemon-\([0-9a-f]\{40\}\)$/\1/p'
 }
 
+# The address that the daemon's own service sets, if any.
+service_bind() {
+  if [[ "$SERVICE_MANAGER" == launchd ]]; then
+    plutil -extract EnvironmentVariables.OCEAN_BIND raw -o - "$PLIST_DST"
+  else
+    # systemd prints an assignment with brackets, so any IPv6 address, in quotes.
+    systemctl --user show -p Environment --value "$SYSTEMD_UNIT" |
+      sed -nE 's/(^|.* )"?OCEAN_BIND=([^" ]*).*/\2/p'
+  fi 2>/dev/null
+}
+
 endpoint_matches() {
   local endpoint="$1" rev="$2" deadline="$3" remaining
   remaining=$((deadline - SECONDS))
@@ -146,19 +167,70 @@ wait_healthy() {
 
 wait_for_idle() {
   start_idle_deadline || return 1
-  idle wait "$REPO" "$TARGET"
+  idle wait
+}
+
+dead() {
+  local status=0 UNREACHABLE="$DEAD"
+  { start_idle_deadline && idle recheck; } || status=$?
+  (( status == 4 ))
+}
+
+select_target() {
+  TARGET="$1"
+  TARGET_REV="${TARGET:0:12}"
+  DEST_BIN="$LIBEXEC/ocean-daemon-$TARGET"
 }
 
 skip_target() {
   log "SKIP: $TARGET_REV ($1)"
   record skip "$1" "$(installed_sha || true)" "$TARGET"
+  [[ "$1" != checks-unknown ]] || exit 75 # like a failed fetch
   exit 0
+}
+
+main_contains() {
+  git -C "$REPO" merge-base --is-ancestor "$1" refs/remotes/origin/main 2>/dev/null
+}
+
+# Prints the finished build that an earlier run could not install in the last day.
+# It passed every check then, so only what can change since is checked again.
+waiting_build() {
+  local sha
+  [[ -n "$(find "$PENDING" -mtime -1 2>/dev/null)" ]] || return 1
+  sha="$(<"$PENDING")"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ && -x "$LIBEXEC/ocean-daemon-$sha" &&
+     ! -f "$STATE_DIR/rejected/$sha" ]] && main_contains "$sha" || return 1
+  # Somebody may have installed a newer version by hand.
+  ! git -C "$REPO" merge-base --is-ancestor "$sha" "$INSTALLED" 2>/dev/null || return 1
+  echo "$sha"
+}
+
+updated_recently() {
+  python3 - "$STATUS" "$MIN_AGE" <<'PY'
+import calendar, json, sys, time
+try:
+    with open(sys.argv[1]) as handle:
+        updated = time.strptime(json.load(handle)["updated_at"], "%Y-%m-%dT%H:%M:%SZ")
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(0 if 0 <= time.time() - calendar.timegm(updated) < int(sys.argv[2]) else 1)
+PY
+}
+
+disk_low() {
+  local free_kb
+  free_kb="$(df -Pk "$REPO" | awk 'NR == 2 { print $4 }')"
+  (( free_kb < MIN_FREE_KB ))
 }
 
 if ! detect_supervisor; then
   record error "supervisor-unavailable-or-ambiguous"
   exit 69
 fi
+# A daemon that listens elsewhere must not look dead.
+BIND="${OCEAN_UPDATE_BIND:-$(service_bind || true)}"
+BIND="${BIND:-127.0.0.1:4780}"
 
 # --- 0. Is there anything to do? ---------------------------------------------
 INSTALLED="$(installed_sha || true)"
@@ -202,17 +274,22 @@ if ! git -C "$REPO" fetch --quiet origin main 2>/dev/null; then
   record skip "fetch-failed" "$INSTALLED" ""
   exit 75
 fi
-TARGET="$(git -C "$REPO" rev-parse origin/main)"
-TARGET_REV="${TARGET:0:12}"
-if [[ "$TARGET" == "$INSTALLED" ]] &&
+MAIN="$(git -C "$REPO" rev-parse origin/main)"
+WAITING="$(waiting_build)" || rm -f "$PENDING"
+if [[ "$MAIN" == "$INSTALLED" ]] &&
    wait_healthy "${INSTALLED:0:12}" 3; then
-  record current "main-equals-installed" "$INSTALLED" "$TARGET"
+  record current "main-equals-installed" "$INSTALLED" "$MAIN"
   exit 0
 fi
 
+select_target "${WAITING:-$MAIN}"
+[[ -z "$WAITING" ]] || log "==> $TARGET_REV is built already and waits for an idle daemon"
+HOLD="" # why main is not built now
+
 # A dead daemon already on main needs recovery, not another build.
-DEST_BIN="$LIBEXEC/ocean-daemon-$TARGET"
-if [[ "$TARGET" != "$INSTALLED" ]]; then
+if [[ -z "$WAITING" && "$MAIN" != "$INSTALLED" ]]; then
+# One update in MIN_AGE seconds is enough, unless the daemon is dead: main may hold the fix.
+if updated_recently && ! dead; then skip_target updated-recently; fi
 # --- 1. Did main's required checks pass? --------------------------------------
 # Derive `owner/repo` from the origin URL. Pure bash: BSD sed cannot do the
 # non-greedy split, and a greedy capture would leave `.git` on the slug.
@@ -266,22 +343,20 @@ PY
 else
   rm -f "$CHECKS_JSON"
 fi
-case "$CHECK_STATE" in
-  green) ;;
-  pending) log "SKIP: $TARGET_REV checks pending"; record skip "checks-pending" "$INSTALLED" "$TARGET"; exit 0 ;;
-  failed) log "SKIP: $TARGET_REV required checks failed; not retrying this sha"; record skip "checks-failed" "$INSTALLED" "$TARGET"; exit 0 ;;
-  *) log "SKIP: cannot read check status for $TARGET_REV"; record skip "checks-unknown" "$INSTALLED" "$TARGET"; exit 75 ;;
-esac
+[[ "$CHECK_STATE" == green ]] || HOLD="checks-$CHECK_STATE"
 
 # A sha whose build or first boot previously failed is never retried while it
 # stays main: a broken main should not crash-loop the updater into a rebuild
 # every 10 minutes. Fixing main produces a new sha, which IS picked up.
-if [[ -f "$STATE_DIR/rejected/$TARGET" ]]; then
-  log "SKIP: $TARGET_REV was rejected earlier; waiting for a new main"
-  record skip "sha-rejected" "$INSTALLED" "$TARGET"
-  exit 0
-fi
+if [[ -z "$HOLD" && -f "$STATE_DIR/rejected/$TARGET" ]]; then HOLD=sha-rejected; fi
+# A full disk fails a good build, which would then never be retried either.
+if [[ -z "$HOLD" ]] && disk_low; then HOLD=disk-low; fi
 
+if [[ -n "$HOLD" ]]; then
+  # Only a dead daemon is restarted now, on the installed version.
+  UNREACHABLE="$DEAD"
+  dead || skip_target "$HOLD"
+else
 # --- 2. Build a release binary from main --------------------------------------
 BUILD_LOG="$STATE_DIR/build-$TARGET_REV.log"
 log "==> building $TARGET_REV (release, legacy-chromium, locked)"
@@ -373,7 +448,9 @@ if ! publish_artifact "$BIN" "$DEST_BIN"; then
   record skip "artifact-collision" "$INSTALLED" "$TARGET"
   exit 65
 fi
+echo "$TARGET" > "$PENDING"
 record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
+fi
 fi
 rmdir "$RUN_LOCK"
 trap - EXIT
@@ -383,8 +460,6 @@ WAIT_STATUS=0
 wait_for_idle || WAIT_STATUS=$?
 case "$WAIT_STATUS" in
   0|4) ;; # idle, or all activity/health endpoints unreachable
-  2) skip_target target-superseded ;;
-  3) skip_target target-unverified ;;
   *)
     log "SKIP: daemon not verified idle after ${IDLE_MAX_WAIT}s; will retry next run"
     record skip "busy-after-wait" "$(installed_sha || true)" "$TARGET"
@@ -423,8 +498,6 @@ if [[ ! -x "$PREVIOUS_BIN" ]]; then
   record error "previous-artifact-missing" "$INSTALLED" "$TARGET"
   exit 70
 fi
-[[ "$TARGET" == "$INSTALLED" || ! -f "$STATE_DIR/rejected/$TARGET" ]] || skip_target sha-rejected
-[[ -x "$DEST_BIN" ]] || skip_target artifact-missing
 
 if ! service_enabled; then
   log "SKIP: daemon label disabled or override unknown; refusing to restart"
@@ -456,9 +529,15 @@ if (( RECHECK_STATUS != 0 && RECHECK_STATUS != 4 )); then
   record skip "busy-at-promotion" "$INSTALLED" "$TARGET"
   exit 0
 fi
-MAIN="$(git -C "$REPO" rev-parse --verify refs/remotes/origin/main 2>/dev/null)" ||
-  skip_target target-unverified
-[[ "$MAIN" == "$TARGET" ]] || skip_target target-superseded
+if [[ -n "$HOLD" ]]; then
+  [[ "$RECHECK_STATUS" == 4 ]] || skip_target "$HOLD" # it came back by itself
+  select_target "$INSTALLED"
+fi
+if [[ "$TARGET" != "$INSTALLED" ]]; then
+  [[ ! -f "$STATE_DIR/rejected/$TARGET" ]] || skip_target sha-rejected
+  main_contains "$TARGET" || skip_target target-superseded
+fi
+[[ -x "$DEST_BIN" ]] || skip_target artifact-missing
 
 if [[ "$SERVICE_MANAGER" == launchd && "$JOB_STATUS" == 113 && "$RECHECK_STATUS" != 4 ]]; then
   record error "job-not-loaded" "$INSTALLED" "$TARGET"

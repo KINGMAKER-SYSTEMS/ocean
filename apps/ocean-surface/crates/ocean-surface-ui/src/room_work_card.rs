@@ -17,6 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::Daemon;
 use crate::model::{Block, Role, Turn};
+use crate::permission::PermissionDetail;
 use crate::rooms::{name_initials, RoomAgentRun, RoomAgentRunState, RoomMailDraftCard, Rooms};
 
 /// Short status label for a run state (no instructional copy).
@@ -325,35 +326,53 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
                     })}
                     </div>
                     {draft.map(|draft| mail_draft_preview(*draft))}
-                    {pending.map(|p| {
-                        let allow_p = p.clone();
-                        let deny_p = p.clone();
-                        view! {
-                        <div class="room-card__approval" role="group" aria-label="Permission request">
-                            <span class="room-card__approval-tool">{p.tool_label}</span>
-                            <button
-                                class="room-card__decide room-card__decide--allow"
-                                type="button"
-                                aria-label="Approve"
-                                title="Approve"
-                                disabled=move || deciding.get()
-                                on:click=move |_| decide(allow_p.clone(), true)
-                            >
-                                <crate::icons::Check />
-                            </button>
-                            <button
-                                class="room-card__decide room-card__decide--deny"
-                                type="button"
-                                aria-label="Deny"
-                                title="Deny"
-                                disabled=move || deciding.get()
-                                on:click=move |_| decide(deny_p.clone(), false)
-                            >
-                                <crate::icons::Close />
-                            </button>
-                        </div>
+                    // Keyed: the next question gets new buttons, so a second click
+                    // on these cannot answer it.
+                    <For
+                        each=move || pending.clone()
+                        key=|p| p.permission_id.clone()
+                        children=move |p| {
+                            let allow_p = p.clone();
+                            let deny_p = p.clone();
+                            let details: Vec<String> =
+                                p.details.iter().flat_map(PermissionDetail::lines).collect();
+                            view! {
+                                {(!details.is_empty()).then(|| view! {
+                                    <div class="room-card__call">
+                                        {crate::components::call_details(details)}
+                                    </div>
+                                })}
+                                <div
+                                    class="room-card__approval"
+                                    class:needs-person=p.person_required
+                                    role="group"
+                                    aria-label="Permission request"
+                                >
+                                    <span class="room-card__approval-tool">{p.tool_label}</span>
+                                    <button
+                                        class="room-card__decide room-card__decide--allow"
+                                        type="button"
+                                        aria-label="Approve"
+                                        title="Approve"
+                                        disabled=move || deciding.get()
+                                        on:click=move |_| decide(allow_p.clone(), true)
+                                    >
+                                        <crate::icons::Check />
+                                    </button>
+                                    <button
+                                        class="room-card__decide room-card__decide--deny"
+                                        type="button"
+                                        aria-label="Deny"
+                                        title="Deny"
+                                        disabled=move || deciding.get()
+                                        on:click=move |_| decide(deny_p.clone(), false)
+                                    >
+                                        <crate::icons::Close />
+                                    </button>
+                                </div>
+                            }
                         }
-                    })}
+                    />
                     {move || decide_error.get().map(|e| view! {
                         <div class="room-card__error room-card__error--decide" role="alert">{e}</div>
                     })}
@@ -457,6 +476,16 @@ mod tests {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         );
+    }
+
+    #[test]
+    fn the_call_a_person_allows_is_shown_above_the_buttons() {
+        let source = include_str!("room_work_card.rs");
+        let (_, card) = source.split_once("key=|p| p.permission_id").unwrap();
+        let (call, buttons) = card.split_once(r#"class="room-card__approval""#).unwrap();
+        assert!(call.contains("crate::components::call_details(details)"));
+        assert!(buttons.contains("class:needs-person=p.person_required"));
+        assert!(buttons.contains("decide(allow_p.clone(), true)"));
     }
 
     #[test]

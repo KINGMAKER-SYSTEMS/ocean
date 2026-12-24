@@ -23,9 +23,9 @@ use ocean_agent_sdk::{
 };
 use ocean_core::{
     CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
-    PermissionDecision, PermissionDecisionRequest, PermissionId, PermissionMode,
-    PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse, RequestId,
-    RulesFile, SessionDiff, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
+    PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
+    PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse,
+    RequestId, RulesFile, SessionDiff, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -974,6 +974,7 @@ impl DaemonClient {
         &self,
         permission_id: PermissionId,
         allow: bool,
+        by_person: bool,
         decision_token: Option<String>,
     ) -> Result<(), String> {
         let decision = if allow {
@@ -985,8 +986,10 @@ impl DaemonClient {
             permission_id,
             decision,
             decision_token,
+            by_person,
         };
-        self.http
+        let response = self
+            .http
             .post(format!(
                 "{}/v1/permissions/{permission_id}/decision",
                 self.base
@@ -994,9 +997,15 @@ impl DaemonClient {
             .json(&body)
             .send()
             .await
-            .and_then(|r| r.error_for_status())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(response
+            .json::<PermissionControlResponse>()
+            .await
+            .map_or_else(|_| status.to_string(), |refusal| refusal.message))
     }
 
     /// Fetch the daemon-owned global approval policy for `/permissions`.
@@ -3853,6 +3862,87 @@ pub(crate) mod tests {
         assert_eq!(
             other_only["event"]["payload"],
             serde_json::json!({ "selected": [], "other": "somewhere else" })
+        );
+    }
+
+    /// An older daemon renamed the first chat when it continued a turn after a
+    /// restart, so only its typed messages say that it is a person's.
+    #[tokio::test]
+    async fn resume_sessions_tags_a_chat_by_the_daemons_message_count() {
+        let row = |n: u128, title: &str| {
+            serde_json::json!({
+                "id": uuid::Uuid::from_u128(n), "model": "fake-ok", "turns": 5, "title": title,
+                "workspace_root": "/w/app", "updated_ms": 1, "client_type": "ocean-daemon-restart",
+            })
+        };
+        let mut typed = row(2, "typed");
+        typed["user_messages"] = 5.into();
+        let page = serde_json::json!({"ok": true, "sessions": [typed, row(1, "uncounted")]});
+        let (client, server) = prepared_daemon(vec![("200 OK", page.to_string())]).await;
+        let found = client.resume_sessions(Path::new("/w/app"), true).await;
+        server.await.unwrap();
+        let tags: Vec<_> = found
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|session| {
+                let tag = crate::shell::sessions::session_row_tag(session);
+                (session.title.clone(), session.user_messages, tag)
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                ("typed".into(), 5, "chat".into()),
+                ("uncounted".into(), 0, "headless".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_says_who_made_it_and_a_refusal_keeps_the_daemons_words() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let permission_id = PermissionId::new_v4();
+        let refusal = PermissionControlResponse {
+            ok: false,
+            permission_id,
+            message: "A person has to answer this.".into(),
+            error: Some("needs_person".into()),
+        };
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let captured = read_http_request(&mut socket).await;
+            let body = serde_json::to_string(&refusal).unwrap();
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            captured
+        });
+
+        let refused = DaemonClient::new(&format!("http://{address}"))
+            .unwrap()
+            .permission_decision(permission_id, true, true, Some("token".into()))
+            .await;
+
+        assert_eq!(refused.unwrap_err(), "A person has to answer this.");
+        let (request_line, body) = server.await.unwrap();
+        assert_eq!(
+            request_line,
+            format!("POST /v1/permissions/{permission_id}/decision HTTP/1.1")
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "permission_id": permission_id,
+                "decision": "allow",
+                "decision_token": "token",
+                "by_person": true,
+            })
         );
     }
 

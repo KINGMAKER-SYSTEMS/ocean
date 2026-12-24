@@ -236,13 +236,13 @@ gmp-place-search {
 
 .video-embed--unknown {
   padding: 12px;
+  font-family: var(--mono);
+  font-size: 12px;
   word-break: break-all;
 }
 
-.video-embed--unknown a {
+.video-embed a {
   color: var(--accent);
-  font-family: var(--mono);
-  font-size: 12px;
   text-decoration: none;
 }
 

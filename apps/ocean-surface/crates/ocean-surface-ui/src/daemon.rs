@@ -39,6 +39,7 @@ use crate::agent_events_reset::{
 };
 use crate::canvas::CanvasContext;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
+use crate::permission::{permission_details, PermissionDetail};
 
 mod session_pages;
 
@@ -1175,8 +1176,10 @@ pub struct PendingPermission {
     pub session_id: String,
     pub tool: String,
     pub reason: String,
-    /// Pretty-printed args summary for display.
-    pub args_summary: String,
+    /// Every field of the call, one entry per line of text.
+    pub details: Vec<String>,
+    /// Only a person who saw the details may allow this one.
+    pub person_required: bool,
     /// True once a decision POST is in flight, so the buttons can disable.
     pub deciding: bool,
     /// The daemon request id that raised this gate. The daemon mints
@@ -1420,6 +1423,8 @@ enum ControlEvent {
         reason: String,
         #[serde(default)]
         args: Value,
+        #[serde(default)]
+        person_required: bool,
     },
     PermissionDecision {
         #[serde(default)]
@@ -2843,6 +2848,27 @@ struct PermissionStatusWire {
     reason: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    person_required: bool,
+}
+
+impl PermissionStatusWire {
+    fn into_card(self, session_id: &str) -> PendingPermission {
+        PendingPermission {
+            permission_id: self.permission_id,
+            session_id: session_id.to_string(),
+            tool: self.tool,
+            reason: self.reason,
+            details: detail_lines(&self.args),
+            person_required: self.person_required,
+            deciding: false,
+            // Carry the originating request id so decision authority can
+            // be resolved per card; `actionable` is stamped on apply from
+            // the local authority map (TASK-44, finding 4).
+            request_id: self.request_id,
+            actionable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3790,7 +3816,10 @@ impl Daemon {
     /// verify the decision comes from this surface and not a sniffed replay.
     /// On success the entry is removed; the daemon also broadcasts a
     /// `permission_decision` frame which removes it too (whichever lands first).
-    pub fn decide_permission(&self, permission_id: String, allow: bool) {
+    ///
+    /// `by_person` belongs only to a click on the card that shows the whole call:
+    /// the daemon lets nothing else allow a call that needs a person.
+    pub fn decide_permission(&self, permission_id: String, allow: bool, by_person: bool) {
         let url = self.url.get_untracked();
         let status = self.status;
         let pending = self.permission_view;
@@ -3859,12 +3888,7 @@ impl Daemon {
             );
             // Replay the request-bound decision token so the daemon's OCEAN-185
             // gate can verify this decision came from the turn submitter.
-            let decision = if allow { "allow" } else { "deny" };
-            let body = json!({
-                "permission_id": permission_id,
-                "decision": decision,
-                "decision_token": token,
-            });
+            let body = permission_decision_body(&permission_id, allow, by_person, &token);
             let res = Request::post(&post_url)
                 .header("content-type", "application/json")
                 .json(&body);
@@ -4311,11 +4335,10 @@ impl Daemon {
     }
 
     /// Send a voice-orb transcript. Identical to [`send_prompt`] except the turn
-    /// is tagged `client_type="leo-voice"` so the daemon's voice system prompt
-    /// (`voice_surface_prompt`, routed on `client_type == "leo-voice"`) applies —
-    /// concise, speakable replies with no visual components. Without this the
-    /// transcript would be tagged `surface-web`/`surface-extension` like a typed
-    /// message and that voice guidance would be unreachable (OCEAN-181).
+    /// is tagged `client_type="leo-voice"`, so the agent is told that its reply
+    /// is read aloud. Without this the transcript would be tagged
+    /// `surface-web`/`surface-extension` like a typed message and the agent would
+    /// not know (OCEAN-181).
     pub fn send_voice_prompt(&self, prompt: String) {
         if prompt.trim().is_empty() {
             return;
@@ -7874,19 +7897,7 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
                 .permissions
                 .into_iter()
                 .filter(|permission| permission.session_id.as_deref() == Some(self.session_id))
-                .map(|permission| PendingPermission {
-                    permission_id: permission.permission_id,
-                    session_id: self.session_id.to_string(),
-                    tool: permission.tool,
-                    reason: permission.reason,
-                    args_summary: summarize_args(&permission.args),
-                    deciding: false,
-                    // Carry the originating request id so decision authority can
-                    // be resolved per card; `actionable` is stamped on apply from
-                    // the local authority map (TASK-44, finding 4).
-                    request_id: permission.request_id,
-                    actionable: false,
-                })
+                .map(|permission| permission.into_card(self.session_id))
                 .collect())
         }
         .boxed_local()
@@ -7977,6 +7988,7 @@ fn apply_control_event(
             tool,
             reason,
             args,
+            person_required,
         } => {
             // Hard session isolation, matching the agent stream: a frame must
             // carry exactly the active session id, else drop it.
@@ -7998,7 +8010,8 @@ fn apply_control_event(
                 session_id: active_session_id.to_string(),
                 tool: tool.clone(),
                 reason: reason.clone(),
-                args_summary: summarize_args(args),
+                details: detail_lines(args),
+                person_required: *person_required,
                 deciding: false,
                 request_id: request_id.clone(),
                 actionable,
@@ -8192,25 +8205,25 @@ fn summarize_surface_patch(patch: &SurfacePatch) -> String {
     }
 }
 
-/// Render the tool's args JSON into a compact, human-readable summary for the
-/// approval card. Objects render as `key: value` lines; everything else is
-/// pretty-printed. Kept short so the card stays scannable.
-fn summarize_args(args: &Value) -> String {
-    match args {
-        Value::Null => String::new(),
-        Value::Object(map) if !map.is_empty() => map
-            .iter()
-            .map(|(k, v)| {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                format!("{k}: {val}")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    }
+fn permission_decision_body(
+    permission_id: &str,
+    allow: bool,
+    by_person: bool,
+    token: &str,
+) -> Value {
+    json!({
+        "permission_id": permission_id,
+        "decision": if allow { "allow" } else { "deny" },
+        "decision_token": token,
+        "by_person": by_person,
+    })
+}
+
+fn detail_lines(args: &Value) -> Vec<String> {
+    permission_details(args)
+        .iter()
+        .flat_map(PermissionDetail::lines)
+        .collect()
 }
 
 /// Take back the user row a refused send had just echoed, returning its text.
@@ -8681,9 +8694,9 @@ fn parse_data_url(data_url: &str) -> Option<TurnImage> {
     })
 }
 
-/// `client_type` for voice-orb turns. The daemon routes its concise, speakable,
-/// no-visual-components voice system prompt (`voice_surface_prompt`) on exactly
-/// this string, so it must stay in lockstep with the daemon (OCEAN-181).
+/// `client_type` for voice-orb turns. The daemon finds the text about spoken
+/// replies under exactly this name, so it must stay in lockstep with the
+/// daemon's `ocean_core::clients` (OCEAN-181).
 pub(crate) const VOICE_CLIENT_TYPE: &str = "leo-voice";
 
 /// The surface identity sent to the daemon as `client_type`, so the agent's
@@ -10343,7 +10356,8 @@ mod tests {
             session_id: session.into(),
             tool: "bash".into(),
             reason: "run check".into(),
-            args_summary: String::new(),
+            details: vec![],
+            person_required: false,
             deciding: false,
             request_id: request_id.map(str::to_string),
             actionable: false,
@@ -12026,19 +12040,6 @@ mod tests {
     }
 
     #[test]
-    fn summarize_args_renders_object_as_key_value_lines() {
-        let args = serde_json::json!({ "path": "/tmp/x", "contents": "hi" });
-        let summary = summarize_args(&args);
-        assert!(summary.contains("path: /tmp/x"));
-        assert!(summary.contains("contents: hi"));
-    }
-
-    #[test]
-    fn summarize_args_null_is_empty() {
-        assert_eq!(summarize_args(&Value::Null), "");
-    }
-
-    #[test]
     fn thinking_level_values_match_daemon_serialization() {
         // These are the exact lowercase strings the daemon's `ThinkingLevel`
         // serde enum deserializes (off/minimal/low/medium/high/xhigh/max). The
@@ -12360,11 +12361,10 @@ mod tests {
 
     #[test]
     fn voice_client_type_matches_daemon_routing_string() {
-        // OCEAN-181: the daemon routes its concise/speakable voice system prompt
-        // (`voice_surface_prompt`) on `client_type == "leo-voice"` exactly
-        // (ocean-os crates/ocean-agent/src/lib.rs). If this constant drifts, the
-        // voice prompt silently goes unreachable again — the original bug. Lock
-        // it to the literal the daemon checks.
+        // OCEAN-181: the daemon finds the text about spoken replies under the
+        // name `leo-voice` exactly (ocean-os crates/ocean-core/src/clients.rs).
+        // If this constant drifts, that text silently goes unreachable again —
+        // the original bug. Lock it to the literal in the daemon's table.
         assert_eq!(VOICE_CLIENT_TYPE, "leo-voice");
     }
 
@@ -13177,7 +13177,8 @@ mod tests {
                     session_id: "s1".into(),
                     tool: "bash".into(),
                     reason: "test".into(),
-                    args_summary: String::new(),
+                    details: vec![],
+                    person_required: false,
                     deciding: false,
                     request_id: None,
                     actionable: false,
@@ -13384,6 +13385,7 @@ mod tests {
             tool: "bash".to_string(),
             reason: "run".to_string(),
             args: serde_json::Value::Null,
+            person_required: false,
         }
     }
 
@@ -13398,6 +13400,33 @@ mod tests {
             daemon.permission_tombstones,
             &daemon.decision_authority.get_untracked(),
         );
+    }
+
+    #[test]
+    fn a_call_that_needs_a_person_says_so_live_and_after_a_reload() {
+        let call = serde_json::json!({
+            "permission_id": "perm-1",
+            "session_id": "s1",
+            "type": "permission_request",
+            "tool": "land_pr",
+            "reason": "permission required for land_pr",
+            "args": { "number": 7, "reason": "all\ngreen" },
+            "person_required": true
+        });
+        let daemon = wrapper_daemon();
+        drive_frame(&daemon, &serde_json::from_value(call.clone()).unwrap());
+        let live = daemon.permission_view.get_untracked().cards()[0].clone();
+        assert!(live.person_required);
+        assert_eq!(
+            live.details,
+            ["number: 7", "The agent says: all", "  green"]
+        );
+        let reloaded: PermissionStatusWire = serde_json::from_value(call).unwrap();
+        assert_eq!(reloaded.into_card("s1"), live);
+
+        let body = permission_decision_body("perm-1", true, true, "token");
+        assert_eq!(body["decision"], "allow");
+        assert_eq!(body["by_person"], true);
     }
 
     /// Run the real post-fetch commit wrapper with injected fetch results,

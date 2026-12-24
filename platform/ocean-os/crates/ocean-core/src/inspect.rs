@@ -51,14 +51,15 @@ pub struct CacheTokens {
 /// Estimated tokens of each part of a prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextParts {
-    /// Ocean's own instructions, the environment and memory.
+    /// Ocean's own instructions, what it says about the client, the environment
+    /// and memory.
     pub system: u64,
     /// The files `GET /v1/agent/rules` lists, and a folder agent's own
     /// instructions.
     pub rules: u64,
     /// Definitions of the offered tools.
     pub tools: u64,
-    /// What was said, by either side.
+    /// What was said, by either side, and Ocean's notes to the model.
     pub conversation: u64,
     /// Tool calls and their results.
     pub tool_use: u64,

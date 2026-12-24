@@ -308,7 +308,7 @@
             "allowAll"
           ],
           "default": "ask",
-          "description": "How tool permission requests from the agent are handled."
+          "description": "How tool permission requests from the agent are handled. allowAll still asks about a call that needs a person."
         },
         "ocean.injectEditorContext": {
           "type": "boolean",

@@ -1,7 +1,9 @@
 //! What `/context`, `/rules` and `/handoff` read from the runtime.
 
 use super::*;
-use ocean_core::{CacheTokens, ContextBreakdown, DiffFile, FileChange, LineCounts};
+use ocean_core::{
+    CacheTokens, ContextBreakdown, DiffFile, FileChange, LineCounts, CONTINUATION_MARKER,
+};
 use ocean_protocol::AssistantMessageEvent;
 
 /// Answers each request with the next message.
@@ -133,6 +135,36 @@ async fn a_turn_records_what_filled_the_window_at_its_last_answer() {
         provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
     );
     assert_eq!(context_of(&reopened, id), Some(record));
+}
+
+/// `/rules` names the file that takes the place of a client's text, and
+/// `/context` counts what a turn sends of it as rules. Ocean's own text is
+/// neither a file nor a rule.
+#[tokio::test]
+async fn a_file_about_the_client_counts_as_rules() {
+    let config = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let file = config.path().join("assistants/TUI/system.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let answers = (0..2).map(|_| answer(vec![Content::text("done")], usage(9_000, 0, 5)));
+    let rt = answering(config.path(), answers.collect());
+    let id = SessionId::new_v4();
+
+    turn(&rt, id, work.path(), "hi").await;
+    assert_eq!(context_of(&rt, id).unwrap().parts.rules, 0);
+    assert_eq!(rt.rules_files(work.path(), Some("tui")).unwrap(), []);
+
+    std::fs::write(&file, format!("\n{}\n", "f".repeat(60_000))).unwrap();
+    turn(&rt, id, work.path(), "hi").await;
+    let parts = context_of(&rt, id).unwrap().parts;
+    assert!(parts.rules > parts.system, "{parts:?}");
+    let listed = rt.rules_files(work.path(), Some("tui")).unwrap();
+    let [listed] = listed.as_slice() else {
+        panic!("one file, got {listed:?}");
+    };
+    assert_eq!(listed.path, file.display().to_string());
+    assert_eq!((listed.bytes, listed.loaded_bytes), (60_002, 60_000));
+    assert!(rt.rules_files(work.path(), None).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -275,6 +307,8 @@ fn a_handover_holds_what_the_next_session_needs() {
             Message::user_text("[TUI] Retry gives up too early.\nIt should wait longer."),
             Message::Assistant(scripted_assistant("Looking at it.")),
             todo_result("1 [x] find the cause\n2 [ ] add a test — Add test\n"),
+            Message::runtime_note("3 more rounds."),
+            Message::user_text(format!("[TUI] {CONTINUATION_MARKER}\nIt restarted.")),
             Message::user_text("[TUI] Also log each try"),
             Message::Assistant(scripted_assistant(&format!(
                 "`backoff` in {}/src/retry.rs now doubles the wait.\n\
@@ -334,7 +368,14 @@ fn a_handover_holds_what_the_next_session_needs() {
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
-    for absent in ["[TUI]", "find the cause", "Looking at it", "still working"] {
+    for absent in [
+        "[TUI]",
+        "find the cause",
+        "Looking at it",
+        "still working",
+        "more rounds",
+        "restart",
+    ] {
         assert!(!text.contains(absent), "unexpected {absent:?} in:\n{text}");
     }
     assert_eq!(git(&root, &["status", "--porcelain"]), "", "Git ignores it");

@@ -541,11 +541,13 @@ pub enum Action {
     OceanEvent(Box<ocean_core::EventEnvelope>),
     /// Successful `GET /v1/permissions` snapshot, scoped by App before rendering.
     PendingPermissions(Vec<ocean_core::PermissionStatus>),
-    /// Operator decided a pending permission (⌃Y allow / ⌃N deny). The app
-    /// replays the turn's decision token on the POST (OCEAN-185).
+    /// A pending permission was decided. The app replays the turn's decision
+    /// token on the POST (OCEAN-185).
     PermissionDecided {
         permission_id: ocean_core::PermissionId,
         allow: bool,
+        /// The operator pressed ⌃Y/⌃N on the card. False when skip-all decided.
+        by_person: bool,
     },
     /// The operator answered a component card. App posts
     /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].

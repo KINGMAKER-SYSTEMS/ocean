@@ -6,10 +6,13 @@
 //! login with the same model and context. The switch is safe at any round of a
 //! turn because the refused request produced no output.
 //!
-//! A rate-limited login cools down until the provider's reset (or a short
-//! default). A rejected credential stays out of rotation for the daemon's
-//! lifetime. Replacing it makes the login eligible again. A login whose plan
-//! lacks the model does not rest: the turn only stops asking it for that model.
+//! A rate-limited login cools down until the provider's reset, and for a short
+//! default at least. When no ready login takes the request, the pool asks the
+//! resting one that is back first, and a failed request reports the refusal of
+//! the login that is back first: a turn that can wait then waits for the right
+//! one. A rejected credential stays out of rotation for the daemon's lifetime.
+//! Replacing it makes the login eligible again. A login whose plan lacks the
+//! model does not rest: the turn only stops asking it for that model.
 //!
 //! By default each turn starts in priority order. With `OCEAN_ACCOUNT_SPREAD=1`,
 //! a turn instead reserves the next ready login in a daemon-wide per-provider
@@ -30,7 +33,8 @@ use ocean_runtime::types::AgentEvent;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::WeakUnboundedSender;
 
-/// Cooldown for a burst rate limit (a limit that is not a spent plan).
+/// Shortest cooldown for a burst rate limit (a limit that is not a spent plan).
+/// It has already outlasted the request retry.
 const BURST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Cooldown for a spent plan whose reset the provider did not state. Short
 /// enough that a wrong guess costs one refused request, not a lost day.
@@ -113,11 +117,13 @@ impl AccountCooldowns {
         limit: AccountLimit,
         now: Instant,
     ) -> Duration {
-        let wait = match (limit.resets_in_secs, limit.quota_exhausted) {
-            (Some(secs), _) => Duration::from_secs(secs).min(MAX_COOLDOWN),
-            (None, true) => SPENT_DEFAULT_COOLDOWN,
-            (None, false) => BURST_COOLDOWN,
-        };
+        let stated = limit.resets_in_secs.map(Duration::from_secs);
+        let wait = if limit.quota_exhausted {
+            stated.unwrap_or(SPENT_DEFAULT_COOLDOWN)
+        } else {
+            stated.unwrap_or_default().max(BURST_COOLDOWN)
+        }
+        .min(MAX_COOLDOWN);
         self.lock()
             .insert((provider.to_string(), account.to_string()), now + wait);
         wait
@@ -365,27 +371,30 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             self.without_model()
                 .contains(&(account.label.clone(), model.id.clone()))
         };
-        let ready: Vec<&PoolAccount> = (0..self.accounts.len())
+        let resting = |account: &PoolAccount| {
+            self.cooldowns
+                .cooling_for(&self.provider, &account.label, now)
+        };
+        let mut order: Vec<&PoolAccount> = (0..self.accounts.len())
             .map(|offset| &self.accounts[(self.start_index + offset) % self.accounts.len()])
             .filter(|account| !rejected(account) && !lacks_model(account))
-            .filter(|account| {
-                self.cooldowns
-                    .cooling_for(&self.provider, &account.label, now)
-                    .is_none()
-            })
+            .filter(|account| resting(account).is_none())
             .collect();
-        // If everyone eligible is resting, preserve the existing probe so a
-        // rate limit can reach cross-provider failover. A login whose plan lacks
-        // the model is asked only when there is no other.
-        let order = if ready.is_empty() {
-            let eligible = self.accounts.iter().filter(|account| !rejected(account));
-            let Some(account) = eligible.min_by_key(|account| lacks_model(account)) else {
-                return Err(rejected_error());
-            };
-            vec![account]
-        } else {
-            ready
-        };
+        let ready = order.len();
+        // The resting login that is back first comes last, so that a rate limit
+        // can reach cross-provider failover, or a turn that waits for this login.
+        // A login whose plan lacks the model is asked only when there is no other.
+        let spare = self
+            .accounts
+            .iter()
+            .filter(|account| !rejected(account))
+            .filter(|account| !order.iter().any(|ready| std::ptr::eq(*ready, *account)))
+            .min_by_key(|account| (lacks_model(account), resting(account)))
+            .filter(|account| ready == 0 || !lacks_model(account));
+        order.extend(spare);
+        if order.is_empty() {
+            return Err(rejected_error());
+        }
 
         let preferred = &self.accounts[self.start_index];
         // A login that lacks the model was announced when it refused.
@@ -396,25 +405,25 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             let (reason, resets_in) = if rejected(preferred) {
                 (REJECTED_REASON, None)
             } else {
-                (
-                    "still resting after its limit",
-                    self.cooldowns
-                        .cooling_for(&self.provider, &preferred.label, now),
-                )
+                ("still resting after its limit", resting(preferred))
             };
             self.switched(&preferred.label, &order[0].label, reason, None, resets_in);
         }
 
-        let mut last_error = None;
+        // The refusal of the login that is back first, and how long it rests.
+        let mut refusal = None;
         for (index, account) in order.iter().enumerate() {
             if rejected(account) {
-                last_error.get_or_insert_with(rejected_error);
+                refusal.get_or_insert_with(|| (Duration::MAX, rejected_error()));
                 continue;
             }
-            let attempt = self
-                .open(model, context, &self.options_for(options, account))
-                .await;
-            match attempt {
+            let mut options = self.options_for(options, account);
+            // It most likely refuses again, and another provider may be free.
+            if ready > 0 && index == ready {
+                options.send_once();
+            }
+            let attempt = self.open(model, context, &options).await;
+            let (rest, error) = match attempt {
                 Ok(stream) => {
                     self.cooldowns.clear(&self.provider, &account.label);
                     return Ok(stream);
@@ -439,12 +448,12 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                             "provider rejected login"
                         );
                     }
-                    last_error = Some(rejected_error());
+                    (Duration::MAX, rejected_error())
                 }
                 Err(error) => {
                     let class = error.failure().class;
-                    let (reason, stated) = if let Some(limit) = error.account_limit() {
-                        let wait = self.cooldowns.note_limited(
+                    let (reason, rest, stated) = if let Some(limit) = error.account_limit() {
+                        let rest = self.cooldowns.note_limited(
                             &self.provider,
                             &account.label,
                             limit,
@@ -452,13 +461,13 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                         );
                         let stated = limit
                             .resets_in_secs
-                            .map(|_| wait)
-                            .or(limit.quota_exhausted.then_some(wait));
-                        (limit_reason(&limit), stated)
+                            .map(|_| rest)
+                            .or(limit.quota_exhausted.then_some(rest));
+                        (limit_reason(&limit), rest, stated)
                     } else if class == FailureClass::ModelUnavailable {
                         self.without_model()
                             .insert((account.label.clone(), model.id.clone()));
-                        (MODEL_REASON, None)
+                        (MODEL_REASON, Duration::MAX, None)
                     } else {
                         return Err(error);
                     };
@@ -473,11 +482,14 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                             "no other account for this provider can take the request"
                         );
                     }
-                    last_error = Some(error);
+                    (rest, error)
                 }
+            };
+            if refusal.as_ref().is_none_or(|(first, _)| rest <= *first) {
+                refusal = Some((rest, error));
             }
         }
-        Err(last_error.expect("the order holds at least one account"))
+        Err(refusal.expect("the order holds at least one account").1)
     }
 
     fn uses_http_transport(&self) -> bool {
@@ -852,6 +864,160 @@ mod tests {
         test_stub::set(None);
     }
 
+    /// A turn that can wait asks again after the time in the refusal. With every
+    /// login limited, both the refusal and the next request have to belong to the
+    /// login that is back first.
+    #[tokio::test]
+    async fn a_resting_pool_speaks_for_the_login_that_is_back_first() {
+        fn limited(secs: u64) -> ocean_protocol::Error {
+            ocean_protocol::Error::RetryExhausted {
+                attempts: 1,
+                retry_after: Some(Duration::from_secs(secs)),
+                source: Box::new(ocean_protocol::Error::ProviderError {
+                    status: 429,
+                    body: "slow down".into(),
+                }),
+            }
+        }
+
+        fn backup_is_back_first(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            let main = options.api_key.as_deref() == Some("main-token");
+            Err(limited(if main { 14_400 } else { 100 }))
+        }
+
+        fn main_is_back_first(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") {
+                Err(limited(100))
+            } else {
+                Err(spent())
+            }
+        }
+
+        for (stub, first) in [
+            (backup_is_back_first as test_stub::Stub, "two-token"),
+            (main_is_back_first, "main-token"),
+        ] {
+            take_seen();
+            test_stub::set(Some(stub));
+            let (pool, _rx, _tx) = pool(Arc::new(AccountCooldowns::default()));
+            for asked in [vec!["main-token", "two-token"], vec![first]] {
+                let error = pool
+                    .stream(&model(), &Context::default(), &StreamOptions::default())
+                    .await
+                    .err()
+                    .expect("every login refuses");
+                assert_eq!(error.failure().resets_in, Some(Duration::from_secs(100)));
+                assert_eq!(
+                    take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+                    asked
+                );
+            }
+        }
+        test_stub::set(None);
+    }
+
+    /// A login that already rests when the last ready one refuses can be back much
+    /// sooner than that one.
+    #[tokio::test]
+    async fn a_resting_login_is_asked_after_the_ready_ones() {
+        thread_local! {
+            static ATTEMPTS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        fn backup_is_spent(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            let attempts = options.retry_config.as_ref().map(|c| c.max_attempts);
+            ATTEMPTS.with(|seen| seen.borrow_mut().push(attempts));
+            if options.api_key.as_deref() == Some("main-token") {
+                ok_stream()
+            } else {
+                Err(spent())
+            }
+        }
+
+        fn both_refuse(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") {
+                Err(ocean_protocol::Error::ProviderError {
+                    status: 429,
+                    body: "slow down".into(),
+                })
+            } else {
+                Err(spent())
+            }
+        }
+
+        let main_rests = || {
+            let cooldowns = Arc::new(AccountCooldowns::default());
+            let burst = AccountLimit {
+                quota_exhausted: false,
+                resets_in_secs: None,
+            };
+            cooldowns.note_limited("openai-codex", "main", burst, Instant::now());
+            cooldowns
+        };
+        let asked = || {
+            let seen = take_seen();
+            seen.into_iter().map(|(token, _)| token).collect::<Vec<_>>()
+        };
+
+        take_seen();
+        test_stub::set(Some(backup_is_spent));
+        let (pool, mut rx, _tx) = pool(main_rests());
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_ok());
+        assert_eq!(asked(), ["two-token", "main-token"]);
+        assert_eq!(ATTEMPTS.take(), [None, Some(1)]);
+        assert_eq!(
+            switches(&mut rx).last().unwrap(),
+            &(
+                "2".into(),
+                "main".into(),
+                "usage limit reached".into(),
+                Some(7200)
+            )
+        );
+
+        test_stub::set(Some(both_refuse));
+        let (pool, _rx, _tx) = self::pool(main_rests());
+        let error = pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .err()
+            .expect("both logins refuse");
+        assert_eq!(asked(), ["two-token", "main-token"]);
+        assert_eq!(error.failure().class, FailureClass::RateLimited);
+
+        // Asking a login without the model cannot help while another is ready.
+        let (pool, _rx, _tx) = self::pool(Arc::new(AccountCooldowns::default()));
+        pool.without_model()
+            .insert(("main".into(), "gpt-test".into()));
+        let error = pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .err()
+            .expect("the backup is spent");
+        assert_eq!(asked(), ["two-token"]);
+        assert_eq!(error.failure().class, FailureClass::QuotaSpent);
+        test_stub::set(None);
+    }
+
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(7201)
     }
@@ -1067,7 +1233,7 @@ mod tests {
                 "test-provider",
                 account,
                 AccountLimit {
-                    quota_exhausted: false,
+                    quota_exhausted: true,
                     resets_in_secs: Some(resets_in_secs),
                 },
                 now,
@@ -1087,6 +1253,21 @@ mod tests {
             1
         );
         assert!(cooldowns.cooling(now + Duration::from_secs(3)).is_empty());
+    }
+
+    /// A burst limit reaches the pool after the request retry gave up on it, so
+    /// a short stated wait does not cut the rest short.
+    #[test]
+    fn a_burst_limit_rests_for_a_minute_at_least() {
+        let cooldowns = AccountCooldowns::default();
+        for (stated, rest) in [(None, 60), (Some(5), 60), (Some(14_400), 14_400)] {
+            let limit = AccountLimit {
+                quota_exhausted: false,
+                resets_in_secs: stated,
+            };
+            let rested = cooldowns.note_limited("test-provider", "main", limit, Instant::now());
+            assert_eq!(rested, Duration::from_secs(rest), "{stated:?}");
+        }
     }
 
     #[test]

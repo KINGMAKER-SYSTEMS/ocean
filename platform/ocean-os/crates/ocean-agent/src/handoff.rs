@@ -12,7 +12,9 @@ use ocean_context::{
     extract_claims, reverify, store, ClaimStatus, ExtractCtx, Handoff, ScopeRing,
     TreeSitterResolver, Velocity, WORKTREE,
 };
-use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
+use ocean_core::{
+    DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus, CONTINUATION_MARKER,
+};
 use ocean_protocol::{Content, Message};
 
 use crate::session::{self, Session, COMPACTED_NOTICE};
@@ -269,7 +271,8 @@ fn requests(session: &Session) -> String {
                 MAX_REQUEST_BYTES,
             )
         })
-        .filter(|text| !text.is_empty())
+        // A runtime note has no text, and Ocean itself asked for a continuation.
+        .filter(|text| !text.is_empty() && !text.starts_with(CONTINUATION_MARKER))
         .map(|text| format!("> {}", text.replace('\n', "\n> ")))
         .collect();
     let Some((first, later)) = asked.split_first() else {

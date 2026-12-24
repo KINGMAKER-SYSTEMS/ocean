@@ -84,7 +84,7 @@ pub fn running_in_tauri() -> bool {
 /// shell, decided *before* any `prevent_default`. The three arms are mutually
 /// exclusive and cover every href the Markdown renderer can emit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkTarget {
+pub(crate) enum LinkTarget {
     /// An externally-openable scheme on the native allowlist (`http`, `https`,
     /// `mailto`, `tel`). Intercept the click and hand it to the OS opener.
     External,
@@ -132,7 +132,7 @@ fn has_scheme(href: &str) -> bool {
 /// accident" to WebView navigation.
 ///
 /// [`Blocked`]: LinkTarget::Blocked
-fn classify_link_target(href: &str) -> LinkTarget {
+pub(crate) fn classify_link_target(href: &str) -> LinkTarget {
     // Surrounding whitespace or any control character: never safe to act on.
     if href.trim() != href || href.chars().any(char::is_control) {
         return LinkTarget::Blocked;

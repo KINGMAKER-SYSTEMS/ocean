@@ -59,8 +59,8 @@ fn quoted(text: &str) -> String {
 }
 
 impl Session {
-    /// Mark a session a Room uses, for good, and drop its goal. Every turn
-    /// overwrites the last client and the last turn's origin, so on their own
+    /// Mark a session a Room uses, for good, and drop its goal. A later turn
+    /// can overwrite the client and the last turn's origin, so on their own
     /// they cannot tell that several people post here.
     pub(super) fn settle_room_use(&mut self) {
         self.room_session |= self.client_type.as_deref() == Some(TURN_ORIGIN_ROOM)

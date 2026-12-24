@@ -142,10 +142,15 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   daemon answers. Only when none does are the files on this machine read. Either
   way it offers the sessions that ran in the project root or beneath it, newest
   first, else those of every other workspace with `fell_back_global: true`.
-  Unless `include_all` is set they are chats by the shared
-  `ocean_core::is_interactive_session` rule (a record without a `client_type`
-  needs 2+ real user messages; any cwd under `*/factory/worktrees/*` is headless
-  whatever its client), and the others are counted by kind (`HiddenCounts`).
+  Unless `include_all` is set they are chats, and the others are counted by kind
+  (`HiddenCounts`). Whose chat a record is comes from the shared
+  `ocean_core::classify_session`, and the `[FLAG]` tags stripped from titles read
+  from files and from resumed history come from `ocean_core::clients::is_flag`;
+  keep no list of client names or flags here.
+- In those files, a user row that is a runtime note (`is_runtime_note`, the rule
+  of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
+  message or a history row. A message that carries
+  `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
 - `--session` (`resolve`) matches an id or its prefix against the names of the
   session files and reads only the files that match.
 - Those files are the daemon's own store: `sessions_dir()` is the daemon config
@@ -159,9 +164,6 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   back to the normal startup chooser (`launch_open = true`) with an ephemeral
   bottom-row notice (`"no previous interactive session found"`) set after the
   splash via `App::set_notice`.
-- `CLIENT_TAGS` mirrors every flag `ocean-agent`'s `surface_flag` emits
-  (including `TAURI` for desktop-app turns); add a tag there when the taxonomy
-  grows, or titles read from files and resumed history leak the raw tag.
 - `/resume` opens the resume picker (`Action::OpenResume`); `/sessions` focuses
   the session rail, which lists its sessions when it is shown and on `r`. In the
   picker, typing filters rows by title, cwd, or an id
@@ -463,7 +465,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   panes fall back to the interrupt shortcuts alone, never clipping a label;
   the hint is hidden while an overlay or dictation owns the keys);
   idle and scrolled-idle footers stay blank and the bottom status bar is
-  untouched. Verify: `cargo test --locked -p ocean-tui shell::app`.
+  untouched. Before any of these the footer says when a waiting approval is not
+  wholly on screen (`approval: 12 more lines above`).
+  Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
@@ -538,7 +542,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the daemon confirms effective skip-all, authorize only the request ids already
   pending at that moment and release their pending/later same-turn prompts
   through the normal token-bound decision POST. Clear that authorization at
-  request completion; a stale global display must never approve a new turn.
+  request completion; a stale global display must never approve a new turn, and
+  no mode releases a call that needs a person (`person_required`).
+- Approval cards (`shell/components/approval.rs`) show every field of the call,
+  cut to the panel's width so that each row keeps its bar. `Ctrl+Y`/`Ctrl+N` act
+  only on a card that the last frame showed: the first one on screen, marked `❯`
+  when several wait. With none in view the press scrolls to one. A frame that
+  hides or covers the transcript forgets the cards. A call that needs a person is
+  allowed only one second after all of its rows have been on screen: `Ctrl+Y`
+  brings unread rows into view, and a press inside that second starts it again,
+  because terminals send a held key as a run of presses. `press_approval` is the
+  only code that sends `by_person`.
+  Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).
 - Keep the launch cwd as the active surface root; resuming a session must not overwrite it with a stored session root.

@@ -68,15 +68,17 @@ starts. In the TUI, run `/permissions` and choose:
 - **Manually approve** (`manual`) — pause for every known tool action.
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
-- **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+- **Skip all approvals** (`skip_all`) — run every tool, even unsafe ones, and
+  pause only for [calls that need a person](#calls-that-need-a-person).
   The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
   protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
 already-active request and releases its pending and later same-turn prompts
-through the normal token-bound decision endpoint. That bridge authorization is
-cleared when the request finishes and never applies to a new turn.
+through the normal token-bound decision endpoint, except those for
+[calls that need a person](#calls-that-need-a-person). That bridge authorization
+is cleared when the request finishes and never applies to a new turn.
 
 The call active lane is stricter and independent of that wrapper: every
 `client_type: "call-voice"` turn uses the Voice harness profile, forces
@@ -109,6 +111,33 @@ Permission decisions remain bound to the submitting turn's `decision_token`
 (OCEAN-185). A voice turn without a token is accepted only in effective
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
+
+#### Calls that need a person
+
+A few calls wait for a person who saw what they would do, in every approval mode:
+applying a structural edit, and the room tools that stop, answer, land or pause
+AgentsWorld work. For such a call:
+
+- Every screen that can allow it shows all of its fields: the terminal card, the
+  full card of the web client, the room card, `ocean-rs prompt` and the question
+  in your editor.
+- An Allow is for this one call. The same call asks again, and there is no
+  "allow for the session".
+- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
+  denies it at once.
+- It is denied when nobody answers within ten minutes.
+
+In the terminal, `Ctrl-Y` first moves through a card that is longer than the
+window, and allows the call once all of it has been on screen for a second.
+
+A client that does not know this rule yet gets `409` with
+`"error": "needs_person"` for its Allow, and the call keeps waiting. Update or
+reload that client, then answer there.
+
+This stops automatic and blind answers. It is not a security boundary: the
+client says that a person answered (`by_person`), and a program running as you on
+this computer can still claim to be a person.
 
 #### `OCEAN_ALLOWED_ORIGINS` — CORS whitelist (OCEAN-53)
 
@@ -256,26 +285,41 @@ HTTP-backed providers share a request-level retry helper (`crates/ocean-protocol
 
 #### Retry policy (`OCEAN_RETRY_*`)
 
-Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HTTP `5xx`, and connection/timeout errors (`Error::Http`) are retried with exponential backoff (`base_delay * 2^min(attempt, 6)` using a 1-based `attempt` counter, so without a `Retry-After` hint or a lower `max_delay` cap, the first wait after attempt 1 fails is `2 * base_delay` — `1000` ms with defaults). The policy is resolved once on first use (`ocean_protocol::retry::retry_config`):
+Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HTTP `5xx`, and connection/timeout errors (`Error::Http`) are retried with exponential backoff (`base_delay * 2^min(attempt, 6)` using a 1-based `attempt` counter, so without a stated wait or a lower `max_delay` cap, the first wait after attempt 1 fails is `2 * base_delay` — `1000` ms with defaults). The policy is resolved once on first use (`ocean_protocol::retry::retry_config`):
 
 | Env var | Field | Default | Notes |
 |---|---|---|---|
 | `OCEAN_RETRY_MAX_ATTEMPTS` | `max_attempts` | `3` | Total HTTP request-helper attempts (initial try + request retries); clamped to `>= 1` (`1` disables request-helper retries only — it does not disable agent-loop round replays or account switching). |
-| `OCEAN_RETRY_BASE_BACKOFF_MS` | `base_delay` | `500` | Exponential backoff base multiplier in milliseconds (with 1-based `attempt`, the first wait without `Retry-After` or a lower cap is `2 * base_delay`, i.e., `1000` ms by default). |
-| `OCEAN_RETRY_MAX_BACKOFF_MS` | `max_delay` | `60000` | Per-wait ceiling in milliseconds (60s); raised to `base_delay` if configured lower. |
+| `OCEAN_RETRY_BASE_BACKOFF_MS` | `base_delay` | `500` | Exponential backoff base multiplier in milliseconds (with 1-based `attempt`, the first wait without a stated wait or a lower cap is `2 * base_delay`, i.e., `1000` ms by default). |
+| `OCEAN_RETRY_MAX_BACKOFF_MS` | `max_delay` | `60000` | Backoff ceiling in milliseconds (60s); raised to `base_delay` if configured lower. It does not shorten a wait that the provider states. |
 
 - Unset or blank values keep the defaults above. Daemon startup (`validate_u64_envs` in `crates/ocean-daemon/src/startup.rs`) parses each nonblank value as a `u64` and fails fast if any of these three variables is not a non-negative integer that fits in `u64` (so inputs such as `-1`, `0.5`, non-numeric text, or values exceeding `u64::MAX` prevent startup).
-- If a retryable response includes a numeric `Retry-After` header (seconds), Ocean sleeps for that duration instead of the exponential step, capped at the effective `max_delay` (`max(OCEAN_RETRY_MAX_BACKOFF_MS, OCEAN_RETRY_BASE_BACKOFF_MS)`). Because `RetryConfig::from_env` raises `max_delay` to `base_delay` whenever `OCEAN_RETRY_MAX_BACKOFF_MS` is configured lower, lowering the `Retry-After` cap below the base backoff also requires lowering `OCEAN_RETRY_BASE_BACKOFF_MS` (for example, `OCEAN_RETRY_MAX_BACKOFF_MS=100` with the default `500` ms base still allows a `500` ms wait).
-- `OCEAN_RETRY_*` only governs retries inside the HTTP request helper (`RetryScope::Request`). Independently, `crates/ocean-runtime/src/agent_loop.rs` can replay a failed model round (`RetryScope::Round`, up to `MAX_ROUND_ATTEMPTS = 3`, `500` ms base backoff doubling per attempt) after an idle stall, dropped stream, per-attempt timeout ceiling, or transient stream error when replay preconditions hold.
+- If a retryable response states a wait, Ocean waits that long instead of the exponential step, also when it is longer than `max_delay`. It reads the `retry-after-ms` header, then `Retry-After` (seconds or an HTTP date), then the body (`resets_in_seconds`, `resets_at`, OpenAI's "try again in 11.054s", Google's `RetryInfo`). The stated waits of one request loop add up to at most 60 seconds. One that would pass that ends the loop at once, so another account or provider can take the turn, and the account rests for the stated time (90 seconds at least). `x-should-retry: false` ends the loop too.
+- `OCEAN_RETRY_*` only governs retries inside the HTTP request helper (`RetryScope::Request`). The agent loop decides separately whether a failed model round is sent again (`RetryScope::Round`, see below).
 - Note: the supervised LaunchAgent template (`deploy/dev.risingtides.ocean-daemon.plist`) sets `8` / `400` / `8000` for degraded residential links, which overrides the binary defaults when running under launchd.
+
+#### When a failed round is sent again
+
+`crates/ocean-runtime/src/round_retry.rs` holds the rule:
+
+| Failure | Sent again |
+|---|---|
+| Any, after a `native-cli` client showed output or ran a tool | Never |
+| A spent quota or balance, a rejected login, a model outside the plan, refused content, or a busy local model | Never |
+| An idle stall, a dropped stream or the per-attempt ceiling; a rate limit or an overload after visible output | Once per round, after `500` ms |
+| A rate limit, an overload or a failed connection before any output | After `500` ms and `1` s, unless the request helper has already given up |
+| The same, when the turn has a finished round and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
+| Any other failure, in the last round of a turn | After `500` ms and `1` s |
+
+A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. Before the first finished round another provider can take the turn, so Ocean does not wait long. After it, failover would repeat tool effects, so waiting is the only way to keep the work. Halt ends a wait at once.
+
+With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait, also inside a reply, and passes a broken reply on as a broken one. After a long wait the hub sends one request too. A hub that shuts down counts as an overload, or as a dropped stream when a reply was already under way. A hub older than this rule reports every refusal as an overload, and a reply that fails behind it is not sent again, so update the hub first.
 
 #### Spent accounts are not retried
 
-`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper (`classify_response`) nor the replay of an ordinary round in `crates/ocean-runtime/src/agent_loop.rs` (`is_transient_stream_error`) sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
+`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper nor the round retry sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
 
 A `429` that spends the account is remembered until its stated reset, or for 30 minutes when the provider stated none, so automatic fallback skips the provider meanwhile. An explicit request still goes out and clears the record when it succeeds.
-
-A request loop that has used all its `OCEAN_RETRY_*` attempts is final as well: an ordinary round does not start another one.
 
 #### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
 
@@ -287,7 +331,7 @@ Each stream attempt inside a model round's retry loop is bounded by a per-attemp
 4. `OCEAN_TURN_TIMEOUT_SECS` environment variable (historical alias, positive integer seconds).
 5. Built-in default (`crates/ocean-runtime/src/types.rs`): **`1800` seconds** (`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`) for HTTP provider rounds, or **`7200` seconds** (`AgentConfig::DEFAULT_NATIVE_TURN_TIMEOUT_SECS`) for delegated `native-cli` turns.
 
-- **Per-attempt, not whole-round:** the timeout wraps each individual stream attempt inside the agent loop's round-retry loop (`crates/ocean-runtime/src/agent_loop.rs`). An HTTP attempt that hits the configured ceiling (with no native tool activity observed and no interrupted-round replay used yet) can be replayed once with a fresh ceiling budget plus round-retry backoff (`500` ms base), so a single model round can outlast the configured ceiling. For `native-cli`, replay is also skipped if any stream delta was already emitted.
+- **Per-attempt, not whole-round:** the timeout wraps each individual stream attempt inside the agent loop's round-retry loop (`crates/ocean-runtime/src/agent_loop.rs`). An HTTP attempt that hits the configured ceiling (with no native tool activity observed and no interrupted-round replay used yet) can be replayed once with a fresh ceiling budget after `500` ms, so a single model round can outlast the configured ceiling. For `native-cli`, replay is also skipped if any stream delta was already emitted.
 - **Zero values in `ocean.toml` do not stop startup:** setting any `[provider_round_timeout_secs]` key to `0` causes `DaemonConfig::load` to reject the entire `ocean.toml`, but startup still succeeds — `AgentRuntime::with_config_dir` falls back to default config and `build_capability_registry` logs an error and runs with built-in tools only, silently dropping all `ocean.toml` timeout overrides, hooks, and MCP/offshore configuration.
 
 ```toml
@@ -512,6 +556,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -696,7 +741,7 @@ Primary controls:
 - `Ctrl-J` — insert a composer newline
 - `Ctrl-R` — search prompt history
 - `Ctrl-O` — expand/collapse tool drawers
-- `Ctrl-Y` / `Ctrl-N` — allow/deny a pending permission request
+- `Ctrl-Y` / `Ctrl-N` — allow/deny the approval on screen, or scroll to one that waits
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project
@@ -863,7 +908,7 @@ POST   /v1/requests/{id}/cancel           cancel an in-flight request
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
-POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request
+POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request; 409 needs_person when only a person who saw the call may allow it
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
 GET    /v1/me                             daemon owner identity { participant_id, display_name }; id = member.toml / OCEAN_MEMBER_ID member id, else minted once from OCEAN_OWNER_NAME / USER
@@ -914,7 +959,7 @@ POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in pla
 GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+prev_seq+has_more (query as for /transcript)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames
-POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now
+POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny, by_person?}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now, or needs_person
 GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent overrides (instructions overlay, model); local only, never federated
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
@@ -1088,6 +1133,8 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 ```
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
+
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it.
 
 ### Connected devices
 

@@ -29,7 +29,7 @@ const INDEX_FILE: &str = "session-index.db";
 
 /// Raise this when a column changes, or a rule that fills one: display titles,
 /// user-message counting, transcript text, the restart flags.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// `sessions` holds one copy per session, ranked as the resume loader ranks
 /// them. A file that holds no session keeps a row without a summary, so it is
@@ -607,6 +607,7 @@ pub(super) fn summary(row: &Row<'_>, column: usize) -> rusqlite::Result<SessionS
 mod tests {
     use super::super::{read_observer, save};
     use super::*;
+    use ocean_core::CONTINUATION_MARKER;
     use ocean_protocol::{Content, Message, ToolResultMessage};
     use serde_json::json;
     use std::fs::File;
@@ -914,6 +915,9 @@ mod tests {
                 {"role": "user", "timestamp": 4, "content": text("<environment_context>x")},
                 {"role": "toolResult", "tool_call_id": "c", "tool_name": "bash", "timestamp": 5,
                  "is_error": false, "content": text("tool output")},
+                Message::runtime_note("3 more rounds."),
+                {"role": "user", "timestamp": 6,
+                 "content": text(&format!("[TUI] {CONTINUATION_MARKER}"))},
             ]
         });
         std::fs::write(
@@ -925,7 +929,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(index.list(None, None).unwrap()).unwrap(),
             json!([{
-                "id": id, "model": "m", "turns": 3, "title": "Fix the parser",
+                "id": id, "model": "m", "turns": 5, "title": "Fix the parser",
                 "workspace_root": "/w/a", "git_branch": "main", "updated_ms": 2,
                 "client_type": "tui", "cwd": "/w/a/b", "user_messages": 1
             }])
@@ -949,9 +953,10 @@ mod tests {
             [
                 (0, "user".into(), 3, "Fix the parser".into()),
                 (1, "user".into(), 4, "<environment_context>x".into()),
+                (4, "user".into(), 6, CONTINUATION_MARKER.into()),
             ]
         );
-        assert_eq!(VERSION, 1);
+        assert_eq!(VERSION, 2);
     }
 
     #[cfg(unix)]

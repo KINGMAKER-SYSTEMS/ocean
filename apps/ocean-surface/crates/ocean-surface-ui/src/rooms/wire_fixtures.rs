@@ -564,6 +564,8 @@ fn merged_tail_frames_decode_through_the_production_tail_decoder() {
                     permission_id: "perm-1".into(),
                     tool: "bash".into(),
                     tool_label: "Run the test suite".into(),
+                    person_required: false,
+                    details: vec![],
                 })
             ),
             RoomAgentRunState::Done => {
