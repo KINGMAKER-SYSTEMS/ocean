@@ -46,6 +46,11 @@ const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
 /// The log of a background process starts over when it is longer than this.
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The `si_code` of a process that has ended: `CLD_EXITED`, `CLD_KILLED` and
+/// `CLD_DUMPED`, which `libc` does not define for macOS.
+#[cfg(unix)]
+const ENDED: std::ops::RangeInclusive<i32> = 1..=3;
+
 /// How the note on a background process starts, after the exit code.
 pub(crate) const BACKGROUND: &str = "; a background process";
 
@@ -280,11 +285,12 @@ impl ProcessTreeGuard {
         if let Some(leader) = self.leader {
             let question = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
             // SAFETY: zeros are a valid `siginfo_t`, and the system writes to
-            // nothing else. It leaves them while the leader is running.
+            // nothing else. It leaves them while the leader is running, but macOS
+            // also answers for one that is only paused.
             return unsafe {
                 let mut answer: libc::siginfo_t = std::mem::zeroed();
                 libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question) == 0
-                    && answer.si_signo != 0
+                    && ENDED.contains(&answer.si_code)
             };
         }
         false

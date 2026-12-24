@@ -207,6 +207,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   daemon goes on reading the pipes into that log, which starts over after 8 MiB:
   a process stops at a full pipe, and gets an error when it prints after the
   daemon has ended. Without a log the process is stopped, and the trailer says so.
+  A paused shell has not ended, although `waitid` on macOS also answers for it.
   Windows still waits for the pipes.
   The exit code of a pipeline is that of its last stage. When an earlier stage
   failed, the trailer has them all: `[exit 0; pipeline stages exited 101 0]`.

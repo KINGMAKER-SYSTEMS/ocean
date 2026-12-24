@@ -1166,6 +1166,19 @@ async fn bash_waits_for_what_ends_with_the_shell() {
     }
 }
 
+/// A command that somebody pauses, for example to free the computer, has not
+/// ended. The background loop lets this one go on.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_waits_for_a_paused_command() {
+    let command = "while sleep 0.3 && kill -CONT $$; do :; done > /dev/null 2>&1 & \
+        kill -STOP $$; sleep 2; echo finished";
+    assert_eq!(run_bash(command).await, "finished\n\n[exit 0]");
+
+    let command = "echo paused; kill -STOP $$; echo x";
+    time_out(&scratch_dir(), command, |rest| rest == "\npaused\n").await;
+}
+
 /// Output without a pause hides neither the time limit nor the end of the shell,
 /// and does not fill the disk.
 #[cfg(unix)]
