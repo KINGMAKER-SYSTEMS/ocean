@@ -17,7 +17,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use ocean_protocol::{
     stream_simple, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
-    StreamOptions,
+    StreamOptions, ThinkingLevel,
 };
 use ocean_providers::{ProviderConfig, ProviderEnv};
 
@@ -27,6 +27,10 @@ const AGENT_TURN_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Max output tokens per worker turn. Kept small — proposals and votes are short.
 const AGENT_MAX_TOKENS: u32 = 512;
+
+/// The same for a model that cannot stop thinking: its thoughts count too, and one
+/// that spends the cap on them answers nothing.
+const THINKING_AGENT_MAX_TOKENS: u32 = 4_096;
 
 /// A resolved model handle plus its API key, ready to drive `stream_simple`.
 #[derive(Clone)]
@@ -93,6 +97,27 @@ impl ModelHandle {
         }
     }
 
+    fn options(&self) -> StreamOptions {
+        let can_stop_thinking = self.model.thinking.contains(ThinkingLevel::Off);
+        StreamOptions {
+            // Intentionally leave `temperature` unset: some cheap models
+            // (e.g. kimi-k2.6) reject any value other than their default and
+            // return a 400. Letting each provider use its own default keeps a
+            // mixed-model council from dropping a worker over a sampling param.
+            max_tokens: Some(if can_stop_thinking {
+                AGENT_MAX_TOKENS
+            } else {
+                THINKING_AGENT_MAX_TOKENS
+            }),
+            // The least that the model can do.
+            reasoning: Some(ThinkingLevel::Off),
+            api_key: self.api_key.clone(),
+            auth: self.auth,
+            base_url: Some(self.base_url.clone()),
+            ..Default::default()
+        }
+    }
+
     /// Run one focused turn: send `system` + `user` to the model and return the
     /// assistant's text. Best-effort — returns `None` on any error, timeout, or
     /// missing credential, so a downed worker never breaks the council.
@@ -109,23 +134,12 @@ impl ModelHandle {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
-        let options = StreamOptions {
-            // Intentionally leave `temperature` unset: some cheap models
-            // (e.g. kimi-k2.6) reject any value other than their default and
-            // return a 400. Letting each provider use its own default keeps a
-            // mixed-model council from dropping a worker over a sampling param.
-            max_tokens: Some(AGENT_MAX_TOKENS),
-            api_key: self.api_key.clone(),
-            auth: self.auth,
-            base_url: Some(self.base_url.clone()),
-            ..Default::default()
-        };
-
-        let fut = run_once(&self.model, ctx, options);
+        let fut = run_once(&self.model, ctx, self.options());
         match tokio::time::timeout(AGENT_TURN_TIMEOUT, fut).await {
             Ok(Ok(text)) => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
+                    tracing::warn!(alias = %self.alias, "agent answered without text");
                     None
                 } else {
                     Some(text)
@@ -276,6 +290,23 @@ mod tests {
         claude.credential.as_mut().unwrap().kind = CredentialKind::OAuthBearer;
         let as_login = ModelHandle::from_provider_config("seat", claude);
         assert_eq!(as_login.auth, AuthMethod::Bearer);
+    }
+
+    /// A seat thinks as little as its model can, and one that has to think keeps
+    /// room for an answer.
+    #[test]
+    fn thinking_leaves_a_seat_room_to_answer() {
+        for (provider, model, cap) in [
+            (ProviderId::DeepSeek, "deepseek-flash", 512),
+            (ProviderId::Google, "gemini-4-neon", 4_096),
+            (ProviderId::Xai, "grok-4.7", 4_096),
+            (ProviderId::Glm, "glm-5.4", 4_096),
+        ] {
+            let seat = ModelHandle::from_provider_config("seat", config(provider, model, None));
+            let options = seat.options();
+            assert_eq!(options.max_tokens, Some(cap), "{model}");
+            assert_eq!(options.reasoning, Some(ThinkingLevel::Off), "{model}");
+        }
     }
 
     #[test]

@@ -229,7 +229,9 @@ transcripts by session id.
 - Refresh the facts of the selected model (`refresh_model_facts`) before provider
   history shaping and manual compaction: the operator's settings for the exact
   route first, then what the route's own server lists. A local server is always
-  asked, and a provider only about a model that Ocean's table lacks. Keep the
+  asked, and a provider only about a model that Ocean's table lacks. A turn may
+  load an idle Ollama model for it. Compaction does so only once there is something
+  to summarize, inside its own time limit. Keep the
   agent and provider selection budgets equal.
 - Preserve session compatibility unless a migration is documented.
 - `Model::from_selection` in `ocean-protocol` constructs the wire model of every
@@ -359,7 +361,8 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib mesh_fallback`.
 - Named-agent `agent.toml` can set `fallback = "none"` to forbid substitutions,
   or `fallback = ["model-id", "provider/model-id"]` to allow exact stand-ins from
-  the daemon's ordered candidates. Omission preserves daemon-wide behavior.
+  the daemon's ordered candidates. An id that its provider retired allows the
+  model that took its place. Omission preserves daemon-wide behavior.
   Apply the policy before provider deduplication on selection-time and pre-stream
   failover, including local/mesh routes. A blocked reroute ends before a tool
   call and reports the requested model and reason. The selected model,
@@ -371,7 +374,8 @@ transcripts by session id.
   whatever the daemon or the package policy allows. It never uses another
   provider and never replaces an unresolvable agent model, and it reports the
   bare provider or credential error. Another login of the same provider may
-  still serve the turn. The turn marker stores the model
+  still serve the turn. The daemon refuses a model that another one replaced
+  (`successor_of`). The turn marker stores the model
   (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
   fails too. The TUI and web apps do not set it. Verify with
   `cargo test --locked -p ocean-agent --lib -- exact_model`.

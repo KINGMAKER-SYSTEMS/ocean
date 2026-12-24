@@ -109,7 +109,8 @@ impl AgentConfig {
     }
 }
 
-/// A package can forbid substitutions or allow exact model/route identifiers.
+/// A package can forbid substitutions or allow exact model/route identifiers. An
+/// id that its provider retired allows the model that took its place.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     untagged,
@@ -149,14 +150,22 @@ impl ModelFallback {
         let Self::Allow(patterns) = self else {
             return false;
         };
-        patterns
-            .iter()
-            .any(|pattern| match pattern.split_once('/') {
-                Some((provider, model)) => {
-                    provider == selection.provider.as_str() && model == selection.model
-                }
-                None => pattern == &selection.model,
-            })
+        let names_it = |pattern: &str| match pattern.split_once('/') {
+            Some((provider, model)) => {
+                provider == selection.provider.as_str() && model == selection.model
+            }
+            None => pattern == selection.model,
+        };
+        patterns.iter().any(|pattern| {
+            names_it(pattern)
+                || ocean_providers::catalog_model(pattern).is_some_and(|known| {
+                    names_it(&if pattern.contains('/') {
+                        format!("{}/{}", known.provider, known.id)
+                    } else {
+                        known.id
+                    })
+                })
+        })
     }
 
     pub(crate) fn unavailable(&self, model: &str, reason: &str) -> String {
@@ -898,6 +907,25 @@ mod tests {
         assert!(fallback.allows(&selection(OpenAi, "gpt-5")));
         assert!(fallback.allows(&selection(Anthropic, "claude-opus-5-5")));
         assert!(!fallback.allows(&selection(Anthropic, "gpt-5")));
+    }
+
+    #[test]
+    fn a_retired_model_in_the_list_allows_its_successor() {
+        use ocean_providers::ProviderId::{Anthropic, MiniMax, OpenAi, OpenAiCodex};
+        for (pattern, provider, model, allowed) in [
+            ("openai-codex/gpt-5.6-sol", OpenAiCodex, "gpt-6.2-sol", true),
+            ("gpt-5.6-sol", OpenAiCodex, "gpt-6.2-sol", true),
+            ("minimax/MiniMax-M2.7", MiniMax, "MiniMax-M3.1-Flash", true),
+            ("openai-codex/gpt-5.6-sol", OpenAi, "gpt-6.2-sol", false),
+            // OpenAI's API still has the model itself.
+            ("openai/gpt-5.6-sol", OpenAi, "gpt-6.2-sol", false),
+            ("openai/gpt-5.6-sol", OpenAi, "gpt-5.6-sol", true),
+            ("claude-code/opus", Anthropic, "claude-opus-5-6", false),
+        ] {
+            let fallback = allow(&[pattern]);
+            let chosen = selection(provider, model);
+            assert_eq!(fallback.allows(&chosen), allowed, "{pattern} {chosen:?}");
+        }
     }
 
     #[test]

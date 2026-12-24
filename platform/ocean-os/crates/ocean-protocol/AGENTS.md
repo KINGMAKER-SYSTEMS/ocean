@@ -214,7 +214,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `/api/generate` request that names only the model; it waits in the same line as
   the requests to that server. A model in Ollama's cloud has nothing to load and
   is served with its own whole window. Discovery and a route with a configured
-  window load nothing.
+  window load nothing, and `WindowLookup::Ask` is for a caller that must not wait.
 - When neither Ollama endpoint reports a context for an Ollama, mesh or local
   `openai-compatible` route (an MLX or vLLM server answers both with 404), or
   a llama.cpp router has not loaded the model (`/props` is an error then),

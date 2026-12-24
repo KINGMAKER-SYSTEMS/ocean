@@ -141,12 +141,16 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Names match whatever their case and whether they are written with spaces, dots,
   dashes or underscores, and an id with a release date
   (`claude-haiku-4-5-20251001`) has the facts of the model without it. When a
-  provider retires a model, move its id into the aliases of the model that the
+  provider shuts a model down, move its id into `replacing` of the model that the
   provider names as its successor, so sessions and settings that hold it keep
-  running. A model that only leaves the menu loses its label and stays in the
-  table. An id that is not in the table goes to its provider as written, except on
-  xAI, whose list is complete, and on Kimi Code, which answers a wrong id with an
-  older model instead of an error.
+  running. `ModelSelection::took_the_place_of` reports it, and an `exact_model`
+  turn is then refused. Where the provider itself still answers the id with a newer
+  model, make it an alias. A model that only leaves the menu loses its label and
+  stays in the table. An id that is not in the table goes to its provider as
+  written, except on xAI, whose list is complete, and on Kimi Code, which answers a
+  wrong id with an older model instead of an error. `model_id_at` is the one rule
+  for this: the resolver and `catalog_model` both ask it, so a session pinned to
+  such an id keeps its provider.
 - An id without a row counts as a newer model than this build: it gets what the
   newest models of its provider share, and no price. Where the provider's own list
   is free to read, that list goes over it: `ListedModel::read` understands the

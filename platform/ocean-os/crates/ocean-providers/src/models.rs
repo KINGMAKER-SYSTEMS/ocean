@@ -294,8 +294,12 @@ const GPT: ModelFacts = facts(272_000, 128_000, Keyed)
     .thinks(LOW_TO_MAX)
     .images(true);
 const GPT_API_WINDOW: u32 = 1_050_000;
+/// The GPT-5 models before 5.4, and the smaller ones of 5.4.
+const GPT_5_API_WINDOW: u32 = 400_000;
 /// The GPT-5 models before 5.6.
 const GPT_5: ModelFacts = GPT.thinks(LOW_TO_XHIGH).can_stop_thinking();
+/// The pro models of the API take no lower level and give no cache discount.
+const GPT_5_PRO: ModelFacts = GPT.thinks(&[Medium, High, Xhigh]);
 const GPT_4: ModelFacts = facts(128_000, 16_384, Keyed).images(true);
 const CLAUDE: ModelFacts = facts(1_000_000, 128_000, Marked)
     .thinks(LOW_TO_MAX)
@@ -351,7 +355,11 @@ pub(crate) struct NamedModel {
     /// Menu text. A model without one is off the menu but still runs, for the
     /// sessions and settings that name it.
     pub label: Option<&'static str>,
+    /// Other names of the same model.
     pub aliases: &'static [&'static str],
+    /// Ids of models that their provider shut down and named this one, or its
+    /// family, as the successor of.
+    pub replaces: &'static [&'static str],
     /// Whether the bare name means another provider's model or none at all, so
     /// that only `provider/id` selects this one.
     pub needs_provider: bool,
@@ -368,6 +376,7 @@ const fn on_menu(
         id,
         label: Some(label),
         aliases,
+        replaces: &[],
         needs_provider: false,
         facts,
     }
@@ -382,6 +391,7 @@ const fn off_menu(
         id,
         label: None,
         aliases,
+        replaces: &[],
         needs_provider: false,
         facts,
     }
@@ -393,16 +403,35 @@ const fn qualified(id: &'static str, label: Option<&'static str>, facts: ModelFa
         id,
         label,
         aliases: &[],
+        replaces: &[],
         needs_provider: true,
         facts,
+    }
+}
+
+impl NamedModel {
+    const fn replacing(self, replaces: &'static [&'static str]) -> Self {
+        Self { replaces, ..self }
+    }
+
+    /// Everything that selects this model beside its id.
+    pub fn other_names(&self) -> impl Iterator<Item = &'static str> {
+        self.aliases.iter().chain(self.replaces).copied()
+    }
+
+    /// Whether `name` is the id of a model whose place this one took.
+    pub fn took_the_place_of(&self, name: &str) -> bool {
+        self.replaces.iter().any(|old| same_name(old, name))
     }
 }
 
 /// Every hosted model Ocean knows by name, in menu order. This is the only
 /// list of names: the menu, the resolver and session pins all read it.
 ///
-/// An id that its provider retired becomes an alias of the model that took its
-/// place, so sessions and settings that hold it keep running.
+/// An id that its provider shut down goes to `replacing` of the model that took
+/// its place, so sessions and settings that hold it keep running, and a turn that
+/// must have the model it names is refused. Where the provider itself still
+/// answers the id with a newer model, the id is an alias of that one.
 ///
 /// Limits, levels and prices are from the page named at each provider, read on
 /// 2026-12-23.
@@ -477,15 +506,14 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                     "deepseek",
                     "deepseek-v4",
                     "deepseek-v4.1-flash",
+                    // DeepSeek answers these two with V4.1 Flash itself.
                     "deepseek-v4-flash",
                     "deepseek-v4-flash-vision-exp",
                     "deepseek-pro-flash",
-                    "deepseek-chat",
-                    "deepseek-reasoner",
-                    "deepseek-r1",
                 ],
                 DEEPSEEK.images(true).costs(usd(0.15, 0.003, 0.15, 0.60)),
-            ),
+            )
+            .replacing(&["deepseek-chat", "deepseek-reasoner", "deepseek-r1"]),
         ],
     ),
     // Windows and levels on a Codex plan; the OpenAI API has the same models with
@@ -500,15 +528,16 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                 &[],
                 GPT.costs(gpt_usd(8.0, 0.40, 10.0, 40.0)),
             ),
-            // The aliases are models that OpenAI took off its plans, each on
-            // the replacement it names (none for Spark). An API key keeps
-            // them: see the OpenAI rows.
+            // The replaced models are off OpenAI's plans, each on the successor
+            // that it names (none for Spark). An API key keeps them: see the
+            // OpenAI rows.
             on_menu(
                 "gpt-6.2-sol",
                 "GPT-6.2 Sol",
-                &["gpt-5.6-sol", "gpt-5.5", "gpt-5.3-codex-spark"],
+                &[],
                 GPT.window(500_000).costs(gpt_usd(2.0, 0.10, 2.50, 10.0)),
-            ),
+            )
+            .replacing(&["gpt-5.6-sol", "gpt-5.5", "gpt-5.3-codex-spark"]),
             on_menu(
                 "gpt-6.2-astra",
                 "GPT-6.2 Astra",
@@ -524,25 +553,28 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             on_menu(
                 "gpt-6.1-terra",
                 "GPT-6.1 Terra",
-                &["gpt-5.6-terra"],
+                &[],
                 GPT.window(500_000)
                     .can_stop_thinking()
                     .costs(gpt_usd(1.0, 0.05, 1.25, 5.0)),
-            ),
+            )
+            .replacing(&["gpt-5.6-terra"]),
             on_menu(
                 "gpt-6-sol",
                 "GPT-6 Sol",
-                &["gpt-5.4"],
+                &[],
                 GPT.can_stop_thinking()
                     .costs(gpt_usd(2.0, 0.20, 2.50, 10.0)),
-            ),
+            )
+            .replacing(&["gpt-5.4"]),
             on_menu(
                 "gpt-6-luna",
                 "GPT-6 Luna",
-                &["gpt-5.4-mini"],
+                &[],
                 GPT.can_stop_thinking()
                     .costs(gpt_usd(0.10, 0.01, 0.125, 0.50)),
-            ),
+            )
+            .replacing(&["gpt-5.4-mini"]),
             on_menu(
                 "gpt-6-astra",
                 "GPT-6 Astra",
@@ -607,31 +639,58 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             qualified(
                 "gpt-5.4-mini",
                 None,
-                GPT_5.window(400_000).costs(usd(0.75, 0.075, 0.75, 4.50)),
+                GPT_5
+                    .window(GPT_5_API_WINDOW)
+                    .costs(usd(0.75, 0.075, 0.75, 4.50)),
+            ),
+            qualified(
+                "gpt-5.5-pro",
+                None,
+                GPT_5_PRO
+                    .window(GPT_API_WINDOW)
+                    .costs(gpt_usd(30.0, 30.0, 30.0, 180.0)),
+            ),
+            qualified(
+                "gpt-5.4-pro",
+                None,
+                GPT_5_PRO
+                    .window(GPT_API_WINDOW)
+                    .costs(gpt_usd(30.0, 30.0, 30.0, 180.0)),
+            ),
+            qualified(
+                "gpt-5.2-pro",
+                None,
+                GPT_5_PRO
+                    .window(GPT_5_API_WINDOW)
+                    .costs(usd(21.0, 21.0, 21.0, 168.0)),
             ),
             // OpenAI shuts 5.4 nano, 5.3 Codex and 5.1 down on 2027-04-01, and
             // the GPT-4 models on 2027-01-14.
             qualified(
                 "gpt-5.4-nano",
                 None,
-                GPT_5.window(400_000).costs(usd(0.20, 0.02, 0.20, 1.25)),
+                GPT_5
+                    .window(GPT_5_API_WINDOW)
+                    .costs(usd(0.20, 0.02, 0.20, 1.25)),
             ),
             qualified(
                 "gpt-5.3-codex",
                 None,
-                GPT.window(400_000)
+                GPT.window(GPT_5_API_WINDOW)
                     .thinks(LOW_TO_XHIGH)
                     .costs(usd(1.75, 0.175, 1.75, 14.0)),
             ),
             qualified(
                 "gpt-5.2",
                 None,
-                GPT_5.window(400_000).costs(usd(1.75, 0.175, 1.75, 14.0)),
+                GPT_5
+                    .window(GPT_5_API_WINDOW)
+                    .costs(usd(1.75, 0.175, 1.75, 14.0)),
             ),
             qualified(
                 "gpt-5.1",
                 None,
-                GPT.window(400_000)
+                GPT.window(GPT_5_API_WINDOW)
                     .thinks(LOW_TO_HIGH)
                     .can_stop_thinking()
                     .costs(usd(1.25, 0.125, 1.25, 10.0)),
@@ -767,9 +826,10 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             on_menu(
                 "MiniMax-M3.1-Flash",
                 "MiniMax M3.1 Flash",
-                &["minimax", "minimax-m2", "minimax-m2.7"],
+                &["minimax"],
                 MINIMAX.costs(usd(0.15, 0.015, 0.15, 0.60)),
-            ),
+            )
+            .replacing(&["minimax-m2", "minimax-m2.7"]),
             // A switch for thinking and no effort.
             on_menu(
                 "MiniMax-M3",
@@ -826,9 +886,10 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             on_menu(
                 "kimi-k3.1-pro",
                 "Kimi K3.1 Pro",
-                &["kimi", "kimi-k2", "moonshot-v1"],
+                &["kimi"],
                 KIMI.costs(KIMI_K3_1_PRO),
-            ),
+            )
+            .replacing(&["kimi-k2", "moonshot-v1"]),
             on_menu(
                 "kimi-k3.1-pro-highspeed",
                 "Kimi K3.1 Pro Highspeed",
@@ -949,11 +1010,12 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             // its replacement.
             off_menu(
                 "gemini-3.6-flash",
-                &["gemini-2.0-flash"],
+                &[],
                 GEMINI
                     .thinks(&[Minimal, Low, Medium, High])
                     .costs(usd(1.50, 0.15, 1.50, 7.50)),
-            ),
+            )
+            .replacing(&["gemini-2.0-flash"]),
         ],
     ),
     // The bare ids belong to the Grok CLI. https://docs.grok.com/developers/models
@@ -1012,12 +1074,14 @@ pub(crate) fn named_model(
         .flat_map(|(owner, models)| models.iter().map(move |model| (owner, model)))
         .filter(|(_, model)| provider.is_some() || !model.needs_provider)
         .find(|(owner, model)| {
-            let aliases: &[&str] = match (owner, provider) {
-                // What the Codex plan retired, OpenAI may still serve.
-                (ProviderId::OpenAiCodex, Some("openai" | "openai-chatgpt")) => &[],
-                _ => model.aliases,
-            };
-            same_name(model.id, &name) || aliases.iter().any(|alias| same_name(alias, &name))
+            // What the Codex plan retired, OpenAI may still serve.
+            let retired_here = !matches!(
+                (owner, provider),
+                (ProviderId::OpenAiCodex, Some("openai" | "openai-chatgpt"))
+            );
+            same_name(model.id, &name)
+                || model.aliases.iter().any(|alias| same_name(alias, &name))
+                || (retired_here && model.took_the_place_of(&name))
         })
 }
 
@@ -1091,16 +1155,21 @@ pub fn model_facts(provider: &str, id: &str) -> ModelFacts {
 
 /// A model on the Responses API that has no row: it goes by its generation.
 fn unnamed_gpt(id: &str) -> ModelFacts {
-    let facts = match id {
-        id if id.starts_with("gpt-5.6") => GPT.can_stop_thinking(),
-        id if id.starts_with("gpt-5") => GPT_5,
-        _ => GPT,
+    let starts_with = |names: &[&str]| names.iter().any(|name| id.starts_with(name));
+    let (facts, window) = if !starts_with(&["gpt-5"]) {
+        (GPT, GPT_API_WINDOW)
+    } else if starts_with(&["gpt-5.4", "gpt-5.5"]) {
+        (GPT_5, GPT_API_WINDOW)
+    } else if starts_with(&["gpt-5.6"]) {
+        (GPT.can_stop_thinking(), GPT_API_WINDOW)
+    } else {
+        (GPT_5, GPT_5_API_WINDOW)
     };
     // The Codex CLI's catalog can be newer than this build. The window it gives
     // is the one on a plan.
     discovered_codex_model(id)
         .map_or(facts, |found| facts.listed_as(&found.listed))
-        .window(GPT_API_WINDOW)
+        .window(window)
 }
 
 #[cfg(test)]
@@ -1183,6 +1252,10 @@ mod tests {
                 (
                     &["openai/gpt-5.5", "openai/gpt-5.4-mini"],
                     &["off", "low", "medium", "high", "xhigh"],
+                ),
+                (
+                    &["openai/gpt-5.5-pro", "openai/gpt-5.2-pro"],
+                    &["medium", "high", "xhigh"],
                 ),
                 (&["openai/gpt-5.1"], &["off", "low", "medium", "high"]),
                 (

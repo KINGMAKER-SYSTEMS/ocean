@@ -2299,9 +2299,9 @@ mod tests {
 
     #[test]
     fn only_anthropics_own_route_uses_its_environment_key() {
-        let from_env = || Some("sk-ant-fixture".to_string());
+        let from_env = || Some("env-fixture".to_string());
         let key = resolve_api_key("anthropic", None, from_env()).unwrap();
-        assert_eq!(key, "sk-ant-fixture");
+        assert_eq!(key, "env-fixture");
         let key = resolve_api_key("kimi-coding", Some("sk-kimi-fixture"), from_env()).unwrap();
         assert_eq!(key, "sk-kimi-fixture");
         let error = resolve_api_key("kimi-coding", None, from_env()).unwrap_err();

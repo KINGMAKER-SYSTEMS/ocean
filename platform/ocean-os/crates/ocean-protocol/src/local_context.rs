@@ -10,16 +10,26 @@ use std::{sync::OnceLock, time::Duration};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
-/// Ask a local backend what it serves. With `window_known` the context is
-/// already configured, so only the request that also answers for images is
-/// sent. Otherwise this can wait while Ollama loads the model.
+/// How far to go to learn the context window of a local model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLookup {
+    /// The operator has set it, so ask only what also answers for pictures.
+    Known,
+    /// Ask the server, which answers at once.
+    Ask,
+    /// As [`Self::Ask`], and load the model where Ollama knows the window only
+    /// then. That can take minutes.
+    Load,
+}
+
+/// Ask a local backend what it serves.
 pub(crate) async fn backend_serving(
     model: &Model,
     api_key: Option<&str>,
-    window_known: bool,
+    window: WindowLookup,
 ) -> ListedModel {
     let mut images = None;
-    let listed = probe(model, api_key, window_known, &mut images)
+    let listed = probe(model, api_key, window, &mut images)
         .await
         .unwrap_or_default();
     ListedModel {
@@ -65,7 +75,7 @@ pub(crate) fn with_key(request: RequestBuilder, api_key: Option<&str>) -> Reques
 async fn probe(
     model: &Model,
     api_key: Option<&str>,
-    window_known: bool,
+    window: WindowLookup,
     images: &mut Option<bool>,
 ) -> Option<ListedModel> {
     /// The serving context. Training context metadata alone does not describe
@@ -108,7 +118,7 @@ async fn probe(
                 return Some(serves(window));
             }
         }
-        if window_known {
+        if window == WindowLookup::Known {
             return None;
         }
         let running = root.join("api/ps").ok()?;
@@ -118,7 +128,7 @@ async fn probe(
                 return Some(serves(window));
             }
             let here = info.is_some_and(|info| !runs_in_ollamas_cloud(&info));
-            if here && is_idle_in_ollama(&ps, &model.id) {
+            if window == WindowLookup::Load && here && is_idle_in_ollama(&ps, &model.id) {
                 // Ollama picks the context while it loads the model, by the
                 // memory it finds. The request that follows would wait for the
                 // same load. It names no `keep_alive`, which would stay in
@@ -404,7 +414,7 @@ pub(crate) mod tests {
             2_048,
         );
         assert_eq!(
-            backend_serving(&model, None, false).await,
+            backend_serving(&model, None, WindowLookup::Ask).await,
             ListedModel {
                 context_window: Some(32_768),
                 images: Some(true),
@@ -503,7 +513,8 @@ pub(crate) mod tests {
         }
 
         async fn context_window_at(&self, path: &str, provider: &str, id: &str) -> Option<u32> {
-            self.serving(path, provider, id, false).await.context_window
+            let serving = self.serving(path, provider, id, WindowLookup::Load);
+            serving.await.context_window
         }
 
         async fn serving(
@@ -511,11 +522,11 @@ pub(crate) mod tests {
             path: &str,
             provider: &str,
             id: &str,
-            window_known: bool,
+            window: WindowLookup,
         ) -> ListedModel {
             let base = format!("http://{}{path}", self.address);
             let model = Model::openai_compat(provider, id, base, 16_384, 2_048);
-            backend_serving(&model, None, window_known).await
+            backend_serving(&model, None, window).await
         }
 
         pub(crate) fn take_requests(&self) -> Vec<String> {
@@ -746,8 +757,12 @@ pub(crate) mod tests {
         }
 
         let configured = Fixture::serve(vec![show(), running(json!([])), load()]).await;
-        configured.serving("/v1", "ollama", "m", true).await;
+        let known = configured.serving("/v1", "ollama", "m", WindowLookup::Known);
+        known.await;
         assert_eq!(configured.take_requests(), COLD[..1]);
+        let asked = configured.serving("/v1", "ollama", "m", WindowLookup::Ask);
+        assert_eq!(asked.await.context_window, None);
+        assert_eq!(configured.take_requests(), NOT_LOADED);
     }
 
     /// Loading a model can push another one out of memory, so it waits in the
@@ -791,7 +806,9 @@ pub(crate) mod tests {
         .to_string();
         let router = Fixture::serve(vec![("GET /v1/models", listing.clone())]).await;
         assert_eq!(
-            router.serving("/v1", "llama-cpp", "m", false).await,
+            router
+                .serving("/v1", "llama-cpp", "m", WindowLookup::Load)
+                .await,
             ListedModel {
                 context_window: Some(131_072),
                 images: Some(true),
@@ -823,23 +840,29 @@ pub(crate) mod tests {
                     images: vision,
                     ..Default::default()
                 };
-                assert_eq!(server.serving("/v1", provider, "m", false).await, expected);
+                let asked = server.serving("/v1", provider, "m", WindowLookup::Ask);
+                assert_eq!(asked.await, expected);
                 // Same requests as before the image question was added.
                 assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
                 // With the window configured, one request is enough.
-                let known = server.serving("/v1", provider, "m", true).await;
-                assert_eq!(known.images, vision);
+                let known = server.serving("/v1", provider, "m", WindowLookup::Known);
+                assert_eq!(known.await.images, vision);
                 assert_eq!(server.take_requests(), ["POST /api/show"]);
             }
         }
         let silent = Fixture::serve(vec![("POST /api/show", HANG_UP.into())]).await;
         assert_eq!(
-            silent.serving("/v1", "ollama", "m", false).await,
+            silent
+                .serving("/v1", "ollama", "m", WindowLookup::Load)
+                .await,
             ListedModel::default()
         );
         let broken = Fixture::serve(vec![("GET /props?model=m&autoload=false", "<html>".into())]);
         assert_eq!(
-            broken.await.serving("/v1", "llama-cpp", "m", false).await,
+            broken
+                .await
+                .serving("/v1", "llama-cpp", "m", WindowLookup::Load)
+                .await,
             ListedModel::default()
         );
     }

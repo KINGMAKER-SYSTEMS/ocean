@@ -1559,10 +1559,12 @@ pub fn model_routes_match(a: &str, b: &str) -> bool {
     if bare_id_names_local_route(a, b) || bare_id_names_local_route(b, a) {
         return true;
     }
-    if a.contains('/') && b.contains('/') {
-        return false;
-    }
-    model_route_id(a, None) == model_route_id(b, None)
+    // The daemon answers a pin on an alias or a retired id with the model it means.
+    let selected = |id: &str| {
+        ocean_providers::catalog_model(id)
+            .map_or_else(|| id.to_owned(), |m| format!("{}/{}", m.provider, m.id))
+    };
+    selected(a) == selected(b)
 }
 
 /// Whether `route` is the qualified local route of the bare id `bare`. The
@@ -2918,6 +2920,19 @@ pub(crate) mod tests {
             "openai-codex/gpt-6-astra"
         ));
         assert!(!model_routes_match("gpt-6-astra", "openai/gpt-6-astra"));
+        for (requested, saved, same) in [
+            (
+                "openai-codex/gpt-5.6-terra",
+                "openai-codex/gpt-6.1-terra",
+                true,
+            ),
+            ("deepseek/deepseek-chat", "deepseek/deepseek-flash", true),
+            ("openai/gpt-5.6-terra", "openai/gpt-6.1-terra", false),
+            ("openai/gpt-6.1-terra", "openai-codex/gpt-6.1-terra", false),
+        ] {
+            let found = model_routes_match(requested, saved);
+            assert_eq!(found, same, "{requested} {saved}");
+        }
         // A bare local id and the qualified local route the daemon pins it as
         // are one selection; a mesh route keeps its peer in the id.
         for (bare, route) in [

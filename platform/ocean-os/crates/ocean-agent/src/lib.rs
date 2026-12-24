@@ -13,7 +13,9 @@ use ocean_core::{
     SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
     TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
-use ocean_protocol::{AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage};
+use ocean_protocol::{
+    AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
+};
 use ocean_providers::{
     account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
     RefusalObservation, RefusalStore, SecretString, UnreadyReason,
@@ -487,7 +489,7 @@ struct RuntimeState {
 impl RuntimeState {
     /// Replace what Ocean assumes about the model with what the operator set or
     /// the model's own server says. Both answers can only be had at a turn.
-    async fn refresh_model_facts(&mut self, env: &ProviderEnv) {
+    async fn refresh_model_facts(&mut self, env: &ProviderEnv, lookup: WindowLookup) {
         let selection = &mut self.provider_config.selection;
         let (provider, id) = (selection.provider.as_str(), selection.model.as_str());
         let window = ocean_providers::configured_local_context_window(
@@ -505,7 +507,7 @@ impl RuntimeState {
                 &self.model,
                 self.api_key.as_deref(),
                 AuthMethod::of(self.provider_config.credential.as_ref()),
-                window.is_some(),
+                window.map_or(lookup, |_| WindowLookup::Known),
             )
             .await
         };
@@ -1278,6 +1280,16 @@ impl AgentRuntime {
     /// or entitlement. Callers must leave actual turn resolution to `prompt`.
     pub fn model_is_routable(&self, model_spec: &str) -> bool {
         self.resolve_state_for_model(model_spec).is_ok()
+    }
+
+    /// The model that runs in place of the one `model_spec` names, when the
+    /// provider of that one shut it down.
+    pub fn successor_of(&self, model_spec: &str) -> Option<String> {
+        let state = self.resolve_state_for_model(model_spec).ok()?;
+        let selection = state.provider_config.selection;
+        selection
+            .took_the_place_of(model_spec)
+            .then(|| format!("{}/{}", selection.provider.as_str(), selection.model))
     }
 
     /// One-shot, single-completion call against an arbitrary model alias on a
@@ -2243,7 +2255,7 @@ impl AgentRuntime {
                 biased;
                 // The run itself ends a cancelled turn.
                 () = cancel.cancelled() => {}
-                () = snapshot.refresh_model_facts(&env) => {}
+                () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
                 never = loading => match never {},
             }
             self.run_prompt(req, control, &snapshot, reuse_accepted_user)
@@ -3134,8 +3146,8 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
-        snapshot.refresh_model_facts(&self.turn_env()).await;
-        let model = snapshot.model.clone();
+        let env = self.turn_env();
+        snapshot.refresh_model_facts(&env, WindowLookup::Ask).await;
 
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
@@ -3144,9 +3156,27 @@ impl AgentRuntime {
             Some(history) => history.project(&session.messages),
             None => session.messages.clone(),
         };
+        let provider = &snapshot.provider_config.selection.provider;
+        strip_unsent_thinking(provider, None, &mut active_messages);
+        let split_for = |snapshot: &RuntimeState| {
+            compact_protected_split(&active_messages, snapshot.model.context_window)
+        };
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let mut split = split_for(&snapshot);
+        if split > 0 {
+            // The summary needs the model anyway, and its window is known for
+            // certain only once it is loaded.
+            let load = snapshot.refresh_model_facts(&env, WindowLookup::Load);
+            if tokio::time::timeout_at(deadline, load).await.is_err() {
+                let reason =
+                    format!("compact: the model did not load within {COMPACT_TIMEOUT_SECS}s");
+                return Ok(fail(reason, &start));
+            }
+            split = split_for(&snapshot);
+        }
+        let model = snapshot.model.clone();
         let selection = &snapshot.provider_config.selection;
-        strip_unsent_thinking(&selection.provider, None, &mut active_messages);
-        let split = compact_protected_split(&active_messages, model.context_window);
         if split == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
@@ -3284,12 +3314,7 @@ impl AgentRuntime {
             }
             Ok(text)
         };
-        let summary = match tokio::time::timeout(
-            std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS),
-            summarize,
-        )
-        .await
-        {
+        let summary = match tokio::time::timeout_at(deadline, summarize).await {
             Ok(Ok(text)) => text.trim().to_string(),
             Ok(Err(stderr)) => return Ok(fail(stderr, &start)),
             Err(_elapsed) => {
@@ -10577,7 +10602,9 @@ mod tests {
         config.selection.max_output_tokens = 65_536;
         let mut state = state_from_provider_config(config);
         let assumed = state.model.clone();
-        state.refresh_model_facts(&provider_env(&[])).await;
+        state
+            .refresh_model_facts(&provider_env(&[]), WindowLookup::Load)
+            .await;
 
         let model = &state.model;
         assert_eq!(
@@ -10622,7 +10649,7 @@ mod tests {
                         let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
                         let mut state = rt.snapshot();
                         assert!(!state.model.supports_images);
-                        state.refresh_model_facts(&env).await;
+                        state.refresh_model_facts(&env, WindowLookup::Load).await;
                         state.model
                     }
                 };
@@ -10672,7 +10699,7 @@ mod tests {
             let config = resolve_provider_config(&env).unwrap();
             let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
             let mut state = rt.snapshot();
-            state.refresh_model_facts(&env).await;
+            state.refresh_model_facts(&env, WindowLookup::Load).await;
             assert_eq!(state.model.supports_images, expected, "{setting}");
         }
     }
@@ -10728,15 +10755,17 @@ mod tests {
         assert_eq!(result.content[0].as_text(), Some(body.as_str()));
     }
 
-    #[tokio::test]
-    async fn a_turn_shows_that_its_model_loads_and_can_be_cancelled_then() {
+    /// An Ollama server with one idle model, which it loads with a window of
+    /// 65,536 tokens, or never. It logs the requests.
+    async fn idle_ollama(loads: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut loads = Vec::new();
-            loop {
-                let mut socket = listener.accept().await.unwrap().0;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = log.clone();
+        tokio::spawn(async move {
+            let (mut loaded, mut waiting) = (false, Vec::new());
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = String::new();
                 while !(request.contains("\r\n\r\n")
                     && (request.starts_with("GET") || request.ends_with('}')))
@@ -10746,16 +10775,21 @@ mod tests {
                     assert!(read > 0, "{request}");
                     request.push_str(&String::from_utf8_lossy(&buffer[..read]));
                 }
-                let body = match request.split(' ').nth(1).unwrap() {
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                let body = match &*path {
                     "/api/show" => r#"{"details":{"format":"gguf"}}"#,
+                    "/api/ps" if loaded => r#"{"models":[{"name":"idle","context_length":65536}]}"#,
                     "/api/ps" => r#"{"models":[]}"#,
-                    path => {
-                        assert_eq!(path, "/api/generate");
-                        // This load does not end.
-                        loads.push(socket);
+                    _ => "{}",
+                };
+                asked.lock().unwrap().push(path.clone());
+                if path == "/api/generate" {
+                    if !loads {
+                        waiting.push(socket);
                         continue;
                     }
-                };
+                    loaded = true;
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -10763,14 +10797,25 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
+        (base, log)
+    }
+
+    fn idle_ollama_runtime(base: &str) -> (tempfile::TempDir, AgentRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let env = provider_env(&[
             ("OCEAN_MODEL", "ollama/idle"),
-            ("OCEAN_OLLAMA_BASE_URL", &base),
+            ("OCEAN_OLLAMA_BASE_URL", base),
         ]);
         let config = resolve_provider_config(&env).unwrap();
         let rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
         std::fs::create_dir_all(rt.config_dir.join("workspace")).unwrap();
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn a_turn_shows_that_its_model_loads_and_can_be_cancelled_then() {
+        let (base, _) = idle_ollama(false).await;
+        let (_dir, rt) = idle_ollama_runtime(&base);
         let cancel = CancellationToken::new();
         let (sink, mut events) = mpsc::unbounded_channel();
         let control = PromptControl::yolo(false)
@@ -10790,7 +10835,6 @@ mod tests {
             .await
             .expect("the turn ends without the model");
         assert_eq!(response.stop_reason, "cancelled", "{}", response.stderr);
-        server.abort();
     }
 
     #[tokio::test]
@@ -10810,6 +10854,60 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_loads_an_idle_model_only_when_there_is_something_to_summarize() {
+        let (base, log) = idle_ollama(true).await;
+        let (_dir, mut rt) = idle_ollama_runtime(&base);
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+
+        let (short, _) = seeded_session(&rt, vec![Message::user_text("hello")]);
+        let result = rt.compact_session(short).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(result.elided_messages, 0);
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/api/generate"));
+
+        // Too long for the assumed window and not for the real one, which only
+        // the loaded model shows.
+        let long = (0..40).map(|_| big_user(2_200)).collect::<Vec<_>>();
+        assert!(compact_protected_split(&long, 65_536) > 0);
+        let (long, _) = seeded_session(&rt, long);
+        let result = rt.compact_session(long).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert!(result.elided_messages > 0);
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/api/generate"));
+        let (model, _, _) = provider.request.lock().unwrap().take().unwrap();
+        assert_eq!(model.context_window, 65_536);
+    }
+
+    #[tokio::test]
+    async fn compaction_ends_when_its_model_does_not_load() {
+        let (base, log) = idle_ollama(false).await;
+        let (_dir, rt) = idle_ollama_runtime(&base);
+        let (id, path) = seeded_session(&rt, (0..40).map(|_| big_user(2_200)).collect());
+        let before = std::fs::read(&path).unwrap();
+        let run_out_of_time = async {
+            while log.lock().unwrap().last().map(String::as_str) != Some("/api/generate") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS)).await;
+        };
+        let (result, ()) = tokio::join!(rt.compact_session(id), run_out_of_time);
+        let result = result.unwrap();
+        assert!(!result.ok);
+        assert!(result.stderr.contains("did not load"), "{}", result.stderr);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     async fn assert_compaction_refuses_missing_source(name: &str, original: Vec<Message>) {
@@ -12902,27 +13000,41 @@ done
 
     #[test]
     fn session_model_spec_preserves_catalog_auth_route_for_turn_resolution() {
-        for route in ocean_providers::model_routes() {
+        let listed = ocean_providers::model_routes().into_iter();
+        let listed = listed.map(|route| (route.provider, route.model_id));
+        // Models that are newer than this build.
+        let newer = [
+            ("anthropic", "claude-opus-7"),
+            ("google", "gemini-9"),
+            ("deepseek", "deepseek-v9"),
+            ("openai", "gpt-7"),
+        ];
+        let newer = newer.map(|(provider, model)| (provider.to_owned(), model.to_owned()));
+        for (provider, model) in listed.chain(newer) {
             let config = SessionModelConfig {
-                model: route.model_id.clone(),
-                provider: route.provider.clone(),
+                model: model.clone(),
+                provider: provider.clone(),
                 config_revision: 1,
                 client_type: None,
                 title: None,
                 title_source: None,
                 goal: None,
             };
-            assert_eq!(config.model_spec(), route.id);
+            assert_eq!(config.model_spec(), format!("{provider}/{model}"));
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
                 vars: std::collections::BTreeMap::from([
                     ("OCEAN_MODEL".into(), config.model_spec()),
                     ("OCEAN_PROVIDER".into(), "google".into()),
+                    (
+                        "OCEAN_OPENAI_BASE_URL".into(),
+                        "https://models.example/v1".into(),
+                    ),
                 ]),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(selection.model, route.model_id);
-            assert_eq!(selection.provider.as_str(), route.provider);
+            assert_eq!(selection.model, model);
+            assert_eq!(selection.provider.as_str(), provider);
         }
     }
 

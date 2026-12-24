@@ -7223,6 +7223,8 @@ pub(crate) async fn agent_turn_admission(
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
         model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
+    let exact_name =
+        (exact_model && model_resolved).then(|| model_resolution.announced_model.clone());
     let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
         if model_resolution.role_unresolved {
             "unknown_model_role"
@@ -7238,6 +7240,13 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
         {
             return Err("model_unavailable".into());
+        }
+        if let Some(model) = exact_name {
+            if let Some(successor) = admission_state.runtime.successor_of(&model) {
+                return Err(format!(
+                    "model_retired: {successor} took the place of {model}"
+                ));
+            }
         }
         resolved_lifecycle_project_id(&admission_state, project_id, &workspace)
     })
@@ -19803,6 +19812,13 @@ esac
                  installed agents: none",
             ),
             (None, None, Some("  "), "model_unavailable"),
+            // This one would run on the model that took its place.
+            (
+                None,
+                None,
+                Some("kimi/kimi-k2"),
+                "model_retired: kimi/kimi-k3.1-pro took the place of kimi/kimi-k2",
+            ),
         ] {
             let mut turn = turn.clone();
             turn.role = role.map(Into::into);

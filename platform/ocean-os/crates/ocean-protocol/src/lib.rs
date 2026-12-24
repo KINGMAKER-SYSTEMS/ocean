@@ -22,6 +22,7 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
+pub use local_context::WindowLookup;
 pub use model_list::listed_model;
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,

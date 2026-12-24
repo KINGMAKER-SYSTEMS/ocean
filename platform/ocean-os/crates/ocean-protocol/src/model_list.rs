@@ -12,7 +12,9 @@ use reqwest::RequestBuilder;
 use serde_json::Value;
 
 use crate::{
-    local_context::{backend_serving, json_body, metadata_client, server_url, with_key},
+    local_context::{
+        backend_serving, json_body, metadata_client, server_url, with_key, WindowLookup,
+    },
     providers::anthropic::ANTHROPIC_VERSION,
     AuthMethod, Model,
 };
@@ -24,17 +26,16 @@ const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 const LISTED_FOR: Duration = Duration::from_secs(60 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// What the model's own server says about it, for [`Model::apply`]. With
-/// `window_known` a local server is asked for no more than pictures. A server
-/// that does not answer says nothing.
+/// What the model's own server says about it, for [`Model::apply`]. A server that
+/// does not answer says nothing.
 pub async fn listed_model(
     model: &Model,
     api_key: Option<&str>,
     auth: AuthMethod,
-    window_known: bool,
+    window: WindowLookup,
 ) -> ListedModel {
     if is_local_route(&model.provider, &model.base_url) {
-        return backend_serving(model, api_key, window_known).await;
+        return backend_serving(model, api_key, window).await;
     }
     provider_listing(model, api_key, auth)
         .await
@@ -200,7 +201,7 @@ mod tests {
     async fn deepseek_at(server: &Fixture, id: &str) -> ListedModel {
         let base_url = format!("http://{}/v1", server.address);
         let model = Model::openai_compat("deepseek", id, base_url, 1, 1);
-        listed_model(&model, Some("secret"), ApiKey, false).await
+        listed_model(&model, Some("secret"), ApiKey, WindowLookup::Ask).await
     }
 
     fn window(tokens: u32) -> ListedModel {
@@ -288,7 +289,7 @@ mod tests {
         let model = Model::openai_compat("openai-compatible", "m", base_url, 1, 1);
         for (key, credential) in [(Some("secret"), "authorization: bearer secret"), (None, "")] {
             assert_eq!(
-                listed_model(&model, key, ApiKey, false).await,
+                listed_model(&model, key, ApiKey, WindowLookup::Ask).await,
                 window(65_536)
             );
             assert_eq!(server.take_credentials(), [credential; 3]);
