@@ -34,8 +34,8 @@
 use std::{net::IpAddr, net::SocketAddr, sync::Arc};
 
 use axum::{
-    extract::{Request, State},
-    http::{header, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -296,13 +296,32 @@ fn presented_hosts(request: &Request) -> Option<Vec<&str>> {
         .collect()
 }
 
+/// Whether the request was made on this computer: over loopback, addressed to
+/// loopback, and without a mark of a proxy that passes it on for somebody else.
+/// A front on this computer comes from loopback too. It is told apart by the name
+/// it was called by or by the mark it adds; one that hides both is not.
+pub(crate) fn asked_on_this_computer(request: &Request) -> bool {
+    let local_peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    local_peer && addressed_to_loopback(request) && !relayed(request.headers())
+}
+
 /// Whether the request names this machine's loopback address and nothing else.
-/// The caller chooses the name, and a front on this machine may write its own, so
-/// this is no proof that the request was made here.
-pub(crate) fn addressed_to_loopback(request: &Request) -> bool {
+fn addressed_to_loopback(request: &Request) -> bool {
     let loopback = AllowedHosts::default();
     presented_hosts(request)
         .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|host| loopback.allows(host)))
+}
+
+/// Whether a proxy says that it passes the request on for somebody else.
+fn relayed(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        *name == header::FORWARDED
+            || *name == header::VIA
+            || name.as_str().starts_with("x-forwarded-")
+    })
 }
 
 #[cfg(test)]

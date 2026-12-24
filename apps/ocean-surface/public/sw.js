@@ -235,6 +235,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Ocean's Connect page is for a device that cannot use the app yet. Handled
+  // below, it would become the shell that the app falls back to when offline.
+  if (url.pathname === '/connect' || url.pathname === '/connect.js') return;
+
   // Only handle same-origin GETs; everything else passes through.
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
     return;

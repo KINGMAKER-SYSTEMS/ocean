@@ -11,8 +11,9 @@
 //! Mapping table (real `AgentTurnEvent` names; the planner spec's aspirational
 //! names in parentheses):
 //!
-//! - `SessionCreated` (`AgentStart`) → `ExecutionAdmitted { Admitted, ["session"] }`
-//!   — title/cwd stripped (paths and free text are forbidden).
+//! - `SessionCreated` (`AgentStart`) → `ExecutionAdmitted { Finished, ["session"] }`
+//!   — title/cwd stripped (paths and free text are forbidden). Only its turns
+//!   are at work, and nothing ever ends a chat, so it is never unfinished.
 //! - `TurnStarted` (`TurnStart`) → `ExecutionAdmitted { Running, ["turn"] }`
 //!   — admitted and running are the same fact at this seam.
 //! - `ToolCallStarted` (`ToolExecutionStart`) → `ToolStarted` — tool name only;
@@ -74,7 +75,7 @@ impl ObservatoryAdapter {
                 Some(self.envelope(
                     EventKind::ExecutionAdmitted,
                     EventPayload::ExecutionAdmitted {
-                        phase: ExecutionPhase::Admitted,
+                        phase: ExecutionPhase::Finished,
                         labels: vec![SESSION_LABEL.to_owned()],
                     },
                     Topology {
@@ -249,6 +250,28 @@ impl ObservatoryAdapter {
         }
     }
 
+    /// Open this boot in the store, before any turn can start: close what the
+    /// previous one left running, let the file shrink, record the start. The
+    /// one rewrite that `compact` may need happens here, where nothing waits
+    /// for the store.
+    pub(crate) fn begin_boot(&self, store: &ObservatoryStore, version: &str) {
+        let interrupted = self.mark_interrupted(store);
+        if interrupted > 0 {
+            tracing::info!(
+                interrupted,
+                "observatory restart sweep closed stale executions"
+            );
+        }
+        match store.compact() {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("no disk space to compact observatory.db"),
+            Err(error) => tracing::warn!(%error, "observatory.db could not be compacted"),
+        }
+        if let Err(error) = store.append_event(self.daemon_started(version)) {
+            tracing::error!(%error, "observatory daemon-started append failed");
+        }
+    }
+
     /// Daemon lifecycle fact: startup.
     pub(crate) fn daemon_started(&self, version: &str) -> EventEnvelope {
         self.envelope(
@@ -271,9 +294,9 @@ impl ObservatoryAdapter {
         )
     }
 
-    /// Fixed interruption sweep for restart safety: every execution left in a
+    /// Fixed interruption sweep for restart safety: every turn left in a
     /// nonterminal phase by the previous boot is closed as canceled. Returns
-    /// the number of executions marked.
+    /// the number of turns marked.
     ///
     /// Gate 0 decision 7 calls this state `interrupted`; the §3 wire enum has
     /// no such phase, so the sweep writes `canceled` (Task 9 F12, recorded in
@@ -282,7 +305,7 @@ impl ObservatoryAdapter {
     /// `execution_phase_changed` to `canceled` from this boot's
     /// `daemon_instance_id`, while a cancelled turn ends with
     /// `execution_finished` carrying `turn_cancelled` or `turn_abandoned`.
-    pub(crate) fn mark_interrupted(&self, store: &ObservatoryStore) -> usize {
+    fn mark_interrupted(&self, store: &ObservatoryStore) -> usize {
         let Ok(nonterminal) = store.nonterminal_executions() else {
             tracing::error!("observatory restart sweep failed to read nonterminal executions");
             return 0;
@@ -476,6 +499,64 @@ mod tests {
         assert!(!serialized.contains("PRIVATE TITLE"), "{serialized}");
         assert!(!serialized.contains("secret-project"), "{serialized}");
         assert!(serialized.contains("\"session\""), "{serialized}");
+    }
+
+    /// A client that follows the events and one that takes a snapshot see the
+    /// same chat: nothing is at work until one of its turns starts.
+    #[test]
+    fn an_opened_chat_is_finished_live_and_in_a_snapshot() {
+        let store = store();
+        let opened = AgentTurnEvent::SessionCreated {
+            session_id: session_id(),
+            title: "t".to_owned(),
+            cwd: "/x".to_owned(),
+        };
+        store
+            .append_event(adapter().adapt(&opened).expect("mapped"))
+            .expect("append");
+
+        let live = store.events_after(Cursor::new(0), None).expect("events");
+        let EventPayload::ExecutionAdmitted { phase, .. } = live[0].payload else {
+            panic!("unexpected payload: {:?}", live[0].payload);
+        };
+        assert_eq!(phase, ExecutionPhase::Finished);
+        let snapshot = store.snapshot_at(None).expect("snapshot");
+        assert_eq!(snapshot.nodes[0].phase, "finished");
+    }
+
+    /// A boot is the moment when nothing runs, however busy the daemon was
+    /// before and will be again: that is when an old file is rewritten.
+    #[test]
+    fn a_boot_closes_what_ran_and_compacts_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("obs.db");
+        let store = ObservatoryStore::open(&path, RetentionPolicy::default()).expect("open");
+        let running = AgentTurnEvent::TurnStarted {
+            turn_id: turn_id(),
+            session_id: session_id(),
+            model: None,
+        };
+        store
+            .append_event(adapter().adapt(&running).expect("mapped"))
+            .expect("append");
+
+        adapter().begin_boot(&store, "0.0.0");
+
+        let kinds: Vec<_> = store
+            .events_after(Cursor::new(1), None)
+            .expect("events")
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [EventKind::ExecutionPhaseChanged, EventKind::DaemonStarted]
+        );
+        let compacted: bool = rusqlite::Connection::open(&path)
+            .expect("open")
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .expect("auto_vacuum");
+        assert!(compacted);
     }
 
     #[test]
@@ -788,6 +869,61 @@ mod tests {
         assert_eq!(adapter.mark_interrupted(&store), 0);
     }
 
+    /// A chat has no turn of its own and nothing ever ends it. A restart
+    /// interrupts the turns that were running, not the chats that were open.
+    #[test]
+    fn restart_sweep_leaves_a_finished_chat_alone() {
+        let previous_boot = adapter();
+        let store = store();
+        let (chat, busy_chat) = (session_id(), session_id());
+        let (finished, running) = (turn_id(), turn_id());
+        store
+            .append_event(previous_boot.daemon_started("0.0.0"))
+            .expect("append");
+        for (session, turn, ends) in [(chat, finished, true), (busy_chat, running, false)] {
+            let mut events = vec![
+                AgentTurnEvent::SessionCreated {
+                    session_id: session,
+                    title: "t".to_owned(),
+                    cwd: "/x".to_owned(),
+                },
+                AgentTurnEvent::TurnStarted {
+                    turn_id: turn,
+                    session_id: session,
+                    model: None,
+                },
+            ];
+            if ends {
+                events.push(turn_finished(session, turn));
+            }
+            for event in events {
+                let envelope = previous_boot.adapt(&event).expect("mapped");
+                store.append_event(envelope).expect("append");
+            }
+        }
+
+        let next_boot = ObservatoryAdapter::new(OBS_ID.to_owned(), "next-boot".to_owned());
+        assert_eq!(next_boot.mark_interrupted(&store), 1);
+
+        let phases: HashMap<String, String> = store
+            .snapshot_at(None)
+            .expect("snapshot")
+            .nodes
+            .into_iter()
+            .map(|node| (node.execution_id, node.phase))
+            .collect();
+        assert_eq!(
+            phases,
+            HashMap::from([
+                (DAEMON_ID.to_owned(), "finished".to_owned()),
+                (chat.to_string(), "finished".to_owned()),
+                (finished.to_string(), "finished".to_owned()),
+                (busy_chat.to_string(), "finished".to_owned()),
+                (running.to_string(), "canceled".to_owned()),
+            ])
+        );
+    }
+
     /// F12: the restart sweep's "interrupted" is `canceled` on the wire (no
     /// `interrupted` phase exists), told apart from a cancelled turn by its
     /// event: `execution_phase_changed` from the new boot, not
@@ -887,6 +1023,25 @@ mod tests {
         assert!(text.contains("id: 1"), "{text}");
     }
 
+    fn turn_finished(session_id: AgentSessionId, turn_id: AgentTurnId) -> AgentTurnEvent {
+        AgentTurnEvent::TurnFinished {
+            session_id,
+            turn_id,
+            status: AgentTurnStatus::Completed,
+            error: None,
+            stop_reason: None,
+            model_rounds: None,
+            wall_ms: Some(7),
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+            context_usage: None,
+        }
+    }
+
     #[test]
     fn end_to_end_turn_flow_projects_nodes_and_phases() {
         let adapter = adapter();
@@ -904,22 +1059,7 @@ mod tests {
                 session_id: session,
                 model: None,
             },
-            AgentTurnEvent::TurnFinished {
-                session_id: session,
-                turn_id: turn,
-                status: AgentTurnStatus::Completed,
-                error: None,
-                stop_reason: None,
-                model_rounds: None,
-                wall_ms: Some(7),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-            },
+            turn_finished(session, turn),
         ] {
             let envelope = adapter.adapt(&event).expect("mapped");
             store.append_event(envelope).expect("append");
