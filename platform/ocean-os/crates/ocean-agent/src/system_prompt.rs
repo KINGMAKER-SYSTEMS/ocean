@@ -483,7 +483,6 @@ mod tests {
             credential: None,
             account_id: None,
         })
-        .unwrap()
     }
 
     #[test]

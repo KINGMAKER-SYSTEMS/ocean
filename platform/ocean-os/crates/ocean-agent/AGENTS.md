@@ -251,16 +251,18 @@ transcripts by session id.
   The daemon must take the label from that mark, never from the turn's `ok`.
 - `AgentRuntime::model_is_routable` delegates to the turn resolver and wire-model construction without mutating selection or contacting a provider. Routability is not readiness, entitlement, or successful inference.
 - Persist local model selections as a provider and exact wire ID, and resolve the qualified route on every resumed turn.
-- Refresh the selected local route's context budget before provider history
-  shaping and manual compaction. Keep the agent and provider selection budgets
-  equal. Context overrides are scoped to exact routes and take precedence over
-  advisory backend metadata.
+- Refresh the facts of the selected model (`refresh_model_facts`) before provider
+  history shaping and manual compaction: the operator's settings for the exact
+  route first, then what the route's own server lists. A local server is always
+  asked, and a provider only about a model that Ocean's table lacks. A turn may
+  load an idle Ollama model for it. Compaction does so only once there is something
+  to summarize, inside its own time limit. Keep the
+  agent and provider selection budgets equal.
 - Preserve session compatibility unless a migration is documented.
-- Every advertised catalog model must construct a runtime wire model with the
-  same id and limits. Current Opus/Sonnet 5.5 constructors use 1M/128K;
-  both Claude Code OAuth and explicit Anthropic routes share those constructors.
-  Direct OpenAI API-key GPT-6/5.6 routes construct `openai-responses` models;
-  same-route encrypted reasoning survives history shaping. Older OpenAI and
+- `Model::from_selection` in `ocean-protocol` constructs the wire model of every
+  route with the id, address and limits of the selection.
+  GPT-5 and later with an OpenAI API key construct `openai-responses` models;
+  same-route encrypted reasoning survives history shaping. GPT-4 models and
   compatibility routes retain Chat Completions and the existing thinking strip.
   Authored agent model validation checks production routing, not picker
   membership, so older pinned ids remain valid and keyless test routes fail.
@@ -432,7 +434,8 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib mesh_fallback`.
 - Named-agent `agent.toml` can set `fallback = "none"` to forbid substitutions,
   or `fallback = ["model-id", "provider/model-id"]` to allow exact stand-ins from
-  the daemon's ordered candidates. Omission preserves daemon-wide behavior.
+  the daemon's ordered candidates. An id that its provider retired allows the
+  model that took its place. Omission preserves daemon-wide behavior.
   Apply the policy before provider deduplication on selection-time and pre-stream
   failover, including local/mesh routes. A blocked reroute ends before a tool
   call and reports the requested model and reason. The selected model,
@@ -444,7 +447,8 @@ transcripts by session id.
   whatever the daemon or the package policy allows. It never uses another
   provider and never replaces an unresolvable agent model, and it reports the
   bare provider or credential error. Another login of the same provider may
-  still serve the turn. The turn marker stores the model
+  still serve the turn. The daemon refuses a model that another one replaced
+  (`successor_of`). The turn marker stores the model
   (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
   fails too. The TUI and web apps do not set it. Verify with
   `cargo test --locked -p ocean-agent --lib -- exact_model`.
@@ -601,12 +605,11 @@ transcripts by session id.
 - These library interfaces do not activate daemon routes or complete the
   production Rooms migration; dependent admission/client parity remains held.
 - `PromptControl` carries the daemon's effective harness-profile booleans into `SessionContext`: `hashline_edits`, `artifact_spill`, `code_intelligence`, and `command_output_minimization` (M2c). Direct/legacy callers default `hashline_edits`, `artifact_spill`, and `command_output_minimization` off (and `code_intelligence` on); do not add declarative profile fields here until production runtime composition actually consumes them.
-- History shaping preserves stored thinking only when the selected route is exact
-  `kimi`/`kimi-k3` (Moonshot requires same-model `reasoning_content` replay),
-  `deepseek` (any model; it wants the reasoning of all earlier turns back when a
-  request has tools, and loses the prompt cache without it) or
-  `openai-codex` or current OpenAI GPT-6/5.6 Responses routes (the shared
-  Responses encoder replays its own marker-signed encrypted
+- History shaping must preserve stored thinking when the selected route is
+  `deepseek`, `minimax` or the `kimi` K3 series (they want the reasoning of all
+  earlier turns back, and lose the prompt cache without it) or uses the
+  Responses API (`openai-codex`, `openai-chatgpt`, and `openai` from GPT-5 on:
+  the shared encoder replays its own marker-signed encrypted
   reasoning items and MUST receive them back — stripping them degenerates
   gpt-5.x into malformed tool calls across tool rounds). Kimi K2.x and other
   OpenAI-compatible routes retain the existing thinking-strip boundary;

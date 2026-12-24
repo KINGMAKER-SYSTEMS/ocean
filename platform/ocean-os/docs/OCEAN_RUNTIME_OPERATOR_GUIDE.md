@@ -274,6 +274,7 @@ The same `OCEAN_`-prefixed-first precedence holds for the other providers:
 - Anthropic: `OCEAN_ANTHROPIC_API_KEY` → `ANTHROPIC_API_KEY`
 - MiniMax: `OCEAN_MINIMAX_API_KEY` → `MINIMAX_API_KEY`
 - Kimi / Moonshot: `OCEAN_MOONSHOT_API_KEY` → `MOONSHOT_API_KEY` → `KIMI_API_KEY`
+- Kimi Code plan: `OCEAN_KIMI_CODING_KEY` → `KIMI_CODING_API_KEY`. Ocean uses Kimi's address for China. With an account from elsewhere, set `OCEAN_KIMI_CODING_BASE_URL=https://api.kimi.ai/coding`.
 - Google / Gemini: `OCEAN_GOOGLE_API_KEY` → `GOOGLE_API_KEY` → `GEMINI_API_KEY`
 - OpenAI Codex: no env API key — uses the OAuth token from the `openai-codex` block of the auth file
 

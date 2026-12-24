@@ -19,12 +19,12 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, stated_error};
-use crate::providers::Provider;
+use crate::providers::{thinking_level, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Usage,
+    StreamOptions, Usage,
 };
 
 // Gemini's v1beta REST / SSE wire shape is camelCase (`functionCall`,
@@ -93,8 +93,7 @@ struct FunctionCall {
     // OCEAN-145 (2): Gemini 3 models return a unique `id` on every functionCall;
     // older models omit it. Capture the wire id when present so it round-trips
     // into the eventual functionResponse.id (the disambiguation channel for two
-    // parallel calls to the SAME tool). Absent → we synthesize a deterministic
-    // `call_<n>` in stream order so ordering is still preserved.
+    // parallel calls to the SAME tool).
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -227,8 +226,8 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                 // Name-only matching breaks when two parallel calls target the
                 // SAME tool — the results become indistinguishable. Ocean's
                 // ToolResultMessage carries `tool_call_id`, which the decoder
-                // populated from Gemini's own functionCall.id (or a deterministic
-                // synthesized id), so echo it here to disambiguate. Older Gemini
+                // populated from Gemini's own functionCall.id (or an id it made
+                // up), so echo it here to disambiguate. Older Gemini
                 // models that match by name simply ignore the extra field.
                 let mut fr = json!({
                     "name": tr.tool_name,
@@ -271,25 +270,6 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
     out
 }
 
-/// Maps the operator-chosen `ThinkingLevel` into a Gemini `thinkingBudget`
-/// (token count). Gemini 2.x thinking models accept
-/// `generationConfig.thinkingConfig.thinkingBudget`: a token budget where `0`
-/// disables thinking and `-1` is automatic; the upper range is model-dependent.
-/// We mirror the per-level token budgets the Anthropic provider uses
-/// (`thinking_budget`) so the same operator level produces a comparable
-/// reasoning allowance across providers. `Off` returns `None` so nothing is
-/// emitted (parity with OCEAN-134's openai.rs).
-fn thinking_budget(level: ThinkingLevel) -> Option<u32> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some(1024),
-        ThinkingLevel::Low => Some(2048),
-        ThinkingLevel::Medium => Some(8192),
-        ThinkingLevel::High => Some(16384),
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => Some(24576),
-    }
-}
-
 /// Map Gemini `usageMetadata` onto the shared usage. `candidatesTokenCount`
 /// leaves thinking tokens out while `totalTokenCount` includes them, so output
 /// taken from candidates alone under-reports and breaks the shared rule that
@@ -310,84 +290,6 @@ fn apply_usage_metadata(usage: &mut Usage, reported: &UsageMetadata) {
     usage.total_tokens = reported.total_token_count;
     usage.cache_read = reported.cached_content_token_count;
     usage.reasoning = reported.thoughts_token_count;
-}
-
-/// Injects the reasoning budget onto the Gemini request body under
-/// `generationConfig.thinkingConfig`, using the REST shape the v1beta
-/// `generateContent` endpoint expects:
-/// `generationConfig.thinkingConfig.thinkingBudget` (token count).
-///
-/// We deliberately do NOT set `includeThoughts`. With that flag on, Gemini
-/// streams "thought" parts (`text` + a `thought: true` marker), and this
-/// provider's stream loop emits every non-empty `part.text` as a normal
-/// `TextDelta` — so the reasoning summary would leak into the visible
-/// assistant answer. OCEAN-139's scope is only to request the thinking
-/// *budget* so the operator's reasoning level takes effect; surfacing thought
-/// summaries as proper Thinking blocks is OCEAN-140's concern.
-///
-/// Before OCEAN-139 the Gemini provider silently dropped the operator's
-/// thinking level — `build_body` set `temperature`/`tools` but never emitted
-/// `thinkingConfig`, so Medium/High was inert on Gemini while it worked on
-/// Anthropic (budget_tokens), Codex (effort), and OpenAI (reasoning_effort,
-/// OCEAN-134). `Off`/unset emits nothing.
-fn apply_reasoning(body: &mut Value, level: ThinkingLevel) {
-    let Some(budget) = thinking_budget(level) else {
-        return;
-    };
-    // generationConfig may already exist (temperature); merge into it rather
-    // than clobbering it.
-    if !body["generationConfig"].is_object() {
-        body["generationConfig"] = json!({});
-    }
-    body["generationConfig"]["thinkingConfig"] = json!({
-        "thinkingBudget": budget,
-    });
-}
-
-/// Gemini 3 and newer think by `thinkingLevel` (`low`, `medium`, `high`)
-/// rather than a token budget, and Gemini 4 refuses a budget sent beside a
-/// level. Thinking cannot be switched off on them, so `Off` sends nothing and
-/// the model's default applies; levels above `high` clamp to `high`.
-fn gemini_thinking_level(model_id: &str, level: ThinkingLevel) -> Option<&'static str> {
-    let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    let leveled = ["gemini-3", "gemini-4", "gemini-helium"]
-        .iter()
-        .any(|prefix| id.starts_with(prefix));
-    if !leveled {
-        return None;
-    }
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
-    }
-}
-
-/// Replace any token budget with the model's `thinkingLevel` where the model
-/// thinks by level (see [`gemini_thinking_level`]).
-fn apply_thinking_level(body: &mut Value, model: &Model, options: &StreamOptions) {
-    let Some(name) = options
-        .reasoning
-        .and_then(|level| gemini_thinking_level(&model.id, level))
-    else {
-        return;
-    };
-    if !body["generationConfig"].is_object() {
-        body["generationConfig"] = json!({});
-    }
-    body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": name });
-}
-
-/// The options a request body is built from. A model that does not think
-/// rejects `thinkingConfig`, which fails the whole turn, so its reasoning
-/// level is dropped here rather than encoded.
-fn body_options(model: &Model, options: &StreamOptions) -> StreamOptions {
-    let mut options = options.clone();
-    if !model.reasoning {
-        options.reasoning = None;
-    }
-    options
 }
 
 // Gemini's parameters field accepts an OpenAPI subset. Project each schema node
@@ -427,27 +329,27 @@ fn gemini_schema(schema: &Value) -> Value {
     Value::Object(cleaned)
 }
 
-fn build_body(context: &Context, options: &StreamOptions) -> Value {
+fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
     let mut body = json!({
         "contents": convert_messages(&context.messages),
     });
     if let Some(sp) = &context.system_prompt {
         body["systemInstruction"] = json!({"role": "system", "parts": [{"text": sp}]});
     }
+    let mut generation = serde_json::Map::new();
     if let Some(t) = options.temperature {
-        if !body["generationConfig"].is_object() {
-            body["generationConfig"] = json!({});
-        }
-        body["generationConfig"]["temperature"] = json!(t);
+        generation.insert("temperature".into(), json!(t));
     }
-    if let Some(level) = options.reasoning {
-        apply_reasoning(&mut body, level);
+    // Summaries of the thoughts (`includeThoughts`) are not asked for.
+    if let Some(level) = thinking_level(model, options) {
+        let config = json!({ "thinkingLevel": level.as_str() });
+        generation.insert("thinkingConfig".into(), config);
     }
     if let Some(m) = options.max_tokens {
-        if !body["generationConfig"].is_object() {
-            body["generationConfig"] = json!({});
-        }
-        body["generationConfig"]["maxOutputTokens"] = json!(m);
+        generation.insert("maxOutputTokens".into(), json!(m));
+    }
+    if !generation.is_empty() {
+        body["generationConfig"] = Value::Object(generation);
     }
     if !context.tools.is_empty() {
         let decls: Vec<Value> = context
@@ -514,8 +416,7 @@ impl Provider for GoogleProvider {
             model.id,
             api_key,
         );
-        let mut body = build_body(context, &body_options(model, options));
-        apply_thinking_level(&mut body, model, options);
+        let body = build_body(model, context, options);
         crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
@@ -612,7 +513,7 @@ impl GoogleProvider {
                 let chunk: Chunk = match serde_json::from_str(&ev.data) {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!(error = %e, "skipping unparseable Gemini SSE frame");
+                        tracing::warn!(error = %e, "skipping unparseable Gemini SSE frame");
                         continue;
                     }
                 };
@@ -680,14 +581,12 @@ impl GoogleProvider {
                                 // OCEAN-145 (2): prefer Gemini's own functionCall.id
                                 // (Gemini 3) so the result can round-trip back via
                                 // functionResponse.id and disambiguate parallel
-                                // same-tool calls. Fall back to a deterministic
-                                // order-preserving `call_<n>` when the model omits
-                                // an id (older models match by name).
+                                // same-tool calls. Older models send none.
                                 let id = fc
                                     .id
                                     .clone()
                                     .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| format!("call_{}", tool_blocks.len() + 1));
+                                    .unwrap_or_else(super::new_tool_call_id);
                                 let block_index = text_index + if text_started { 1 } else { 0 } + tool_blocks.len();
                                 // OCEAN-145 (3): ACCEPTED PROVIDER LIMITATION — no
                                 // streamed tool-arg deltas. Gemini delivers the
@@ -800,42 +699,64 @@ impl FunctionCall {
 mod tests {
     use super::*;
     use crate::retry::{RetryConfig, RetryObserver};
-    use crate::types::now_ms;
+    use crate::types::{now_ms, ThinkingLevel};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    /// Google's thinking guide lists the levels each model takes.
     #[test]
-    fn gemini_thinking_level_maps_each_level_for_supported_models() {
-        let cases = [
-            (ThinkingLevel::Off, None),
-            (ThinkingLevel::Minimal, Some("low")),
-            (ThinkingLevel::Low, Some("low")),
-            (ThinkingLevel::Medium, Some("medium")),
-            (ThinkingLevel::High, Some("high")),
-            (ThinkingLevel::Xhigh, Some("high")),
-            (ThinkingLevel::Max, Some("high")),
-        ];
-
-        for (level, expected) in cases {
-            for model_id in [
-                "gemini-3-pro",
-                "models/gemini-4-x",
-                "gemini-4-helium",
+    fn a_model_gets_only_the_thinking_levels_it_takes() {
+        use ThinkingLevel::*;
+        let levels = [Off, Minimal, Low, Medium, High, Xhigh, Max];
+        for (model_id, expected) in [
+            (
                 "gemini-helium",
-                "models/gemini-helium",
-            ] {
+                [
+                    "minimal", "minimal", "low", "medium", "high", "xhigh", "xhigh",
+                ],
+            ),
+            (
+                "gemini-4-neon",
+                ["low", "low", "low", "medium", "high", "xhigh", "xhigh"],
+            ),
+            (
+                "gemini-4-hydrogen",
+                ["low", "low", "low", "medium", "high", "xhigh", "xhigh"],
+            ),
+            (
+                "gemini-4-carbon",
+                ["low", "low", "low", "medium", "high", "high", "high"],
+            ),
+            (
+                "gemini-3.8-flash",
+                ["low", "low", "low", "medium", "high", "high", "high"],
+            ),
+            (
+                "gemini-3.6-flash",
+                [
+                    "minimal", "minimal", "low", "medium", "high", "high", "high",
+                ],
+            ),
+        ] {
+            let model = Model::gemini(model_id, 1, 1);
+            for (level, expected) in levels.into_iter().zip(expected) {
+                let options = StreamOptions {
+                    reasoning: Some(level),
+                    ..Default::default()
+                };
+                let body = build_body(&model, &empty_context(), &options);
                 assert_eq!(
-                    gemini_thinking_level(model_id, level),
-                    expected,
+                    body["generationConfig"],
+                    json!({"thinkingConfig": {"thinkingLevel": expected}}),
                     "{model_id} at {level:?}"
                 );
             }
-            assert_eq!(
-                gemini_thinking_level("gemini-2.5-pro", level),
-                None,
-                "gemini-2.5-pro at {level:?}"
-            );
         }
+    }
+
+    #[test]
+    fn every_offered_effort_changes_the_request() {
+        super::super::assert_offered_efforts_differ(&["google"], build_body);
     }
 
     #[test]
@@ -1048,7 +969,7 @@ mod tests {
                     timestamp: now_ms(),
                 }));
         }
-        let body = build_body(&context, &StreamOptions::default());
+        let body = build_body(&model, &context, &StreamOptions::default());
         let replayed_model = &body["contents"][1];
         assert_eq!(replayed_model["role"], "model");
         assert_eq!(
@@ -1254,10 +1175,6 @@ mod tests {
         }
     }
 
-    // OCEAN-139: reasoning parity (Gemini side of OCEAN-134). `build_body` must
-    // translate `options.reasoning` into
-    // `generationConfig.thinkingConfig.thinkingBudget`, and must omit
-    // thinkingConfig entirely when no reasoning level is set (or it's Off).
     fn empty_context() -> Context {
         Context {
             messages: vec![Message::User {
@@ -1266,6 +1183,10 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn thinker() -> Model {
+        Model::gemini("gemini-4-neon", 1_048_576, 65_536)
     }
 
     #[test]
@@ -1303,7 +1224,7 @@ mod tests {
             parameters: schema.clone(),
         });
 
-        let body = build_body(&context, &StreamOptions::default());
+        let body = build_body(&thinker(), &context, &StreamOptions::default());
         assert_eq!(
             body["tools"][0]["functionDeclarations"][0]["parameters"],
             json!({
@@ -1346,7 +1267,7 @@ mod tests {
                 parameters: schema,
             });
 
-            let body = build_body(&context, &StreamOptions::default());
+            let body = build_body(&thinker(), &context, &StreamOptions::default());
             assert_eq!(
                 body["tools"][0]["functionDeclarations"][0],
                 json!({"name": "ping", "description": "Check status"})
@@ -1355,202 +1276,24 @@ mod tests {
     }
 
     #[test]
-    fn non_reasoning_model_never_gets_a_thinking_config() {
-        let options = StreamOptions {
-            reasoning: Some(ThinkingLevel::High),
-            temperature: Some(0.2),
-            ..Default::default()
-        };
-        // Gemini 2.0 Flash is the only constructible Gemini model and does not think.
-        let flash = Model::gemini_2_0_flash();
-        assert!(!flash.reasoning);
-        let body = build_body(&empty_context(), &body_options(&flash, &options));
-        assert!(
-            body["generationConfig"].get("thinkingConfig").is_none(),
-            "{body}"
-        );
-        assert_eq!(body["generationConfig"]["temperature"], json!(0.2f32));
-
-        let mut thinker = flash;
-        thinker.reasoning = true;
-        let body = build_body(&empty_context(), &body_options(&thinker, &options));
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            16384
-        );
-    }
-
-    #[test]
-    fn gemini_3_and_4_send_a_thinking_level_never_a_budget() {
-        let model = Model::gemini("gemini-4-neon", 1_000_000, 8_192);
-        for (level, expected) in [
-            (ThinkingLevel::Low, json!({"thinkingLevel": "low"})),
-            (ThinkingLevel::Medium, json!({"thinkingLevel": "medium"})),
-            (ThinkingLevel::Xhigh, json!({"thinkingLevel": "high"})),
-        ] {
-            let options = StreamOptions {
-                reasoning: Some(level),
-                ..Default::default()
-            };
-            let mut body = build_body(&empty_context(), &body_options(&model, &options));
-            apply_thinking_level(&mut body, &model, &options);
-            assert_eq!(
-                body["generationConfig"]["thinkingConfig"], expected,
-                "{level:?}"
-            );
-        }
-        let off = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        let mut body = build_body(&empty_context(), &body_options(&model, &off));
-        apply_thinking_level(&mut body, &model, &off);
+    fn generation_config_holds_only_what_was_chosen() {
+        let body = build_body(&thinker(), &empty_context(), &StreamOptions::default());
         assert!(body.get("generationConfig").is_none(), "{body}");
-        let old = Model::gemini_2_0_flash();
-        let high = StreamOptions {
-            reasoning: Some(ThinkingLevel::High),
-            ..Default::default()
-        };
-        let mut body = build_body(&empty_context(), &body_options(&old, &high));
-        apply_thinking_level(&mut body, &old, &high);
-        assert!(body.get("generationConfig").is_none(), "{body}");
-    }
 
-    #[test]
-    fn build_body_omits_thinking_config_when_unset() {
-        let body = build_body(&empty_context(), &StreamOptions::default());
-        assert!(
-            body["generationConfig"].get("thinkingConfig").is_none(),
-            "thinkingConfig must not be sent when options.reasoning is None: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_omits_thinking_config_when_off() {
         let options = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        let body = build_body(&empty_context(), &options);
-        assert!(
-            body["generationConfig"].get("thinkingConfig").is_none(),
-            "ThinkingLevel::Off must not emit thinkingConfig: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_emits_thinking_config_when_set() {
-        let options = StreamOptions {
-            reasoning: Some(ThinkingLevel::High),
-            ..Default::default()
-        };
-        let body = build_body(&empty_context(), &options);
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16384,
-            "Gemini must receive generationConfig.thinkingConfig.thinkingBudget: {body}"
-        );
-        // OCEAN-139: must NOT request thought parts. includeThoughts would make
-        // Gemini stream `thought: true` text parts, which this provider's loop
-        // emits as normal TextDelta — leaking the reasoning summary into the
-        // visible answer. Surfacing thoughts as Thinking blocks is OCEAN-140.
-        assert!(
-            body["generationConfig"]["thinkingConfig"]
-                .get("includeThoughts")
-                .is_none(),
-            "includeThoughts must NOT be sent — it leaks thought parts as visible text: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_maps_thinking_levels_to_budgets() {
-        for (level, expected) in [
-            (ThinkingLevel::Minimal, 1024u32),
-            (ThinkingLevel::Low, 2048),
-            (ThinkingLevel::Medium, 8192),
-            (ThinkingLevel::High, 16384),
-            (ThinkingLevel::Xhigh, 24576),
-        ] {
-            let options = StreamOptions {
-                reasoning: Some(level),
-                ..Default::default()
-            };
-            let body = build_body(&empty_context(), &options);
-            assert_eq!(
-                body["generationConfig"]["thinkingConfig"]["thinkingBudget"], expected,
-                "level {level:?} mismapped: {body}"
-            );
-        }
-    }
-
-    // thinkingConfig must merge into an existing generationConfig (temperature),
-    // not clobber it.
-    #[test]
-    fn build_body_preserves_temperature_alongside_thinking_config() {
-        let options = StreamOptions {
-            temperature: Some(0.7),
+            temperature: Some(0.5),
             reasoning: Some(ThinkingLevel::Medium),
-            ..Default::default()
-        };
-        let body = build_body(&empty_context(), &options);
-        let temp = body["generationConfig"]["temperature"]
-            .as_f64()
-            .expect("temperature must survive alongside thinkingConfig");
-        assert!(
-            (temp - 0.7).abs() < 1e-6,
-            "temperature must survive alongside thinkingConfig: {body}"
-        );
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8192,
-            "thinkingConfig must be present alongside temperature: {body}"
-        );
-    }
-
-    // OCEAN-175: Gemini must honor the operator's output-length cap.
-    // build_body previously emitted temperature, reasoning, and tools but never
-    // generationConfig.maxOutputTokens, so options.max_tokens was silently
-    // dropped for Gemini while every other provider honored it.
-    #[test]
-    fn build_body_emits_max_output_tokens_when_set() {
-        let options = StreamOptions {
             max_tokens: Some(4096),
             ..Default::default()
         };
-        let body = build_body(&empty_context(), &options);
+        let body = build_body(&thinker(), &empty_context(), &options);
         assert_eq!(
-            body["generationConfig"]["maxOutputTokens"], 4096,
-            "Gemini must receive generationConfig.maxOutputTokens: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_omits_max_output_tokens_when_unset() {
-        let body = build_body(&empty_context(), &StreamOptions::default());
-        assert!(
-            body["generationConfig"].get("maxOutputTokens").is_none(),
-            "maxOutputTokens must not be sent when options.max_tokens is None: {body}"
-        );
-    }
-
-    // max_tokens must merge into an existing generationConfig (temperature),
-    // not clobber it — and vice versa.
-    #[test]
-    fn build_body_preserves_temperature_alongside_max_output_tokens() {
-        let options = StreamOptions {
-            temperature: Some(0.7),
-            max_tokens: Some(4096),
-            ..Default::default()
-        };
-        let body = build_body(&empty_context(), &options);
-        let temp = body["generationConfig"]["temperature"]
-            .as_f64()
-            .expect("temperature must survive alongside maxOutputTokens");
-        assert!(
-            (temp - 0.7).abs() < 1e-6,
-            "temperature must survive alongside maxOutputTokens: {body}"
-        );
-        assert_eq!(
-            body["generationConfig"]["maxOutputTokens"], 4096,
-            "maxOutputTokens must be present alongside temperature: {body}"
+            body["generationConfig"],
+            json!({
+                "temperature": 0.5,
+                "thinkingConfig": {"thinkingLevel": "medium"},
+                "maxOutputTokens": 4096,
+            })
         );
     }
 
@@ -1877,56 +1620,6 @@ mod tests {
         );
     }
 
-    // OCEAN-198: a functionCall WITHOUT a wire id (older Gemini models omit it)
-    // must decode with `id: None`. The stream loop then synthesizes a
-    // deterministic `call_<n>` so ordering is preserved — this guards the decode
-    // half of that fallback (the loop computes the id from tool_blocks.len()).
-    #[test]
-    fn function_call_without_id_decodes_to_none() {
-        let wire = r#"{"name": "get_temp", "args": {"city": "Paris"}}"#;
-        let fc: FunctionCall = serde_json::from_str(wire).expect("idless functionCall decodes");
-        assert!(
-            fc.id.is_none(),
-            "an absent functionCall.id must decode to None"
-        );
-        assert_eq!(fc.name, "get_temp");
-        assert_eq!(fc.args["city"], "Paris");
-
-        // Mirror the loop's exact synthesis for the first idless call: the loop
-        // uses `tool_blocks.len() + 1`, which is 1 for the first (zero existing).
-        let existing_calls = 0usize; // == tool_blocks.len() for the first call
-        let synthesized = fc
-            .id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("call_{}", existing_calls + 1));
-        assert_eq!(
-            synthesized, "call_1",
-            "idless call must synthesize a deterministic ordered id"
-        );
-    }
-
-    // OCEAN-198: an empty-string functionCall.id must ALSO fall back to the
-    // synthesized id — the loop filters on `!s.is_empty()`, so a present-but-empty
-    // id is treated the same as absent. Guards against an empty id silently
-    // breaking parallel same-tool disambiguation.
-    #[test]
-    fn function_call_empty_id_falls_back_to_synthesized() {
-        let wire = r#"{"id": "", "name": "f", "args": {}}"#;
-        let fc: FunctionCall = serde_json::from_str(wire).expect("decodes");
-        // Pretend two calls already streamed, so the synthesized id is call_3.
-        let existing_calls = 2usize; // == tool_blocks.len()
-        let id = fc
-            .id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("call_{}", existing_calls + 1));
-        assert_eq!(
-            id, "call_3",
-            "an empty id must be replaced by the synthesized ordered id"
-        );
-    }
-
     // OCEAN-198: a functionCall with NO `args` key decodes `args` to JSON null
     // (serde default for Value), and the loop forwards it as-is. The decode must
     // not fail or panic on a zero-arg tool call.
@@ -1998,18 +1691,5 @@ mod tests {
         let chunk: Chunk = serde_json::from_str(wire).expect("content-less candidate decodes");
         assert!(chunk.candidates[0].content.is_none(), "content is optional");
         assert_eq!(chunk.candidates[0].finish_reason.as_deref(), Some("STOP"));
-    }
-
-    // OCEAN-198: the thinking_budget mapper covers every ThinkingLevel, with Off
-    // → None (omit thinkingConfig) and the ascending budgets pinned. Guards the
-    // free function build_body relies on.
-    #[test]
-    fn thinking_budget_maps_every_level() {
-        assert_eq!(thinking_budget(ThinkingLevel::Off), None);
-        assert_eq!(thinking_budget(ThinkingLevel::Minimal), Some(1024));
-        assert_eq!(thinking_budget(ThinkingLevel::Low), Some(2048));
-        assert_eq!(thinking_budget(ThinkingLevel::Medium), Some(8192));
-        assert_eq!(thinking_budget(ThinkingLevel::High), Some(16384));
-        assert_eq!(thinking_budget(ThinkingLevel::Xhigh), Some(24576));
     }
 }

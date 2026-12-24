@@ -108,7 +108,7 @@ runtime tools plus configured MCP and plugin providers. `ocean-runtime` exposes
 schemas to the selected model, executes calls, records results, and applies
 permission/cancellation policy.
 
-The exact `kimi-k3` route uses Moonshot's request-scoped dynamic declarations
+The Kimi K3 series uses Moonshot's request-scoped dynamic declarations
 instead of sending the complete registry globally. A synthetic `search_tools`
 call deterministically loads up to eight matches at a time. Durable results keep
 names but omit schemas/descriptions; each runtime invocation reconstructs the

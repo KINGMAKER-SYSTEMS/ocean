@@ -7,8 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ocean_protocol::local_context::{configured_ollama_context, token_count};
-use ocean_providers::{LocalModelSource, ProviderEnv, ProviderId};
+use ocean_protocol::local_context::configured_ollama_context;
+use ocean_providers::{token_count, LocalModelSource, ProviderEnv, ProviderId};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
