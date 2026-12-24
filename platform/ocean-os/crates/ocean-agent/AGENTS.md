@@ -224,6 +224,11 @@ transcripts by session id.
 - Provider-owned catalog requests may call `ensure_oauth_provider_fresh` for
   only the provider block they need; this uses the same expiry checks,
   singleflight, cooldown and compare-before-publish refresh path as turns.
+- `/ready` calls `AgentRuntime::renew_login_for_readiness`: a selected model
+  without a credential gets its own provider's login renewed through the same
+  paths as a turn, then its snapshot is resolved again. It does nothing while
+  the model has a credential. The renewal is a task of its own, so a caller
+  that stops waiting never loses a rotated refresh token.
 - `openai-chatgpt` refresh uses the issued `client_id` in its OAuth block and a
   form-encoded grant with `resource=https://api.openai.com/v1`; it preserves
   account metadata and persists rotated access/refresh/id tokens under the
@@ -780,6 +785,7 @@ transcripts by session id.
   alternate 401/403 sequences, later availability failures, exact expiry,
   successful recovery and runtime isolation without sleeps or provider calls.
 - `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::ready_` — `/ready` of an idle daemon with an expired login: renewed, slow and refused.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
 - `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,
   the 200-character limit, and ellipsis placement for recalled facts.

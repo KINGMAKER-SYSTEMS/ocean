@@ -1203,6 +1203,45 @@ impl AgentRuntime {
         snapshot.provider_config.readiness_with_refusals(&refusals)
     }
 
+    /// Renew the expired login of the current model, so that readiness does not
+    /// wait for a turn to do it. A daemon that starts on an expired login and
+    /// gets no turn would otherwise report a missing credential for ever, and
+    /// the updater would refuse every new version.
+    ///
+    /// Does nothing while the model has a credential, when a login hub serves
+    /// it, or when its provider has no login to renew. Waits for at most
+    /// `wait`; a longer renewal goes on, because dropping it after the issuer
+    /// has answered would lose a rotated refresh token.
+    pub async fn renew_login_for_readiness(&self, wait: std::time::Duration) {
+        let config = self.snapshot().provider_config;
+        if config.hub.is_some() || config.readiness().ok {
+            return;
+        }
+        let provider = config.selection.provider;
+        let blocks = oauth_refresh::login_blocks(&provider);
+        if blocks.is_empty() {
+            return;
+        }
+        let runtime = self.clone();
+        let renewal = tokio::spawn(async move {
+            let env = runtime.turn_env();
+            if let Some(auth_file) = &env.auth_file {
+                for block in blocks {
+                    oauth_refresh::ensure_provider_fresh(auth_file, block).await;
+                }
+            }
+            if provider == ProviderId::ClaudeCode {
+                oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
+            }
+            // Reads the auth file and the keychain.
+            let _ = tokio::task::spawn_blocking(move || {
+                runtime.refreshed_global_snapshot(&env);
+            })
+            .await;
+        });
+        let _ = tokio::time::timeout(wait, renewal).await;
+    }
+
     /// The ordered list of **ready fallback providers** for the current model
     /// (OCEAN-275), as non-secret `provider/model` labels.
     ///

@@ -2739,7 +2739,15 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
     )
 }
 
+/// How long `/ready` waits for the renewal of an expired login. The updater
+/// allows three seconds for each request and asks again.
+const READY_LOGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
+    state
+        .runtime
+        .renew_login_for_readiness(READY_LOGIN_WAIT)
+        .await;
     let mut body = serde_json::to_value(state.runtime.provider_readiness()).unwrap_or_else(|err| {
         json!({
             "ok": false,
@@ -18685,6 +18693,136 @@ mod tests {
             serde_json::from_slice(&std::fs::read(credentials).unwrap()).unwrap();
         assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rotated");
         server.abort();
+    }
+
+    /// A daemon that starts on an expired login and gets no turn. `answer_after`
+    /// is how long the issuer takes. Returns the answers of `/ready`, the auth
+    /// file at the end and the number of grants.
+    async fn ready_on_an_expired_login(
+        issuer_status: StatusCode,
+        answer_after: std::time::Duration,
+        polls: usize,
+    ) -> (Vec<serde_json::Value>, serde_json::Value, usize) {
+        let auth_file = std::path::PathBuf::from(std::env::var_os("OCEAN_AUTH_FILE").unwrap());
+        std::fs::write(
+            &auth_file,
+            r#"{"claude-code":{"type":"oauth","access":"expired","refresh":"valid-refresh","expires":1},"deepseek":{"api_key":"keep-me"}}"#,
+        )
+        .unwrap();
+        // An own Claude folder keeps the keychain of a Mac out of the test.
+        std::env::set_var("CLAUDE_CONFIG_DIR", std::env::var_os("HOME").unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "OCEAN_OAUTH_ANTHROPIC_TOKEN_URL",
+            format!("http://{}/oauth/token", listener.local_addr().unwrap()),
+        );
+        let grants = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = grants.clone();
+        let issuer = Router::new().route(
+            "/oauth/token",
+            post(move |Json(grant): Json<serde_json::Value>| async move {
+                assert_eq!(grant["refresh_token"], "valid-refresh");
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(answer_after).await;
+                (
+                    issuer_status,
+                    Json(json!({
+                        "access_token": "renewed",
+                        "refresh_token": "rotated",
+                        "expires_in": 3600,
+                    })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, issuer).await.unwrap() });
+
+        let mut state = permission_test_state();
+        // After the helper, which selects a fake model.
+        std::env::set_var("OCEAN_MODEL", "claude-code/claude-sonnet-5");
+        state.runtime = Arc::new(AgentRuntime::from_env().unwrap());
+        assert!(!state.runtime.provider_readiness().ok);
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), false).with_state(state);
+        let mut answers = Vec::new();
+        for _ in 0..polls {
+            let started = std::time::Instant::now();
+            let (status, _, body) = persistent_room_http_request(
+                app.clone(),
+                axum::http::Method::GET,
+                "/ready",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "the updater gives up after three seconds"
+            );
+            answers.push(serde_json::from_str(&body).unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        server.abort();
+        let saved = serde_json::from_slice(&std::fs::read(auth_file).unwrap()).unwrap();
+        (
+            answers,
+            saved,
+            grants.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn ready_renews_the_expired_login_of_an_idle_daemon() {
+        if run_isolated_model_catalog_fixture(
+            "tests::ready_renews_the_expired_login_of_an_idle_daemon",
+        ) {
+            return;
+        }
+        let (answers, saved, grants) =
+            ready_on_an_expired_login(StatusCode::OK, std::time::Duration::ZERO, 2).await;
+        for answer in answers {
+            assert_eq!(answer["ok"], true, "{answer}");
+            assert_eq!(answer["credential_present"], true);
+        }
+        assert_eq!(saved["claude-code"]["access"], "renewed");
+        assert_eq!(saved["claude-code"]["refresh"], "rotated");
+        assert_eq!(saved["deepseek"]["api_key"], "keep-me");
+        assert_eq!(grants, 1, "a ready daemon renews nothing");
+    }
+
+    #[tokio::test]
+    async fn ready_answers_in_time_while_a_slow_renewal_goes_on() {
+        if run_isolated_model_catalog_fixture(
+            "tests::ready_answers_in_time_while_a_slow_renewal_goes_on",
+        ) {
+            return;
+        }
+        // The first answer comes after two seconds, before the issuer's. The
+        // later requests find the same renewal under way, then its result.
+        let (answers, saved, grants) =
+            ready_on_an_expired_login(StatusCode::OK, std::time::Duration::from_millis(2_500), 40)
+                .await;
+        assert_eq!(answers[0]["ok"], false);
+        assert_eq!(answers[39]["ok"], true, "{}", answers[39]);
+        assert_eq!(saved["claude-code"]["refresh"], "rotated");
+        assert_eq!(grants, 1, "one renewal for all requests");
+    }
+
+    #[tokio::test]
+    async fn ready_reports_a_login_that_cannot_be_renewed() {
+        if run_isolated_model_catalog_fixture("tests::ready_reports_a_login_that_cannot_be_renewed")
+        {
+            return;
+        }
+        let (answers, saved, grants) =
+            ready_on_an_expired_login(StatusCode::BAD_REQUEST, std::time::Duration::ZERO, 3).await;
+        for answer in answers {
+            assert_eq!(answer["ok"], false);
+            assert_eq!(answer["unready_reason"], "no_credential");
+        }
+        assert_eq!(saved["claude-code"]["refresh"], "valid-refresh");
+        assert_eq!(grants, 1, "a refused renewal rests before the next try");
     }
 
     #[cfg(unix)]

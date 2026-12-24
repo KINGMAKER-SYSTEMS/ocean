@@ -108,6 +108,12 @@ or after six hours, whichever comes first. A new credential has its own
 availability. Explicit turns still use configuration readiness, so a success
 can clear the account-wide refusal and any refusal for that model.
 
+When the selected model has no credential because its login expired, `/ready`
+renews the login with its refresh token, as a turn would. It waits for at most
+two seconds; a slower renewal goes on, and a later request shows the result. A
+refused renewal is tried again after a minute. If `/ready` keeps reporting
+`no_credential`, sign in again with `/login` in the TUI.
+
 ### Local model first token
 
 A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on your
