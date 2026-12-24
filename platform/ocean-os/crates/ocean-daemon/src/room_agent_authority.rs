@@ -90,15 +90,13 @@ const MAX_SKILL_CHARS: usize = 8_000;
 /// Total skill text (characters) one turn may carry.
 const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
 
-/// The registry as it stands when a route reads it. An absent, unreadable or
-/// invalid `devices.toml` is an empty registry: no device grant is then
-/// grantable and no device action is available, which is the closed state.
+/// The registry as it stands when a route reads it. A `devices.toml` with a
+/// mistake counts as an empty one, and the log names the mistake: no device
+/// grant is then grantable and no device action is available, which is the
+/// closed state.
 fn live_device_registry(state: &AppState) -> DeviceRegistry {
     DeviceRegistry::load(state.runtime.config_dir()).unwrap_or_else(|error| {
-        tracing::warn!(
-            ?error,
-            "device registry refused; no device authority is grantable"
-        );
+        tracing::warn!(%error, "devices.toml refused; no device authority is grantable");
         DeviceRegistry::default()
     })
 }
@@ -239,7 +237,7 @@ pub(super) struct RoomAgentAdmission {
     pub(super) trigger: AdmissionTrigger,
     // Shared turn lifetime; capabilities never retain its execution permit.
     pub(super) operation_cancel: tokio_util::sync::CancellationToken,
-    /// The device registry as it stood at admission (#526). Aliases, keys and
+    /// The device registry as it stood at admission (#526). Machines, keys and
     /// argv stay fixed for the turn, so an operator edit mid-turn cannot change
     /// what a running turn sends; the next turn reads the edit.
     pub(super) device_registry: Arc<DeviceRegistry>,
@@ -3175,13 +3173,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
             config.path().join("devices.toml"),
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
+            crate::device_actions::test_devices(),
         )
         .unwrap();
         let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
@@ -3190,7 +3182,7 @@ argv = ["status", "--requester", "{requester}"]
             display_name: "Builder".into(),
             definition_digest: "sha256:test".into(),
             definition_revision: None,
-            requested_capabilities: vec!["device:studio:status".into()],
+            requested_capabilities: vec!["device:workbench:status".into()],
             instructions_layer: None,
             skills_layer: Vec::new(),
             tool_allowlist: None,
@@ -3200,7 +3192,7 @@ argv = ["status", "--requester", "{requester}"]
             subprocess_capabilities: Vec::new(),
             yolo: None,
         };
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         package
             .requested_capabilities
             .extend(GRANTABLE_ROOM_TOOLS.iter().map(|tool| tool.to_string()));
@@ -3240,10 +3232,10 @@ argv = ["status", "--requester", "{requester}"]
             "capability_not_requested"
         );
         for denied in [
-            "device:studio:missing",
+            "device:workbench:missing",
             "device:other:status",
-            "device:studio:status:extra",
-            "device:studio:*",
+            "device:workbench:status:extra",
+            "device:workbench:*",
             "payments",
             "account_creation",
             "publishing",

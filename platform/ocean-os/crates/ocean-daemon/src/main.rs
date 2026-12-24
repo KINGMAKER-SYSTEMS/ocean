@@ -939,6 +939,12 @@ fn app_router(
             "/v1/browser/boxes/{session_id}/takeover",
             post(browser_boxes::takeover).delete(browser_boxes::release),
         )
+        // The owner tries a reading action of a machine without a room.
+        // Operator-gated inside the handler.
+        .route(
+            "/v1/devices/{device}/actions/{action}",
+            post(device_actions::owner_action),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -2122,6 +2128,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/browser/boxes",
         "POST /v1/browser/boxes/{session_id}/takeover",
         "DELETE /v1/browser/boxes/{session_id}/takeover",
+        "POST /v1/devices/{device}/actions/{action}",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2302,6 +2309,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/browser/boxes",
             "POST /v1/browser/boxes/{session_id}/takeover",
             "DELETE /v1/browser/boxes/{session_id}/takeover",
+            "POST /v1/devices/{device}/actions/{action}",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -34385,13 +34393,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 165 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, and the owner's device action.
         assert_eq!(
             banner.len(),
-            164,
+            165,
             "route baseline changed; review the manifest"
         );
 
@@ -38962,7 +38970,7 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let agents_root = tmp.path().join("agents");
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         write_agent_fixture(
             &agents_root,
             "builder",
@@ -38972,17 +38980,7 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let state = isolated_room_fixture_state(&tmp);
         let registry_path = state.runtime.config_dir().join("devices.toml");
-        std::fs::write(
-            &registry_path,
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
-        )
-        .unwrap();
+        std::fs::write(&registry_path, device_actions::test_devices()).unwrap();
         let key = RoomKey::new("bootstrap-route");
         // The literal `persistent_rooms.rs` and `room_summary.rs` use as their
         // poison, so both halves of the audit link-forgery vector answer for one
