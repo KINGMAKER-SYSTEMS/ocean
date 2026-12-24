@@ -3,7 +3,7 @@
 use ocean_search::{
     search_path, visit_path_matches, ContentMatch, FileContentMatch, FileCount, IgnoreRules,
     Interruption, LineRule, OutputMode, PathEvent, PathOptions, PathOutput, PathVisitResult,
-    SearchError, SearchLimits, SearchOptions,
+    SearchError, SearchLimits, SearchOptions, SkipCounters,
 };
 use std::{
     fs,
@@ -416,7 +416,11 @@ fn a_second_read_checks_the_file_again() {
 
     let (events, summary) = visit_changed(&|_| {});
     assert_eq!(events, "a hit, a done 1, c hit, c done 1");
-    assert_eq!(summary.skipped.open_errors, 1);
+    let gone = SkipCounters {
+        vanished: 1,
+        ..SkipCounters::default()
+    };
+    assert_eq!(summary.skipped, gone);
     assert_eq!((summary.files_searched, summary.matches_seen), (2, 2));
 
     #[cfg(unix)]

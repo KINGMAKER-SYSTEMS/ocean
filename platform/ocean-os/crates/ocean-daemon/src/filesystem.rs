@@ -33,8 +33,17 @@ const PRIVATE_FOLDERS: &[&str] = &[
     ".claude",
     ".kube",
     ".docker",
+    ".local/state/ocean",
     "Library/Keychains",
 ];
+
+/// The daemon's own folders, wherever they are: its configuration, and its
+/// state with the devices' keys.
+fn own_folders() -> Vec<std::path::PathBuf> {
+    std::iter::once(ocean_agent::config_dir_from_env())
+        .chain(ocean_providers::default_state_dir())
+        .collect()
+}
 
 fn fold_case(name: &std::ffi::OsStr) -> String {
     // Upper then lower also folds characters such as `ſ` that a
@@ -87,52 +96,51 @@ fn is_within(path: &std::path::Path, folder: &std::path::Path) -> bool {
     })
 }
 
-/// [`PRIVATE_FOLDERS`] under one home plus the daemon's config and state
-/// folders, as listed and as resolved, so a folder that is itself a symlink is
-/// covered.
+/// [`PRIVATE_FOLDERS`] under one home plus the daemon's own folders, all as
+/// listed and as resolved, so a folder that is itself a symlink is covered.
 struct PrivateFolders {
     folders: Vec<std::path::PathBuf>,
     #[cfg(unix)]
-    config: std::path::PathBuf,
-    /// `(device, inode)` of every file in `config`, read on first need. `None`
-    /// when part of the folder could not be read.
+    own: Vec<std::path::PathBuf>,
+    /// `(device, inode)` of every file in `own`, read on first need. `None`
+    /// when part of a folder could not be read.
     #[cfg(unix)]
-    config_files: std::cell::OnceCell<Option<std::collections::HashSet<(u64, u64)>>>,
+    own_files: std::cell::OnceCell<Option<std::collections::HashSet<(u64, u64)>>>,
 }
 
 impl PrivateFolders {
-    fn under(
-        home: Option<&str>,
-        config: &std::path::Path,
-        state: Option<&std::path::Path>,
-    ) -> Self {
-        let listed_and_resolved = |folder: &std::path::Path| {
-            let listed = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
-            let resolved = resolve_lossy(&listed, |_| {});
-            [listed, resolved]
-        };
-        let [config, resolved_config] = listed_and_resolved(config);
-        let mut folders = vec![config, resolved_config.clone()];
-        folders.extend(state.into_iter().flat_map(listed_and_resolved));
+    fn under(home: Option<&str>, own: &[std::path::PathBuf]) -> Self {
+        let mut folders: Vec<_> = own
+            .iter()
+            .map(|folder| std::path::absolute(folder).unwrap_or_else(|_| folder.clone()))
+            .collect();
+        let own: Vec<_> = folders
+            .iter()
+            .map(|folder| resolve_lossy(folder, |_| {}))
+            .collect();
+        folders.extend_from_slice(&own);
         // An unusable home is reported by `resolve_under_home`.
         if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok()) {
-            let names = PRIVATE_FOLDERS.iter();
-            folders.extend(names.flat_map(|name| listed_and_resolved(&home.join(name))));
+            folders.extend(PRIVATE_FOLDERS.iter().flat_map(|name| {
+                let listed = home.join(name);
+                let resolved = resolve_lossy(&listed, |_| {});
+                [listed, resolved]
+            }));
         }
         Self {
             folders,
             #[cfg(unix)]
-            config: resolved_config,
+            own,
             #[cfg(unix)]
-            config_files: Default::default(),
+            own_files: Default::default(),
         }
     }
 
-    /// True when `path` is another name for a file in the config folder. The
-    /// folder is only walked for a file with more than one link, and such a
-    /// file is refused if the walk fails.
+    /// True when `path` is another name for a file in one of the daemon's own
+    /// folders. They are only walked for a file with more than one link, and
+    /// such a file is refused if the walk fails.
     #[cfg(unix)]
-    fn is_config_hard_link(&self, path: &std::path::Path) -> bool {
+    fn is_own_hard_link(&self, path: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -140,14 +148,14 @@ impl PrivateFolders {
         if !meta.is_file() || meta.nlink() < 2 {
             return false;
         }
-        self.config_files
-            .get_or_init(|| file_ids(&self.config).ok())
+        self.own_files
+            .get_or_init(|| file_ids(&self.own).ok())
             .as_ref()
             .is_none_or(|ids| ids.contains(&(meta.dev(), meta.ino())))
     }
 
     #[cfg(not(unix))]
-    fn is_config_hard_link(&self, _path: &std::path::Path) -> bool {
+    fn is_own_hard_link(&self, _path: &std::path::Path) -> bool {
         false
     }
 
@@ -172,14 +180,16 @@ impl PrivateFolders {
     }
 }
 
-/// `(device, inode)` of every non-folder under `folder`, never following a
+/// `(device, inode)` of every non-folder under `folders`, never following a
 /// symlink. A missing entry is skipped.
 #[cfg(unix)]
-fn file_ids(folder: &std::path::Path) -> std::io::Result<std::collections::HashSet<(u64, u64)>> {
+fn file_ids(
+    folders: &[std::path::PathBuf],
+) -> std::io::Result<std::collections::HashSet<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut ids = std::collections::HashSet::new();
-    let mut pending = vec![folder.to_path_buf()];
+    let mut pending = folders.to_vec();
     while let Some(dir) = pending.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -341,21 +351,15 @@ pub(super) struct FsDirsQuery {
 /// entirely when the flag is unset, so callers that never ask for it see the
 /// same body they always have. Private credential files (`is_private_path`),
 /// by entry name or symlink target, and anything in or pointing into a
-/// [`PRIVATE_FOLDERS`] folder or the daemon's config or state folder, are left
-/// out of `files[]`, as are hard links to config files.
+/// [`PRIVATE_FOLDERS`] folder or one of the daemon's own, are left out of
+/// `files[]`, as are hard links to files in the daemon's own.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    fs_dirs_in(
-        std::env::var("HOME").ok().as_deref(),
-        &ocean_agent::config_dir_from_env(),
-        ocean_providers::default_state_dir().as_deref(),
-        q,
-    )
+    fs_dirs_in(std::env::var("HOME").ok().as_deref(), &own_folders(), q)
 }
 
 fn fs_dirs_in(
     home: Option<&str>,
-    config: &std::path::Path,
-    state: Option<&std::path::Path>,
+    own: &[std::path::PathBuf],
     q: FsDirsQuery,
 ) -> (StatusCode, Json<serde_json::Value>) {
     // Default the path to `$HOME`; `resolve_under_home` reports HomeUnset
@@ -391,7 +395,7 @@ fn fs_dirs_in(
         })
     };
 
-    let private_folders = PrivateFolders::under(home, config, state);
+    let private_folders = PrivateFolders::under(home, own);
     let mut dirs: Vec<serde_json::Value> = Vec::new();
     let mut files: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&target) {
@@ -416,7 +420,7 @@ fn fs_dirs_in(
                     // An entry whose target cannot be resolved is omitted too.
                     if is_private_path(&path)
                         || private_folders.refuses(&path)
-                        || private_folders.is_config_hard_link(&path)
+                        || private_folders.is_own_hard_link(&path)
                         || std::fs::canonicalize(&path).map_or(true, |t| is_private_path(&t))
                     {
                         continue;
@@ -490,22 +494,20 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// binary, size, error}` — `error` is `null` on success and the consumer's
 /// success predicate is `error.is_none()` (the daemon does NOT send an `ok`
 /// field on this route). Errors map to 403 (outside `$HOME`, a private
-/// credential file name, anything in a [`PRIVATE_FOLDERS`] folder or the
-/// daemon's config or state folder, present or not, or a hard link to a config
-/// file) or 404 (missing/unreadable).
+/// credential file name, anything in a [`PRIVATE_FOLDERS`] folder or one of the
+/// daemon's own, present or not, or a hard link to a file in the daemon's own)
+/// or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
     fs_file_in(
         std::env::var("HOME").ok().as_deref(),
-        &ocean_agent::config_dir_from_env(),
-        ocean_providers::default_state_dir().as_deref(),
+        &own_folders(),
         &q.path,
     )
 }
 
 fn fs_file_in(
     home: Option<&str>,
-    config: &std::path::Path,
-    state: Option<&std::path::Path>,
+    own: &[std::path::PathBuf],
     raw: &str,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let refused = || {
@@ -514,7 +516,7 @@ fn fs_file_in(
             Json(fs_file_error_body("access denied: file is private")),
         )
     };
-    let private_folders = PrivateFolders::under(home, config, state);
+    let private_folders = PrivateFolders::under(home, own);
     // The requested name and folder are checked before resolving, so a missing
     // private file answers exactly like a present one.
     if is_private_path(std::path::Path::new(raw))
@@ -529,7 +531,7 @@ fn fs_file_in(
         }
     };
     // The canonical name catches symlinks and `..`.
-    if is_private_path(&target) || private_folders.is_config_hard_link(&target) {
+    if is_private_path(&target) || private_folders.is_own_hard_link(&target) {
         return refused();
     }
     let target_str = target.to_string_lossy().to_string();
@@ -739,12 +741,12 @@ mod tests {
         "main.rs",
     ];
 
-    fn default_config(home: &std::path::Path) -> std::path::PathBuf {
-        home.join(".config/ocean-rs")
+    fn default_own(home: &std::path::Path) -> [std::path::PathBuf; 1] {
+        [home.join(".config/ocean-rs")]
     }
 
     fn file_in(home: &std::path::Path, raw: &str) -> (u16, serde_json::Value) {
-        let (status, Json(body)) = fs_file_in(home.to_str(), &default_config(home), None, raw);
+        let (status, Json(body)) = fs_file_in(home.to_str(), &default_own(home), raw);
         (status.as_u16(), body)
     }
 
@@ -753,7 +755,7 @@ mod tests {
             path: None,
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), None, query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_own(home), query);
         assert_eq!(status, StatusCode::OK);
         body["files"]
             .as_array()
@@ -832,7 +834,7 @@ mod tests {
             path: Some(dir.into()),
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), None, query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_own(home), query);
         assert_eq!(status, StatusCode::OK, "{dir}");
         body["files"]
             .as_array()
@@ -956,20 +958,20 @@ mod tests {
         assert!(listed_in(root, "~/dotfiles/gh").is_empty());
     }
 
-    fn config_status(home: &std::path::Path, config: &std::path::Path, raw: &str) -> u16 {
-        let (status, Json(body)) = fs_file_in(home.to_str(), config, None, raw);
+    fn own_status(home: &std::path::Path, own: &[std::path::PathBuf], raw: &str) -> u16 {
+        let (status, Json(body)) = fs_file_in(home.to_str(), own, raw);
         if status == StatusCode::FORBIDDEN {
             assert_eq!(body, refusal().1, "{raw}");
         }
         status.as_u16()
     }
 
-    fn config_listing(home: &std::path::Path, config: &std::path::Path, dir: &str) -> Vec<String> {
+    fn own_listing(home: &std::path::Path, own: &[std::path::PathBuf], dir: &str) -> Vec<String> {
         let query = FsDirsQuery {
             path: Some(dir.into()),
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), config, None, query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), own, query);
         assert_eq!(status, StatusCode::OK, "{dir}");
         body["files"]
             .as_array()
@@ -980,66 +982,60 @@ mod tests {
     }
 
     #[test]
-    fn default_and_custom_config_folders_are_refused_present_or_missing() {
-        for folder in [".config/ocean-rs", "custom/ocean-home"] {
+    fn config_and_state_folders_are_refused_wherever_they_are_present_or_missing() {
+        for (config, state) in [
+            (".config/ocean-rs", ".local/state/ocean"),
+            ("custom/ocean-home", "custom/state/ocean"),
+        ] {
             let home = tempfile::tempdir().unwrap();
             let root = home.path();
-            let config = root.join(folder);
-            let paths = [
-                format!("~/{folder}/settings.toml"),
-                format!("~/{folder}/sessions/one.json"),
-                format!("~/{}/settings.toml", folder.to_uppercase()),
-                format!(
-                    "~/{folder}/../{}/settings.toml",
-                    config.file_name().unwrap().to_str().unwrap()
-                ),
-                format!("~/nope/../{folder}/settings.toml"),
-            ];
-            for raw in &paths {
-                assert_eq!(config_status(root, &config, raw), 403, "missing {raw}");
-            }
-
-            write_in(root, &format!("{folder}/settings.toml"));
-            write_in(root, &format!("{folder}/sessions/one.json"));
+            let own = [root.join(config), root.join(state)];
             write_in(root, "src/main.rs");
-            for raw in &paths {
-                assert_eq!(config_status(root, &config, raw), 403, "present {raw}");
+            for folder in [config, state] {
+                let paths = [
+                    format!("~/{folder}/settings.toml"),
+                    format!("~/{folder}/sessions/one.json"),
+                    format!("~/{}/settings.toml", folder.to_uppercase()),
+                    format!(
+                        "~/{folder}/../{}/settings.toml",
+                        folder.rsplit('/').next().unwrap()
+                    ),
+                    format!("~/nope/../{folder}/settings.toml"),
+                ];
+                for raw in &paths {
+                    assert_eq!(own_status(root, &own, raw), 403, "missing {raw}");
+                }
+
+                write_in(root, &format!("{folder}/settings.toml"));
+                write_in(root, &format!("{folder}/sessions/one.json"));
+                for raw in &paths {
+                    assert_eq!(own_status(root, &own, raw), 403, "present {raw}");
+                }
+                assert!(own_listing(root, &own, &format!("~/{folder}")).is_empty());
+                assert!(own_listing(root, &own, &format!("~/{folder}/sessions")).is_empty());
             }
-            assert_eq!(config_status(root, &config, "~/src/main.rs"), 200);
-            assert!(config_listing(root, &config, &format!("~/{folder}")).is_empty());
-            assert!(config_listing(root, &config, &format!("~/{folder}/sessions")).is_empty());
+            assert_eq!(own_status(root, &own, "~/src/main.rs"), 200);
+            // The usual state folder may hold keys even if this daemon's is elsewhere.
+            let key = "~/.local/state/ocean/devices/keys/box";
+            assert_eq!(own_status(root, &own, key), 403);
         }
     }
 
-    #[test]
-    fn the_state_folder_with_the_copies_is_refused_and_not_listed() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path();
-        let state = root.join(".local/state/ocean");
-        let copy = "~/.local/state/ocean/copies/1/ocean.toml.gz";
-        let read = |raw: &str| {
-            let config = default_config(root);
-            let (status, Json(body)) = fs_file_in(root.to_str(), &config, Some(&state), raw);
-            (status.as_u16(), body)
-        };
-        assert_eq!(read(copy), refusal(), "missing");
-        write_in(root, copy.strip_prefix("~/").unwrap());
-        assert_eq!(read(copy), refusal(), "present");
-        write_in(root, ".local/state/other/log");
-        assert_eq!(read("~/.local/state/other/log").0, 200);
-
-        let query = FsDirsQuery {
-            path: Some("~/.local/state/ocean/copies/1".into()),
-            files: Some("1".into()),
-        };
-        let config = default_config(root);
-        let (_, Json(body)) = fs_dirs_in(root.to_str(), &config, Some(&state), query);
-        assert_eq!(body["files"], json!([]));
+    #[tokio::test]
+    async fn the_file_route_knows_where_the_state_folder_is() {
+        let _guard = crate::tests::AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = crate::tests::TestEnvRestore::capture(&["XDG_STATE_HOME"]);
+        let state = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", state.path());
+        let key = state.path().join("ocean/devices/keys/box");
+        let path = key.to_str().unwrap().to_string();
+        let (status, Json(body)) = fs_file(Query(FsFileQuery { path })).await;
+        assert_eq!((status.as_u16(), body), refusal());
     }
 
     #[cfg(unix)]
     #[test]
-    fn symlinks_and_hard_links_to_config_files_are_refused_and_not_listed() {
+    fn symlinks_and_hard_links_to_own_files_are_refused_and_not_listed() {
         use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
@@ -1047,8 +1043,10 @@ mod tests {
         // The configured path is itself a symlink to a folder outside home.
         let config = root.join("ocean-config");
         symlink(outside.path(), &config).unwrap();
+        let own = [config.clone(), root.join("ocean-state")];
         write_in(outside.path(), "settings.toml");
         write_in(outside.path(), "sub/deeper/token");
+        write_in(root, "ocean-state/devices/keys/box");
         std::fs::create_dir(root.join("project")).unwrap();
         let project = root.join("project");
         symlink(config.join("settings.toml"), project.join("soft")).unwrap();
@@ -1058,35 +1056,37 @@ mod tests {
             project.join("nested"),
         )
         .unwrap();
+        std::fs::hard_link(
+            root.join("ocean-state/devices/keys/box"),
+            project.join("device"),
+        )
+        .unwrap();
         symlink(project.join("hard"), project.join("soft-to-hard")).unwrap();
         write_in(root, "project/main.rs");
         std::fs::hard_link(project.join("main.rs"), project.join("copy.rs")).unwrap();
 
-        for name in ["soft", "hard", "nested", "soft-to-hard"] {
+        for name in ["soft", "hard", "nested", "device", "soft-to-hard"] {
             let raw = format!("~/project/{name}");
-            assert_eq!(config_status(root, &config, &raw), 403, "{name}");
+            assert_eq!(own_status(root, &own, &raw), 403, "{name}");
         }
         for name in ["main.rs", "copy.rs"] {
             let raw = format!("~/project/{name}");
-            assert_eq!(config_status(root, &config, &raw), 200, "{name}");
+            assert_eq!(own_status(root, &own, &raw), 200, "{name}");
         }
-        assert_eq!(
-            config_listing(root, &config, "~/project"),
-            ["copy.rs", "main.rs"]
-        );
+        assert_eq!(own_listing(root, &own, "~/project"), ["copy.rs", "main.rs"]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_config_walk_does_not_follow_symlinked_subfolders() {
+    fn the_walk_of_own_folders_does_not_follow_symlinked_subfolders() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let config = default_config(root);
+        let own = default_own(root);
         write_in(root, "project/main.rs");
         std::fs::hard_link(root.join("project/main.rs"), root.join("project/copy.rs")).unwrap();
-        std::fs::create_dir_all(&config).unwrap();
-        std::os::unix::fs::symlink(root.join("project"), config.join("link")).unwrap();
+        std::fs::create_dir_all(&own[0]).unwrap();
+        std::os::unix::fs::symlink(root.join("project"), own[0].join("link")).unwrap();
 
-        assert_eq!(config_status(root, &config, "~/project/main.rs"), 200);
+        assert_eq!(own_status(root, &own, "~/project/main.rs"), 200);
     }
 }

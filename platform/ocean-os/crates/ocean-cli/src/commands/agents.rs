@@ -12,9 +12,11 @@ pub enum AgentsCmd {
     /// when any error-severity diagnostic is found.
     ///
     /// Checks performed:
+    ///   error  — agent.toml does not parse or has an unknown key
     ///   error  — instructions.md missing or empty (no system prompt)
     ///   error  — model alias not in known Ocean models catalogue
-    ///   warn   — tool name not a known builtin
+    ///   warn   — tool name not a known builtin, or outside `capabilities`
+    ///   warn   — `yolo = true`, which gives nothing
     ///   warn   — subagent folder listed but fails to resolve
     ///   warn   — skill file exists but is blank
     ///

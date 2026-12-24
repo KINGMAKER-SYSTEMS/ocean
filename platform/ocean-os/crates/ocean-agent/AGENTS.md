@@ -103,6 +103,8 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
+  continue such a turn, and then ends it as failed in the same save.
   Recovery ranks ID-named regular bucket/loose copies by resume ordering,
   deduplicating symlink aliases and preserving settled winners. Legacy migration
   never replaces collisions. Nonregular/misnamed copies and dangling links are
@@ -312,11 +314,23 @@ transcripts by session id.
 - `agentdir::resolve_snapshot` parses runtime fields only from the caller's
   immutable relative-path byte map and never reopens the live tree. The caller
   owns confined capture and hashes the same bytes it passes to the parser.
+- `agent.toml` refuses an unknown key, also inside `[[subprocess_capability]]`,
+  and names the nearest known one, because a misspelled limit must not read as no
+  limit. A new setting is a field of `agentdir::AgentConfig`. Its errors are one
+  line and never quote the file's other lines. `agentdir::validate` reports
+  settings that parse but do nothing, such as `yolo = true`.
 - `config_dir_from_env` delegates directory selection to
   `ocean_providers::default_config_dir`, keeping state and default auth under
   the same Windows profile. Only when that returns None does Agent retain
   its historical relative `.ocean-rs` fallback.
 - `AgentRuntime::config_dir()` is the read-only daemon authority captured at construction; daemon-owned adapters must use it instead of re-reading process-global config environment during requests.
+- `builtin_provider` builds the built-in tools for both capability registries and
+  is the one place that reads `OCEAN_SEARCH_ENGINE`, once for each registry, so a
+  running daemon never changes its tool definitions. `native` selects
+  `ocean-search` behind `grep` on macOS and Linux; without the setting, and for
+  any other value, `grep` uses `classic`. See the
+  [operator note](../../docs/OPERATIONS.md#search-engine). Verify with
+  `cargo test --locked -p ocean-agent --lib search_engine`.
 - Do not add new instruction sources without tests proving ancestor/nested cwd behavior.
 - Project index mutations in `src/project.rs` hold the stable
   `.projects.json.lock` file lock across fresh read, mutation and durable
@@ -473,7 +487,9 @@ transcripts by session id.
   with `entry_name_too_long`; never return replacement/truncated names or a
   partial listing on those failures.
 - Apply the immutable capability intersection after all ambient tool providers
-  are assembled. Reserve `room_history`, `room_list`, `room_read` and the three
+  are assembled. It is a Room's grant, or a named agent's nonempty `capabilities`
+  (`AgentConfig::capability_limit`) on a direct turn, where `tools` narrows as well.
+  Reserve `room_history`, `room_list`, `room_read` and the three
   `room_mail_*` names against ambient providers, then append only admitted
   tools. `without_tools()` wins over every handle. Ordinary controls retain
   operator memory and existing prompt bytes unless an explicit Room context is
