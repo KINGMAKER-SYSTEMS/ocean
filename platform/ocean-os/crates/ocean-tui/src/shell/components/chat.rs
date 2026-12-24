@@ -3335,21 +3335,18 @@ impl ChatComponent {
     }
 
     fn parse_thinking(args: &str) -> Result<Option<ThinkingLevel>, String> {
-        let level = args.trim();
-        if level.is_empty() {
-            return Err("usage: /thinking default|off|minimal|low|medium|high|xhigh|max".into());
-        }
-        match level.to_ascii_lowercase().as_str() {
-            "default" | "auto" | "daemon" => Ok(None),
-            "off" | "none" => Ok(Some(ThinkingLevel::Off)),
-            "minimal" | "min" => Ok(Some(ThinkingLevel::Minimal)),
-            "low" => Ok(Some(ThinkingLevel::Low)),
-            "medium" | "med" => Ok(Some(ThinkingLevel::Medium)),
-            "high" => Ok(Some(ThinkingLevel::High)),
-            "xhigh" | "x-high" | "extra-high" => Ok(Some(ThinkingLevel::Xhigh)),
-            "max" => Ok(Some(ThinkingLevel::Max)),
-            _ => Err("usage: /thinking default|off|minimal|low|medium|high|xhigh|max".into()),
-        }
+        let level = args.trim().to_ascii_lowercase();
+        let name = match level.as_str() {
+            "default" | "auto" | "daemon" => return Ok(None),
+            "none" => "off",
+            "min" => "minimal",
+            "med" => "medium",
+            "x-high" | "extra-high" => "xhigh",
+            name => name,
+        };
+        ThinkingLevel::from_name(name)
+            .map(Some)
+            .ok_or_else(|| "usage: /thinking default|off|minimal|low|medium|high|xhigh|max".into())
     }
 
     /// Execute a slash command by name, with any trailing `args` (empty for a
