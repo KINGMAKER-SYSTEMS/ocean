@@ -377,11 +377,126 @@ async fn a_very_long_cut_off_answer_is_sent_short_and_saved_whole() {
     assert_eq!(bytes(&requests[1].messages[..2]), sent);
 }
 
+async fn request_body(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut reader = BufReader::new(socket);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let line = line.to_ascii_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.unwrap();
+    String::from_utf8(body).unwrap()
+}
+
+async fn respond(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    use tokio::io::AsyncWriteExt;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+}
+
+/// Claude refuses a request with more than 20 pictures when one of them has a
+/// side over 3,000 pixels. Such a chat goes on without that one.
+#[tokio::test]
+async fn a_large_picture_among_many_does_not_end_a_chat() {
+    /// The headers of two PNGs, 3024x1964 and 1280x800.
+    const LARGE: &str = "iVBORw0KGgoAAAANSUhEUgAAC9AAAAesCAIAAAA=";
+    const SCREENSHOT: &str = "iVBORw0KGgoAAAANSUhEUgAABQAAAAMgCAIAAAA=";
+    let picture = |data: &str| Content::Image {
+        data: data.into(),
+        mime_type: "image/png".into(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = log.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body = request_body(&mut socket).await;
+            let pictures = body.matches(r#""type":"image""#).count();
+            let (status, reply) = if pictures > 20 && body.contains(LARGE) {
+                let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"many-image requests: 3000 pixels"}}"#;
+                ("400 Bad Request", error)
+            } else {
+                let answer = concat!(
+                    r#"data: {"type":"message_start","message":{"usage":{"input_tokens":9}}}"#,
+                    "\n\n",
+                    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                    "\n\n",
+                    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The goal."}}"#,
+                    "\n\n",
+                    r#"data: {"type":"content_block_stop","index":0}"#,
+                    "\n\n",
+                    r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+                    "\n\n",
+                    r#"data: {"type":"message_stop"}"#,
+                    "\n\n",
+                );
+                ("200 OK", answer)
+            };
+            respond(&mut socket, status, reply).await;
+            asked.lock().unwrap().push((pictures, body));
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut route = provider_config(ProviderId::Anthropic, "claude-opus-5-6", true);
+    route.selection.base_url = url;
+    let mut rt = chat_on(route, dir.path(), &Arc::default(), 1_000_000);
+    rt.test_turn_provider = None;
+    let mut rows = vec![Message::User {
+        content: vec![Content::text("Make it look like this."), picture(LARGE)],
+        timestamp: 0,
+    }];
+    rows.extend(rounds(19, 1));
+    for row in &mut rows {
+        if let Message::ToolResult(result) = row {
+            result.content.push(picture(SCREENSHOT));
+        }
+    }
+    let (id, _) = seeded_session(&rt, rows.clone());
+    turn(&rt, id, "20 pictures", "surface-web").await;
+    let mut session = stored(&rt, id);
+    let mut round = tool_round("read-19", 1);
+    if let Message::ToolResult(result) = &mut round[1] {
+        result.content.push(picture(SCREENSHOT));
+    }
+    session.messages.extend(round);
+    session::save(&rt.config_dir, &session).unwrap();
+    for prompt in ["21 pictures", "and again"] {
+        turn(&rt, id, prompt, "surface-web").await;
+    }
+    let res = rt.compact_session(id).await.unwrap();
+    assert!(res.ok, "{}", res.stderr);
+    server.abort();
+
+    let log = log.lock().unwrap();
+    let sent: Vec<_> = log.iter().map(|(pictures, _)| *pictures).collect();
+    assert_eq!(sent, [20, 20, 20, 20], "the large one, then the others");
+    assert!(log[0].1.contains(LARGE));
+    for (_, body) in &log[1..] {
+        assert!(body.contains("[A picture of 3024x1964 pixels was here."));
+    }
+    let saved = stored(&rt, id);
+    assert_eq!(bytes(&saved.messages[..rows.len()]), bytes(&rows));
+}
+
 /// Routes that never get saved reasoning back do not count it, so it hides
 /// nothing. The estimate is compared with the request that is really built.
 #[tokio::test]
 async fn reasoning_that_is_never_sent_hides_no_message() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     for (model, key, base) in [
         ("glm/glm-5.4", "OCEAN_GLM_API_KEY", "OCEAN_GLM_BASE_URL"),
         ("xai/grok-4.7", "XAI_API_KEY", "OCEAN_XAI_BASE_URL"),
@@ -404,33 +519,14 @@ async fn reasoning_that_is_never_sent_hides_no_message() {
         let (id, _) = seeded_session(&rt, rows.clone());
 
         let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                let line = line.to_ascii_lowercase();
-                if let Some(value) = line.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = request_body(&mut socket).await;
             let reply = concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n",
             );
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{reply}",
-                reply.len()
-            );
-            reader.get_mut().write_all(head.as_bytes()).await.unwrap();
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            respond(&mut socket, "200 OK", reply).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
         };
         let (body, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             tokio::join!(server, turn(&rt, id, "and now?", "surface-web"))

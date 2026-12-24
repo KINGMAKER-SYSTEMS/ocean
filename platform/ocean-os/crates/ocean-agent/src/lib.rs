@@ -429,7 +429,8 @@ pub fn paginate_by_id<T>(
 ///
 /// Each image's `data` accepts either a bare base64 string or a
 /// `data:<mime>;base64,<body>` URL; the prefix is stripped so `Content::Image`
-/// holds only the base64 body it expects.
+/// holds only the base64 body it expects. A picture that a chat with many of
+/// them could not send is scaled down here, once, so that it stays visible.
 /// Compose the surface-switch notice (Fix 3, TASK-65) prepended to a user turn
 /// when the flag of the session's steering surface changed since the last turn.
 /// It is emitted AHEAD of the per-turn `[FLAG]` so the model leads with an
@@ -454,9 +455,9 @@ fn build_user_message(text: String, images: Option<&[PromptImage]>) -> Message {
     let mut content = vec![Content::text(text)];
     if let Some(images) = images {
         for img in images {
-            let data = strip_data_url_prefix(&img.data).to_string();
+            let data = strip_data_url_prefix(&img.data);
             content.push(Content::Image {
-                data,
+                data: ocean_runtime::within_picture_side(data).unwrap_or_else(|| data.into()),
                 mime_type: img.mime_type.clone(),
             });
         }
@@ -3935,9 +3936,13 @@ impl AgentRuntime {
                 "fallback session is missing its accepted user turn"
             );
         } else {
-            session
-                .messages
-                .push(build_user_message(user_text, req.images.as_deref()));
+            // Scaling a large photo down is too slow for the async threads.
+            let images = req.images.clone();
+            let message = tokio::task::spawn_blocking(move || {
+                build_user_message(user_text, images.as_deref())
+            })
+            .await?;
+            session.messages.push(message);
         }
 
         // First user turn of a fresh session names it: adopt the daemon-supplied
@@ -8661,6 +8666,28 @@ mod tests {
             !serialized.contains("images"),
             "empty images vec must not serialize"
         );
+    }
+
+    /// A chat with many pictures could not send this one as it is.
+    #[test]
+    fn build_user_message_scales_a_large_picture_down() {
+        let wide = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAADIAAAAACAQAAAACyJ3tyAAAAEElEQVR42mNgGAWjYBTgBgADIgAB",
+            "6SZvHAAAAABJRU5ErkJggg=="
+        );
+        let msg = build_user_message(
+            "look".into(),
+            Some(&[PromptImage {
+                mime_type: "image/png".into(),
+                data: format!("data:image/png;base64,{wide}"),
+            }]),
+        );
+        let Message::User { content, .. } = msg else {
+            panic!("expected a user message");
+        };
+        assert!(ocean_runtime::within_picture_side(wide).is_some());
+        assert!(matches!(&content[1], Content::Image { data, .. }
+            if data != wide && ocean_runtime::within_picture_side(data).is_none()));
     }
 
     // No images → plain-text message, identical to the prior behaviour.
