@@ -350,6 +350,68 @@ async fn message_id_repeated_after_a_kill_returns_the_first_turn() {
     assert_eq!(env.stub.hits(), 3, "a repeat must not reach the model");
 }
 
+/// The turn Ocean carries on after a restart, and a report that arrives later,
+/// run as the person's own chat: the model gets the same system prompt and
+/// tools, and the chat stays in the list under its own client.
+#[tokio::test]
+async fn a_restart_and_a_report_leave_a_persons_chat_as_it_was() {
+    use serde_json::{json, Value};
+
+    for client in ["tui", "surface-web"] {
+        let harness = Harness::start().await;
+        assert_eq!(harness.get("/health").await["clients"], 1);
+        let env = harness.fault_env();
+        let send = async |sender: &str, session: &Value, prompt: &str| {
+            let turn = json!({
+                "session_id": session,
+                "prompt": prompt,
+                "cwd": harness.root,
+                "client_type": sender,
+            });
+            let (mut status, mut answer) = harness.post_turn(&turn).await;
+            tokio::time::timeout(DEFAULT_DEADLINE, async {
+                // The turn before this one is still ending.
+                while status == 409 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    (status, answer) = harness.post_turn(&turn).await;
+                }
+            })
+            .await
+            .expect("the chat never became free");
+            assert_eq!(status, 202, "{answer}");
+            answer["session_id"].clone()
+        };
+        let request = async |nth: usize| {
+            env.stub.wait_hits(nth).await;
+            env.stub.last_request()
+        };
+
+        env.stub.set(StubMode::Paused);
+        let session = send(client, &Value::Null, "soak-turn-1").await;
+        let typed = request(1).await;
+        env.daemon.kill();
+        env.stub.set(StubMode::Normal);
+        env.daemon.respawn().await;
+        let continued = request(2).await;
+        send("agentsworld-wake", &session, "soak-turn-2").await;
+        let reported = request(3).await;
+
+        assert_eq!(typed["messages"][0]["role"], "system");
+        let flag = ocean_core::clients::client(Some(client)).flag;
+        for later in [continued, reported] {
+            assert_eq!(later["messages"][0], typed["messages"][0], "{client}");
+            assert_eq!(later["tools"], typed["tools"], "{client}");
+            let message = later["messages"].as_array().unwrap().last().unwrap();
+            let text = message["content"].to_string();
+            assert!(text.contains(&format!("[{flag}] ")), "{text}");
+            assert!(!text.contains("surface switch"), "{text}");
+        }
+        let chats = harness.get("/v1/sessions?interactive=true").await;
+        assert_eq!(chats["sessions"][0]["id"], session, "{chats}");
+        assert_eq!(chats["sessions"][0]["client_type"], client);
+    }
+}
+
 #[test]
 fn restart_classifier_accepts_one_continuation_and_flags_a_second() {
     let frame = |id: &str, data: serde_json::Value| Frame {

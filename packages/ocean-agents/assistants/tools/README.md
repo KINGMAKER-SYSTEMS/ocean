@@ -11,8 +11,7 @@ But the Ocean daemon does **not** compose multiple files — verified in ocean-o
   (ancestor-walks `AGENTS.md`/`CLAUDE.md` only) + `append_client_type`.
 - `append_client_type` → `load_surface_profile_from` reads **exactly one** file:
   `assistants/<SURFACE>/system.md`. No `_shared/`, no `_base/<SURFACE>/` concat.
-  The daemon's own `surface_dir` doc comment says the symlink-vs-resolver
-  composition is *"not implemented runtime-side"* — i.e. not implemented runtime-side.
+  Composition by symlink or resolver is not implemented runtime-side.
 
 So the daemon-composed layering is **flat**. To keep the house rules DRY without
 waiting on a Rust change, ocean-agents assembles the base itself — this composer —

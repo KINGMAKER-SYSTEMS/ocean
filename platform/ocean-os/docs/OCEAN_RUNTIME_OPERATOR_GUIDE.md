@@ -509,6 +509,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 

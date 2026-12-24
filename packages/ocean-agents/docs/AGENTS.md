@@ -35,4 +35,4 @@ and daemon interaction guidance aligned with executable manifests and profiles.
 
 ## PR completion note
 
-- Daemon interaction guidance follows `surface_flag`, SDK request types and the courier router: `surface-tauri` maps to `TAURI` (seed fallback without a packaged profile), and couriers send `prompt` with stable session fields.
+- Daemon interaction guidance follows `ocean_core::clients`, SDK request types and the courier router: `surface-tauri` maps to `TAURI` (seed fallback without a packaged profile), and couriers send `prompt` with stable session fields.

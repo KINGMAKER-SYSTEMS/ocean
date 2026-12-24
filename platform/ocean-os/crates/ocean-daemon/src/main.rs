@@ -28,13 +28,13 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    classify_session, is_interactive_session, CompactResponse, EventEnvelope, HealthResponse,
-    OceanEvent, PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
-    PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
-    ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
-    RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
-    SessionDetail, SessionId, SessionKind, SessionResponse, SessionRunState, SteeringOutcome,
-    SteeringOutcomeStatus,
+    classify_session, clients, is_interactive_session, CompactResponse, EventEnvelope,
+    HealthResponse, OceanEvent, PermissionControlResponse,
+    PermissionDecision as PermissionDecisionBody, PermissionDecisionRequest, PermissionId,
+    PermissionMode, PermissionStatus, PermissionsResponse, ProjectRef, PromptRequest,
+    RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
+    RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
+    SessionKind, SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -2392,6 +2392,8 @@ struct HealthEnvelope {
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Level of client names this daemon knows (`ocean_core::clients`).
+    clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
     /// `HealthResponse` clients keep parsing. Lets a voice client show
     /// "voice unavailable: <reason>" before the user speaks instead of
@@ -2480,6 +2482,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
         release: release_version().map(str::to_owned),
@@ -7054,21 +7057,6 @@ pub(crate) async fn agent_turn_admission(
         session_id = %session_id
     );
 
-    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
-    // the turn. Memory is registered globally; stream rules and rich context
-    // remain unwired and therefore are not claimed by this effective bundle.
-    let harness_profile = harness_profile::HarnessProfile::from_client_type(client_type.as_deref());
-    let harness_caps = harness_profile.effective_capabilities();
-    tracing::debug!(
-        client_type = client_type.as_deref().unwrap_or("<none>"),
-        ?harness_profile,
-        hashline_edits = harness_caps.hashline_edits,
-        artifact_spill = harness_caps.artifact_spill,
-        code_intelligence = harness_caps.code_intelligence,
-        command_output_minimization = harness_caps.command_output_minimization,
-        "agent_turn: resolved effective harness profile"
-    );
-
     // Session↔workspace binding (OCEAN-52) + resume cwd selection (OCEAN-55).
     //
     // A NEW session (`is_new_session`) legitimately sets its own cwd: the
@@ -7116,26 +7104,48 @@ pub(crate) async fn agent_turn_admission(
     // selection and truthful `TurnStarted` announcement happen after the named
     // agent has resolved, when every precedence input is available.
     let (global_provider, global_model) = state.runtime.current_model();
-    // Session-config RPC v1: a positive config revision proves an explicit pin,
-    // so a pin remains authoritative even when it equals the global model.
-    // Revision-zero records preserve the prior model-difference fallback.
-    let session_model: Option<String> = if is_new_session {
+    let session_config = if is_new_session {
         None
     } else {
         let runtime = state.runtime.clone();
-        let global_model = global_model.clone();
         tokio::task::spawn_blocking(move || {
             runtime
                 .session_model_config_optional(core_sid(session_id))
                 .ok()
                 .flatten()
-                .filter(|config| config.is_session_pinned(&global_model))
-                .map(|config| config.model_spec())
         })
         .await
         .ok()
         .flatten()
     };
+    // Session-config RPC v1: a positive config revision proves an explicit pin,
+    // so a pin remains authoritative even when it equals the global model.
+    // Revision-zero records preserve the prior model-difference fallback.
+    let session_model = session_config
+        .as_ref()
+        .filter(|config| config.is_session_pinned(&global_model))
+        .map(|config| config.model_spec());
+
+    // The client this turn runs as. The runtime settles the chat's name and text
+    // by the same rule, so `client_type` stays the sender.
+    let runs_as = match &session_config {
+        Some(config) => clients::turn_client(config.client_type.as_deref(), client_type.as_deref()),
+        None => client_type.as_deref(),
+    };
+    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
+    // the turn. Memory is registered globally; stream rules and rich context
+    // remain unwired and therefore are not claimed by this effective bundle.
+    let harness_profile = clients::client(runs_as).harness;
+    let harness_caps = harness_profile::effective_capabilities(harness_profile);
+    tracing::debug!(
+        client_type = client_type.as_deref().unwrap_or("<none>"),
+        ?harness_profile,
+        hashline_edits = harness_caps.hashline_edits,
+        artifact_spill = harness_caps.artifact_spill,
+        code_intelligence = harness_caps.code_intelligence,
+        command_output_minimization = harness_caps.command_output_minimization,
+        "agent_turn: resolved effective harness profile"
+    );
 
     // Approval policy is daemon-owned and captured at turn start. The default
     // is automatic (safe tools run; permission-requiring tools pause), while
@@ -7212,7 +7222,7 @@ pub(crate) async fn agent_turn_admission(
     // travels as an agent model, so one that can't run falls back to the global
     // model instead of leaving the speaker with an error.
     let agent_model = agent_model.or_else(|| {
-        voice_default_model(client_type.as_deref(), &state.roles)
+        voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
             .map(str::to_string)
     });
@@ -7980,7 +7990,8 @@ pub(crate) async fn agent_turn_admission(
         }
     });
 
-    let structural_edits = harness_profile.structural_edits(
+    let structural_edits = harness_profile::structural_edits(
+        harness_profile,
         client_context
             .as_ref()
             .is_some_and(|ctx| ctx.structural_edit_previews),

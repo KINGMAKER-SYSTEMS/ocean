@@ -437,48 +437,9 @@ fn voice_surface_prompt(prompt: &str) -> String {
         )
 }
 
-/// Canonical surface flag for a `client_type` string. This is the single
-/// source of truth shared by the per-turn flag stamp (Fix 2), the
-/// surface-switch notice (Fix 3), and the per-surface profile lookup
-/// (Fix 5). It is reconciled with the `ocean-agents` surface-profile
-/// registry: every flag here maps 1:1 to an `assistants/<DIR>` profile
-/// directory via [`surface_dir`]. Unknown clients get `[?]`.
-pub fn surface_flag(client_type: Option<&str>) -> &'static str {
-    match client_type {
-        Some("surface-extension") => "BRWSR",
-        Some("tui") => "TUI",
-        Some("surface-web") => "WEB",
-        Some("surface-tauri") => "TAURI",
-        Some("cli") => "CLI",
-        Some("leo-voice") => "VOX",
-        Some("acp-zed") => "ACP",
-        Some("surface-slack") => "SLACK",
-        Some("surface-canvas") => "CNVS",
-        Some("surface-mobile") => "MOBL",
-        _ => "?",
-    }
-}
-
-/// The `assistants/<DIR>` profile directory name for a `client_type`.
-/// Mirrors [`surface_flag`] (same labels). This is the key the file-loaded
-/// profile path resolves against in [`load_surface_profile_from`].
-///
-/// File-loaded profiles are implemented — the runtime prefers
-/// `assistants/<surface_dir>/system.md` when present, falling back to const
-/// seeds. Author profiles in `ocean-agents/assistants/<DIR>/`; loaded at
-/// runtime, no rebuild.
-///
-/// Still parked for John: org file-tree / namespacing so many agents can
-/// share one surface without their profiles/tools bleeding — symlink-vs-
-/// resolver for composing agent-dir CLAUDE.md + the surface profile in one
-/// `load_project_prompt` ancestor-walk.
-#[allow(dead_code)]
-pub fn surface_dir(client_type: Option<&str>) -> &'static str {
-    surface_flag(client_type)
-}
-
 /// Root of the editable per-surface profile tree. ocean-agents owns the
-/// content (`assistants/<DIR>/system.md`); the daemon only *reads* it at
+/// content (`assistants/<FLAG>/system.md`, by the client's flag in
+/// [`ocean_core::clients`]); the daemon only *reads* it at
 /// turn time so a surface's role/SOPs/limits can be hot-reconfigured
 /// without a Rust rebuild. Override with `OCEAN_ASSISTANTS_DIR`; default is
 /// `assistants/` under the Ocean config dir.
@@ -524,11 +485,11 @@ fn load_surface_profile_opt(
 /// Inner form that reads from an explicit root — keeps the file-loaded
 /// logic testable without mutating global env.
 fn load_surface_profile_from(root: &Path, client_type: Option<&str>) -> Option<String> {
-    let dir = surface_dir(client_type);
-    if dir == "?" {
+    let flag = clients::client(client_type).flag;
+    if flag == clients::NO_FLAG {
         return None;
     }
-    let path = root.join(dir).join("system.md");
+    let path = root.join(flag).join("system.md");
     let content = std::fs::read_to_string(&path).ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -691,10 +652,10 @@ mod tests {
     use super::{
         append_folder_agent_instructions, append_room_history_context, append_room_mail_context,
         append_room_memory_context, assemble_system_prompt, build_turn_system_prompt,
-        cli_surface_prompt, load_surface_profile_from, serving_route_line,
-        state_from_provider_config, surface_dir, surface_flag, tui_surface_prompt,
-        voice_surface_prompt, web_surface_prompt, PromptMemoryContext, ProviderConfig, ProviderId,
-        RuntimeState, TUI_SURFACE_PROMPT, WEB_SURFACE_COMPONENT_PROMPT,
+        cli_surface_prompt, clients, load_surface_profile_from, serving_route_line,
+        state_from_provider_config, tui_surface_prompt, voice_surface_prompt, web_surface_prompt,
+        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState, TUI_SURFACE_PROMPT,
+        WEB_SURFACE_COMPONENT_PROMPT,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -832,11 +793,11 @@ mod tests {
     }
 
     /// An auto-cleaned assistants root seeded with a single
-    /// `<surface_dir>/system.md` for `client_type`, holding `body`. Used to
+    /// `<FLAG>/system.md` for `client_type`, holding `body`. Used to
     /// exercise the file-loaded-profile-wins path in isolation.
     fn seeded_assistants_root(client_type: &str, body: &str) -> TempDir {
         let root = empty_assistants_root();
-        let dir = root.path().join(surface_dir(Some(client_type)));
+        let dir = root.path().join(clients::client(Some(client_type)).flag);
         std::fs::create_dir_all(&dir).expect("create surface dir");
         std::fs::write(dir.join("system.md"), body).expect("write seeded profile");
         root
@@ -1233,36 +1194,8 @@ mod tests {
     }
 
     #[test]
-    fn surface_flag_taxonomy_is_canonical() {
-        // Canonical map reconciled with the ocean-agents surface-profile
-        // registry (addendum R1). These exact labels are load-bearing —
-        // downstream keys its assistants/<DIR> tree against them, so a
-        // rename here is a cross-repo break.
-        assert_eq!(surface_flag(Some("surface-extension")), "BRWSR");
-        assert_eq!(surface_flag(Some("tui")), "TUI");
-        assert_eq!(surface_flag(Some("surface-web")), "WEB");
-        assert_eq!(surface_flag(Some("surface-tauri")), "TAURI");
-        assert_eq!(surface_flag(Some("cli")), "CLI");
-        assert_eq!(surface_flag(Some("leo-voice")), "VOX");
-        assert_eq!(surface_flag(Some("acp-zed")), "ACP");
-        // Slack / Canvas / Mobile are first-class now (R3), not future.
-        assert_eq!(surface_flag(Some("surface-slack")), "SLACK");
-        assert_eq!(surface_flag(Some("surface-canvas")), "CNVS");
-        assert_eq!(surface_flag(Some("surface-mobile")), "MOBL");
-        // Unknown / absent / non-human tags → sentinel, never a panic.
-        assert_eq!(surface_flag(Some("headless")), "?");
-        assert_eq!(surface_flag(Some("factory")), "?");
-        assert_eq!(surface_flag(Some("who-knows")), "?");
-        assert_eq!(surface_flag(None), "?");
-        // surface_dir mirrors surface_flag (same labels, one source).
-        assert_eq!(surface_dir(Some("surface-slack")), "SLACK");
-    }
-
-    #[test]
-    fn headless_client_type_keeps_surface_flag_and_prompt_identical_to_none() {
+    fn headless_client_type_keeps_the_prompt_identical_to_none() {
         let root = empty_assistants_root();
-        assert_eq!(surface_flag(Some("headless")), "?");
-        assert_eq!(surface_dir(Some("headless")), "?");
         let without_client = build_system_prompt_from(None, None, Some(root.path()), None);
         let headless = build_system_prompt_from(None, Some("headless"), Some(root.path()), None);
         assert_eq!(headless, without_client);

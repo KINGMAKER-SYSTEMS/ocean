@@ -47,10 +47,10 @@ pub struct Session {
     /// Git short-commit captured at session creation, when in a repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
-    /// The client surface this session is currently bound to (the last
-    /// `client_type` seen on a turn). Lets the runtime detect a
-    /// surface switch between turns (Fix 3) and re-inject the right
-    /// surface profile on resume (Fix 5). Old session files predate this
+    /// The client this session belongs to: the last `client_type` that could
+    /// name it ([`clients::chat_client`]). Lets the runtime detect a
+    /// surface switch between turns (Fix 3) and run a wake with the text and
+    /// tools of the chat it arrives in. Old session files predate this
     /// field and deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
@@ -1438,16 +1438,18 @@ pub fn list(
 }
 
 /// Count user messages carrying real operator text: non-empty after the surface
-/// flag and injected turn-prep are peeled off, and not agent-injected context.
-/// Feeds the legacy-record rule of `ocean_core::is_interactive_session`.
+/// flag and injected turn-prep are peeled off, and not agent-injected context or
+/// the daemon's own continuation of a turn.
+/// Feeds the message rule of `ocean_core::is_interactive_session`.
 fn count_real_user_messages(messages: &[Message]) -> usize {
-    const NOISE: [&str; 6] = [
+    const NOISE: [&str; 7] = [
         "<environment_context",
         "<user_instructions",
         "<cwd>",
         "# AGENTS.md",
         "<system",
         "Caveat:",
+        ocean_core::CONTINUATION_MARKER,
     ];
     messages
         .iter()
@@ -1482,23 +1484,17 @@ fn first_user_raw(messages: &[Message]) -> Option<String> {
 
 /// Strip a leading surface flag (`[WEB] `, `[TUI] `, …) if present. The runtime
 /// prefixes every persisted user message with the surface flag; it is not part
-/// of the user's words, so the label derivation drops it. Matched against the
-/// closed [`system_prompt::surface_flag`] taxonomy (kept honest by
-/// `surface_flag_taxonomy_is_canonical`) rather than a loose all-caps pattern,
-/// so a user prompt that opens with its OWN bracketed token (`[TODO] …`) is left
-/// intact — only a genuine surface flag is removed.
+/// of the user's words, so the label derivation drops it. Only a flag that
+/// [`clients::is_flag`] knows goes, never any all-caps token, so a user prompt
+/// that opens with its OWN bracketed token (`[TODO] …`) is left intact.
 fn strip_surface_flag(text: &str) -> &str {
-    // The full set of flags `surface_flag` can emit, including the `?` unknown.
-    const KNOWN_FLAGS: &[&str] = &[
-        "BRWSR", "TUI", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL", "?",
-    ];
     let Some(rest) = text.strip_prefix('[') else {
         return text;
     };
     let Some(close) = rest.find(']') else {
         return text;
     };
-    if !KNOWN_FLAGS.contains(&&rest[..close]) {
+    if !clients::is_flag(&rest[..close]) {
         return text;
     }
     rest[close + 1..].trim_start()

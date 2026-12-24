@@ -146,10 +146,24 @@ bounds replay memory without truncating the active stream. The per-turn
 runtime-to-daemon MPSC remains a separate live-queue design concern tracked in
 [`../ROADMAP.md`](../ROADMAP.md).
 
-## Profiles and named agents
+## Clients, profiles and named agents
 
-For ordinary surface turns, `ocean-agent` maps `client_type` to a surface flag
-and prefers an on-disk profile at `assistants/<FLAG>/system.md`, falling back to
+A turn's `client_type` names the program that sent it. What a name means is one
+row in `ocean_core::clients`: its flag, whether a person types there, where its
+chats stand in a list, its harness profile, and whether anybody can answer a
+question. Titles, chat lists, tools and the prompt all read that row. A name is
+only what the sender calls itself, so no permission depends on it.
+
+A chat keeps the name of the client it belongs to. Only a client that a person
+types in takes over a person's chat. A wake (`agentsworld-wake`, and
+`ocean-daemon-restart` for a turn the daemon carries on after a restart) runs as
+the chat it arrives in: name, client text and tools stay, and so does the cached
+start of the prompt. Structural edits are the exception: a Surface chat has them
+only in turns the person sent, because each needs that person's preview and click.
+`GET /health` reports the level of names a daemon knows as `clients`.
+
+For ordinary turns, `ocean-agent` prefers an on-disk profile at
+`assistants/<FLAG>/system.md`, by the client's flag, falling back to
 a compiled seed when no non-empty file resolves. `OCEAN_ASSISTANTS_DIR`
 overrides the default profile root. Profile content is owned by the sibling
 Ocean Agents repository.
@@ -159,11 +173,10 @@ Named folder-as-agent turns use the agent folder selected by
 tool and permission enforcement remains in Ocean OS regardless of profile
 source.
 
-Ocean Surface's Tauri host emits `surface-tauri`. `ocean-agent::surface_flag`
-maps that identity to `TAURI` and supplies the native-shell component guidance,
-and the daemon's effective harness seam gives it the same Web profile as
-`surface-web` and `surface-extension`, since all three host the one shared
-Leptos/WASM Surface.
+Ocean Surface's Tauri host emits `surface-tauri`. Its flag is `TAURI`,
+`ocean-agent` supplies the native-shell component guidance, and it has the same
+Web harness profile as `surface-web` and `surface-extension`, since all three
+host the one shared Leptos/WASM Surface.
 
 ## Other daemon domains
 

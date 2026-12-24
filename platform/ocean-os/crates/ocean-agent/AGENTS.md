@@ -328,7 +328,12 @@ transcripts by session id.
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
   authority boundary, not project-less sessions.
 - Turn persistence is incremental: save the accepted user message before provider execution, then save only at provider-valid round boundaries where every assistant tool call has its ordered tool result. Never persist an orphan tool-call batch.
-- For eligible operator TUI/ACP turns, persist the checkpoint history projection
+- `settle_client` settles both names of a turn by `ocean_core::clients`: the one
+  its chat is saved under and the client it runs as. The flag, client text and
+  rewind tools follow the second; a "surface switch" line is written exactly when
+  the first changes. A wake changes neither, so with the same `PromptControl` the
+  system prompt and tools stay the same bytes. Verify with `cargo test --locked -p ocean-agent --lib client_names`.
+- For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
   with the original transcript under the existing session operation lease. After
   the first successful mark, the session retains original rows across model/surface changes,
   automatic tool-result elision, and explicit compaction. Session detail and

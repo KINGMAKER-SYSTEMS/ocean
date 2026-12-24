@@ -17,9 +17,9 @@ The daemon listens on `127.0.0.1:4780` by default (`OCEAN_BIND` to override);
 clients resolve it via `OCEAN_DAEMON_URL` (default `http://127.0.0.1:4780`).
 
 > **Verified against code.** The route table, struct fields, and the
-> `client_type → surface_dir` map below were read from `ocean-os` at
-> `crates/ocean-daemon/src/main.rs`, `crates/ocean-core/src/lib.rs`, and
-> `crates/ocean-agent/src/lib.rs`, and from this repo's
+> `client_type → flag` map below were read from `ocean-os` at
+> `crates/ocean-daemon/src/main.rs`, `crates/ocean-core/src/lib.rs` and
+> `clients.rs`, and `crates/ocean-agent/src/lib.rs`, and from this repo's
 > `couriers/hub/router.py`. If they drift, the Rust source is authoritative.
 
 ---
@@ -33,11 +33,10 @@ its compiled-in seed const** when that file is present and non-empty. This makes
 a surface profile **editable data, hot-reconfigurable without a daemon rebuild**:
 edit the `system.md`, and the next turn on that surface loads it.
 
-### The `client_type → surface_dir` map
+### The `client_type → flag` map
 
-The map is owned by Ocean OS in `ocean-agent::surface_dir` (which mirrors
-`surface_flag` — same labels, one source of truth). Each `client_type` resolves
-to the directory name the daemon looks up under the assistants root:
+The map is owned by Ocean OS in `ocean_core::clients`. A client's flag is also
+the directory name the daemon looks up under the assistants root:
 
 | `client_type`                     | Surface flag / dir | Profile path                   |
 |-----------------------------------|--------------------|--------------------------------|
@@ -53,8 +52,8 @@ to the directory name the daemon looks up under the assistants root:
 | `surface-mobile`                  | `MOBL`             | `assistants/MOBL/system.md`    |
 | *(anything else)*                 | `?`                | *(no lookup; seed const used)* |
 
-No `client_type` resolves to `GUI`: `surface-gpui` and `surface-native` are not
-in `surface_flag`, so they resolve to `"?"` like any other unknown value. This package
+No `client_type` resolves to `GUI`: `surface-gpui` and `surface-native` have no
+row there, so they resolve to `"?"` like any other unknown value. This package
 publishes no `assistants/TAURI/` profile, so `surface-tauri` uses the seed. An
 unknown `client_type` resolves to `"?"`, for which the daemon skips the file
 lookup entirely and falls back to its seed prompt.
@@ -161,7 +160,7 @@ tool calls, permission requests, and turn completion. Scoping is mandatory:
                   surface profile (this repo)
             assistants/<DIR>/system.md  ──prefer──┐
                                                   ▼
-client_type ──► surface_dir ──► load_surface_profile ──► system prompt
+client_type ──► flag ──► load_surface_profile ──► system prompt
      │
      ▼
 POST /v1/agent/turns { prompt, cwd, session_id, client_type, ... }

@@ -12,10 +12,9 @@ that composition. Verified in ocean-os (crates/ocean-agent/src/lib.rs):
       + append_client_type(client_type)  ← reads ONE file: assistants/<DIR>/system.md
 
   • append_client_type → load_surface_profile_from(root, client_type) reads exactly
-    `<root>/<surface_dir>/system.md` (a single file). It does NOT read `_shared/`,
-    does NOT path-resolve `_base/<SURFACE>/`, does NOT concatenate multiple files.
-    The daemon's own surface_dir doc comment confirms the symlink-vs-resolver
-    composition is "not implemented runtime-side" — i.e. NOT implemented runtime-side.
+    `<root>/<FLAG>/system.md` (a single file, by the client's flag). It does NOT read
+    `_shared/`, does NOT path-resolve `_base/<SURFACE>/`, does NOT concatenate multiple
+    files. Composition by symlink or resolver is NOT implemented runtime-side.
 
 So the daemon-composed layering is FLAT, not the rich _base/ composition the spec
 wants. To keep the house rules DRY (spec §4: "common rules live once; per-agent

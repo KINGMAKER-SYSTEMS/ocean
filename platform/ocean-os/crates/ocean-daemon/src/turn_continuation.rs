@@ -21,16 +21,14 @@
 use axum::http::StatusCode;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest};
+pub(crate) use ocean_core::CONTINUATION_MARKER;
 use ocean_core::{PendingContinuation, SessionId};
 use serde_json::json;
 
 use super::{agent_turn_admission, AppState};
 
-/// First line of every continuation prompt, so the transcript shows plainly
-/// that the daemon (not the operator) submitted the turn.
-pub(crate) const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
-
-/// `client_type` of a daemon-submitted continuation.
+/// `client_type` of a daemon-submitted continuation. A wake in
+/// [`ocean_core::clients`]: the turn runs as the chat it continues.
 pub(crate) const CONTINUATION_CLIENT: &str = "ocean-daemon-restart";
 
 /// Extension event emitted (session-scoped) when a continuation is admitted.

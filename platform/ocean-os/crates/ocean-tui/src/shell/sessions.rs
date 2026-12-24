@@ -13,7 +13,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ocean_core::{classify_session, is_interactive_session, SessionGrouping, SessionKind};
+use ocean_core::{
+    classify_session, clients, is_interactive_session, SessionGrouping, SessionKind,
+    CONTINUATION_MARKER,
+};
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -30,8 +33,9 @@ pub struct Session {
     /// `None` means the file was written before the field existed.
     pub client_type: Option<String>,
     /// Real user entries (`is_real_message`) in the persisted transcript.
-    /// Legacy records without `client_type` count as interactive only when
-    /// this reaches 2 (shared `ocean_core::is_interactive_session` rule).
+    /// Records whose `client_type` does not say whose chat they are count as
+    /// interactive only when this reaches 2 (shared
+    /// `ocean_core::is_interactive_session` rule).
     pub user_messages: usize,
     pub mtime: u64, // unix seconds
     pub path: PathBuf,
@@ -96,8 +100,9 @@ fn is_real_message(s: &str) -> bool {
 }
 
 /// Count the persisted user entries whose cleaned text is a real operator
-/// message; the shared interactive-session rule uses this for legacy records
-/// with no `client_type`.
+/// message; the shared interactive-session rule uses this for records whose
+/// `client_type` does not say whose chat they are. The daemon's continuation of
+/// a turn is told by its stored text, because cleaning drops its first lines.
 fn count_real_user_messages(v: &serde_json::Value) -> usize {
     v.get("messages")
         .and_then(|m| m.as_array())
@@ -105,7 +110,9 @@ fn count_real_user_messages(v: &serde_json::Value) -> usize {
             messages
                 .iter()
                 .filter(|m| json_str(m, "role") == Some("user"))
-                .filter(|m| is_real_message(&message_text(m)))
+                .map(stored_text)
+                .filter(|t| !t.contains(CONTINUATION_MARKER))
+                .filter(|t| is_real_message(&clean_history_text(t)))
                 .count()
         })
         .unwrap_or(0)
@@ -701,14 +708,19 @@ pub fn load_transcript(path: &Path) -> Vec<HistoryMsg> {
     history_from_messages(messages)
 }
 
-/// Extract the plain text of a message whose `content` is either a string or an
-/// array of `{type,text}` blocks.
+/// Extract the plain text of a message, cleaned for display.
 fn message_text(m: &serde_json::Value) -> String {
+    clean_history_text(&stored_text(m))
+}
+
+/// The text of a message as the daemon stored it. `content` is either a string
+/// or an array of `{type,text}` blocks.
+fn stored_text(m: &serde_json::Value) -> String {
     let Some(c) = m.get("content") else {
         return String::new();
     };
     if let Some(s) = c.as_str() {
-        return clean_history_text(s);
+        return s.to_string();
     }
     if let Some(arr) = c.as_array() {
         let mut buf = String::new();
@@ -723,32 +735,19 @@ fn message_text(m: &serde_json::Value) -> String {
                 buf.push_str(t);
             }
         }
-        return clean_history_text(&buf);
+        return buf;
     }
     String::new()
 }
 
-/// Client-type flags the daemon stamps onto every user turn (see
-/// `ocean-agent`'s `surface_flag`, the single source of truth this mirrors:
-/// `TUI`, `BRWSR`, `WEB`, `TAURI`, `GUI`, `CLI`, `VOX`, `ACP`, `SLACK`,
-/// `CNVS`, `MOBL`, and `?` for an unrecognised surface). Matched
-/// case-insensitively so `[tui]`/`[Tui]`/`[TUI]` are all caught.
-const CLIENT_TAGS: [&str; 12] = [
-    "tui", "brwsr", "web", "tauri", "gui", "cli", "vox", "acp", "slack", "cnvs", "mobl", "?",
-];
-
 /// Strip a leading client-type tag (`[TUI]`, `[ACP]`, ...) the daemon writes
 /// ahead of the real prompt text, returning the text with the tag (and its
-/// brackets) removed.
+/// brackets) removed. Matched case-insensitively so `[tui]`/`[Tui]`/`[TUI]`
+/// are all caught.
 fn strip_client_tag(t: &str) -> Option<&str> {
     let inner = t.strip_prefix('[')?;
     let end = inner.find(']')?;
-    let tag = inner[..end].to_ascii_lowercase();
-    if CLIENT_TAGS.contains(&tag.as_str()) {
-        Some(inner[end + 1..].trim_start())
-    } else {
-        None
-    }
+    clients::is_flag(&inner[..end].to_ascii_uppercase()).then(|| inner[end + 1..].trim_start())
 }
 
 /// Clean a transcript line of its client-type tag. Handles both the
@@ -1481,14 +1480,15 @@ mod tests {
     }
 
     /// Defect: desktop-app sessions (`surface-tauri` → `[TAURI]`) showed the
-    /// raw tag in the rail because `CLIENT_TAGS` lacked `tauri`. Every flag
-    /// `ocean-agent::surface_flag` can emit must strip from both the rail title
-    /// and resumed history — keep this list in step with that taxonomy.
+    /// raw tag in the rail. Every flag a client can have must strip from both
+    /// the rail title and resumed history.
     #[test]
     fn rail_title_strips_every_surface_flag_including_tauri() {
-        for tag in [
-            "TUI", "BRWSR", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL",
-        ] {
+        for tag in clients::CLIENTS
+            .iter()
+            .map(|client| client.flag)
+            .chain(["GUI"])
+        {
             assert_eq!(
                 ocean_clean_user_text(&format!("[{tag}] fix the session bug")).as_deref(),
                 Some("fix the session bug"),
@@ -1672,8 +1672,8 @@ mod tests {
     #[test]
     fn clean_history_text_strips_tag_from_single_line_entry() {
         assert_eq!(clean_history_text("[TUI] hello there"), "hello there");
-        // Case-insensitive, and other bracketed client-type tags the daemon
-        // may emit (see `ocean-agent::surface_flag`) are stripped the same way.
+        // Case-insensitive, and the other clients' tags are stripped the same
+        // way.
         assert_eq!(clean_history_text("[tui] hello there"), "hello there");
         assert_eq!(clean_history_text("[ACP] fix the bug"), "fix the bug");
         assert_eq!(clean_history_text("[WEB] ship it"), "ship it");
@@ -1688,13 +1688,14 @@ mod tests {
     }
 
     /// Defect: turns the desktop app starts are stamped `[TAURI]`, and that tag
-    /// leaked into resumed history because it was missing from `CLIENT_TAGS`.
-    /// Every flag `ocean-agent::surface_flag` can emit must strip.
+    /// leaked into resumed history. Every flag a client can have must strip.
     #[test]
     fn clean_history_text_strips_every_surface_flag_including_tauri() {
-        for tag in [
-            "TUI", "BRWSR", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL",
-        ] {
+        for tag in clients::CLIENTS
+            .iter()
+            .map(|client| client.flag)
+            .chain(["GUI"])
+        {
             assert_eq!(
                 clean_history_text(&format!("[{tag}] desktop turn")),
                 "desktop turn",
@@ -1831,47 +1832,6 @@ mod tests {
     }
 
     #[test]
-    fn is_interactive_session_allow_lists_human_surfaces_and_counts_legacy_user_messages() {
-        // Legacy records (no client_type) are interactive only with 2+ real
-        // user messages (0/1 stay headless).
-        assert!(!is_interactive_session(None, 0, "/tmp/project"));
-        assert!(!is_interactive_session(None, 1, "/tmp/project"));
-        assert!(is_interactive_session(None, 2, "/tmp/project"));
-        for client in [
-            "tui",
-            "surface-web",
-            "surface-tauri",
-            "surface-extension",
-            "surface-mobile",
-            "surface-canvas",
-            "surface-slack",
-            "cli",
-            "leo-voice",
-            "acp-zed",
-        ] {
-            assert!(
-                is_interactive_session(Some(client), 0, "/tmp/project"),
-                "expected interactive client {client:?} to be allowed"
-            );
-        }
-        for client in [
-            "factory",
-            "factory-console",
-            "agentsworld/worker",
-            "agentsworld/lead",
-            "ocean-subagent",
-            "ocean-daemon-restart",
-            "unknown-client",
-            "",
-        ] {
-            assert!(
-                !is_interactive_session(Some(client), 2, "/tmp/project"),
-                "expected non-interactive client {client:?} to be hidden"
-            );
-        }
-    }
-
-    #[test]
     fn is_interactive_session_rejects_factory_worktree_cwd_regardless_of_client() {
         // factory cwd with an allow-listed client and a full transcript.
         assert!(!is_interactive_session(
@@ -1944,6 +1904,42 @@ mod tests {
             s.user_messages,
             &s.cwd.to_string_lossy()
         ));
+    }
+
+    /// Older daemons renamed a chat when they continued its turn after a
+    /// restart. The messages typed in it bring it back into the list; the
+    /// daemon's own message does not count as one.
+    #[test]
+    fn a_chat_renamed_by_a_restart_is_listed_from_its_second_typed_message() {
+        let continuation = format!(
+            "[surface switch: the user is now messaging you via [?] (was [TUI]). Adjust your \
+             rendering and tone to this surface.]\n[?] {CONTINUATION_MARKER}\nThe daemon \
+             restarted.\n\nThe interrupted request is quoted as context only."
+        );
+        let listed = |typed: &[&str]| {
+            let mut messages: Vec<_> = typed
+                .iter()
+                .map(|text| json!({"role": "user", "content": text}))
+                .collect();
+            messages.push(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": continuation}]
+            }));
+            let record = json!({
+                "id": "s-renamed",
+                "workspace_root": "/tmp/project",
+                "client_type": "ocean-daemon-restart",
+                "messages": messages
+            });
+            let s = parse_ocean_session(Path::new("/tmp/s.json"), &record).expect("valid session");
+            is_interactive_session(
+                s.client_type.as_deref(),
+                s.user_messages,
+                &s.cwd.to_string_lossy(),
+            )
+        };
+        assert!(!listed(&["[TUI] one question"]));
+        assert!(listed(&["[TUI] one question", "[TUI] and another"]));
     }
 
     #[test]

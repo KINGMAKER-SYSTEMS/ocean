@@ -5,8 +5,8 @@
 > embedded Ocean browser unlocks), organized into build phases.
 >
 > Companion to [`OCEAN_BROWSER_CONTROL_PLANE.md`](OCEAN_BROWSER_CONTROL_PLANE.md)
-> (the phasing/permission model) and the surface taxonomy in `ocean-agent`
-> (`surface_flag`/`surface_dir`, the `[BRWSR]` surface). This doc is the **what**:
+> (the phasing/permission model) and the client table in `ocean_core::clients`
+> (the `[BRWSR]` flag). This doc is the **what**:
 > every lever an agent can pull in a browser, and how much of each we have.
 
 ## TL;DR — the control delta
@@ -217,8 +217,8 @@ audit trail. The differentiator — a browser whose primitives are built for an 
 - `crates/ocean-browser/` — the chromiumoxide/CDP driver (Layers 1–2 today).
 - `crates/ocean-runtime/src/tools/browser/` — agent-facing tools
   (`nav`/`input`/`inspect`/`perceive`) registered via `BrowserProvider`.
-- `crates/ocean-agent` surface taxonomy — `[BRWSR]` surface, `surface_flag`/
-  `surface_dir`; the browser host is represented by the browser capability
+- `ocean_core::clients` — the `[BRWSR]` flag of `surface-extension`; the browser
+  host is represented by the browser capability
   profile rather than a desktop-client alias.
 - `ClientContext.browser` (planned, per control-plane doc) — the live shell state
   (active tab URL/title/selection, tab list) the agent reads each turn.

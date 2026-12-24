@@ -142,26 +142,24 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and its injected-value twin `config_dir_from`) plus `sessions`. Never join
   `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
   would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `latest_interactive`
-  returns the newest record whose `client_type` is exactly `tui` and whose
+  with no `HOME` it fell back to a relative path. Whose chat a record is comes
+  from the shared `ocean_core::is_interactive_session` / `classify_session`, and
+  the `[FLAG]` tags stripped from rail titles and resumed history from
+  `ocean_core::clients::is_flag`; keep no list of client names or flags here. A
+  message that carries `ocean_core::CONTINUATION_MARKER` was not typed and does
+  not count as one. `latest_interactive`
+  returns the newest interactive record whose
   `workspace_root` (or `cwd`) falls under the project root, otherwise the
-  newest TUI session in the store. Any other `client_type`, including a
-  missing field, stays out of that selection. `ocean --continue` / `-c`
+  newest one in the store. `ocean --continue` / `-c`
   (conflicting with `--session` / `OCEAN_SESSION`) calls `latest_interactive`
   from `shell::run`, resumes the match via `resume_initial_session`, or falls
   back to the normal startup chooser (`launch_open = true`) with an ephemeral
   bottom-row notice (`"no previous interactive session found"`) set after the
-  splash via `App::set_notice`. `CLIENT_TAGS` mirrors every
-  flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
-  desktop-app turns); add a tag there when the taxonomy grows, or rail titles
-  and resumed history leak the raw tag. `discover` filters through
-  `is_interactive_client`, keeping that interactive `surface_flag` client set
-  (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
-  `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
-  `None` records, and hiding every other client. `discover_for_resume` (and its
+  splash via `App::set_notice`. `discover` keeps interactive records only.
+  `discover_for_resume` (and its
   injected-store twin `discover_for_resume_in`) shares the same
   `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
-  applies `is_interactive_client` unless `include_all` is set, returns
+  keeps interactive records only unless `include_all` is set, returns
   in-root matches newest-first with `fell_back_global: false`, and falls back
   to matching sessions from other workspaces newest-first with
   `fell_back_global: true` when the current root has no matching sessions.
