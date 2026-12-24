@@ -25,6 +25,7 @@ GROUPS = {
         .                                               python3 -B .github/test-run-script-tests.py
         .                                               python3 -B -m unittest tools/oceanmesh/test_oceanmesh.py
         apps/ocean-surface                              node scripts/native-events.test.mjs
+        apps/ocean-surface                              node scripts/social-cards.test.mjs
         apps/ocean-surface                              node scripts/surface-auto-deploy.test.mjs
         apps/ocean-surface                              node scripts/surface-scripts.test.mjs
         apps/ocean-surface                              node scripts/sw-wasm-magic.test.mjs
