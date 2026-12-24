@@ -155,10 +155,21 @@ impl Drop for Group {
         let _ = self.0; // `kill_on_drop` ends the program alone.
         #[cfg(unix)]
         if let Some(group) = self.0.and_then(|id| i32::try_from(id).ok()) {
-            // SAFETY: kill only takes numbers. The group is the one that
-            // `process_group(0)` made for our child; ESRCH says it is gone.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
+            // macOS misses a process that starts at the same moment, so this goes on
+            // there until the group is gone, for 0.1 seconds at most. It does not
+            // count what has ended already. Linux does, but misses nothing.
+            let pauses: &[u64] = if cfg!(target_os = "macos") {
+                &[0, 1, 2, 4, 8, 16, 32, 64]
+            } else {
+                &[0]
+            };
+            for &pause in pauses {
+                std::thread::sleep(Duration::from_millis(pause));
+                // SAFETY: kill only takes numbers. The group is the one that
+                // `process_group(0)` made for our child.
+                if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+                    break;
+                }
             }
         }
     }

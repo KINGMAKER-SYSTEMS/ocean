@@ -1238,7 +1238,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
     // Exclude other addresses/config aliases before runtime/store initialization.
-    // It comes before the log: why a daemon does not start is always said in the
+    // It comes before the log: why a daemon may not use its data is said in the
     // output it was given.
     copies::claim_data()?;
     #[cfg(unix)]
@@ -1902,15 +1902,22 @@ async fn supervised_drain(
                 ceiling_secs = ceiling.as_secs(),
                 "shutdown exceeded hard ceiling; force-exiting (a turn task is wedged)"
             );
-            std::process::exit(SHUTDOWN_FORCE_EXIT_CODE);
+            force_exit();
         }
 
         // Escape hatch 2: a second signal mid-drain escalates to immediate exit.
         _ = wait_for_signal() => {
             tracing::warn!("second shutdown signal during drain; force-exiting now");
-            std::process::exit(SHUTDOWN_FORCE_EXIT_CODE);
+            force_exit();
         }
     }
+}
+
+/// End the process while turns still run. Nothing drops them, so their commands
+/// are killed here.
+fn force_exit() -> ! {
+    ocean_runtime::tools::bash::kill_running_commands();
+    std::process::exit(SHUTDOWN_FORCE_EXIT_CODE)
 }
 
 /// A timer that fires after `dur`, or — when `dur` is zero — never fires. Used

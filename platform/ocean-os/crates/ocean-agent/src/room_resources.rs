@@ -312,6 +312,9 @@ pub enum ConfineRefusal {
     NotFound,
     /// Canonicalized outside the root (a symlink escape).
     Escapes,
+    /// A handover in the folder. It quotes what its owner typed in chats that
+    /// are not the Room's.
+    Handover,
 }
 
 impl ConfineRefusal {
@@ -320,6 +323,7 @@ impl ConfineRefusal {
             Self::NotRelative => "invalid_relative_path",
             Self::NotFound => "path_not_found",
             Self::Escapes => "path_escapes_root",
+            Self::Handover => "handover_is_private",
         }
     }
 }
@@ -351,6 +355,11 @@ pub fn confine(canonical_root: &Path, relative: &str) -> Result<PathBuf, Confine
     };
     if resolved != canonical_root && !resolved.starts_with(canonical_root) {
         return Err(ConfineRefusal::Escapes);
+    }
+    // An owner who contributes the very folder of a handover means to share it.
+    let beside = resolved.parent() == Some(canonical_root);
+    if ocean_context::store::is_handoff(&resolved) && !beside {
+        return Err(ConfineRefusal::Handover);
     }
     Ok(resolved)
 }
@@ -1060,6 +1069,36 @@ mod tests {
             confine(&root, "sub/escape.txt"),
             Err(ConfineRefusal::Escapes)
         );
+    }
+
+    #[test]
+    fn confine_refuses_a_handover_unless_its_own_folder_was_contributed() {
+        let (_guard, root) = confine_fixture();
+        let handovers = root.join("project/.ocean/handoffs");
+        std::fs::create_dir_all(&handovers).unwrap();
+        std::fs::write(handovers.join("a.handoff.md"), "private words").unwrap();
+        std::fs::write(root.join("project/.ocean/AGENTS.md"), "rules").unwrap();
+
+        let refused = Err(ConfineRefusal::Handover);
+        let path = "project/.ocean/handoffs/a.handoff.md";
+        assert_eq!(confine(&root, path), refused);
+        let ocean = root.join("project/.ocean");
+        assert_eq!(confine(&ocean, "handoffs/a.handoff.md"), refused);
+        assert!(confine(&handovers, "a.handoff.md").is_ok());
+        assert!(confine(&root, "project/.ocean/AGENTS.md").is_ok());
+        #[cfg(target_os = "macos")]
+        assert_eq!(confine(&root, &path.to_uppercase()), refused);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(handovers.join("a.handoff.md"), root.join("notes.md")).unwrap();
+            assert_eq!(confine(&root, "notes.md"), refused);
+            symlink(&handovers, root.join("sub/notes")).unwrap();
+            for path in ["sub/notes/a.handoff.md", path] {
+                assert_eq!(confine(&root, path), refused, "{path}");
+            }
+        }
     }
 
     #[test]
