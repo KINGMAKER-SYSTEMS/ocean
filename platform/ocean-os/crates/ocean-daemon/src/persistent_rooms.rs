@@ -132,7 +132,7 @@ use crate::room_federation::{
     AgentRegistrationInput, FederatedTriggerDispatch, FederatedTriggerKind, IntentError,
 };
 use crate::room_summary;
-use crate::yolo_settings::effective_permission_mode;
+use crate::yolo_settings::turn_permission_mode;
 
 fn canonical_submitted_workspace_root(
     workspace_root: Option<String>,
@@ -972,17 +972,17 @@ pub(super) fn room_store_error_response(
 
 // ---- Named-agent resolution seam (TASK-9 / OCEAN Rooms Gate-1) -------------
 //
-// A folder-as-agent definition resolved down to the four values a turn needs to
-// actually DRIVE that agent: its instructions layer, tool allowlist, model, and
-// tier-1 subprocess capabilities. This is the SINGLE named-agent resolution
+// A folder-as-agent definition resolved down to the values a turn needs to
+// actually DRIVE that agent. This is the SINGLE named-agent resolution
 // path shared by `agent_turn` (the folder-as-agent turn in `main.rs`) and the
 // persistent-room convene path (`room_join` validation, the `room_post_message`
 // footprint gate, and `spawn_room_agent_turn`). Binding truth flows one way:
 // only an Agent participant that resolves to a real AgentDef may be convened;
 // a default assistant is never silently substituted for an unresolved name.
 
-/// The owned turn settings of a successfully resolved folder-as-agent.
-#[derive(Debug, Clone)]
+/// The owned turn settings of a successfully resolved folder-as-agent. The
+/// default is a turn without one.
+#[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedAgent {
     /// Trimmed `instructions.md` when the agent authored any. Prepended as a
     /// steering layer above the (guided) prompt, exactly as `agent_turn` does.
@@ -1002,6 +1002,11 @@ pub(super) struct ResolvedAgent {
         std::path::PathBuf,
         Vec<ocean_agent::agentdir::SubprocessCapability>,
     )>,
+    /// The only tools the turn may use, applied via
+    /// `PromptControl::with_authorized_capabilities`. `None` = no such limit.
+    pub(super) capability_limit: Option<Vec<String>>,
+    /// `Some(false)` keeps the turn out of skip-all permissions.
+    pub(super) yolo: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1012,6 +1017,8 @@ struct RoomTurnCapture {
     tool_allowlist: Option<Vec<String>>,
     /// The turn runs with no tools at all (`PromptControl::without_tools`).
     tools_disabled: bool,
+    /// No call asks for a permission.
+    skips_permissions: bool,
     model: Option<String>,
     subprocess_caps: Option<(
         std::path::PathBuf,
@@ -1033,12 +1040,17 @@ struct RoomTurnCapture {
 static ROOM_TURN_CAPTURES: Mutex<Vec<RoomTurnCapture>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::PromptControl) {
+fn capture_room_turn(
+    agent_id: &str,
+    request: &PromptRequest,
+    control: &ocean_agent::PromptControl,
+) {
     let capture = RoomTurnCapture {
         agent_id: agent_id.to_string(),
-        prompt: prompt.to_string(),
+        prompt: request.prompt.clone(),
         tool_allowlist: control.tool_allowlist.clone(),
         tools_disabled: control.tools_disabled,
+        skips_permissions: request.yolo,
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
@@ -1067,6 +1079,7 @@ pub(super) fn resolve_named_agent(
     let def = ocean_agent::agentdir::resolve(&super::agents_root(), name)?;
     let instructions_layer = def.system_prompt().map(str::to_owned);
     let tool_allowlist = def.effective_tools();
+    let capability_limit = def.config.capability_limit();
     let subprocess_caps = {
         let caps = def.config.subprocess_capabilities.clone();
         (!caps.is_empty()).then(|| (def.root.clone(), caps))
@@ -1077,6 +1090,8 @@ pub(super) fn resolve_named_agent(
         model: def.config.model,
         fallback: def.config.fallback,
         subprocess_caps,
+        capability_limit,
+        yolo: def.config.yolo,
     })
 }
 
@@ -2252,13 +2267,13 @@ pub(super) async fn room_join(
     // default-assistant turn it never authorized). Human/Bot/System participants
     // are unaffected — only `kind == Agent` is bound to a real AgentDef.
     if matches!(req.kind, RoomParticipantKind::Agent) {
-        if let Err(_e) = resolve_named_agent(&req.id) {
+        if let Err(error) = resolve_named_agent(&req.id) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
                     "code": "agent_unresolved",
-                    "error": format!("agent '{}' does not resolve", req.id),
+                    "error": error.to_string(),
                 })),
             );
         }
@@ -4213,7 +4228,7 @@ pub(super) async fn spawn_room_agent_turn(
         authorized_room_agent_session_id(&room, &admission.agent_member_id, admission.generation);
     let is_new = state.runtime.session_detail(core_sid(session_id)).is_err();
     let session_lease = state.runtime.session_operation(core_sid(session_id)).await;
-    let permission_mode = effective_permission_mode();
+    let permission_mode = turn_permission_mode(admission.package.yolo);
     let mut prompt_req = PromptRequest {
         // The Room transcript and work-card context are composed at execution
         // under live Room authority. Store the admitted trigger here.
@@ -4500,7 +4515,7 @@ pub(super) async fn spawn_room_agent_turn(
             }
         };
         #[cfg(test)]
-        capture_room_turn(&agent.id, &prompt_req.prompt, &control);
+        capture_room_turn(&agent.id, &prompt_req, &control);
 
         if operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
@@ -11117,6 +11132,10 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["ok"], json!(false));
         assert_eq!(body["code"], json!("agent_unresolved"));
+        assert_eq!(
+            body["error"],
+            json!("no agent \"phantom\" under agents root")
+        );
         let room = with_rooms(&state, |store| store.get(&key))
             .expect("room lookup")
             .expect("room exists");
@@ -11390,7 +11409,15 @@ env = { FIXTURE = "1" }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn empty_data_only_agentdef_is_resolved_and_queued() {
-        assert!(!dispatch_data_only_agent("").await.tools_disabled);
+        let capture = dispatch_data_only_agent("").await;
+        assert!(!capture.tools_disabled);
+        assert!(capture.skips_permissions, "as the fixture daemon does");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn yolo_false_makes_a_room_agent_ask_for_permission() {
+        let capture = dispatch_data_only_agent("yolo = false\n").await;
+        assert!(!capture.skips_permissions);
     }
 
     include!("persistent_rooms_unknown_tool_tests.rs");

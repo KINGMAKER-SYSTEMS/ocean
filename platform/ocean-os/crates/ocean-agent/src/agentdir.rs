@@ -8,7 +8,7 @@
 //! ```text
 //! agents/
 //!   <name>/
-//!     agent.toml        runtime config: model, fallback, description, tools, permissions
+//!     agent.toml        runtime config, see [`AgentConfig`]
 //!     instructions.md   base system prompt (the only required slot)
 //!     skills/*.md       on-demand procedures, discovered by filename
 //!     tools/*           tool allowlist entries, discovered by filename stem
@@ -28,8 +28,10 @@ use serde::{Deserialize, Serialize};
 
 /// Per-agent runtime config, parsed from `agent.toml`. Every field is optional
 /// so a bare `instructions.md` folder is already a valid agent (the lazy path);
-/// `agent.toml` only exists to override defaults.
+/// `agent.toml` only exists to override defaults. An unknown key is an error: a
+/// misspelled limit must not read as no limit.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     /// Gateway/provider model id, e.g. `claude-opus-5`. `None` =
     /// inherit the daemon default.
@@ -48,29 +50,23 @@ pub struct AgentConfig {
     /// `name()`s like `web_fetch`, `bash`, `edit`) — tier-0 binding, no rebuild.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    /// Forward-declared capability provider refs the daemon binds this agent to
-    /// when it classifies the folder. Each entry names a [`CapabilityProvider`]
-    /// source by scheme:
+    /// The only tools this agent's turns may use, whatever `tools` says. Empty =
+    /// no limit from this key. Each entry is one of:
     ///
-    /// - `builtin:<tool>`   — a tool already compiled into the daemon (tier 0)
-    /// - `subprocess:<path>` — a crate-as-binary spoken over stdio JSON-RPC
-    ///   (`ocean-plugin` SubprocessPlugin) — sideloaded, no daemon rebuild
-    /// - `wasm:<path>`      — a sandboxed wasmtime skill pack (`ocean-plugin`,
-    ///   behind the future `wasm` feature) — sideloaded, no daemon rebuild
-    /// - `mcp:<name>`       — a configured MCP server (`ocean-mcp`)
+    /// - `builtin:<tool>`, or the bare `<tool>` — one tool by its exact name
+    /// - `mcp:<server>` — every tool of that MCP server
+    /// - `subprocess:<name>` — every tool of that plugin
     ///
-    /// ponytail: parsed and surfaced now; the resolver does NOT spawn anything.
-    /// The daemon binds `subprocess:`/`wasm:` entries to real providers as those
-    /// `ocean-plugin` lanes land — this field is the declared contract, not a
-    /// loader. `builtin:`/`mcp:` are bindable against today's registry.
+    /// The agent's own [`Self::subprocess_capabilities`] need no entry. A room
+    /// turn is limited by what the room's owner granted instead; room and device
+    /// grants listed here count only there.
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Tier-1 **subprocess** capabilities the agent binds when it runs a turn.
-    /// Unlike the `capabilities` scheme-strings above (a forward-declared,
-    /// surface-only contract), each entry here is a concrete, launchable spec:
-    /// the turn constructs an `ocean-plugin` `SubprocessPlugin` -> `PluginProvider`
-    /// from it and merges the resulting tools into the turn's `CapabilityRegistry`
-    /// alongside the built-ins (tools namespaced `plugin__<name>__<tool>`).
+    /// Each entry is a concrete, launchable spec: the turn constructs an
+    /// `ocean-plugin` `SubprocessPlugin` -> `PluginProvider` from it and merges
+    /// the resulting tools into the turn's `CapabilityRegistry` alongside the
+    /// built-ins (tools namespaced `plugin__<name>__<tool>`).
     ///
     /// Declared in `agent.toml` as a TOML array of tables:
     ///
@@ -88,9 +84,28 @@ pub struct AgentConfig {
     /// whose command can't spawn is logged and skipped, never breaking the turn.
     #[serde(default, rename = "subprocess_capability")]
     pub subprocess_capabilities: Vec<SubprocessCapability>,
-    /// Coarse permission posture for this agent. `None` = inherit daemon policy.
+    /// `false` keeps this agent's turns out of skip-all: they run in automatic
+    /// mode at most. `true` gives nothing, because a folder cannot raise the
+    /// daemon's permission mode; [`validate`] reports it.
     #[serde(default)]
     pub yolo: Option<bool>,
+}
+
+impl AgentConfig {
+    /// The capabilities a turn of this agent is limited to, or `None` when it
+    /// declares no limit.
+    pub fn capability_limit(&self) -> Option<Vec<String>> {
+        if self.capabilities.is_empty() {
+            return None;
+        }
+        let mut limit = self.capabilities.clone();
+        limit.extend(
+            self.subprocess_capabilities
+                .iter()
+                .map(SubprocessCapability::capability),
+        );
+        Some(limit)
+    }
 }
 
 /// A package can forbid substitutions or allow exact model/route identifiers.
@@ -157,10 +172,9 @@ impl ModelFallback {
 /// A concrete tier-1 subprocess capability declared in `agent.toml`. The turn
 /// launches `command` (with `args`/`cwd`/`env`) as an `ocean-plugin`
 /// `SubprocessPlugin` speaking JSON-RPC over stdio and folds its tools into the
-/// turn's `CapabilityRegistry`. This is the *launchable* shape; the string
-/// `capabilities` field stays the forward-declared contract for `builtin:`/`mcp:`/
-/// `wasm:` schemes.
+/// turn's `CapabilityRegistry`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SubprocessCapability {
     /// Stable name used to namespace this capability's tools
     /// (`plugin__<name>__<tool>`). Optional in the TOML: when omitted it defaults
@@ -206,6 +220,11 @@ impl SubprocessCapability {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.command.clone())
+    }
+
+    /// The `capabilities` entry that authorizes this capability's tools.
+    pub fn capability(&self) -> String {
+        format!("subprocess:{}", self.effective_name())
     }
 }
 
@@ -310,7 +329,7 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
     let config = if has_config {
         let raw = fs::read_to_string(dir.join("agent.toml"))
             .map_err(|e| ResolveError::Io(dir.join("agent.toml"), e.to_string()))?;
-        toml::from_str(&raw).map_err(|e| ResolveError::Config(name.to_string(), e.to_string()))?
+        parse_config(name, &raw)?
     } else {
         AgentConfig::default()
     };
@@ -345,6 +364,35 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
     })
 }
 
+/// Parse one `agent.toml`. The error is a single line, because callers put it in
+/// a refusal: the line number, what is wrong and, for a misspelled key, the
+/// known key closest to it.
+fn parse_config(name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
+    toml::from_str(raw).map_err(|error| {
+        let message = error.message();
+        let mut text = misspelled_key(message).unwrap_or_else(|| message.replace('\n', ", "));
+        if let Some(span) = error.span() {
+            let before = raw.bytes().take(span.start);
+            let line = 1 + before.filter(|byte| *byte == b'\n').count();
+            text = format!("line {line}: {text}");
+        }
+        ResolveError::Config(name.to_string(), text)
+    })
+}
+
+/// Serde answers a wrong key with every known one: "unknown field `tool`,
+/// expected one of `model`, `tools`". The closest is enough when there is one.
+fn misspelled_key(message: &str) -> Option<String> {
+    let (unknown, known) = message
+        .strip_prefix("unknown field `")?
+        .split_once("`, expected ")?;
+    let known = known.split('`').skip(1).step_by(2);
+    let nearest = *ocean_runtime::closest_names(unknown, known).first()?;
+    Some(format!(
+        "unknown field `{unknown}`, did you mean `{nearest}`?"
+    ))
+}
+
 /// Resolve an agent exclusively from an immutable, caller-captured file map.
 ///
 /// Keys are normalized `/`-separated paths relative to the agent directory.
@@ -369,8 +417,7 @@ pub fn resolve_snapshot(
         Some(bytes) => {
             let raw = std::str::from_utf8(bytes)
                 .map_err(|error| ResolveError::Io(root.join("agent.toml"), error.to_string()))?;
-            toml::from_str(raw)
-                .map_err(|error| ResolveError::Config(name.to_string(), error.to_string()))?
+            parse_config(name, raw)?
         }
         None => AgentConfig::default(),
     };
@@ -476,7 +523,7 @@ pub enum ResolveError {
     InvalidName(String),
     /// No such agent folder, or the folder has no authored slots.
     NotFound(String),
-    /// `agent.toml` failed to parse.
+    /// `agent.toml` does not parse or has an unknown key.
     Config(String, String),
     /// Filesystem read error on an authored slot.
     Io(PathBuf, String),
@@ -637,7 +684,20 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
     // narrow the agent unexpectedly. Warn rather than error — future sideloaded
     // tools via subprocess:/wasm: may legitimately extend the set.
     let builtins = builtin_tool_names();
+    let limit = def.config.capability_limit();
     for tool in def.effective_tools().unwrap_or_default() {
+        if limit
+            .as_deref()
+            .is_some_and(|limit| !crate::capability_authorizes_tool(limit, &tool))
+        {
+            diags.push(Diagnostic::warn_at(
+                def.root.join("agent.toml"),
+                format!(
+                    "tool {tool:?} is in `tools` but not in `capabilities`, \
+                     so a direct turn does not get it"
+                ),
+            ));
+        }
         if !builtins.contains(tool.as_str()) {
             let mut names: Vec<_> = builtins.iter().copied().collect();
             names.sort_unstable();
@@ -651,6 +711,15 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
                 ),
             ));
         }
+    }
+
+    // --- yolo --------------------------------------------------------------
+    if def.config.yolo == Some(true) {
+        diags.push(Diagnostic::warn_at(
+            def.root.join("agent.toml"),
+            "`yolo = true` gives nothing: only the daemon's own permission mode \
+             can skip approvals; remove the line",
+        ));
     }
 
     // --- subagents ---------------------------------------------------------
@@ -883,8 +952,7 @@ mod tests {
 
     /// A `[[subprocess_capability]]` table in agent.toml parses into a concrete,
     /// launchable spec. This is the tier-1 binding shape the turn constructs a
-    /// SubprocessPlugin from — distinct from the forward-declared `capabilities`
-    /// scheme-strings.
+    /// SubprocessPlugin from.
     #[test]
     fn resolve_parses_subprocess_capabilities() {
         let root = std::env::temp_dir().join(format!(
@@ -926,6 +994,81 @@ mod tests {
         assert_eq!(caps[1].effective_name(), "enrich");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_keys_are_refused_with_the_nearest_known_one() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("bot");
+        fs::create_dir(&folder).unwrap();
+        for (config, expected) in [
+            (
+                "tool = []\n",
+                "line 1: unknown field `tool`, did you mean `tools`?",
+            ),
+            (
+                "description = 'x'\n\nCapabilitys = ['builtin:read']\n",
+                "line 3: unknown field `Capabilitys`, did you mean `capabilities`?",
+            ),
+            (
+                "[[subprocess_capability]]\ncommand = './serve'\narg = ['--stdio']\n",
+                "line 3: unknown field `arg`, did you mean `args`?",
+            ),
+            (
+                "permissions = 'none'\n",
+                "line 1: unknown field `permissions`, expected one of `model`, `fallback`, \
+                 `description`, `tools`, `capabilities`, `subprocess_capability`, `yolo`",
+            ),
+        ] {
+            fs::write(folder.join("agent.toml"), config).unwrap();
+            let refused = resolve(root.path(), "bot").unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("agent \"bot\" agent.toml: {expected}")
+            );
+            let captured = BTreeMap::from([("agent.toml".into(), config.as_bytes().to_vec())]);
+            assert_eq!(resolve_snapshot(&folder, "bot", &captured), Err(refused));
+        }
+    }
+
+    #[test]
+    fn config_errors_are_one_line_and_leave_the_rest_of_the_file_out() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("bot");
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("agent.toml"),
+            "description = 'x'\n[[subprocess_capability]]\ncommand = './serve'\n\
+             env = { TOKEN = \"placeholder\" \n",
+        )
+        .unwrap();
+        let text = resolve(root.path(), "bot").unwrap_err().to_string();
+        assert!(
+            text.starts_with("agent \"bot\" agent.toml: line 4: "),
+            "{text}"
+        );
+        assert!(
+            !text.contains('\n') && !text.contains("placeholder"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn capability_limit_covers_the_agents_own_subprocess_tools() {
+        let parse = |config| parse_config("bot", config).unwrap().capability_limit();
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("capabilities = []\ntools = ['read']"), None);
+        assert_eq!(
+            parse("[[subprocess_capability]]\ncommand = './serve'"),
+            None
+        );
+        assert_eq!(
+            parse(
+                "capabilities = ['builtin:read']\n\
+                 [[subprocess_capability]]\nname = 'scrape'\ncommand = './serve'"
+            ),
+            Some(vec!["builtin:read".into(), "subprocess:scrape".into()])
+        );
     }
 
     #[test]
@@ -1038,6 +1181,7 @@ mod tests {
             child.config.description.is_some(),
             "subagent declares a description"
         );
+        assert_eq!(validate(&def), Vec::new());
     }
 
     // --- validate() tests --------------------------------------------------
@@ -1224,6 +1368,30 @@ mod tests {
             "warn must name the unknown tool; got: {warns:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_reports_settings_that_do_nothing() {
+        let findings = |config: &str| -> Vec<String> {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("bot");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("instructions.md"), "Do stuff.\n").unwrap();
+            fs::write(folder.join("agent.toml"), config).unwrap();
+            validate(&resolve(root.path(), "bot").unwrap())
+                .into_iter()
+                .map(|finding| format!("{}: {}", finding.severity, finding.message))
+                .collect()
+        };
+        let yolo = findings("yolo = true");
+        assert_eq!(yolo.len(), 1, "{yolo:?}");
+        assert!(yolo[0].starts_with("warn: `yolo = true` gives nothing"));
+        assert!(findings("yolo = false").is_empty());
+
+        let outside = findings("tools = ['read', 'bash']\ncapabilities = ['builtin:read']");
+        assert_eq!(outside.len(), 1, "{outside:?}");
+        assert!(outside[0].starts_with("warn: tool \"bash\" is in `tools` but not in"));
+        assert!(findings("tools = ['read']\ncapabilities = ['read']").is_empty());
     }
 
     #[test]
