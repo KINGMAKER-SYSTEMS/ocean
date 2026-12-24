@@ -2,10 +2,10 @@
 //! Tailscale leads to. It is closed until the owner opens it.
 //!
 //! A request passes two checks. [`from_this_person`] is about the network: it
-//! was sent to this computer's address by someone signed in as the owner.
-//! [`connected`] is about the device: it is in the list and asks for something
-//! in [`RULES`]. Only then does a handler see it, without the headers that mean
-//! something on the owner's port.
+//! was sent to this computer's address by someone signed in as the owner. That is
+//! enough for the web app's [`pages`]. [`connected`] is about the device: it is in
+//! the list and asks for something in [`RULES`]. Only then does a handler see it,
+//! without the headers that mean something on the owner's port.
 //!
 //! A program on this computer can call this port too and write any header. It
 //! can also use the owner's port, so the door does not try to stop it.
@@ -40,6 +40,7 @@ use super::{
     list::{write_private, LIFE},
     routes::fields,
     tailnet::{Computer, Problem, Tailnet},
+    web::Web,
     DeviceCaller, Devices, Standing,
 };
 use crate::{
@@ -104,6 +105,8 @@ pub(crate) struct Door {
     /// The folder of this one Ocean. All that the user runs share the state
     /// folder, but only the one that was told to may open the door.
     config_dir: PathBuf,
+    /// Where the web app is. Without it a device finds only the Connect page.
+    web_dir: Option<PathBuf>,
     tailnet: Arc<dyn Tailnet>,
     /// Held while the door is opened or closed, so one change follows another.
     change: tokio::sync::Mutex<()>,
@@ -120,6 +123,7 @@ struct Now {
 
 struct Open {
     computer: Computer,
+    has_app: bool,
     closed: CancellationToken,
     serving: JoinHandle<io::Result<()>>,
 }
@@ -139,6 +143,9 @@ impl Door {
         Self {
             port: PORT,
             config_dir: config_dir.to_path_buf(),
+            web_dir: std::env::var_os("OCEAN_WEB_DIR")
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from),
             tailnet,
             change: tokio::sync::Mutex::default(),
             now: Mutex::default(),
@@ -153,6 +160,7 @@ impl Door {
             "on": computer.is_some(),
             "address": computer.map(|computer| &computer.address),
             "sign_in": computer.and_then(|computer| computer.sign_in.as_ref()),
+            "web_app": now.open.as_ref().map(|open| open.has_app),
             "problem": now.problem.map(|problem| {
                 let (error, message) = problem.told();
                 json!({ "error": error, "message": message })
@@ -167,7 +175,7 @@ impl Door {
             return;
         };
         match self.listen().await {
-            Ok(listener) => self.open(listener, computer, state),
+            Ok(listener) => self.open(listener, computer, state).await,
             Err(problem) => self.now().problem = Some(problem),
         }
     }
@@ -186,7 +194,7 @@ impl Door {
         self.save(None)?;
         self.tailnet.lead_here(self.port).await?;
         self.save(Some(&computer))?;
-        self.open(listener, computer, state);
+        self.open(listener, computer, state).await;
         Ok(())
     }
 
@@ -219,12 +227,17 @@ impl Door {
         })
     }
 
-    fn open(&self, listener: TcpListener, computer: Computer, state: &AppState) {
+    async fn open(&self, listener: TcpListener, computer: Computer, state: &AppState) {
+        let (folder, name) = (self.web_dir.clone(), short(&computer.address).to_string());
+        let web = tokio::task::spawn_blocking(move || Web::load(folder.as_deref(), &name));
+        let web = Arc::new(web.await.expect("the web app loads or is left out"));
+        let has_app = web.has_app();
         let closed = state.shutdown.child_token();
         let checks = Checks {
             host: format!("{}:{}", computer.address, self.port),
             sign_in: computer.sign_in.clone(),
             devices: state.devices.clone(),
+            web,
             closed: closed.clone(),
         };
         let app = router(crate::daemon_routes(false), checks).with_state(state.clone());
@@ -235,6 +248,7 @@ impl Door {
         *self.now() = Now {
             open: Some(Open {
                 computer,
+                has_app,
                 closed,
                 serving: tokio::spawn(serving),
             }),
@@ -282,6 +296,7 @@ struct Checks {
     /// The owner. Nobody, if this computer is signed in by tag.
     sign_in: Option<String>,
     devices: Arc<Devices>,
+    web: Arc<Web>,
     closed: CancellationToken,
 }
 
@@ -289,14 +304,15 @@ struct Checks {
 #[derive(Clone)]
 struct SignIn(String);
 
-/// The daemon's `routes` behind the second check, beside those that a device
-/// needs before it is connected.
+/// The daemon's `routes` behind the second check, beside the door's own.
 fn router(routes: Router<AppState>, checks: Checks) -> Router<AppState> {
     Router::new()
         .route("/v1/devices/knock", post(knock))
         .route("/v1/devices/self", get(standing).delete(leave))
+        .route("/api/config", get(config))
         .merge(routes.layer(from_fn_with_state(checks.clone(), connected)))
         .layer(from_fn_with_state(checks.clone(), from_own_page))
+        .layer(from_fn_with_state(checks.clone(), pages))
         .layer(from_fn_with_state(checks, from_this_person))
 }
 
@@ -332,6 +348,19 @@ async fn from_this_person(
     let sign_in = SignIn(sign_in.to_string());
     request.extensions_mut().insert(sign_in);
     Ok(next.run(request).await)
+}
+
+/// The web app is the same for everybody, and a link in another app may lead to
+/// it. What the daemon has a route for is data and is checked further, except
+/// for the text at its start.
+async fn pages(State(checks): State<Checks>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_route = request.extensions().get::<MatchedPath>().is_some() && path != "/";
+    let is_data = is_route || path.starts_with("/v1/") || path.starts_with("/api/");
+    if request.method() != Method::GET || is_data {
+        return next.run(request).await;
+    }
+    checks.web.answer(path, request.headers())
 }
 
 /// No page of another site asks in the device's name. Other computers of the
@@ -462,6 +491,21 @@ async fn standing(
     })
 }
 
+/// What the web app asks first. An empty `daemon_url` means the door itself.
+async fn config(
+    State(state): State<AppState>,
+    Extension(sign_in): Extension<SignIn>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let caller = caller(&state.devices, &headers, &sign_in)?;
+    Ok(Json(json!({
+        "daemon_url": "",
+        "has_auth": true,
+        "device": { "name": caller.name, "send": caller.send },
+        "computer": text(&headers, "host").map(short),
+    })))
+}
+
 /// A device removes itself.
 async fn leave(
     State(state): State<AppState>,
@@ -500,6 +544,11 @@ fn secret(headers: &HeaderMap) -> Option<&str> {
 
 fn cookie(secret: &str, seconds: i64) -> String {
     format!("{COOKIE}={secret}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Strict")
+}
+
+/// What the owner calls the computer: `studio` of `studio.example.ts.net`.
+fn short(address: &str) -> &str {
+    address.split('.').next().unwrap_or(address)
 }
 
 fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

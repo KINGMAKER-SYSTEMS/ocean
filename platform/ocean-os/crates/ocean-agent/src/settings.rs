@@ -27,9 +27,9 @@ use toml_edit::{
 
 use crate::{
     config::{
-        BrowserSection, DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection,
-        ProjectCompatibility, ProjectMcpApproval, VoiceSection, VoiceSttConfig, VoiceTtsConfig,
-        WebSearchConfig,
+        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
+        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, VoiceSection, VoiceSttConfig,
+        VoiceTtsConfig, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -37,8 +37,9 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 12] = [
+const SECTIONS: [&str; 13] = [
     "browser",
+    "copies",
     "delete_guard",
     "hooks",
     "mcp",
@@ -98,19 +99,28 @@ impl fmt::Display for SettingsProblem {
 impl Settings {
     /// Read the file as it is now. Without a file every section has its default.
     pub fn load(config_dir: &Path) -> Self {
-        Self::load_and_keep(config_dir, None)
+        Self::load_from(config_dir, None, false)
+    }
+
+    /// What a daemon that starts now has in effect. Writes nothing.
+    pub fn at_next_start(config_dir: &Path, state_dir: &Path) -> Self {
+        Self::load_from(config_dir, Some(state_dir), false)
     }
 
     /// [`load`](Self::load), and keep a copy of the file in `state_dir`. When
     /// the file is not TOML, the last copy that was takes its place. It does not
     /// approve projects: that may be what the owner has just taken out.
     pub fn load_and_keep(config_dir: &Path, state_dir: Option<&Path>) -> Self {
+        Self::load_from(config_dir, state_dir, true)
+    }
+
+    fn load_from(config_dir: &Path, state_dir: Option<&Path>, keep_copy: bool) -> Self {
         let copy = state_dir.map(|state_dir| copy_path(config_dir, state_dir));
         let copied = copy.as_ref().and_then(|copy| fs::read(copy).ok());
         let text = read(config_dir);
         let (cause, line) = match text.as_deref().map(parse) {
             Ok(Ok(mut settings)) => {
-                if let (Some(copy), Ok(text)) = (&copy, &text) {
+                if let (true, Some(copy), Ok(text)) = (keep_copy, &copy, &text) {
                     keep(copy, copied.as_deref(), text);
                 }
                 settings.state_dir = state_dir.map(Path::to_owned);
@@ -329,6 +339,7 @@ impl<'d> Reader<'d> {
                 protect: self.list("delete_guard.protect", guarded),
                 keep_children: self.list("delete_guard.keep_children", guarded),
             },
+            copies: self.table("copies", |_: &CopiesSection| Ok(())),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -782,6 +793,7 @@ match = ["silent"]
                 "[[project_compatibility]]\nroot = 1",
                 "project_compatibility",
             ),
+            ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -956,6 +968,13 @@ server = "typed"
         assert!(settings.config.project_mcp.is_empty());
         // It is still there after another start.
         assert_good(&folders.start());
+        // Asking what a start would do keeps no copy.
+        fs::write(folders.config().join(FILE), "[roles]").unwrap();
+        let state = folders.0.path().join("state");
+        let next = Settings::at_next_start(&folders.config(), &state);
+        assert!(next.problems.is_empty() && next.config.roles.is_empty());
+        fs::write(folders.config().join(FILE), "[roles").unwrap();
+        assert_good(&Settings::at_next_start(&folders.config(), &state));
 
         let settings = folders.start_with("[roles]\nfast = 'other'");
         assert_eq!(settings.problems, []);

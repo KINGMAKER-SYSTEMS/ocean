@@ -25,6 +25,7 @@ with socket.socket() as reservation:
 # paths and all runtime state point into this disposable profile.
 env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL') if key in os.environ}
 env.update(OCEAN_CONFIG_DIR=str(config), XDG_CONFIG_HOME=str(root / 'xdg'),
+           XDG_STATE_HOME=str(root / 'state'),
            OCEAN_AUTH_FILE=str(config / 'auth.json'), OCEAN_CODEX_AUTH_FILE=str(config / 'codex-auth.json'),
            CLAUDE_CONFIG_DIR=str(root / 'claude'),
            OCEAN_BIND=f'127.0.0.1:{port}', OCEAN_UNSUPERVISED='1', OCEAN_MODEL='gpt-5.5')

@@ -17,11 +17,9 @@
 //! Codes are closed and their texts are fixed, so no answer carries a path, a
 //! secret, a package byte or a system error.
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, Request},
-    http::{header, HeaderMap, StatusCode},
+    extract::Request,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -195,11 +193,7 @@ fn describe(code: &str) -> (u16, &'static str) {
 
 /// Who asks, and that the body will be JSON. It reads neither path nor body.
 fn authorize(state: &AppState, request: &Request) -> Result<(), Refusal> {
-    let local_peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
-    if !local_peer || !host_guard::addressed_to_loopback(request) || relayed(request.headers()) {
+    if !host_guard::asked_on_this_computer(request) {
         return Err(Refusal::before("loopback_required"));
     }
     state
@@ -216,15 +210,6 @@ fn authorize(state: &AppState, request: &Request) -> Result<(), Refusal> {
         return Err(Refusal::before("unsupported_media_type"));
     }
     Ok(())
-}
-
-/// Whether a proxy says that it passes the request on for somebody else.
-fn relayed(headers: &HeaderMap) -> bool {
-    headers.keys().any(|name| {
-        *name == header::FORWARDED
-            || *name == header::VIA
-            || name.as_str().starts_with("x-forwarded-")
-    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

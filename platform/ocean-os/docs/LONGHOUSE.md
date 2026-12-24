@@ -138,8 +138,9 @@ This creates value without allowing Longhouse to perform local side effects.
 
 Longhouse indexes and queries (implemented — `ocean-longhouse/src/prepare.rs`):
 
-- `~/.config/ocean-rs/skills/**` — Ocean's native user skill pack library
-  (either format below; `OCEAN_SKILLS_DIR` overrides the location)
+- `skills/**` in the config folder in use, `~/.config/ocean-rs` by default —
+  Ocean's native user skill pack library (either format below;
+  `OCEAN_SKILLS_DIR` overrides the location)
 - `~/.spawner/skills/**/skill.yaml`
 - `~/.codex/skills/**/SKILL.md`
 - repo-local `./skills/**`

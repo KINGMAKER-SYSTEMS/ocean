@@ -104,6 +104,8 @@ mod bus;
 mod calls;
 /// HTTP fulfillment adapter for runtime-owned interactive component waits.
 mod component_interaction;
+/// Copies of chats, databases and agents, every 15 minutes and before an update.
+mod copies;
 /// Browser-origin trust policy and global CORS middleware construction.
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
@@ -144,6 +146,8 @@ mod history_search;
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
 mod host_guard;
+/// `GET /v1/host-sessions`: this computer's Claude Code, Codex and Pi sessions.
+mod host_sessions;
 /// Login hub relay: `POST /v1/hub/model-stream` (issue #970).
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
@@ -868,6 +872,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         // FLOW rail host card: load, memory and swap of this daemon's box,
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
+        .route("/v1/host-sessions", get(host_sessions::list))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
@@ -1107,6 +1112,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // `--copy-now` copies the data, prints where the copy is and exits.
+    if copies::requested(env::args_os().skip(1)) {
+        return copies::copy_now();
+    }
+
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1223,8 +1233,9 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
     // Exclude other addresses/config aliases before runtime/store initialization.
-    let session_config_dir = ocean_agent::config_dir_from_env();
-    acquire_session_store_lock(&session_config_dir)?;
+    // It comes before the log: why a daemon does not start is always said in the
+    // output it was given.
+    copies::claim_data()?;
     #[cfg(unix)]
     daemon_log::take_over_output();
 
@@ -1243,6 +1254,7 @@ async fn main() -> anyhow::Result<()> {
     let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
 
     // Before anything can run a shell command.
+    let session_config_dir = ocean_agent::config_dir_from_env();
     let settings = startup::load_settings(&session_config_dir);
     startup::install_delete_guard(&settings, &session_config_dir, short_revision());
 
@@ -1353,18 +1365,7 @@ async fn main() -> anyhow::Result<()> {
     let observatory_store = observatory_services.store_handle();
 
     if let Some(store) = observatory_store.as_ref() {
-        let interrupted = observatory_adapter.mark_interrupted(store.as_ref());
-        if interrupted > 0 {
-            tracing::info!(
-                interrupted,
-                "observatory restart sweep closed stale executions"
-            );
-        }
-        if let Err(error) =
-            store.append_event(observatory_adapter.daemon_started(env!("CARGO_PKG_VERSION")))
-        {
-            tracing::error!(%error, "observatory daemon-started append failed");
-        }
+        observatory_adapter.begin_boot(store, env!("CARGO_PKG_VERSION"));
 
         let (_replay, observatory_rx) = agent_event_bus.subscribe_with_full_replay();
         tokio::spawn(observatory_adapter::run_durability_pump(
@@ -1446,7 +1447,7 @@ async fn main() -> anyhow::Result<()> {
         &config_dir,
         Arc::new(devices::Tailscale),
     ));
-    let state_dir = device_actions::state_dir().unwrap_or(config_dir);
+    let state_dir = ocean_providers::default_state_dir().unwrap_or(config_dir);
 
     let state = AppState {
         runtime,
@@ -1506,6 +1507,9 @@ async fn main() -> anyhow::Result<()> {
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
+    let copies = state.runtime.settings().config.copies.as_ref();
+    let second_disk = copies.map(|copies| copies.second_disk.clone());
+    tokio::spawn(copies::run(second_disk, state.shutdown.clone()));
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -1668,7 +1672,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
         .layer(axum::Extension(github_service))
-        // The extension change routes check the caller's address.
+        // `host_guard::asked_on_this_computer` reads the caller's address.
         .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(%addr, "ocean-daemon listening");
@@ -1791,28 +1795,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let (plugins, ()) = tokio::join!(release, plugin_shutdown.finish_turn_hooks());
     plugins?;
-    Ok(())
-}
-
-/// Lock the resolved session store until process exit, independent of bind/config
-/// aliases. Runtime teardown may still be draining timed-out request writers.
-fn acquire_session_store_lock(config_dir: &std::path::Path) -> anyhow::Result<()> {
-    let store = config_dir.join("sessions");
-    std::fs::create_dir_all(&store)
-        .with_context(|| format!("creating session store {}", store.display()))?;
-    let lock_path = store.canonicalize()?.join("sessions.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening session store lock {}", lock_path.display()))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .with_context(|| format!("session store already owned: {}", config_dir.display()))?;
-    // Deliberately retain the descriptor even on an early main error. The OS
-    // releases it at process exit, never before Tokio workers have stopped.
-    std::mem::forget(lock);
     Ok(())
 }
 
@@ -2105,6 +2087,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /metrics",
         "GET /v1/identity",
         "GET /v1/host",
+        "GET /v1/host-sessions",
         "POST /v1/agent/turns",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
@@ -2302,6 +2285,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /metrics",
             "GET /v1/identity",
             "GET /v1/host",
+            "GET /v1/host-sessions",
             "POST /v1/agent/turns",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
@@ -2550,6 +2534,10 @@ struct HealthEnvelope {
     /// Additive, and free of paths because this route needs no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete_guard: Option<ocean_runtime::tools::delete_guard::GuardStatus>,
+    /// What needs the operator, as short codes. Additive, and free of paths like
+    /// `delete_guard`.
+    #[serde(default)]
+    problems: Vec<String>,
     /// What of `ocean.toml` was not in effect when the daemon started. Additive;
     /// it names a section and a line, never what the file says.
     #[serde(default)]
@@ -2657,6 +2645,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
+        problems: copies::problems(),
         settings_problems: state.runtime.settings_problems(),
     })
 }
@@ -4197,9 +4186,7 @@ async fn lsp_list(Query(q): Query<LspQuery>) -> Json<serde_json::Value> {
 /// under the Ocean config dir (sibling of `assistants/`). Mirrors the
 /// assistants-root resolution so operators get one predictable layout.
 fn agents_root() -> std::path::PathBuf {
-    std::env::var("OCEAN_AGENTS_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| ocean_agent::config_dir_from_env().join("agents"))
+    ocean_store::places::agents(&ocean_agent::config_dir_from_env())
 }
 
 /// `GET /v1/agents` — list the agents discoverable under the agents root.
@@ -5645,10 +5632,7 @@ impl ocean_call::EventSink for BusSink {
 /// escrow store sits right next to `rooms.db`, sessions, and projects under one
 /// config directory — the same convention `room_db_path` follows.
 fn titles_db_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("OCEAN_TITLES_DB_PATH") {
-        return std::path::PathBuf::from(p);
-    }
-    ocean_agent::config_dir_from_env().join("titles.db")
+    ocean_store::places::titles_database(&ocean_agent::config_dir_from_env())
 }
 
 async fn session(
@@ -16564,34 +16548,6 @@ mod tests {
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
         drop(sockets);
-    }
-
-    #[test]
-    fn session_store_custody_survives_runtime_teardown() {
-        const CHILD: &str = "OCEAN_TEST_SESSION_CUSTODY";
-        if let Some(path) = std::env::var_os(CHILD) {
-            let path = std::path::PathBuf::from(path);
-            acquire_session_store_lock(&path).unwrap();
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime.spawn_blocking(move || {
-                if acquire_session_store_lock(&path).is_ok() {
-                    std::process::exit(1);
-                }
-            });
-            drop(runtime);
-            return;
-        }
-        let fixture = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::session_store_custody_survives_runtime_teardown",
-            ])
-            .env(CHILD, fixture.path())
-            .status()
-            .unwrap();
-        assert!(child.success());
-        acquire_session_store_lock(fixture.path()).unwrap();
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------
@@ -35073,16 +35029,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 181 = 158 (through local background Ollama preloading, #1026) plus
+        // 182 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
-        // devices, the four routes of session_inspect, and the tool server
-        // list.
+        // devices, the four routes of session_inspect, the tool server list,
+        // and GET /v1/host-sessions.
         assert_eq!(
             banner.len(),
-            181,
+            182,
             "route baseline changed; review the manifest"
         );
 

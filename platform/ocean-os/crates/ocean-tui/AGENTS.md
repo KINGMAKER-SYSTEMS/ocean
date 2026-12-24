@@ -16,9 +16,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `git rev-parse HEAD`, then `unknown`) and optional `OCEAN_RELEASE_VERSION`.
   `ocean --version` reports the release or `dev` plus the short revision.
   Tagged GitHub release builds embed the npm package version by default.
-- `main.rs` hands a command, such as `ocean hooks add tell-me`, to
-  `ocean_cli::run`; without one the terminal opens. New commands belong in
-  `ocean-cli`.
+- `main.rs` hands a known command, such as `ocean doctor`, to `ocean_cli::run`;
+  without one the terminal opens. New commands belong in `ocean-cli`.
 - `shell/installed_update.rs` checks the local installation at startup and
   hourly, off the input loop. Native installs compare the revision-named
   artifact and its installation timestamp. npm installs compare the local
