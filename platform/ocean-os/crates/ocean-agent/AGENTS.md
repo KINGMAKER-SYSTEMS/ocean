@@ -345,6 +345,13 @@ transcripts by session id.
   the same Windows profile. Only when that returns None does Agent retain
   its historical relative `.ocean-rs` fallback.
 - `AgentRuntime::config_dir()` is the read-only daemon authority captured at construction; daemon-owned adapters must use it instead of re-reading process-global config environment during requests.
+- `builtin_provider` builds the built-in tools for both capability registries and
+  is the one place that reads `OCEAN_SEARCH_ENGINE`, once for each registry, so a
+  running daemon never changes its tool definitions. `native` selects
+  `ocean-search` behind `grep` on macOS and Linux; without the setting, and for
+  any other value, `grep` uses `classic`. See the
+  [operator note](../../docs/OPERATIONS.md#search-engine). Verify with
+  `cargo test --locked -p ocean-agent --lib search_engine`.
 - Do not add new instruction sources without tests proving ancestor/nested cwd behavior.
 - Project index mutations in `src/project.rs` hold the stable
   `.projects.json.lock` file lock across fresh read, mutation and durable

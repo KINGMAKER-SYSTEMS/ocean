@@ -6,6 +6,8 @@
 
 **Decision record:** Recorded in §5 below (2026-12-15, `Risingtides-dev`).
 
+**Applied:** The parent's §§10.1, 14–16, 19.4 and 21 carry both rulings since 2026-12-23.
+
 **Parent:** [accepted Stage A implementation manifest](2026-07-27-ocean-extension-stage-a-implementation-manifest.md), especially §§10.1, 12.3, 14–18 and 21.
 
 **Evidence base:** The public A3a registry writer in `crates/ocean-daemon/src/extension_registry/transaction.rs` preserves independently optional commit and revision facts. Source presence does not establish slice acceptance.

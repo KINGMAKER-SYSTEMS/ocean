@@ -12,7 +12,7 @@ use leptos::ev::{Event, SubmitEvent};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::components::PermissionPrompts;
+use crate::components::{DeviceNotice, PermissionPrompts};
 use crate::daemon::Daemon;
 use crate::model::{Block, Role, ToolStatus, Turn};
 
@@ -29,6 +29,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     let streaming = daemon.streaming;
     let turns = daemon.turns;
     let endpoint_ready = daemon.endpoint_ready;
+    let device_notice = daemon.device_notice;
     let daemon_model_control = daemon.clone();
 
     // Browser float mode keeps Ocean's surface; native overlays retain alpha.
@@ -66,6 +67,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
 
     view! {
         <div class="ocean-float">
+            <DeviceNotice notice=device_notice />
             <PermissionPrompts daemon=daemon_perms.get_value() />
 
             <div class="ocean-float__corridor" id="ocean-float-corridor">

@@ -58,6 +58,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   Decisions made before the submit token is bound wait for the matching
   request ID from the acknowledgement or scoped turn start. Reconciliation
   and terminal events discard decisions for permissions that have settled.
+  `device_change` belongs to no session: every open chat shows it as one notice.
 - Model and advisor pickers prefer additive `/v1/models.routes` plus `current.route`; legacy catalogs remain compatible and explicit disconnected entries stay unselectable. Qualified selection ids retain auth identity in session creation, PATCH, config GET, revisioned events and fenced snapshots. Bare catalog aliases normalize to their qualified default route when the daemon advertises qualified choices; legacy catalogs keep bare request ids. Alias-aware authority comparisons retain older acknowledgements without equating different auth routes. Footer presentation uses daemon catalog labels; unknown custom ids remain unchanged. Do not compare a qualified pending pin against a provider-less wire id or discard provider authority during config decoding.
 - `/models` starts with ready featured and standard picker entries. Missing
   or unknown tiers count as standard. Known local load state takes precedence

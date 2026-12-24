@@ -29,7 +29,10 @@ MODELS = {
     "fake": ("fake-ok",),
 }
 PROFILES = ("cli", "tui", "acp-zed", "surface-web")
-ARTIFACTS = ("patch.diff", "trace.jsonl", "test.log", "daemon.log")
+SEARCH_ENGINES = ("classic", "native")
+# The daemon runs these without asking for permission.
+READ_ONLY_TOOLS = ("glob", "grep", "ls", "read")
+ARTIFACTS = ("patch.diff", "trace.jsonl", "tools.jsonl", "test.log", "daemon.log")
 
 
 class EvalError(RuntimeError):
@@ -112,6 +115,14 @@ def validate_suite(suite):
             parts = write["path"].split("/")
             if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
                 raise EvalError(f"{name}: write path must be relative to the fixture")
+        call = case.get("call")
+        if call is not None:
+            if write is not None:
+                raise EvalError(f"{name}: a case has either a write or a call")
+            if set(call) != {"name", "arguments"} or not isinstance(call["arguments"], dict):
+                raise EvalError(f"{name}: call requires name and arguments")
+            if call["name"] not in READ_ONLY_TOOLS:
+                raise EvalError(f"{name}: call requires one of {', '.join(READ_ONLY_TOOLS)}")
 
 
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -420,15 +431,19 @@ def run_task(task, agent, environment=None, seconds=60, workdir=None):
     return outcome
 
 
-def validate_candidate(suite, endpoint, model, profile, timeout, cost):
+def validate_candidate(suite, endpoint, model, profile, timeout, cost, search_engine):
     if model not in MODELS.get(endpoint, ()):
         raise EvalError(f"{model!r} is unavailable on the selected offline endpoint")
-    if endpoint == "scripted" and any(not case.get("write") for case in suite["cases"]):
-        raise EvalError("scripted endpoint requires a write in every case")
+    if endpoint == "scripted" and not all(
+        case.get("write") or case.get("call") for case in suite["cases"]
+    ):
+        raise EvalError("scripted endpoint requires a write or a call in every case")
     if profile not in PROFILES or type(timeout) is not int or not 1 <= timeout <= 3600:
         raise EvalError("invalid candidate profile or timeout")
     if cost != 0:
         raise EvalError("offline evaluations require a zero USD budget")
+    if search_engine not in (None, *SEARCH_ENGINES):
+        raise EvalError(f"unknown search engine: {search_engine!r}")
 
 
 def snapshot_repo(run, source, revision):
@@ -456,7 +471,10 @@ def initialize(args, run):
     suite = read_json(args.suite or FIXTURES / "smoke.json")
     validate_suite(suite)
     model = args.model or MODELS[args.endpoint][0]
-    validate_candidate(suite, args.endpoint, model, args.profile, args.timeout, args.max_cost_usd)
+    validate_candidate(
+        suite, args.endpoint, model, args.profile, args.timeout, args.max_cost_usd,
+        args.search_engine,
+    )
     binary = args.daemon.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise EvalError("daemon must be an executable file")
@@ -477,18 +495,18 @@ def initialize(args, run):
         "schema": 1, "suite": suite, "daemon": str(binary),
         "daemon_sha256": binary_digest(binary), "endpoint": args.endpoint,
         "model": model, "profile": args.profile, "timeout_seconds": args.timeout,
-        "max_cost_usd": 0,
+        "max_cost_usd": 0, "search_engine": args.search_engine,
     })
 
 
-def scripted_reply(model, messages, write):
+def scripted_reply(model, messages, call):
     if messages and messages[-1]["role"] == "tool":
         delta = {"content": "Done."}
         reason = "stop"
     else:
         delta = {"tool_calls": [{
-            "index": 0, "id": "call_qa01_write", "type": "function",
-            "function": {"name": "write", "arguments": json.dumps(write)},
+            "index": 0, "id": f"call_qa01_{call['name']}", "type": "function",
+            "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])},
         }]}
         reason = "tool_calls"
     chunk = {"model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
@@ -496,12 +514,13 @@ def scripted_reply(model, messages, write):
 
 
 @contextlib.contextmanager
-def provider_endpoint(config, case):
+def provider_endpoint(config, case, folder):
     if config["endpoint"] == "fake":
         yield {}
         return
 
     model = config["model"].split("/", 1)[1]
+    call = case.get("call") or {"name": "write", "arguments": case["write"]}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -512,7 +531,9 @@ def provider_endpoint(config, case):
                 request = json.loads(self.rfile.read(length))
                 if request["model"] != model or request["stream"] is not True:
                     raise ValueError("unsupported model or response mode")
-                body = scripted_reply(model, request["messages"], case["write"])
+                body = scripted_reply(model, request["messages"], call)
+                with (folder / "tools.jsonl").open("a", encoding="utf-8") as tools:
+                    tools.write(json.dumps(request.get("tools")) + "\n")
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return
@@ -696,7 +717,13 @@ def execute_turn(config, case, worktree, folder, lock):
         OCEAN_CODEX_AUTH_FILE=str(profile / "codex-auth.json"),
         CLAUDE_CONFIG_DIR=str(home / "claude"), OCEAN_MEMBER_ID=member,
     )
-    with provider_endpoint(config, case) as provider, (folder / "daemon.log").open("wb") as log:
+    if config.get("search_engine"):
+        env["OCEAN_SEARCH_ENGINE"] = config["search_engine"]
+    write = case.get("write") if config["endpoint"] == "scripted" else None
+    with (
+        provider_endpoint(config, case, folder) as provider,
+        (folder / "daemon.log").open("wb") as log,
+    ):
         env.update(provider)
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -719,11 +746,9 @@ def execute_turn(config, case, worktree, folder, lock):
             if ack["session_id"] != session:
                 raise EvalError("daemon turn acknowledgement changed sessions")
             turn = ack["turn_id"]
-            approved = config["endpoint"] == "scripted" and approve_fixture_write(
-                port, member, session, turn, case["write"], token,
-            )
+            approved = write and approve_fixture_write(port, member, session, turn, write, token)
             finished = collect_trace(port, member, folder, session, turn)
-            if finished["status"] == "completed" and config["endpoint"] == "scripted" and not approved:
+            if finished["status"] == "completed" and write and not approved:
                 raise EvalError("scripted write completed without fixture approval")
             return {"daemon_revision": revision, "terminal_event": finished}
 
@@ -752,7 +777,7 @@ def evaluate_case(run, config, case, lock):
             if worktree.exists():
                 git(repo, "worktree", "remove", "--force", worktree)
             git(repo, "worktree", "add", "--quiet", "--detach", worktree, revision)
-            if config["endpoint"] == "scripted":
+            if config["endpoint"] == "scripted" and case.get("write"):
                 validate_write(worktree, case["write"])
             if binary_digest(Path(config["daemon"])) != config["daemon_sha256"]:
                 raise EvalError("candidate binary changed since run creation")
@@ -784,7 +809,7 @@ def run_cases(run, lock):
     validate_suite(suite)
     validate_candidate(
         suite, config["endpoint"], config["model"], config["profile"],
-        config["timeout_seconds"], config["max_cost_usd"],
+        config["timeout_seconds"], config["max_cost_usd"], config.get("search_engine"),
     )
     results = []
     for case in suite["cases"]:
@@ -814,7 +839,9 @@ def run_cases(run, lock):
         results.append(result)
         summary = {
             "schema": 1, "revision": config["suite"]["revision"],
-            "candidate": {key: config[key] for key in ("daemon_sha256", "endpoint", "model", "profile")},
+            "candidate": {key: config.get(key) for key in (
+                "daemon_sha256", "endpoint", "model", "profile", "search_engine",
+            )},
             "timeout_seconds": config["timeout_seconds"], "max_cost_usd": 0,
             "cost_usd": 0, "cases": results,
         }
@@ -1098,6 +1125,8 @@ def main(argv):
     start.add_argument("--profile", choices=PROFILES, default="cli")
     start.add_argument("--timeout", type=timeout_value, default=30, metavar="SECONDS")
     start.add_argument("--max-cost-usd", type=cost_value, default=0)
+    start.add_argument("--search-engine", choices=SEARCH_ENGINES,
+                       help="what searches for grep; without it, the daemon's own choice")
     resume = modes.add_parser("resume", help="continue a checkpointed run")
     resume.add_argument("directory", type=Path)
     cu = modes.add_parser("computer-use", help="score an agent on the frozen computer-use task set")
