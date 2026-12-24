@@ -86,8 +86,9 @@ ledger; streamed legacy migration retains usage and unfinished-dispatch fences.
 ## Connected devices
 
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
-`joining.rs` the one-time code and the owner's yes, `routes.rs` the owner's
-routes. They are not the phones in `devices.toml`, which Rooms use as tools.
+`joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
+through, `tailnet.rs` the way to that port, `routes.rs` the owner's routes. They
+are not the phones in `devices.toml`, which Rooms use as tools.
 
 - `devices/devices.json` in the state folder is read for every question and
   changed only under `devices.lock`, because all Oceans of one user share it.
@@ -102,8 +103,24 @@ routes. They are not the phones in `devices.toml`, which Rooms use as tools.
 - `Devices::remove` first takes the entry out of the list and then cancels the
   device's token. It holds the lock that `Devices::check` takes, so no request
   can get a token in between.
-- `knock`, `standing` and `check` are for the door that devices will come
-  through. Nothing calls them yet.
+- The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
+  with `POST /v1/devices/access`. A start opens it again only if
+  `device-door.json` in the config directory says that it was open. That file is
+  not in the state folder: another Ocean of the same user would open the door too.
+  It is removed once Tailscale no longer leads to this Ocean's door. Without it,
+  turning access off changes nothing, because the port can be another Ocean's.
+- It serves `daemon_routes` behind its own checks, without the layers of the
+  owner's port. A route is closed to devices until `RULES` names it. Before you
+  add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
+  because an agent's file can hold keys for its programs.
+- A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
+  a device. It gets the `DeviceCaller` extension, which no request on the owner's
+  port has.
+- What a device has open ends when the device is removed, when its time is over
+  and when the door closes.
+- `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
+  else has it. Tests use the fake `Tailnet` in `door/tests.rs`. Never run
+  `tailscale` in a test.
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 

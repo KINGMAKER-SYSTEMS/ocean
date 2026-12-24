@@ -1,5 +1,5 @@
-//! The owner's routes for connected devices. Each one needs the owner key, so
-//! neither a web page nor a connected device can use them.
+//! The owner's routes for connected devices and their door. Each one needs the
+//! owner key, so neither a web page nor a connected device can use them.
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
@@ -16,8 +16,14 @@ use crate::{
     AppState,
 };
 
-type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
+pub(super) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
 type Reply = Result<Json<Value>, ApiError>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Access {
+    on: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +54,7 @@ pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> R
     let (devices, waiting) = state.devices.overview()?;
     Ok(Json(json!({
         "ok": true,
+        "access": state.door.shown(),
         "devices": devices.iter().map(shown).collect::<Vec<_>>(),
         "waiting": waiting.map(|request| json!({
             "id": request.id,
@@ -55,6 +62,31 @@ pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> R
             "label": request.label,
         })),
     })))
+}
+
+/// Open the door for connected devices, or close it.
+pub(crate) async fn access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body<Access>,
+) -> Reply {
+    operator(&state, &headers)?;
+    let on = fields(body)?.on;
+    let door = state.door.clone();
+    // In a task of its own: if the one who asked hangs up, it goes on.
+    let change = tokio::spawn(async move {
+        if on {
+            state.door.turn_on(&state).await
+        } else {
+            state.door.turn_off().await
+        }
+    });
+    change
+        .await
+        .map_err(|_| ApiError::internal("access_not_changed"))??;
+    let mut answer = door.shown();
+    answer["ok"] = true.into();
+    Ok(Json(answer))
 }
 
 pub(crate) async fn make_code(
@@ -127,7 +159,7 @@ pub(crate) async fn remove(
     Ok(Json(json!({ "ok": true })))
 }
 
-fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
+pub(super) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
     match body {
         Ok(Json(body)) => Ok(body.into_inner()),
         Err(_) => Err(ApiError::bad_request("invalid_request")),

@@ -40,6 +40,14 @@ struct Attempt {
     request: Option<Request>,
 }
 
+impl Attempt {
+    /// Whether this is its code, however the letters and the dash were typed.
+    fn has_code(&self, typed: &str) -> bool {
+        let typed: String = typed.chars().filter(char::is_ascii_alphanumeric).collect();
+        constant_time_eq(typed.to_ascii_uppercase().as_bytes(), self.code.as_bytes())
+    }
+}
+
 /// A device that typed the right code.
 #[derive(Clone)]
 pub(super) struct Request {
@@ -110,11 +118,7 @@ impl Joining {
         let Some(attempt) = self.current(now).filter(unused) else {
             return Err(ApiError::not_found("code_ended"));
         };
-        let typed: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
-        if !constant_time_eq(
-            typed.to_ascii_uppercase().as_bytes(),
-            attempt.code.as_bytes(),
-        ) {
+        if !attempt.has_code(code) {
             self.wrong.push(address);
             return Err(ApiError::forbidden("wrong_code"));
         }
@@ -132,6 +136,13 @@ impl Joining {
             answer: None,
         });
         Ok(knock)
+    }
+
+    /// The chat that `code` opens. Asking does not use the code up.
+    pub(super) fn opens(&mut self, code: &str, now: Instant) -> Option<Uuid> {
+        self.current(now)
+            .filter(|attempt| attempt.has_code(code))?
+            .open
     }
 
     /// The device that waits for the owner's answer.

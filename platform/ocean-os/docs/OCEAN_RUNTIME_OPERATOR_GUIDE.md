@@ -879,7 +879,8 @@ POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file bloc
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Connected devices (X-Ocean-Operator)
-GET    /v1/devices                        list connected devices and the one that waits for a yes
+GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
 POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
 DELETE /v1/devices/codes                  end the code or the waiting request
 POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
@@ -1012,21 +1013,58 @@ Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the opera
 
 ### Connected devices
 
-Ocean keeps a list of the devices that may use it. A device joins with a
+Connected devices reach Ocean through a door of their own: port 4783 of this
+computer, over your private Tailscale network. The door is closed until you open
+it.
+
+`POST /v1/devices/access` with `{"on": true}` opens it. This needs Tailscale on
+this computer, and HTTPS certificates turned on for your network. Ocean runs
+`tailscale serve` for port 4783, leaves every other port alone, and answers with
+the address:
+
+```json
+{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "problem": null}
+```
+
+The certificate puts the computer's name in a public list. If something is in the
+way nothing changes, and `message` says what to do. The codes are
+`tailscale_missing`, `signed_out`, `https_off`, `needs_permission`, `port_in_use`
+and `tailscale_failed`.
+
+`{"on": false}` closes the door, cuts every connection and gives the port back.
+Ocean keeps the choice in `device-door.json` in its config directory, so an open
+door is open again after a restart. `GET /v1/devices` shows the same under `access`.
+A `problem` there says why the door did not open at the start, or why Tailscale
+still leads to a closed one; turn it on or off again to try again. While Ocean is
+stopped, devices get an error page from Tailscale. After you rename the computer
+or sign it in as someone else, turn access on again.
+
+Only a person with the same Tailscale sign-in as this computer gets to the door.
+If the computer is signed in by tag, everyone in the network may try a code, and
+you see who asks. The door keeps other computers out. It does not keep out the
+programs on this one, which can use port 4780 anyway.
+
+Ocean keeps a list of the devices that may come in. A device joins with a
 one-time code and a yes from the owner:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
-2. The device sends the code and shows a number. `GET /v1/devices` then has it
-   under `waiting`, without the number.
+2. The device sends the code to `POST /v1/devices/knock` at the door and shows the
+   number from the answer. `GET /v1/devices` then has it under `waiting`, without
+   the number.
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
 
-Every connected device may read and answer. With `send` it may also send
-messages. It ends 90 days after it joined, or after 30 days without use.
-`DELETE /v1/devices/{device}` ends it at once.
+A connected device can read chats, rooms, projects, models, waiting approvals and
+live events, and mark a room as read. So far it can do nothing else, with or
+without `send`, and the door has no page yet that a browser could open. A device
+ends 90 days after it joined, or after 30 days without use.
+`DELETE /v1/devices/{device}` ends it at once, with everything it has open.
 
-So far only these routes for the owner exist. No device can send a code yet.
+At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
+`connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
+browser keeps the device's secret in a cookie. It sends cookies to every port of
+the same computer name, so serve only pages that you trust from that name.
 
 The list is `devices/devices.json` in Ocean's state folder
 (`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each

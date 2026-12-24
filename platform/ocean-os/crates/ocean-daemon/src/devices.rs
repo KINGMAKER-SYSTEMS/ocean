@@ -1,12 +1,15 @@
-//! The owner's connected devices: a saved list, and the one way onto it.
+//! The owner's connected devices: a saved list, the one way onto it, and the
+//! door they come through.
 //!
 //! The owner makes a one-time code. The device that sends it in gets a number
 //! to show, and the owner types that number on the computer with a yes. From
 //! then on the device's own secret lets it in, until it ends or is removed.
 
+mod door;
 mod joining;
 mod list;
 pub(crate) mod routes;
+mod tailnet;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +18,7 @@ use std::{
     net::IpAddr,
     path::Path,
     sync::{Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -24,11 +27,15 @@ use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub(crate) use self::{door::Door, tailnet::Tailscale};
 use self::{
     joining::{Answer, Joining, Knock, Request},
     list::{Device, List, MAX_NAME_CHARS},
 };
 use crate::{bus::EventBus, room_agent_authority::ApiError};
+
+/// How often a device with something open is looked up in the list again.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 pub(crate) struct Devices {
     list: List,
@@ -106,12 +113,12 @@ impl Devices {
 
     /// The answer to a device that asks whether it is in yet.
     pub(crate) fn standing(&self, secret: &str, sign_in: &str) -> Standing {
-        let mut live = self.live();
+        let live = &mut *self.live();
         let asked = live.joining.request_of(secret, sign_in, Instant::now());
-        if let Some(device) = self.list.check(secret, sign_in, Utc::now()) {
+        if let Ok(caller) = self.caller(&mut live.connections, secret, sign_in) {
             return Standing::Connected {
-                name: device.name,
-                send: device.send,
+                name: caller.name,
+                send: caller.send,
                 open: asked.and_then(|(_, open)| open),
             };
         }
@@ -124,18 +131,47 @@ impl Devices {
 
     /// The connected device that has this secret and uses this sign-in.
     pub(crate) fn check(&self, secret: &str, sign_in: &str) -> Result<DeviceCaller, NotConnected> {
-        let mut live = self.live();
+        self.caller(&mut self.live().connections, secret, sign_in)
+    }
+
+    fn caller(
+        &self,
+        connections: &mut HashMap<String, CancellationToken>,
+        secret: &str,
+        sign_in: &str,
+    ) -> Result<DeviceCaller, NotConnected> {
         let device = self
             .list
             .check(secret, sign_in, Utc::now())
             .ok_or(NotConnected)?;
-        let connection = live.connections.entry(device.id.clone()).or_default();
+        let connection = connections.entry(device.id.clone()).or_default();
         Ok(DeviceCaller {
             id: device.id,
             name: device.name,
             send: device.send,
             connection: connection.clone(),
         })
+    }
+
+    /// Waits until the device is removed or its time is over. The token tells at
+    /// once what happens here; the list also tells what another Ocean did.
+    async fn gone(&self, caller: &DeviceCaller) {
+        let listed = || {
+            self.list
+                .connected(Utc::now())
+                .is_ok_and(|devices| devices.iter().any(|device| device.id == caller.id))
+        };
+        loop {
+            tokio::select! {
+                () = caller.connection.cancelled() => return,
+                () = tokio::time::sleep(LOOK_AGAIN) => if !listed() { return },
+            }
+        }
+    }
+
+    /// The chat that a code opens, for a device that is connected already.
+    fn opens(&self, code: &str) -> Option<Uuid> {
+        self.live().joining.opens(code, Instant::now())
     }
 
     fn make_code(&self, open: Option<Uuid>) -> Result<(String, DateTime<Utc>), ApiError> {

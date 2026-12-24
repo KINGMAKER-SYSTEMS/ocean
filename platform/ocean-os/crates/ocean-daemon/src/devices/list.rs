@@ -23,7 +23,7 @@ const MAX_DEVICES: usize = 32;
 pub(super) const MAX_NAME_CHARS: usize = 40;
 
 /// A device ends this long after it joined, or after `IDLE` without use.
-const LIFE: TimeDelta = TimeDelta::days(90);
+pub(super) const LIFE: TimeDelta = TimeDelta::days(90);
 const IDLE: TimeDelta = TimeDelta::days(30);
 /// `last_seen_at` may be this old, so that not every request writes the file.
 const SEEN_STEP: TimeDelta = TimeDelta::hours(1);
@@ -244,15 +244,7 @@ impl List {
     }
 
     fn save(&self, saved: Saved) -> io::Result<()> {
-        let temporary = self.folder.join("devices.tmp");
-        let mut file = private_file().truncate(true).open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(&saved.into_file()?)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, self.path())?;
-        // Without this a power cut could bring a removed device back.
-        #[cfg(unix)]
-        File::open(&self.folder)?.sync_all()?;
-        Ok(())
+        write_private(&self.folder, "devices", &saved.into_file()?)
     }
 
     /// Held until the returned file is dropped.
@@ -271,6 +263,19 @@ impl List {
     fn path(&self) -> PathBuf {
         self.folder.join("devices.json")
     }
+}
+
+/// Replace `<name>.json` in `folder` as one step, readable by its owner only.
+pub(super) fn write_private(folder: &Path, name: &str, contents: &Value) -> io::Result<()> {
+    let temporary = folder.join(format!("{name}.tmp"));
+    let mut file = private_file().truncate(true).open(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(contents)?)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, folder.join(format!("{name}.json")))?;
+    // Without this a power cut could bring the old file back.
+    #[cfg(unix)]
+    File::open(folder)?.sync_all()?;
+    Ok(())
 }
 
 /// A file that only its owner can read.

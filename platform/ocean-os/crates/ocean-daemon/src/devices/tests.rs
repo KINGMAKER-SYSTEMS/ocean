@@ -14,7 +14,7 @@ use tower::ServiceExt as _;
 use super::{joining::LIFETIME, *};
 use crate::AppState;
 
-const ANA: &str = "ana@example.com";
+pub(super) const ANA: &str = "ana@example.com";
 const HERE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 const THERE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
 
@@ -37,13 +37,13 @@ fn saved(folder: &TempDir) -> Value {
 }
 
 /// A device that typed the right code and waits.
-fn knock(devices: &Devices) -> Knock {
+pub(super) fn knock(devices: &Devices) -> Knock {
     let (code, _) = devices.make_code(None).unwrap();
     devices.knock(&code, ANA, HERE, "iPhone").unwrap()
 }
 
 /// A device that is in, and its secret.
-fn join(devices: &Devices, name: &str, send: bool) -> (Device, String) {
+pub(super) fn join(devices: &Devices, name: &str, send: bool) -> (Device, String) {
     let knock = knock(devices);
     let device = devices
         .connect(&knock.id, knock.number, name, send)
@@ -183,6 +183,18 @@ fn two_devices_with_the_right_code_leave_one_request() {
     for refused in refused {
         assert_eq!(refusal(refused), "code_ended");
     }
+}
+
+#[test]
+fn a_code_tells_its_chat_without_being_used_up() {
+    let mut joining = Joining::default();
+    let now = Instant::now();
+    let chat = Uuid::new_v4();
+    let code = joining.start(Some(chat), now);
+    assert_eq!(joining.opens(&code.to_lowercase(), now), Some(chat));
+    assert_eq!(joining.opens("K7QF-2MXD", now), None);
+    assert!(joining.knock(&code, ANA, HERE, "iPhone", now).is_ok());
+    assert_eq!(joining.opens(&code, now + LIFETIME), None);
 }
 
 // ── The yes ──────────────────────────────────────────────────────────────
@@ -560,10 +572,10 @@ fn only_the_owner_can_read_the_file() {
 
 // ── The routes ───────────────────────────────────────────────────────────
 
-const OWNER: (&str, &str) = ("x-ocean-operator", "test-room-operator");
+pub(super) const OWNER: (&str, &str) = ("x-ocean-operator", "test-room-operator");
 const COOKIE: (&str, &str) = ("cookie", "session=fixture");
 
-fn daemon(folder: &TempDir) -> (AppState, Router) {
+pub(super) fn daemon(folder: &TempDir) -> (AppState, Router) {
     let state = crate::tests::fake_convene_state(folder);
     let app = crate::app_router(
         crate::BrowserOrigins::default(),
@@ -574,7 +586,7 @@ fn daemon(folder: &TempDir) -> (AppState, Router) {
     (state, app)
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     headers: &[(&str, &str)],
     route: &str,
@@ -604,6 +616,7 @@ async fn every_route_needs_the_owner_key_and_refuses_a_cookie() {
     let decision = json!({"number": waiting.number, "send": true, "name": "iPhone"});
     for (route, body) in [
         ("GET /v1/devices".to_string(), json!({})),
+        ("POST /v1/devices/access".to_string(), json!({"on": true})),
         ("POST /v1/devices/codes".to_string(), json!({})),
         ("DELETE /v1/devices/codes".to_string(), json!({})),
         (
@@ -675,10 +688,12 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     let _ = state.devices.knock("K7QF-2MXD", ANA, HERE, "iPhone");
     let knock = state.devices.knock(code, ANA, HERE, "iPhone").unwrap();
     let (_, waiting) = send(&app, &[OWNER], "GET /v1/devices", json!({})).await;
+    let access = json!({"on": false, "address": null, "sign_in": null, "problem": null});
     assert_eq!(
         waiting,
         json!({
             "ok": true,
+            "access": access,
             "devices": [],
             "waiting": {"id": knock.id, "sign_in": ANA, "label": "iPhone"},
         })
@@ -708,7 +723,7 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     device["name"] = json!("Phone");
     assert_eq!(
         listed,
-        json!({"ok": true, "devices": [device], "waiting": null})
+        json!({"ok": true, "access": access, "devices": [device], "waiting": null})
     );
     let shown: Vec<_> = device.as_object().unwrap().keys().collect();
     assert_eq!(
