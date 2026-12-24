@@ -403,7 +403,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation` — two headless sessions do not see each other's tabs, the default config is headless, and `close_session` removes the temp profile and its Chrome.
 - `cargo test -p ocean-runtime --features legacy-chromium lazy_browser_ -- --test-threads=1`
 - `cargo test -p ocean-runtime --features legacy-chromium --lib tools::browser` and `cargo test -p ocean-runtime --lib tools::browser` (per-session pool and both-mode tool contract)
-- `cargo test -p ocean-browser --features legacy-chromium` — how a browser starts and ends, with a fake Chrome (`ocean-browser/tests/lifecycle.rs`); add `--test whole_page -- --ignored` for frames, shadow roots and long pages in a real Chrome
+- `cargo test -p ocean-browser --features legacy-chromium` — how a browser starts and ends, with a fake Chrome (`ocean-browser/tests/lifecycle.rs`); add `--test whole_page -- --ignored` for frames, shadow roots and long pages in a real Chrome, and `--test files_and_responses -- --ignored` for downloads and network capture
+- `xvfb-run -a cargo test -p ocean-runtime --features legacy-chromium --lib contract_cases -- --ignored` — one table of tool calls that the shared, the private and the leased browser answer alike, with real, visible Chromes; a tool that acts on a page takes an optional `tab` and gets a row there
 - `cargo test -p ocean-runtime`
 - `cargo run --release -p ocean-runtime --example history_cost_bench -- --warmup 5 --samples 30 --output <path>`
 - `cargo check --workspace`

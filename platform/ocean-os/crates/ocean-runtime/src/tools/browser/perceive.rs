@@ -3,9 +3,9 @@ use async_trait::async_trait;
 use ocean_protocol::Content;
 use serde_json::{json, Value};
 
-#[cfg(feature = "legacy-chromium")]
-use super::active_result;
 use super::BrowserToolCtx;
+#[cfg(feature = "legacy-chromium")]
+use super::{active_result, given};
 #[cfg(feature = "legacy-chromium")]
 use crate::agent_loop::MAX_TOOL_RESULT_IMAGE_BYTES;
 #[cfg(feature = "legacy-chromium")]
@@ -29,7 +29,8 @@ impl AgentTool for BrowserReadPageTool {
             "type": "object",
             "properties": {
                 "from": { "type": "string", "description": "The `next` of an earlier answer. Without it the page is read anew, which ends the refs of the reading before" },
-                "find": { "type": "string", "description": "Return only the elements and places in the text with these words, in any case. Repeat it when you go on with `from`" }
+                "find": { "type": "string", "description": "Return only the elements and places in the text with these words, in any case. Repeat it when you go on with `from`" },
+                "tab": super::tab_parameter()
             }
         })
     }
@@ -40,20 +41,14 @@ impl AgentTool for BrowserReadPageTool {
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]
         {
-            // Models fill an optional field that they do not need with "".
-            let given = |name| {
-                let value = args.get(name).and_then(Value::as_str);
-                value.filter(|value| !value.trim().is_empty())
-            };
             let request = ocean_browser::ReadRequest {
-                from: given("from"),
-                find: given("find"),
+                from: given(&args, "from"),
+                find: given(&args, "find"),
             };
             let budget = ocean_browser::read_budget(self.ctx.context_window);
             let read = self
                 .ctx
-                .lazy
-                .get()
+                .page(&args)
                 .await?
                 .read_page(&budget, request)
                 .await
@@ -84,7 +79,10 @@ impl AgentTool for BrowserScreenshotTool {
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": { "full_page": { "type": "boolean", "default": false } }
+            "properties": {
+                "full_page": { "type": "boolean", "default": false },
+                "tab": super::tab_parameter()
+            }
         })
     }
     fn requires_permission(&self) -> bool {
@@ -100,8 +98,7 @@ impl AgentTool for BrowserScreenshotTool {
                 .unwrap_or(false);
             let shot = self
                 .ctx
-                .lazy
-                .get()
+                .page(&args)
                 .await?
                 .screenshot(full, MAX_TOOL_RESULT_IMAGE_BYTES)
                 .await

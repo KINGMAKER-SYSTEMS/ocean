@@ -42,7 +42,7 @@ We embed Chromium (CEF / WebView2 / equivalent), we do **not** fork the engine.
 | Screenshots (viewport / full / element) | ✅ `browser_screenshot` | full |
 | Visual coordinates (bounding boxes) | ✅ | enables click-by-pixel |
 | Console stream | ✅ `browser_console` | logs/errors/warnings |
-| Network observation (req/res/timing/payloads/ws) | ✅ `browser_network` | high-value for scraping; deepen payload + websocket capture |
+| Network observation (req/res/timing/payloads/ws) | ✅ `browser_network`, `browser_capture_network` | answers are kept as text; no websocket frames, no requests of workers |
 | Page state (scroll/focus/form values/selection) | ✅ via JS | |
 | Cookies / storage (local, session, IndexedDB) | ⚠️ via JS only | promote to a typed read |
 | Media state (playing/time/audio) | ⚠️ via JS | useful for TikTok/video workflows |
@@ -146,13 +146,62 @@ the frame.
 | **Omnibox / address bar** | ❌ (Google's chrome) | ✅ build it — URL *or* natural-language intent |
 | History (read/search/navigate/clear) | ❌ | ✅ agent-readable |
 | Bookmarks (read/create/organize) | ❌ | ✅ |
-| **Downloads** (trigger/monitor/locate/route file) | ❌ no clean hook | ✅ native — file flows straight into agent context |
+| **Downloads** (trigger/monitor/locate/route file) | ✅ `browser_downloads` gives the path of each file | ✅ native — file flows straight into agent context |
 | New-tab page | ❌ | ✅ agent-controlled |
 | Find-in-page | ⚠️ via JS | ✅ native |
 | Zoom / reader / print-to-PDF | ❌ | ✅ |
 
 **Status: ~20%.** This is where "automate someone else's browser" becomes "own the
-browser." Highest-value targets: **multi-tab** and **downloads**.
+browser." Highest-value target: **multi-tab**.
+
+### Acting on a tab
+
+`browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`,
+`browser_type`, `browser_key`, `browser_scroll`, `browser_eval_js`,
+`browser_console` and `browser_network` take an optional `tab`, an id from
+`browser_list_tabs`, and act there while the active tab stays what it is. Without
+`tab` they act on the active one. An id that is not open is refused, and so is a
+ref that was read in another tab; the answer names the tab to pass.
+
+### Downloads
+
+Downloads are on from the start of the browser. `browser_downloads` lists each
+one with `name`, `url`, `state` (`in_progress`, `completed`, `canceled`,
+`failed`), sizes and `path`. A `path` is always a file that is there; without one
+`problem` says why. The call waits up to 30 seconds while something is running.
+
+- A private browser puts complete files into the chat's folder,
+  `<state dir>/browser-files/chat-<session>/`, never over another file. A chat
+  keeps at most 500 MB there; a download that does not fit is refused. Files are
+  deleted after seven days, at the next start of Ocean or of a private browser.
+  Until a file is complete it lies in a directory that goes away with its
+  browser, so nothing half-written stays.
+- The shared browser belongs to a person too, so its files stay where that
+  Chrome puts them, without a limit, and Ocean never deletes them.
+- The files of a leased browser stay on its computer, and the list says so.
+
+`browser_enable_downloads` with `dir` puts the files that complete from then on
+into that folder instead; without `dir` it goes back.
+
+### Requests and answers
+
+`browser_capture_network` starts a capture of every tab and its frames, also of
+tabs that open later. `browser_captured_requests` answers with:
+
+- `dropped`: older requests that were let go. A capture keeps the last 200
+  (`limit`, up to 1,000) and at most 20 MB of bodies.
+- `started_after_load`: tabs that had a page before the capture and have not
+  loaded another since, so what that page had requested is missing.
+- `stopped: true` when the capture lost its connection; start it again.
+- `requests`, one row for each and for every hop of a redirect: `request_id`,
+  `tab`, `method`, `url`, `status`, `mime_type`, `bytes`, `state` (`loading`,
+  `finished`, `failed` with `error`) and `body`: `kept`, `too_large` (over 1 MB),
+  `not_text`, or `failed` when Chrome did not hand it out.
+
+Bodies are fetched as soon as they are complete, so `browser_response_body` has
+them after the page has moved on or the tab is closed. Request headers, request
+bodies and cookies are never kept, and requests of Ocean's own pages are not
+listed.
 
 ## Layer 4 — Identity & persistence (makes multi-step workflows real)
 

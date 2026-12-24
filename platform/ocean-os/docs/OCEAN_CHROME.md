@@ -64,6 +64,13 @@ All exposed to the agent, permission-gated except the read-only ones:
 | `browser_eval_js` | ✅ prompts | Run JS in the page |
 | `browser_console` | read-only | Recent console output |
 | `browser_network` | read-only | Recent network requests (resource timings) |
+| `browser_capture_network` | read-only | Keep the requests of every tab from now on, with their text and JSON |
+| `browser_captured_requests`, `browser_response_body` | read-only | List those requests; read what one brought back |
+| `browser_downloads` | read-only | The files the browser has downloaded, with their paths. Waits up to 30 seconds for those still running |
+| `browser_enable_downloads` | ✅ prompts | Put files into another folder than the usual one |
+
+Every tool that acts on a page takes an optional `tab`, an id from
+`browser_list_tabs`. Without it the tool acts on the active tab.
 
 Perception is **hybrid**: prefer `browser_read_page` (cheap, precise); when it
 reports `visual_hint: true` (canvas/video) or isn't enough, use
@@ -87,7 +94,6 @@ note. When browser work ends it emits `active: false` and focus releases.
   `Runtime.consoleAPICalled` listener is the richer follow-up.
 - `browser_read_page` is blind to canvas/video content — use
   `browser_screenshot` + x/y clicks there.
-- One tab at a time (the active page). Multi-tab orchestration is a follow-up.
 
 ## Setup snags & gotchas (learned the hard way)
 

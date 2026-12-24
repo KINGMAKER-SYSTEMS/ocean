@@ -113,19 +113,20 @@ pub struct LaunchedChrome {
     /// Closed when a Chrome we started is gone; `None` if we started none.
     ended: Option<watch::Receiver<()>>,
     profile_dir: Option<PathBuf>,
+    incoming_dir: Option<PathBuf>,
 }
 
-/// Dropped in this order: first the connection, then the process.
+/// Dropped in this order: first the connection, then the process. Every call on
+/// the connection fails once the task that keeps it moving is stopped.
 struct Held {
-    _handler: HandlerTask,
+    _handler: Task,
     _process: Option<ChromeProcess>,
 }
 
-/// The task that keeps a connection moving. Every call on the connection fails
-/// once it is stopped.
-struct HandlerTask(JoinHandle<()>);
+/// A task that stops when this is dropped.
+pub(crate) struct Task(pub(crate) JoinHandle<()>);
 
-impl Drop for HandlerTask {
+impl Drop for Task {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -134,18 +135,18 @@ impl Drop for HandlerTask {
 impl LaunchedChrome {
     fn new(
         browser: Browser,
-        handler: HandlerTask,
+        handler: chromiumoxide::Handler,
         process: Option<ChromeProcess>,
-        profile_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             browser,
             ended: process.as_ref().map(ChromeProcess::ended),
             held: Mutex::new(Some(Held {
-                _handler: handler,
+                _handler: Task(spawn_handler(handler)),
                 _process: process,
             })),
-            profile_dir,
+            profile_dir: None,
+            incoming_dir: None,
         }
     }
 
@@ -164,6 +165,11 @@ impl LaunchedChrome {
     /// The private profile directory of an isolated launch.
     pub fn profile_dir(&self) -> Option<&Path> {
         self.profile_dir.as_deref()
+    }
+
+    /// Where an isolated launch lets Chrome write its downloads.
+    pub(crate) fn incoming_dir(&self) -> Option<&Path> {
+        self.incoming_dir.as_deref()
     }
 
     /// The DevTools websocket URL of this browser.
@@ -259,23 +265,19 @@ pub async fn attach_running_dir(profile_dir: &Path) -> Option<Browser> {
 /// nothing is running do we launch fresh.
 pub async fn launch(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError> {
     match attach(&cfg.profile_dir).await {
-        Some((browser, handler)) => {
-            let handler = HandlerTask(spawn_handler(handler));
-            Ok(LaunchedChrome::new(browser, handler, None, None))
-        }
-        None => launch_fresh(cfg, None).await,
+        Some((browser, handler)) => Ok(LaunchedChrome::new(browser, handler, None)),
+        None => launch_fresh(cfg, Vec::new()).await,
     }
 }
 
-/// Start a new Chrome and connect to it. `profile` is the directory it runs on
-/// if that is a private one, to be deleted with it. When this fails or is
-/// dropped half-way, Chrome and the profile go too.
+/// Start a new Chrome and connect to it. The `private` directories, such as the
+/// one it runs on, are deleted with it. When this fails or is dropped half-way,
+/// Chrome and those directories go too.
 async fn launch_fresh(
     cfg: &LaunchConfig,
-    profile: Option<TempProfileDir>,
+    private: Vec<PrivateDir>,
 ) -> Result<LaunchedChrome, BrowserError> {
-    let profile_dir = profile.as_ref().map(|profile| profile.path().to_path_buf());
-    let (process, stderr) = ChromeProcess::start(cfg.command()?, profile)?;
+    let (process, stderr) = ChromeProcess::start(cfg.command()?, private)?;
     let connected = async {
         let config = HandlerConfig {
             viewport: Some(Viewport::default()),
@@ -286,12 +288,7 @@ async fn launch_fresh(
             .map_err(|error| BrowserError::Launch(error.to_string()))
     };
     match connected.await {
-        Ok((browser, handler)) => Ok(LaunchedChrome::new(
-            browser,
-            HandlerTask(spawn_handler(handler)),
-            Some(process),
-            profile_dir,
-        )),
+        Ok((browser, handler)) => Ok(LaunchedChrome::new(browser, handler, Some(process))),
         Err(error) => {
             process.end().await;
             Err(error)
@@ -304,60 +301,75 @@ async fn launch_fresh(
 /// two sessions can never share tabs or cookies. `cfg.profile_dir` is ignored.
 /// The returned handle owns the profile: closing or dropping it ends Chrome and
 /// then removes the directory.
+///
+/// With `files`, the root of [`crate::chat_folder`], Chrome also gets a private
+/// directory there for the downloads that are not complete, and the files that
+/// chats have had for too long are deleted.
 pub async fn launch_isolated(
     cfg: &LaunchConfig,
     temp_root: Option<&Path>,
     seed_profile: Option<&Path>,
+    files: Option<&Path>,
 ) -> Result<LaunchedChrome, BrowserError> {
-    let (root, seed) = (
+    let (root, seed, files) = (
         temp_root.map(Path::to_path_buf),
         seed_profile.map(Path::to_path_buf),
+        files.map(Path::to_path_buf),
     );
     // Copying a profile takes a while. If nobody waits any more when it is done,
-    // the result is dropped, and the directory with it.
-    let profile = tokio::task::spawn_blocking(move || {
-        prepare_isolated_profile(root.as_deref(), seed.as_deref())
+    // the result is dropped, and the directories with it.
+    let private = tokio::task::spawn_blocking(move || {
+        let mut private = vec![prepare_isolated_profile(root.as_deref(), seed.as_deref())?];
+        if let Some(files) = files {
+            crate::files::remove_old_files(&files);
+            private.push(crate::files::incoming_dir(&files)?);
+        }
+        Ok::<_, BrowserError>(private)
     })
     .await
     .map_err(|error| BrowserError::Launch(error.to_string()))??;
+    let mut paths = private.iter().map(|dir| dir.path().to_path_buf());
+    let (profile_dir, incoming_dir) = (paths.next(), paths.next());
     let cfg = LaunchConfig {
-        profile_dir: profile.path().to_path_buf(),
+        profile_dir: profile_dir.clone().unwrap_or_default(),
         ..cfg.clone()
     };
-    launch_fresh(&cfg, Some(profile)).await
+    let mut chrome = launch_fresh(&cfg, private).await?;
+    (chrome.profile_dir, chrome.incoming_dir) = (profile_dir, incoming_dir);
+    Ok(chrome)
 }
 
 /// Connect to a Chrome that is already running somewhere else (for example a
 /// leased browser-pool container) through its DevTools websocket URL. Owns no
 /// process: dropping the handle closes only the websocket.
 pub async fn connect(cdp_ws_url: &str) -> Result<LaunchedChrome, BrowserError> {
-    let (mut browser, handler) = Browser::connect(cdp_ws_url)
+    let (browser, handler) = Browser::connect(cdp_ws_url)
         .await
         .map_err(|e| BrowserError::Launch(e.to_string()))?;
-    let handler = HandlerTask(spawn_handler(handler));
+    let mut chrome = LaunchedChrome::new(browser, handler, None);
     // Learn the tabs that already exist so the first action drives the tab an
     // operator is watching instead of opening a second one. Best effort.
-    let _ = browser.fetch_targets().await;
-    Ok(LaunchedChrome::new(browser, handler, None, None))
+    let _ = chrome.browser.fetch_targets().await;
+    Ok(chrome)
 }
 
-/// What the name of every private profile directory starts with. The number of
+/// What the name of every private directory starts with. The number of
 /// the process that made it follows, see [`crate::remove_leftovers`].
 pub(crate) const PROFILE_PREFIX: &str = "ocean-chrome-";
 
 /// Owns a private session directory and removes it recursively on drop.
 #[derive(Debug)]
-pub struct TempProfileDir {
+pub struct PrivateDir {
     pub(crate) path: PathBuf,
 }
 
-impl TempProfileDir {
+impl PrivateDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-impl Drop for TempProfileDir {
+impl Drop for PrivateDir {
     fn drop(&mut self) {
         // Chrome's helpers can still write for a moment while they are ending.
         for _ in 0..20 {
@@ -368,14 +380,14 @@ impl Drop for TempProfileDir {
                 _ => return,
             }
         }
-        tracing::warn!("could not delete a private browser profile");
+        tracing::warn!("could not delete a private browser directory");
     }
 }
 
 /// Creates a fresh, uniquely named directory under `root` (0700 on Unix).
 /// `create_dir` fails when the name exists, so a pre-existing directory is
 /// never reused; name collisions are retried with a new suffix.
-fn create_session_dir(root: &Path) -> Result<TempProfileDir, BrowserError> {
+pub(crate) fn create_session_dir(root: &Path) -> Result<PrivateDir, BrowserError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -404,7 +416,7 @@ fn create_session_dir(root: &Path) -> Result<TempProfileDir, BrowserError> {
 
         match create_result {
             Ok(()) => {
-                return Ok(TempProfileDir { path });
+                return Ok(PrivateDir { path });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -877,7 +889,7 @@ fn copy_directory_fallback(src: &Path, dst: &Path) -> Result<(), BrowserError> {
 pub fn prepare_isolated_profile(
     temp_root: Option<&Path>,
     seed_profile: Option<&Path>,
-) -> Result<TempProfileDir, BrowserError> {
+) -> Result<PrivateDir, BrowserError> {
     let root = match temp_root {
         Some(root) => root.to_path_buf(),
         None => std::env::temp_dir(),
@@ -980,7 +992,9 @@ mod tests {
             headless: true,
             port: 0,
         };
-        assert!(launch_isolated(&cfg, Some(&root), None).await.is_err());
+        assert!(launch_isolated(&cfg, Some(&root), None, Some(&root))
+            .await
+            .is_err());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }

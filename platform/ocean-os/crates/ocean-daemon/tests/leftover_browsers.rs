@@ -1,9 +1,10 @@
-//! A starting daemon removes the private browser profiles of a killed one.
+//! A starting daemon removes the private browser directories of a killed one.
 #![cfg(all(
     feature = "legacy-chromium",
     any(target_os = "linux", target_os = "macos")
 ))]
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,14 @@ fn a_starting_daemon_removes_what_a_killed_one_left() {
     let temp = fixture.path().join("temp");
     let mut gone = Command::new("true").spawn().unwrap();
     gone.wait().unwrap();
-    let profile = |pid: u32| temp.join(format!("ocean-chrome-{pid}-1a-0"));
-    let left = profile(gone.id());
-    let in_use = profile(std::process::id());
-    for profile in [&left, &in_use] {
-        std::fs::create_dir_all(profile.join("Default")).unwrap();
+    let private = |root: &Path, pid: u32| root.join(format!("ocean-chrome-{pid}-1a-0"));
+    let files = fixture.path().join(".local/state/ocean/browser-files");
+    let left = private(&temp, gone.id());
+    let left_download = private(&files, gone.id());
+    let in_use = private(&temp, std::process::id());
+    let kept = files.join("chat-a");
+    for private in [&left, &left_download, &in_use, &kept] {
+        std::fs::create_dir_all(private.join("inside")).unwrap();
     }
 
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"))
@@ -34,7 +38,7 @@ fn a_starting_daemon_removes_what_a_killed_one_left() {
         .spawn()
         .unwrap();
     let started = Instant::now();
-    while left.exists()
+    while (left.exists() || left_download.exists())
         && daemon.try_wait().unwrap().is_none()
         && started.elapsed() < Duration::from_secs(30)
     {
@@ -43,6 +47,7 @@ fn a_starting_daemon_removes_what_a_killed_one_left() {
     daemon.kill().unwrap();
     daemon.wait().unwrap();
 
-    assert!(!left.exists());
+    assert!(!left.exists() && !left_download.exists());
     assert!(in_use.is_dir(), "its Ocean still runs");
+    assert!(kept.join("inside").is_dir(), "it is not old yet");
 }

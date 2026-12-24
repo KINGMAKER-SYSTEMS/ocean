@@ -67,7 +67,7 @@ async fn open(url: &str) -> BrowserHandle {
         headless: true,
         port: 0,
     };
-    let browser = BrowserHandle::launch_isolated(config, None, None)
+    let browser = BrowserHandle::launch_isolated(config, None, None, None)
         .await
         .expect("launch");
     browser.navigate(url).await.expect("navigate");

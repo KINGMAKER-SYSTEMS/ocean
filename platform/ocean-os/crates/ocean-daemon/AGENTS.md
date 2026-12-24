@@ -1374,7 +1374,9 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   one Chrome. Idle session browsers are reaped until shutdown, and graceful
   exit calls `shutdown_browsers`. Before its first browser the daemon calls
   `ocean_browser::remove_leftovers`, which ends the Chromes and deletes the
-  `ocean-chrome-<pid>-*` profiles in the temp directory whose Ocean is gone; it
+  `ocean-chrome-<pid>-*` directories in the temp directory and in
+  `<state dir>/browser-files` whose Ocean is gone, and `remove_old_files`, which
+  deletes the files that chats downloaded more than seven days ago; it
   signals a process only when that exact folder is its `--user-data-dir`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
   without the feature, the filter runs against `browser_stream_stub.rs` instead.
   Per-session tab isolation and profile cleanup: `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation`.

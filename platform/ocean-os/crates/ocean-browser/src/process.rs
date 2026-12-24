@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::error::BrowserError;
-use crate::launch::TempProfileDir;
+use crate::launch::PrivateDir;
 
 /// How long Chrome may take to quit before it is killed.
 #[cfg(unix)]
@@ -16,10 +16,10 @@ const QUIT_TIME: Duration = Duration::from_secs(2);
 /// How long Chrome may take to open its DevTools socket.
 const START_TIME: Duration = Duration::from_secs(20);
 
-/// A Chrome that Ocean started, with its private profile if it has one.
+/// A Chrome that Ocean started, with its private directories if it has some.
 ///
 /// Dropping it ends Chrome: it is asked to quit, killed with its helpers when
-/// [`QUIT_TIME`] is over, reaped, and then the private profile is deleted. That
+/// [`QUIT_TIME`] is over, reaped, and then those directories are deleted. That
 /// happens on a thread of its own, so it needs no async runtime and only those
 /// who wait for [`ChromeProcess::ended`] are held up.
 pub(crate) struct ChromeProcess {
@@ -30,7 +30,7 @@ pub(crate) struct ChromeProcess {
 /// The fields are dropped in this order, after Chrome is gone.
 struct Running {
     chrome: Child,
-    _profile: Option<TempProfileDir>,
+    _private: Vec<PrivateDir>,
     /// Tells everybody who waits that nothing is left.
     _ended: watch::Sender<()>,
 }
@@ -40,7 +40,7 @@ impl ChromeProcess {
     /// ended with it. Also returns what Chrome says on stderr, line by line.
     pub(crate) fn start(
         mut command: Command,
-        profile: Option<TempProfileDir>,
+        private: Vec<PrivateDir>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<String>), BrowserError> {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -57,7 +57,7 @@ impl ChromeProcess {
         let process = Self {
             running: Some(Running {
                 chrome,
-                _profile: profile,
+                _private: private,
                 _ended: sender,
             }),
             ended,
@@ -65,7 +65,7 @@ impl ChromeProcess {
         Ok((process, read_lines(stderr)?))
     }
 
-    /// Closed as soon as Chrome is gone and its private profile is deleted.
+    /// Closed as soon as Chrome is gone and its private directories are deleted.
     pub(crate) fn ended(&self) -> watch::Receiver<()> {
         self.ended.clone()
     }

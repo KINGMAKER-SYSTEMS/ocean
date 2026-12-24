@@ -65,6 +65,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   credential blocks, file paths, and environment names out of this projection.
   Its synchronous file/native work belongs on a blocking worker at async callers.
 
+- `default_state_dir` is the one rule for Ocean's state folder
+  (`$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`, else the config
+  directory); it does no filesystem access either.
 - `default_config_dir` is shared by Agent state and default Ocean credentials:
   explicit `OCEAN_CONFIG_DIR`, then `XDG_CONFIG_HOME/ocean-rs`, then selected
   home `.config/ocean-rs`. Windows selects absolute `HOME` or `USERPROFILE`;

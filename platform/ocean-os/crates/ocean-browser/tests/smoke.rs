@@ -224,6 +224,7 @@ async fn a_closed_browser_forgets_what_it_captured() {
         },
         Some(root.clone()),
         None,
+        None,
     )
     .await
     .expect("launch");
@@ -233,24 +234,24 @@ async fn a_closed_browser_forgets_what_it_captured() {
         .await
         .is_some());
     h.start_netcap(10).await.unwrap();
-    h.enable_downloads(Some(root.join("downloads")))
-        .await
-        .unwrap();
     h.navigate(&format!("file://{}", root.join("page.html").display()))
         .await
         .unwrap();
-    assert_eq!(h.captured_requests().await.len(), 1);
+    assert_eq!(h.captured_requests().await.unwrap().requests.len(), 1);
 
     let other = h.clone();
     futures::join!(h.close(), other.close());
     assert!(!profile.exists());
-    assert!(h.captured_requests().await.is_empty());
+    assert!(matches!(
+        h.captured_requests().await,
+        Err(BrowserError::NoCapture)
+    ));
     assert!(matches!(
         h.start_netcap(10).await,
         Err(BrowserError::Closed)
     ));
     assert!(matches!(
-        h.enable_downloads(None).await,
+        h.download_list(Default::default()).await,
         Err(BrowserError::Closed)
     ));
     std::fs::remove_dir_all(root).unwrap();

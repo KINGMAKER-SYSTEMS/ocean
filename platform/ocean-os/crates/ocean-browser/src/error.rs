@@ -24,12 +24,22 @@ pub enum BrowserError {
     StaleRef,
     #[error("ref matches {1} elements: {0}; call browser_read_page again and use one of its refs")]
     AmbiguousRef(String, usize),
+    #[error("this ref is from tab {0}; pass it as `tab`")]
+    RefOfTab(String),
+    #[error("no tab {0}; browser_list_tabs names those that are open")]
+    NoTab(String),
     #[error("`from` names no reading that is still kept; call browser_read_page without it")]
     ReadingOver,
     #[error("invalid `find`: {0}")]
     InvalidFind(String),
     #[error("screenshot too large to send ({0} bytes after shrinking); try full_page=false or read the page as text")]
     ScreenshotTooLarge(usize),
+    #[error("cannot put downloads there: {0}")]
+    DownloadDir(String),
+    #[error("nothing is captured; call browser_capture_network first")]
+    NoCapture,
+    #[error("no body: {0}")]
+    NoBody(String),
     #[error("timeout: {0}")]
     Timeout(String),
 }

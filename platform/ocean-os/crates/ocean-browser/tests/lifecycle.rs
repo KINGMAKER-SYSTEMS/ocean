@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ocean_browser::launch::{attach_running_dir, launch, launch_isolated};
-use ocean_browser::{remove_leftovers, BrowserError, BrowserHandle, LaunchConfig};
+use ocean_browser::{chat_folder, remove_leftovers, BrowserError, BrowserHandle, LaunchConfig};
 
 /// A directory for one test, with a seed that tells the fake browser what to do.
 struct Scratch(PathBuf);
@@ -38,9 +38,18 @@ impl Scratch {
         self.0.join("private")
     }
 
+    /// Where the files that chats download are kept.
+    fn files(&self) -> PathBuf {
+        self.0.join("files")
+    }
+
     fn profiles(&self) -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(self.private()).unwrap();
-        entries.map(|entry| entry.unwrap().path()).collect()
+        inside(&self.private())
+    }
+
+    /// Where the browsers write downloads that are not complete.
+    fn incoming(&self) -> Vec<PathBuf> {
+        inside(&self.files())
     }
 
     async fn launch(&self) -> Result<BrowserHandle, BrowserError> {
@@ -48,6 +57,7 @@ impl Scratch {
             config(Path::new("")),
             Some(self.private()),
             Some(self.seed()),
+            Some(chat_folder(&self.files(), "a")),
         )
         .await
     }
@@ -57,6 +67,11 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn inside(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
 }
 
 /// Cargo builds examples before it runs tests, next to them.
@@ -139,9 +154,15 @@ fn exists(pid: i32) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_browser_launch_does_not_orphan_spawned_process() {
     let scratch = Scratch::new("silent stubborn helper");
-    let (private, seed) = (scratch.private(), scratch.seed());
+    let (private, seed, files) = (scratch.private(), scratch.seed(), scratch.files());
     let launch = tokio::spawn(async move {
-        let started = launch_isolated(&config(Path::new("")), Some(&private), Some(&seed)).await;
+        let started = launch_isolated(
+            &config(Path::new("")),
+            Some(&private),
+            Some(&seed),
+            Some(&files),
+        )
+        .await;
         started.map(drop)
     });
     let profile = until("private profile", || scratch.profiles().pop());
@@ -154,6 +175,9 @@ async fn cancelled_browser_launch_does_not_orphan_spawned_process() {
     until("end of both processes and the profile", || {
         (!exists(browser) && !exists(helper) && !profile.exists()).then_some(())
     });
+    until("end of its half-written downloads", || {
+        scratch.incoming().is_empty().then_some(())
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -163,6 +187,7 @@ async fn every_caller_of_close_waits_until_nothing_is_left() {
     let profile = handle.profile_dir().unwrap();
     let (browser, helper) = (pid(&profile, "browser.pid"), pid(&profile, "helper.pid"));
     assert!(handle.is_alive().await && exists(browser) && exists(helper));
+    assert_eq!(scratch.incoming().len(), 1);
 
     let started = Instant::now();
     let close = |handle: BrowserHandle| tokio::spawn(async move { handle.close().await });
@@ -176,7 +201,7 @@ async fn every_caller_of_close_waits_until_nothing_is_left() {
     assert!(gave_up.await.unwrap_err().is_cancelled());
     let (first, second) = (close(handle.clone()), close(handle.clone()));
     first.await.unwrap();
-    assert!(!exists(browser) && !profile.exists());
+    assert!(!exists(browser) && !profile.exists() && scratch.incoming().is_empty());
     second.await.unwrap();
     until("end of the helper", || (!exists(helper)).then_some(()));
     assert!(

@@ -1180,8 +1180,14 @@ async fn main() -> anyhow::Result<()> {
         feature = "legacy-chromium",
         any(target_os = "linux", target_os = "macos")
     ))]
-    let _ = tokio::task::spawn_blocking(|| ocean_browser::remove_leftovers(&std::env::temp_dir()))
-        .await;
+    let _ = tokio::task::spawn_blocking(|| {
+        ocean_browser::remove_leftovers(&std::env::temp_dir());
+        if let Some(files) = ocean_agent::browser_files_dir() {
+            ocean_browser::remove_leftovers(&files);
+            ocean_browser::remove_old_files(&files);
+        }
+    })
+    .await;
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.

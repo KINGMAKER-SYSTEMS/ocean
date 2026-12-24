@@ -1,5 +1,5 @@
-//! What an earlier Ocean left behind because it was killed: private profiles,
-//! and the Chromes still running on them.
+//! What an earlier Ocean left behind because it was killed: private directories,
+//! and the Chromes still running on those that are profiles.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -7,18 +7,18 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::launch::{TempProfileDir, PROFILE_PREFIX};
+use crate::launch::{PrivateDir, PROFILE_PREFIX};
 
-/// End the Chromes and delete the private profiles under `temp_root` whose
-/// Ocean is gone. Call it before this process starts its first browser: a
-/// profile that carries this process's own number is then an older one too.
+/// End the Chromes and delete the private directories under `root` whose Ocean
+/// is gone. Call it before this process starts its first browser: a directory
+/// that carries this process's own number is then an older one too.
 ///
 /// A folder counts only when it is ours by its whole name, a real directory and
 /// owned by this user. A process is ended only when one of its arguments is
 /// exactly that folder as its user data directory: the folder's name is unique,
 /// so only the Chrome that Ocean started on it can have that argument.
-pub fn remove_leftovers(temp_root: &Path) {
-    let Ok(root) = temp_root.canonicalize() else {
+pub fn remove_leftovers(root: &Path) {
+    let Ok(root) = root.canonicalize() else {
         return;
     };
     for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
@@ -31,10 +31,12 @@ pub fn remove_leftovers(temp_root: &Path) {
             continue;
         }
         if end_chromes(&path) {
-            drop(TempProfileDir { path });
-            tracing::info!("removed a private browser profile that an earlier Ocean left");
+            drop(PrivateDir { path });
+            tracing::info!("removed a private browser directory that an earlier Ocean left");
         } else {
-            tracing::warn!("a Chrome that an earlier Ocean left did not end; keeping its profile");
+            tracing::warn!(
+                "a Chrome that an earlier Ocean left did not end; keeping its directory"
+            );
         }
     }
 }

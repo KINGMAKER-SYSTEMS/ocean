@@ -32,12 +32,13 @@ const READ_TOGETHER: usize = 16;
 const STILL_TIME: Duration = Duration::from_secs(2);
 const STILL_POLL: Duration = Duration::from_millis(50);
 
+/// Any DevTools event, unparsed.
 #[derive(Debug, Deserialize)]
-struct Event {
-    method: MethodId,
+pub(crate) struct Event {
+    pub(crate) method: MethodId,
     #[serde(rename = "sessionId")]
-    session: Option<String>,
-    params: Value,
+    pub(crate) session: Option<String>,
+    pub(crate) params: Value,
 }
 
 impl Method for Event {
