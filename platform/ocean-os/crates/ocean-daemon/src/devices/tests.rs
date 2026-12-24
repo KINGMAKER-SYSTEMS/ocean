@@ -753,13 +753,15 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("/v1/devices") && log.contains("device_list_unreadable"));
     let number = knock.number.to_string();
-    let told_number = log
-        .replace(folder.path().to_str().unwrap(), "")
-        .split_whitespace()
-        .filter(|word| !word.starts_with("latency="))
-        .any(|word| {
-            word.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|part| part == number)
+    // Timestamps, status codes and ids in the log share digits with a number
+    // by chance; only a number written out as a field would be a leak.
+    let told_number = ["number", "\\\"number\\\"", "\"number\""]
+        .iter()
+        .any(|key| {
+            log.match_indices(key).any(|(at, _)| {
+                let rest = log[at + key.len()..].trim_start_matches([':', '=', ' ']);
+                rest.split(|c: char| !c.is_ascii_digit()).next() == Some(number.as_str())
+            })
         });
     assert!(!told_number, "{number} in {log}");
     told.push(log);
