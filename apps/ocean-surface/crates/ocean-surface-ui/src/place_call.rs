@@ -64,11 +64,13 @@ struct TelephonyBlocked {
     note: String,
 }
 
-/// The daemon's plain error body (`{ ok: false, error }`) for 400/502/etc.
+/// The daemon's plain error body (`{ ok: false, error }`) for 400/502/etc. A
+/// connected device gets a `message` too, which says that it cannot call.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PlaceCallError {
     #[serde(default)]
     error: String,
+    message: Option<String>,
 }
 
 /// What the control is currently doing. Drives the button's enabled/label state
@@ -192,7 +194,7 @@ pub fn PlaceCallControl(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                     .json::<PlaceCallError>()
                                     .await
                                     .ok()
-                                    .map(|e| e.error)
+                                    .map(|e| e.message.unwrap_or(e.error))
                                     .filter(|e| !e.is_empty())
                                     .unwrap_or_else(|| format!("call failed (HTTP {status})"));
                                 phase.set(Phase::Error(msg));
@@ -433,5 +435,6 @@ mod tests {
         let wire = r#"{ "ok": false, "error": "not a valid phone number: nope" }"#;
         let e: PlaceCallError = serde_json::from_str(wire).expect("deserialize");
         assert_eq!(e.error, "not a valid phone number: nope");
+        assert_eq!(e.message, None);
     }
 }
