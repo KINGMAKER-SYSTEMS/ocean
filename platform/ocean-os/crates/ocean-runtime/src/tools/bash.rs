@@ -281,7 +281,7 @@ static RUNNING: Mutex<Running> = Mutex::new(Running {
 });
 
 /// How long [`kill_running_commands`] waits for commands that are being started.
-/// One that takes longer has not run anything yet.
+/// One that takes longer runs nothing any more; see [`lead_session`].
 #[cfg(unix)]
 const START_LIMIT: Duration = Duration::from_secs(1);
 
@@ -506,11 +506,20 @@ impl Drop for ProcessTreeGuard {
 /// password prompt fails instead of waiting for the time limit.
 #[cfg(unix)]
 fn lead_session(command: &mut Command) {
-    // SAFETY: `setsid` is allowed between fork and exec.
+    let daemon = std::process::id();
+    // SAFETY: both calls are allowed between fork and exec.
     unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(move || {
+            // The process is in its folder now. That can take as long as a disk
+            // does not answer, and nobody waits for the command of a daemon that
+            // has ended.
+            if libc::getppid() != daemon as i32 {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
         });
     }
 }
@@ -1524,17 +1533,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_start_that_hangs_holds_up_no_other_command_and_not_the_end() {
-        const CHILD: &str = "OCEAN_BASH_HANGING_START";
-        if std::env::var_os(CHILD).is_none() {
+        const RAN: &str = "OCEAN_BASH_HANGING_START";
+        let Some(ran) = std::env::var_os(RAN) else {
+            let folder = tempfile::tempdir().unwrap();
+            let ran = folder.path().join("ran");
             let ended = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture", "--test-threads=1"])
                 .arg("tools::bash::tests::a_start_that_hangs_holds_up_no_other_command_and_not_the_end")
-                .env(CHILD, "1")
-                .status()
+                .env(RAN, &ran)
+                // The hanging command has this output open too, so this also waits
+                // for the end of that.
+                .output()
                 .unwrap();
-            assert_eq!(ended.code(), Some(75));
+            assert_eq!(ended.status.code(), Some(75), "{ended:?}");
+            assert!(!ran.exists(), "it ran after its daemon had ended");
             return;
-        }
+        };
 
         use std::os::fd::AsRawFd as _;
         // Reading ends when this process does.
@@ -1547,7 +1561,8 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             tokio::spawn(async move {
-                let mut command = Command::new("true");
+                let mut command = Command::new("touch");
+                command.arg(ran);
                 // SAFETY: these calls are allowed between fork and exec.
                 unsafe {
                     command.pre_exec(move || {

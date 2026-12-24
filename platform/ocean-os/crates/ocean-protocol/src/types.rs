@@ -42,16 +42,6 @@ impl Content {
             None
         }
     }
-
-    /// Add `text` to the parts of a tool result, on a line of its own: most
-    /// requests put the texts of a result together with nothing between them.
-    pub fn push_line(parts: &mut Vec<Self>, text: impl Into<String>) {
-        let mut text = text.into();
-        if parts.iter().any(|part| part.as_text().is_some()) {
-            text.insert(0, '\n');
-        }
-        parts.push(Self::Text { text });
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

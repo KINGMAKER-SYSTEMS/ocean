@@ -44,10 +44,10 @@ impl<'a> StoredFiles<'a> {
         Self { store, files }
     }
 
-    /// Add one line per file to `content`. Call it after everything else of the
-    /// result went into the store: a later entry can push an earlier one out,
-    /// and an address that no longer resolves must not be offered.
-    pub(crate) fn add_notice(self, content: &mut Vec<Content>) {
+    /// One line per file. Call it after everything else of the result went into
+    /// the store: a later entry can push an earlier one out, and an address
+    /// that no longer resolves must not be offered.
+    pub(crate) fn notice(self) -> Option<Content> {
         let kept = |id: &String| {
             self.store
                 .and_then(|store| store.lock().ok())
@@ -61,9 +61,7 @@ impl<'a> StoredFiles<'a> {
                 None => format!("[{file}: not kept, there is no room for it in this chat]"),
             })
             .collect();
-        if !lines.is_empty() {
-            Content::push_line(content, lines.join("\n"));
-        }
+        (!lines.is_empty()).then(|| Content::text(lines.join("\n")))
     }
 }
 
@@ -97,10 +95,8 @@ mod tests {
     }
 
     fn notice(files: Vec<ToolFile>, store: Option<&SharedArtifacts>) -> String {
-        let mut content = vec![Content::text("Done")];
-        StoredFiles::put(files, "tool", store).add_notice(&mut content);
-        let notice = content[1].as_text().unwrap();
-        notice.strip_prefix('\n').unwrap().to_string()
+        let notice = StoredFiles::put(files, "tool", store).notice().unwrap();
+        notice.as_text().unwrap().to_string()
     }
 
     #[test]
@@ -142,8 +138,8 @@ mod tests {
 
     #[test]
     fn no_files_give_no_notice() {
-        let mut content = Vec::new();
-        StoredFiles::put(Vec::new(), "tool", None).add_notice(&mut content);
-        assert!(content.is_empty());
+        assert!(StoredFiles::put(Vec::new(), "tool", None)
+            .notice()
+            .is_none());
     }
 }

@@ -1045,7 +1045,7 @@ GET    /v1/rooms/persistent/{key}/attachments/{attachment_id}  download attachme
 DELETE /v1/rooms/persistent/{key}/attachments/{attachment_id}  remove an attachment
 POST   /v1/rooms/maintenance/run             run a retention/orphan sweep now (operator lane)
 GET    /v1/rooms/persistent/{key}/resources   list contributed-folder grants (safe projection)
-POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision); their read tool opens no handover (`*.handoff.md`) below it
+POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision); their read tool opens no handover (`*.handoff.md`) in a folder below it
 GET    /v1/rooms/persistent/{key}/resources/{resource_id}  one grant (safe projection, no local_root)
 DELETE /v1/rooms/persistent/{key}/resources/{resource_id}  revoke a grant
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/suspend  suspend a grant

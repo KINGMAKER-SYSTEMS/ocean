@@ -353,9 +353,7 @@ impl McpClient {
         match (result, note) {
             (Ok(result), note) => {
                 let mut result = McpCallResult::from_wire(name, &result);
-                if let Some(note) = note {
-                    Content::push_line(&mut result.content, note);
-                }
+                result.content.extend(note.map(Content::text));
                 Ok(result)
             }
             (Err(error), Some(note)) => Err(error.context(note)),
