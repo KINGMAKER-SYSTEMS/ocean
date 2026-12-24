@@ -103,6 +103,19 @@ async fn typing_in_a_background_chat_makes_it_the_persons() {
     assert_eq!(names(&turns), [thread, person, person, person]);
 }
 
+/// The switch line prints flags only. Between two clients with the same one it
+/// would say nothing, and the chat would keep it for good.
+#[tokio::test]
+async fn a_move_between_clients_with_the_same_flag_writes_no_switch_line() {
+    let person = "agentsworld-chat";
+    for before in ["factory-console", "agentsworld-thread"] {
+        let turns = chat(&[before, person]).await;
+        assert_eq!(names(&turns), [before, person]);
+        assert_eq!(latest_user_text(&turns[1].0), "[?] go on", "{before}");
+        assert_ne!(turns[0].0.system_prompt, turns[1].0.system_prompt);
+    }
+}
+
 #[tokio::test]
 async fn the_rewind_tools_follow_the_client() {
     for (name, offered) in [

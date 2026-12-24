@@ -440,10 +440,10 @@ fn paginate_by_id<T>(
 /// `data:<mime>;base64,<body>` URL; the prefix is stripped so `Content::Image`
 /// holds only the base64 body it expects.
 /// Compose the surface-switch notice (Fix 3, TASK-65) prepended to a user turn
-/// when the session's steering surface changed since the last turn. It is emitted
-/// AHEAD of the per-turn `[FLAG]` so the model leads with an explicit
-/// adjust-your-rendering cue. `flag`/`from` are the [`clients::Client::flag`]s of
-/// the new and previous surfaces.
+/// when the flag of the session's steering surface changed since the last turn.
+/// It is emitted AHEAD of the per-turn `[FLAG]` so the model leads with an
+/// explicit adjust-your-rendering cue. `flag`/`from` are the
+/// [`clients::Client::flag`]s of the new and previous surfaces.
 ///
 /// Single source of truth for the notice text. The rigid lead-in
 /// `[surface switch: the user is now messaging you via [` is the exact anchor the
@@ -3778,15 +3778,16 @@ impl AgentRuntime {
 
         // Surface identity (Fixes 1–3). The session remembers the surface it
         // was last steered from. Detect a switch (for example, from the desktop
-        // Surface to the Chrome extension) so the agent is told. From here on
-        // `req.client_type` is the client the turn runs as.
+        // Surface to the Chrome extension) so the agent is told. The notice names
+        // flags only, so it is left out between clients that share one. From here
+        // on `req.client_type` is the client the turn runs as.
         let prev_surface = session.client_type.clone();
         req.client_type = settle_client(&mut session, created_new, req.client_type.as_deref());
-        let surface_switched = matches!(
-            (prev_surface.as_deref(), session.client_type.as_deref()),
-            (Some(old), Some(new))
-                if old != new && (old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
-        );
+        let flag_now = clients::client(session.client_type.as_deref()).flag;
+        let switched_from = prev_surface
+            .filter(|old| old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
+            .map(|old| clients::client(Some(&old)).flag)
+            .filter(|old| *old != flag_now);
         let client = clients::client(req.client_type.as_deref());
         let (client_text, client_profile) =
             client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
@@ -3812,8 +3813,7 @@ impl AgentRuntime {
         let user_text = {
             let flag = client.flag;
             let mut out = String::new();
-            if surface_switched {
-                let from = clients::client(prev_surface.as_deref()).flag;
+            if let Some(from) = switched_from {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));

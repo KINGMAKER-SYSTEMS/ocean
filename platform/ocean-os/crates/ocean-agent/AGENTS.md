@@ -331,7 +331,7 @@ transcripts by session id.
 - `settle_client` settles both names of a turn by `ocean_core::clients`: the one
   its chat is saved under and the client it runs as. The flag, client text and
   rewind tools follow the second; a "surface switch" line is written exactly when
-  the first changes. A wake changes neither, so with the same `PromptControl` the
+  the flag of the first changes. A wake changes neither, so with the same `PromptControl` the
   system prompt and tools stay the same bytes. Verify with `cargo test --locked -p ocean-agent --lib client_names`.
 - `client_text.rs` picks the "Current client" section of a turn's system prompt: a
   non-empty `assistants/<FLAG>/system.md`, or else the text in `ocean_core::clients`
