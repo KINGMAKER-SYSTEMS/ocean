@@ -87,6 +87,8 @@ semver.workspace = true
 regex.workspace = true
 sha2.workspace = true
 fs2.workspace = true
+# Compresses the web app once for connected devices. Already locked.
+flate2 = "1"
 # Voice phases 2-4: the Realtime client-secret mint POSTs to api.openai.com,
 # and the STT endpoint uses multipart for xAI speech-to-text. Workspace-pinned;
 # already a transitive dep via ocean-protocol.

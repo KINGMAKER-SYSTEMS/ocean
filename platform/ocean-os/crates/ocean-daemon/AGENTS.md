@@ -90,8 +90,8 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
-through, `tailnet.rs` the way to that port, `routes.rs` the owner's routes. They
-are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
+through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
+page that the door serves, `routes.rs` the owner's routes. They are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
 actions). Both use paths under `/v1/devices` and the folder `devices/` in the
 state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 `known_hosts/` to device actions.
@@ -124,6 +124,16 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   owner's port. A route is closed to devices until `RULES` names it. Before you
   add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
   because an agent's file can hold keys for its programs.
+- A `GET` that is no route of the daemon, and `/`, gets a file of `web.rs` after
+  the first check alone. A device opens these before it is connected, so nothing
+  private may be in them. A request is looked up among the loaded files and never
+  becomes a path on the disk.
+- Each of these answers has one content security policy. It lets run what the door
+  serves as a file and, by its hash, each script inside `index.html`, and nothing
+  that an agent wrote. Do not add an inline script to `connect.html`, an outside
+  address to `script-src`, or `'unsafe-inline'` for scripts.
+- `connect.js` sends the code only when the person taps, because a link preview
+  opens the page too, and it goes on only to a page of the same address.
 - A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
   a device. It gets the `DeviceCaller` extension, which no request on the owner's
   port has.
@@ -135,7 +145,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 
-Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::`.
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::` and
+`node --test src/devices/connect.test.mjs`. After a change of the policy or of the
+app's `index.html`, open the built app in a real browser: its console must name no
+blocked script of Ocean.
 
 ## Debug adapter snapshots (OMP IDE04)
 
