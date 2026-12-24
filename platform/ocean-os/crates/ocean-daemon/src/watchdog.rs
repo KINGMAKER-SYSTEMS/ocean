@@ -24,6 +24,7 @@ use std::{
 
 use anyhow::{anyhow, ensure};
 use chrono::{NaiveDateTime, TimeDelta, Utc};
+use ocean_runtime::tools::bash::kill_running_commands;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use crate::{daemon_log, startup};
@@ -147,6 +148,7 @@ impl Watchdog {
                             "the daemon hangs; it ends now and its supervisor starts a new one"
                         );
                     });
+                    self.try_to(kill_running_commands);
                     // SAFETY: always sound. `std::process::exit` cleans up first
                     // and could wait for a thread that hangs.
                     unsafe { libc::_exit(crate::SHUTDOWN_FORCE_EXIT_CODE) }
@@ -328,6 +330,9 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering::Relaxed},
     };
 
+    use ocean_runtime::{tools::bash::BashTool, types::AgentTool};
+    use serde_json::json;
+
     const TEST_ROUND: Duration = Duration::from_millis(400);
     /// Set for a test that runs a second time, as a daemon of its own.
     const DAEMON_LOGS: &str = "OCEAN_WATCHDOG_TEST_LOGS";
@@ -392,7 +397,12 @@ mod tests {
 
     #[test]
     fn a_blocked_runtime_ends_the_daemon_even_if_its_log_is_blocked_too() {
-        if let Some(logs) = std::env::var_os(DAEMON_LOGS) {
+        // The process id of a command that a turn waits for.
+        let command_in = |logs: &Path| {
+            let pid = fs::read_to_string(logs.join("command")).ok()?;
+            pid.trim().parse::<i32>().ok()
+        };
+        if let Some(logs) = std::env::var_os(DAEMON_LOGS).map(PathBuf::from) {
             tracing_subscriber::fmt()
                 .with_writer(|| -> io::Stdout {
                     loop {
@@ -400,8 +410,17 @@ mod tests {
                     }
                 })
                 .init();
-            let work = async { thread::sleep(Duration::from_secs(120)) };
-            return run_daemon(Path::new(&logs), || async {}, work);
+            let folder = logs.clone();
+            let work = async move {
+                let bash = BashTool::for_cwd(folder.clone());
+                let command = json!({ "command": "echo $$ > command; exec sleep 120" });
+                tokio::spawn(async move { bash.execute("", command).await });
+                while command_in(&folder).is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                thread::sleep(Duration::from_secs(120));
+            };
+            return run_daemon(&logs, || async {}, work);
         }
         let logs = tempfile::tempdir().unwrap();
         let ended = daemon(
@@ -412,6 +431,14 @@ mod tests {
         .unwrap();
         assert_eq!(ended.code(), Some(75));
         assert!(!reports(logs.path()).is_empty());
+        let command = command_in(logs.path()).unwrap();
+        // The system removes it a moment after its parent.
+        let gone = || {
+            thread::sleep(Duration::from_millis(50));
+            // SAFETY: signal 0 is only a question.
+            unsafe { libc::kill(command, 0) != 0 }
+        };
+        assert!((0..100).any(|_| gone()), "its command still runs");
     }
 
     #[test]

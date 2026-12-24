@@ -12,5 +12,5 @@ When given a question:
 4. Say what you don't know. A clear "no source for X" beats a confident guess.
 
 Keep findings tight: the answer first, then the evidence. Mark anything that
-needs a second opinion for the extension-owned `fact-checker`; core does not
-dispatch that child automatically.
+needs a second opinion from the `fact-checker`; Ocean does not start that agent
+by itself.

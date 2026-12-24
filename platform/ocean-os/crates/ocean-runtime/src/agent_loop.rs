@@ -1227,10 +1227,6 @@ pub async fn run_agent_with_history(
                     };
                     let ev = match ev {
                         Ok(ev) => ev,
-                        // The provider maps a cancel-token trip to `Error::Cancelled`;
-                        // normalize it to the agent-level `Cancelled` so callers see a
-                        // single cancellation type regardless of where it tripped.
-                        Err(ocean_protocol::Error::Cancelled) => return Err(AgentError::Cancelled),
                         Err(ocean_protocol::Error::Http(ref e))
                             if e.is_timeout() && !e.is_connect() =>
                         {
@@ -2173,6 +2169,8 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
     match config.permission.check("native_cli", &args).await {
         PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        // A cancel answers the open question with a refusal.
+        PermissionDecision::Deny { .. } if is_cancelled(config) => Err(AgentError::Cancelled),
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
@@ -2616,38 +2614,57 @@ pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 /// `ToolExecutionEnd` event — only the copy retained in the model transcript is
 /// bounded.
 fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
-    content
-        .into_iter()
-        .map(|c| match c {
-            Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
-                // Truncate at the last char boundary at or before the cap.
-                let mut end = MAX_TOOL_RESULT_BYTES;
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let elided = text.len() - end;
-                let mut truncated = text[..end].to_string();
-                truncated.push_str(&format!(
-                    "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
-                ));
-                Content::Text { text: truncated }
+    let capped = content.into_iter().map(|c| match c {
+        Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
+            // Truncate at the last char boundary at or before the cap.
+            let mut end = MAX_TOOL_RESULT_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
             }
-            Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
-                // Drop the oversized payload from the transcript, leaving a clear
-                // marker. We don't try to re-encode/resize the image here — the
-                // goal is purely to bound the bytes the model re-sends each round.
-                let bytes = data.len();
-                Content::Text {
-                    text: format!(
-                        "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
+            let elided = text.len() - end;
+            let mut truncated = text[..end].to_string();
+            truncated.push_str(&format!(
+                "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
+            ));
+            Content::Text { text: truncated }
+        }
+        Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
+            // Drop the oversized payload from the transcript, leaving a clear
+            // marker. We don't try to re-encode/resize the image here — the
+            // goal is purely to bound the bytes the model re-sends each round.
+            let bytes = data.len();
+            Content::Text {
+                text: format!(
+                    "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
                          {MAX_TOOL_RESULT_IMAGE_BYTES}-byte tool-result image cap; \
                          full image shown in UI]"
-                    ),
-                }
+                ),
             }
-            other => other,
-        })
-        .collect()
+        }
+        other => other,
+    });
+    separate_texts(capped)
+}
+
+/// Put every text of a tool result on a line of its own: most requests hold them
+/// as one text, with nothing between them, and a link would run into the next
+/// word. A text that shows nothing is left out, because Anthropic refuses it.
+fn separate_texts(content: impl Iterator<Item = Content>) -> Vec<Content> {
+    let mut line_is_open = false;
+    let mut separated = Vec::new();
+    for mut part in content {
+        if let Content::Text { text } = &mut part {
+            if text.trim().is_empty() {
+                continue;
+            }
+            if line_is_open && !text.starts_with('\n') {
+                text.insert(0, '\n');
+            }
+            line_is_open = !text.ends_with('\n');
+        }
+        separated.push(part);
+    }
+    separated
 }
 
 /// Append a bounded result's model-visible continuation or recovery footer
@@ -3390,6 +3407,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        let token = CancellationToken::new();
+        token.cancel();
+        denied.stream_options.cancel = Some(token);
+        let cancelled = approve_native_relaunch(&denied, 2).await;
+        assert!(matches!(cancelled, Err(AgentError::Cancelled)));
 
         // Non-native rounds are never gated here.
         let plain = AgentConfig::new(
@@ -5076,6 +5098,30 @@ mod tests {
     }
 
     #[test]
+    fn every_text_of_a_tool_result_has_a_line_of_its_own() {
+        let image = |bytes| Content::Image {
+            data: "A".repeat(bytes),
+            mime_type: "image/png".into(),
+        };
+        let kept = cap_tool_content(vec![
+            Content::text("Saved to https://host/shot.png"),
+            image(MAX_TOOL_RESULT_IMAGE_BYTES + 1),
+            Content::text("[link] Report: https://host/r"),
+            Content::text(" \n"),
+            image(8),
+            Content::text("Done\n"),
+            Content::text("[file]"),
+        ]);
+        assert_eq!(kept.len(), 6, "all but the text that shows nothing");
+        let text: String = kept.iter().filter_map(Content::as_text).collect();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "Saved to https://host/shot.png");
+        assert!(lines[1].starts_with("[image omitted: "), "{text}");
+        let rest = ["[link] Report: https://host/r", "Done", "[file]"];
+        assert_eq!(lines[2..], rest);
+    }
+
+    #[test]
     fn cap_tool_content_bounds_oversized_image() {
         // A tool that returns a huge image (e.g. a multi-MB screenshot or a
         // binary blob) must not pass through uncapped — that's the OOM / token
@@ -5220,6 +5266,31 @@ mod tests {
             matches!(err, AgentError::Cancelled),
             "expected AgentError::Cancelled, got {err:?}"
         );
+    }
+
+    /// The token can trip while a provider prepares its request. The provider
+    /// then reports the cancel itself, before the loop looks at the token again.
+    #[tokio::test]
+    async fn a_cancel_inside_the_provider_is_a_cancelled_run() {
+        struct CancelledWhileOpening;
+        #[async_trait]
+        impl Provider for CancelledWhileOpening {
+            async fn stream(
+                &self,
+                _model: &Model,
+                _context: &Context,
+                options: &StreamOptions,
+            ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+                options.cancel.as_ref().unwrap().cancel();
+                Err(ocean_protocol::Error::Cancelled)
+            }
+        }
+        let mut cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(Arc::new(CancelledWhileOpening));
+        cfg.stream_options.cancel = Some(CancellationToken::new());
+
+        let err = run_agent(&cfg, user("hello"), None).await.err();
+        assert!(matches!(err, Some(AgentError::Cancelled)), "{err:?}");
     }
 
     /// Events the loop emits before the first provider round (UserMessage,

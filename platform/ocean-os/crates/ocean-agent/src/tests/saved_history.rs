@@ -667,6 +667,7 @@ fn a_restart_keeps_a_second_copy_with_rows_of_its_own() {
             false,
             None,
             None,
+            None,
         );
     });
     // The sweep saves the newest copy without opening the session by its id.

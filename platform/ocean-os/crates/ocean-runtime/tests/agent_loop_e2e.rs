@@ -3317,7 +3317,7 @@ async fn unknown_tool_hint_is_advisory_and_never_runs_the_suggestion() {
     );
     assert_eq!(
         texts[1],
-        "Nothing was run. Did you mean `gated`? Call again using one exact tool name that was offered."
+        "\nNothing was run. Did you mean `gated`? Call again using one exact tool name that was offered."
     );
     let (is_error, texts) = tool_result(&run.messages, "call-far");
     assert!(is_error);

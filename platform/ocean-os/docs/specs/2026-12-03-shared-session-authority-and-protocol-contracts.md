@@ -12,7 +12,7 @@ It is a contract, not a shipped workflow. The types are in `ocean-agent-sdk`; th
 
 - Upstream: [oh-my-pi](https://github.com/can1357/oh-my-pi) `packages/wire/src/index.ts` (`@oh-my-pi/pi-wire`), audited revision `03c48d073bd4849726cc14750b5aecfa310bdf26` as recorded in [`NOTICE.md`](../../NOTICE.md). MIT; Copyright (c) 2025 Mario Zechner, Copyright (c) 2025-2026 Can Bölük.
 - What is adapted: the hub topology (one authoritative host, guests never peer), view versus control links (a link without a write token joins read-only; the host marks the peer read-only and rejects its mutating frames), host-only session mutation, and a bounded guest command set.
-- What is not ported: OMP's peer-scoped `agent-cmd` (chat/kill/revive over named subagents), `ui-request`/`ui-response` guest prompts, `fetch-transcript`, the `bus` mirror, and the AES-GCM envelope and relay framing. Worker lifecycle and orchestration are extension-owned in Ocean ([`../AGENTS.md`](../AGENTS.md)); guests answering a host's `ask` is a separate decision; encryption is a transport concern named below, not a wire DTO.
+- What is not ported: OMP's peer-scoped `agent-cmd` (chat/kill/revive over named subagents), `ui-request`/`ui-response` guest prompts, `fetch-transcript`, the `bus` mirror, and the AES-GCM envelope and relay framing. Tasks between sessions have their own design in Ocean ([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)), and worker graphs belong to extensions; guests answering a host's `ask` is a separate decision; encryption is a transport concern named below, not a wire DTO.
 - No source is copied. The Rust module is idiomatic Ocean code written from the audited behavior.
 
 ## Reconciliation with what exists

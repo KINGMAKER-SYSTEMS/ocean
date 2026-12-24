@@ -66,7 +66,7 @@ async fn admitted(runtime: &AgentRuntime) -> (SessionOperationLease, RequestId) 
     let agent = Some("builder".to_owned());
     runtime
         .record_new_provenanced_turn_started_with_lease(
-            &lease, request_id, "hello", "/", client, agent, false, None, None,
+            &lease, request_id, "hello", "/", client, agent, false, None, None, None,
         )
         .unwrap();
     (lease, request_id)

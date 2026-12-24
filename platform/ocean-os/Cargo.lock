@@ -3580,6 +3580,7 @@ dependencies = [
  "chromiumoxide",
  "futures",
  "libc",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3587,6 +3588,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "tungstenite 0.28.0",
 ]
 
 [[package]]

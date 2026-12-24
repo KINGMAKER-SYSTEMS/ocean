@@ -94,6 +94,7 @@ async fn compact_session_hides_older_rows_behind_a_summary_and_keeps_them_all() 
         false,
         None,
         None,
+        None,
     );
     marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(220);
     session::save(&rt.config_dir, &marked).unwrap();
@@ -283,6 +284,7 @@ async fn compact_session_starts_a_history_that_only_grows() {
         None,
         None,
         false,
+        None,
         None,
         None,
     );

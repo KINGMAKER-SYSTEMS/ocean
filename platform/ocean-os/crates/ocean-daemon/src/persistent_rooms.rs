@@ -34,8 +34,8 @@ use uuid::Uuid;
 use super::room_retirement;
 use super::{
     build_room_prompt_control, core_sid, emit_session_changed, record_prompt_result,
-    resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DurableTurnGuard,
-    PermissionDecisionBody, PermissionId, SSE_KEEPALIVE_INTERVAL,
+    resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DecisionProof,
+    DurableTurnGuard, PermissionDecisionBody, PermissionId, SSE_KEEPALIVE_INTERVAL,
 };
 use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
@@ -4288,6 +4288,7 @@ pub(super) async fn spawn_room_agent_turn(
                 None,
                 false,
                 None,
+                None,
             ) {
                 Ok(guard) => {
                     durable = Some(guard);
@@ -5698,8 +5699,9 @@ fn stale_permission(error: &'static str) -> (StatusCode, Json<serde_json::Value>
 /// body names the exact pending request (`permission_id`, optional `tool`).
 /// Anything but the run's current pending request (stale, already decided,
 /// another tool) is a 409 that leaves every waiter untouched, so a retried or
-/// double-clicked Allow can never approve a later request and AllowSession only
-/// applies to the request the owner saw. The run's daemon-held token then binds
+/// double-clicked Allow can never approve a later request. AllowSession is taken
+/// for the request the owner saw and then covers its tool until the run ends. The
+/// run's daemon-held token then binds
 /// the decision to that waiter through the same authority as
 /// `/v1/permissions/{id}/decision`.
 pub(super) async fn room_agent_run_permission(
@@ -5763,7 +5765,7 @@ pub(super) async fn room_agent_run_permission(
         &state,
         permission_id,
         body.decision,
-        Some(&token),
+        DecisionProof::Token(Some(&token)),
         body.by_person,
     )
     .await;
@@ -11813,6 +11815,7 @@ env = { FIXTURE = "1" }
                 },
                 sender: Some(tx),
                 decision_token: Some(token.into()),
+                always_allowed: None,
             },
         );
         (permission_id, rx)
@@ -11922,7 +11925,7 @@ env = { FIXTURE = "1" }
         assert_eq!(status, StatusCode::OK);
         assert!(matches!(
             second_rx.try_recv(),
-            Ok(ocean_runtime::PermissionDecision::AllowSession)
+            Ok(ocean_runtime::PermissionDecision::Allow)
         ));
         // A double click replays nothing.
         let (status, _) = decide(run_decision(

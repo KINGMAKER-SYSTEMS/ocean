@@ -55,15 +55,29 @@ All exposed to the agent, permission-gated except the read-only ones:
 | Tool | Permission | What it does |
 |---|---|---|
 | `browser_navigate` | ✅ prompts | Go to a URL |
-| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint`. Shorter for small models; `truncated` says how much there was |
+| `browser_read_page` | read-only | Structured read of the page and its frames: title, URL, interactive elements (each with a `ref`), text, `visual_hint`. In parts sized to the model: `truncated` says how much there is, `from` goes on, `find` searches |
 | `browser_screenshot` | read-only | JPEG of the page (for visual pages / canvas / video), at most 1280 pixels wide, with the factor that turns image pixels into click coordinates |
-| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
+| `browser_click` | ✅ prompts | Click by `ref` (from read_page, also in a frame) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
 | `browser_type` | ✅ prompts | Type into the focused element |
 | `browser_key` | ✅ prompts | Press a key or combo (Enter, Tab, Ctrl+A, …); an unknown name is an error |
 | `browser_scroll` | read-only | Scroll by a pixel delta |
 | `browser_eval_js` | ✅ prompts | Run JS in the page |
 | `browser_console` | read-only | Recent console output |
 | `browser_network` | read-only | Recent network requests (resource timings) |
+| `browser_capture_network` | prompts in the shared browser | Keep the requests of every tab from now on, with their text and JSON |
+| `browser_captured_requests`, `browser_response_body` | read-only | List those requests; read what one brought back |
+| `browser_downloads` | read-only | The files the browser has downloaded, with their paths. Waits up to 30 seconds for those still running |
+| `browser_enable_downloads` | ✅ prompts | Put files into another folder than the usual one |
+
+Every tool that acts on a page takes an optional `tab`, an id from
+`browser_list_tabs`. Without it the tool acts on the active tab.
+
+The shared browser (the default) is also yours, so your own tabs stay behind a
+prompt. A read-only tool only reaches a tab that Ocean opened, switched to, acted
+on or had as its active one; for any other it answers that `browser_switch_tab`,
+which prompts, goes there. Starting a network capture prompts, because it keeps
+what every tab loads. In a private or a leased browser every tab is Ocean's, and
+neither rule applies.
 
 Perception is **hybrid**: prefer `browser_read_page` (cheap, precise); when it
 reports `visual_hint: true` (canvas/video) or isn't enough, use
@@ -87,7 +101,6 @@ note. When browser work ends it emits `active: false` and focus releases.
   `Runtime.consoleAPICalled` listener is the richer follow-up.
 - `browser_read_page` is blind to canvas/video content — use
   `browser_screenshot` + x/y clicks there.
-- One tab at a time (the active page). Multi-tab orchestration is a follow-up.
 
 ## Setup snags & gotchas (learned the hard way)
 

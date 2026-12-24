@@ -251,6 +251,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
                 "cwd": root,
                 "client_type": "test",
                 "max_turns": max_turns,
+                "message_id": uuid::Uuid::new_v4(),
             }))
             .send()
             .await
@@ -287,6 +288,34 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
                 .all(|round| round.system_and_tools == rounds[0].system_and_tools),
             "the system prompt and the tools must stay the same in every round"
         );
+
+        // The message has ended once the turn has given its session up.
+        let message = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let message: Value = client
+                    .get(format!("{base}/v1/messages/{turn_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if message["state"] != "running" {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the message should end");
+        // Stopped at a limit is still `done`; the stop reason tells the caller.
+        assert_eq!(message["state"], "done", "{message}");
+        assert_eq!(message["reason"], Value::Null, "{message}");
+        let result = &message["result"];
+        assert_eq!(result["stop_reason"], expected_stop_reason, "{message}");
+        assert_eq!(result["model_rounds"], expected_rounds, "{message}");
 
         let detail: Value = client
             .get(format!("{base}/v1/sessions/{session_id}"))

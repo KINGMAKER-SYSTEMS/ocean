@@ -16,7 +16,7 @@ impl AgentTool for BrowserClickTool {
         "browser_click"
     }
     fn description(&self) -> &str {
-        "Click an element. Provide `ref` (a selector from browser_read_page) for precise clicks, OR `x`/`y` viewport coordinates for visual pages."
+        "Click an element. Provide `ref` (a selector from browser_read_page) for precise clicks, also in frames and off the screen, OR `x`/`y` viewport coordinates for visual pages."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -24,7 +24,8 @@ impl AgentTool for BrowserClickTool {
             "properties": {
                 "ref": { "type": "string", "description": "CSS selector from browser_read_page" },
                 "x": { "type": "number" },
-                "y": { "type": "number" }
+                "y": { "type": "number" },
+                "tab": super::tab_parameter()
             }
         })
     }
@@ -35,7 +36,7 @@ impl AgentTool for BrowserClickTool {
         #[cfg(feature = "legacy-chromium")]
         {
             if let Some(r) = args.get("ref").and_then(|v| v.as_str()) {
-                let browser = self.ctx.lazy.get().await?;
+                let browser = self.ctx.page(&args).await?;
                 let before = page_state(&browser, Some(r)).await;
                 browser.click_selector(r).await.map_err(|e| e.to_string())?;
                 Ok(result_with_delta(&browser, Some(r), before, format!("clicked {r}")).await)
@@ -43,7 +44,7 @@ impl AgentTool for BrowserClickTool {
                 args.get("x").and_then(|v| v.as_f64()),
                 args.get("y").and_then(|v| v.as_f64()),
             ) {
-                let browser = self.ctx.lazy.get().await?;
+                let browser = self.ctx.page(&args).await?;
                 let before = page_state(&browser, None).await;
                 browser.click_xy(x, y).await.map_err(|e| e.to_string())?;
                 Ok(result_with_delta(&browser, None, before, format!("clicked ({x},{y})")).await)
@@ -72,7 +73,11 @@ impl AgentTool for BrowserTypeTool {
         "Type text into the currently focused element (real keystrokes). Click an input first."
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] })
+        json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" }, "tab": super::tab_parameter() },
+            "required": ["text"]
+        })
     }
     fn requires_permission(&self) -> bool {
         true
@@ -84,7 +89,7 @@ impl AgentTool for BrowserTypeTool {
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'text'")?;
-            let browser = self.ctx.lazy.get().await?;
+            let browser = self.ctx.page(&args).await?;
             let before = page_state(&browser, None).await;
             browser.type_text(text).await.map_err(|e| e.to_string())?;
             let done = format!("typed {} chars", text.len());
@@ -112,7 +117,11 @@ impl AgentTool for BrowserKeyTool {
          Names are not case-sensitive. To type text use browser_type."
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": { "key": { "type": "string" } }, "required": ["key"] })
+        json!({
+            "type": "object",
+            "properties": { "key": { "type": "string" }, "tab": super::tab_parameter() },
+            "required": ["key"]
+        })
     }
     fn requires_permission(&self) -> bool {
         true
@@ -124,7 +133,7 @@ impl AgentTool for BrowserKeyTool {
                 .get("key")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'key'")?;
-            let browser = self.ctx.lazy.get().await?;
+            let browser = self.ctx.page(&args).await?;
             let before = page_state(&browser, None).await;
             browser.press_key(key).await.map_err(|e| e.to_string())?;
             Ok(result_with_delta(&browser, None, before, format!("pressed {key}")).await)
@@ -152,7 +161,11 @@ impl AgentTool for BrowserScrollTool {
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": { "dx": { "type": "number", "default": 0 }, "dy": { "type": "number", "default": 600 } }
+            "properties": {
+                "dx": { "type": "number", "default": 0 },
+                "dy": { "type": "number", "default": 600 },
+                "tab": super::tab_parameter()
+            }
         })
     }
     fn requires_permission(&self) -> bool {
@@ -163,7 +176,7 @@ impl AgentTool for BrowserScrollTool {
         {
             let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(600.0);
-            let browser = self.ctx.lazy.get().await?;
+            let browser = self.ctx.page_to_read(&args).await?;
             let before = page_state(&browser, None).await;
             browser.scroll_by(dx, dy).await.map_err(|e| e.to_string())?;
             Ok(result_with_delta(&browser, None, before, format!("scrolled ({dx},{dy})")).await)
