@@ -14,13 +14,10 @@ const MAX_MISSING_LISTED: usize = 10;
 /// Names longer than this are never compared (bounded work per call).
 const MAX_NAME_CHARS: usize = 128;
 
-/// Up to three offered tool names close to `name`, closest first.
+/// Up to three offered names close to `name`, closest first.
 /// Case-insensitive edit distance within `max(2, len / 4)`, or 1 for names
 /// shorter than four characters (short names are otherwise near everything).
-pub(crate) fn closest_tool_names<'a>(
-    name: &str,
-    offered: impl IntoIterator<Item = &'a str>,
-) -> Vec<&'a str> {
+pub fn closest_names<'a>(name: &str, offered: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Vec::new();
     }
@@ -50,7 +47,7 @@ pub(crate) fn unknown_tool_hint<'a>(
     name: &str,
     offered: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    let close = closest_tool_names(name, offered);
+    let close = closest_names(name, offered);
     if close.is_empty() {
         return None;
     }
@@ -134,9 +131,9 @@ mod tests {
     #[test]
     fn short_names_only_match_one_edit_away() {
         let short = ["ls", "rm", "cd", "cat", "grep"];
-        assert_eq!(closest_tool_names("lx", short), vec!["ls"]);
-        assert_eq!(closest_tool_names("ct", short), vec!["cat", "cd"]);
-        assert!(closest_tool_names("xy", short).is_empty());
+        assert_eq!(closest_names("lx", short), vec!["ls"]);
+        assert_eq!(closest_names("ct", short), vec!["cat", "cd"]);
+        assert!(closest_names("xy", short).is_empty());
     }
 
     const OFFERED: [&str; 6] = [
@@ -151,18 +148,18 @@ mod tests {
     #[test]
     fn close_names_are_suggested_closest_first() {
         assert_eq!(
-            closest_tool_names("browser_clik", OFFERED),
+            closest_names("browser_clik", OFFERED),
             vec!["browser_click"]
         );
-        assert_eq!(closest_tool_names("Bash", OFFERED), vec!["bash"]);
-        assert_eq!(closest_tool_names("raed", OFFERED), vec!["read"]);
+        assert_eq!(closest_names("Bash", OFFERED), vec!["bash"]);
+        assert_eq!(closest_names("raed", OFFERED), vec!["read"]);
     }
 
     #[test]
     fn unrelated_or_huge_names_get_no_suggestion() {
-        assert!(closest_tool_names("deploy_production", OFFERED).is_empty());
-        assert!(closest_tool_names("", OFFERED).is_empty());
-        assert!(closest_tool_names(&"a".repeat(10_000), OFFERED).is_empty());
+        assert!(closest_names("deploy_production", OFFERED).is_empty());
+        assert!(closest_names("", OFFERED).is_empty());
+        assert!(closest_names(&"a".repeat(10_000), OFFERED).is_empty());
         assert!(unknown_tool_hint("deploy_production", OFFERED).is_none());
         assert!(unknown_tool_hint("bash", std::iter::empty()).is_none());
     }
@@ -170,7 +167,7 @@ mod tests {
     #[test]
     fn at_most_three_suggestions() {
         let offered = ["aa", "ab", "ac", "ad", "ae"];
-        assert_eq!(closest_tool_names("a", offered).len(), 3);
+        assert_eq!(closest_names("a", offered).len(), 3);
     }
 
     #[test]
