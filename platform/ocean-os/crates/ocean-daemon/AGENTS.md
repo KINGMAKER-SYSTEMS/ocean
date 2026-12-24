@@ -676,8 +676,9 @@ target.
   accepted error answers.
 - `POST /v1/extensions/install` and `POST /v1/extensions/{id}/trust`, `/enable`
   and `/disable` are the only routes that change extensions, and only a terminal
-  on this machine may use them: they need the operator key, a loopback peer and
-  a loopback `Host`. `main` serves the router with
+  on this machine may use them: they need the operator key, a loopback peer, a
+  loopback `Host` and no mark of a relaying proxy. A plain TCP forward leaves none,
+  so behind one only the key decides. `main` serves the router with
   `into_make_service_with_connect_info` for that; without a known peer they
   refuse. After a commit the answer waits for the supervisor: 200 when its
   services are as committed, otherwise 202. `AppState::extension_changes` tracks
@@ -697,7 +698,7 @@ target.
   Issue #44 owns this two-file reader/devlog repair and synthetic type/replacement
   fixtures. That entry admission repair preserves digest/schema/lock/platform
   behavior and adds no registry writer, marker creation, journal or routes.
-- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, any other recorded package reset, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
+- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, any other recorded package reset except a disable that leaves another scope on, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
 - One task runs every supervisor pass from one queue, for project and registry
   changes alike. A pass reports the registry revision it read, also when nothing
   is enabled there, and replaces only services whose own descriptor or package
@@ -707,6 +708,16 @@ target.
   remove) before it queues, so disable and enable without a pass in between
   still end the old activation. The change routes call it after every commit, and
   after a refusal that shows a registry which no pass has read yet.
+- Every wait of the supervisor has a limit, so no service and no change can block
+  it for good. A pass waits up to `RECONCILE_TIMEOUT` for a registry that a change
+  holds, and up to `STOP_TIMEOUT` for a service that it asked to stop. A service
+  that takes longer stays owned, makes its package incomplete, and is not waited
+  for again. Services listen to a child of the supervisor's cancellation, so a
+  shutdown reaches them while a pass waits; `shutdown` waits up to
+  `SUPERVISOR_SHUTDOWN_TIMEOUT` for the supervisor.
+- `spawn_service` must not use `pre_exec` on macOS. With it, std forks and waits on
+  a status pipe that a service started at the same moment can inherit, and that
+  start then blocks its thread for the other service's whole life.
 - A service owns its package from its spawn until its `CleanupProof` is
   `Proven`. A task that died, or a cleanup that never succeeds, keeps the package
   refused for update and remove until the daemon restarts. A pass counts from

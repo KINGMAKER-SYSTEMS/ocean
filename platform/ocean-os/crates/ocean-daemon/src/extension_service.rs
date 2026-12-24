@@ -48,7 +48,7 @@ use super::{
     extension_registry::{
         env_secret_source, read_service_activation_generation, reserved_child_environment_name,
         transaction::{ActivitySnapshot, ServiceActivity},
-        valid_child_environment_name, SecretBinding, ServiceActivation,
+        valid_child_environment_name, SecretBinding, ServiceActivation, StateError,
     },
 };
 
@@ -59,8 +59,11 @@ const ACK_WINDOW_MAX: usize = OUTBOUND_MAX_MESSAGES;
 const ACK_WINDOW_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const GROUP_TERM_TIMEOUT: Duration = Duration::from_secs(2);
 const GROUP_KILL_TIMEOUT: Duration = Duration::from_secs(2);
-const REGISTRY_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a pass or the shutdown waits for a service that was asked to stop.
+/// One that has to be killed takes about 8 s, and a pass has to answer within
+/// `RECONCILE_TIMEOUT`.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONCILE_RETRY_INITIAL: Duration = Duration::from_millis(500);
 const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
@@ -377,13 +380,14 @@ struct RestartHistory {
 }
 
 struct ManagedService {
-    key: ServiceKey,
     descriptor: ServiceDescriptor,
     cancel: CancellationToken,
     stop_reason: Arc<std::sync::Mutex<ShutdownReason>>,
+    /// Set when it is asked to stop: until when somebody waits for it.
+    stop_by: Option<tokio::time::Instant>,
     history: Arc<std::sync::Mutex<RestartHistory>>,
     cleanup_proof: Arc<CleanupProof>,
-    task: JoinHandle<bool>,
+    task: JoinHandle<()>,
 }
 
 struct RetainedCleanup {
@@ -499,12 +503,18 @@ fn requested_stop_reason(reason: &std::sync::Mutex<ShutdownReason>) -> ShutdownR
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn request_service_stop(managed: &ManagedService, reason: ShutdownReason) {
+/// The first request counts, so nobody waits again for a service that did not
+/// stop in time.
+fn request_service_stop(managed: &mut ManagedService, reason: ShutdownReason) {
+    if managed.stop_by.is_some() {
+        return;
+    }
     *managed
         .stop_reason
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = reason;
     managed.cancel.cancel();
+    managed.stop_by = Some(tokio::time::Instant::now() + STOP_TIMEOUT);
 }
 
 /// One queued pass. Project and registry changes share the queue, and one task
@@ -544,6 +554,8 @@ impl ReconcileReport {
 #[derive(Clone, Copy, Default)]
 struct PackageGeneration {
     number: u64,
+    /// `number` after the last change that also ended the restart history.
+    history: u64,
     reason: Option<ActivationReset>,
 }
 
@@ -615,6 +627,9 @@ impl Drop for ReconcilePass {
 pub(crate) enum ActivationReset {
     /// The package was disabled or removed.
     Disabled,
+    /// It was disabled in one scope and goes on in another. This alone keeps
+    /// the restart history: it is no reason to try a failing service again.
+    Narrowed,
     /// Its trust changed, or it was updated.
     Reconfigured,
 }
@@ -739,6 +754,9 @@ impl ExtensionSupervisor {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation = generations.entry(package_id.to_owned()).or_default();
         generation.number += 1;
+        if reason != ActivationReset::Narrowed {
+            generation.history = generation.number;
+        }
         generation.reason = Some(reason);
     }
 
@@ -789,64 +807,84 @@ impl ExtensionSupervisor {
         *self.root_task.lock().await = Some(task);
     }
 
+    /// Read what should run. A change holds the registry while it checks and
+    /// saves packages, so a pass waits for it.
     async fn load_activations(
-        config_dir: PathBuf,
-        projects: HashSet<Uuid>,
+        &self,
+        config_dir: &Path,
+        projects: &HashSet<Uuid>,
     ) -> Result<(u64, Vec<ServiceActivation>), ProjectSnapshotError> {
-        let load = tokio::task::spawn_blocking(move || {
-            read_service_activation_generation(&config_dir, &projects)
-        });
-        match tokio::time::timeout(REGISTRY_LOAD_TIMEOUT, load).await {
-            Ok(Ok(Ok(loaded))) => Ok(loaded),
-            Ok(Ok(Err(error))) => {
-                tracing::warn!(reason = error.code(), "extension reconciliation blocked");
-                Err(ProjectSnapshotError::RegistryUnavailable)
+        let load = async {
+            loop {
+                let (config_dir, projects) = (config_dir.to_path_buf(), projects.clone());
+                let read = tokio::task::spawn_blocking(move || {
+                    read_service_activation_generation(&config_dir, &projects)
+                });
+                match read.await {
+                    Ok(Ok(loaded)) => return Ok(loaded),
+                    Ok(Err(StateError::LockBusy)) => {}
+                    Ok(Err(error)) => return Err(error.code()),
+                    Err(_) => return Err("registry_reader_failed"),
+                }
             }
-            Ok(Err(_)) => {
-                tracing::warn!(
-                    reason = "registry_reader_failed",
-                    "extension reconciliation blocked"
-                );
-                Err(ProjectSnapshotError::RegistryUnavailable)
-            }
-            Err(_) => {
-                tracing::warn!(
-                    reason = "registry_reader_timeout",
-                    "extension reconciliation blocked"
-                );
-                Err(ProjectSnapshotError::RegistryUnavailable)
-            }
-        }
+        };
+        let loaded = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(ProjectSnapshotError::SupervisorUnavailable),
+            loaded = tokio::time::timeout(RECONCILE_TIMEOUT, load) => loaded,
+        };
+        loaded
+            .unwrap_or(Err("registry_reader_timeout"))
+            .map_err(|reason| {
+                tracing::warn!(reason, "extension reconciliation blocked");
+                ProjectSnapshotError::RegistryUnavailable
+            })
     }
 
-    async fn stop_managed(
+    /// Wait for every service that was asked to stop, each until its own limit.
+    /// `true` says that it is proved gone. One that still runs after its limit
+    /// stays in `services`: it keeps its owner, and no later pass waits for it.
+    async fn join_stopping(
         &self,
-        managed: ManagedService,
-        reason: ShutdownReason,
-    ) -> Result<(), ProjectSnapshotError> {
-        let key = managed.key.clone();
-        request_service_stop(&managed, reason);
-        match managed.task.await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(_) => {
-                tracing::warn!(
-                    reason = "service_task_failed",
-                    "extension service task failed"
-                );
+        services: &mut BTreeMap<ServiceKey, ManagedService>,
+    ) -> Vec<(ServiceKey, bool)> {
+        let stopping: Vec<_> = services
+            .iter()
+            .filter_map(|(key, managed)| Some((key.clone(), managed.stop_by?)))
+            .collect();
+        let mut stops = Vec::with_capacity(stopping.len());
+        for (key, stop_by) in stopping {
+            let Some(managed) = services.get_mut(&key) else {
+                continue;
+            };
+            match tokio::time::timeout_at(stop_by, &mut managed.task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    tracing::warn!(
+                        reason = "service_task_failed",
+                        "extension service task failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        reason = "service_stop_timeout",
+                        "extension service did not stop in time"
+                    );
+                    stops.push((key, false));
+                    continue;
+                }
             }
-        }
-        // A retry may already have consumed the returned authority before
-        // this old false result is joined. Classify its exact owner's proof,
-        // never the current presence/absence of a same-key retained row.
-        match managed.cleanup_proof.get() {
-            CleanupProgress::Proven => Ok(()),
-            CleanupProgress::Retained => Err(ProjectSnapshotError::CleanupIncomplete),
-            CleanupProgress::Unknown => {
-                self.failed_stops.lock().await.insert(key);
-                Err(ProjectSnapshotError::CleanupIncomplete)
+            // Only this owner's proof counts. A retry may already have finished
+            // the cleanup that its task left behind, and a retained row with the
+            // same key can belong to another one.
+            let progress = managed.cleanup_proof.get();
+            if progress == CleanupProgress::Unknown {
+                self.failed_stops.lock().await.insert(key.clone());
             }
+            services.remove(&key);
+            stops.push((key, progress == CleanupProgress::Proven));
         }
+        stops
     }
 
     #[cfg(test)]
@@ -881,12 +919,9 @@ impl ExtensionSupervisor {
         generation: u64,
     ) -> ManagedService {
         let descriptor = ServiceDescriptor::from_activation(&activation, generation);
-        let key = ServiceKey {
-            package_id: activation.package_id.clone(),
-            service_id: activation.service_id.clone(),
-        };
-        let task_key = key.clone();
-        let cancel = CancellationToken::new();
+        let key = RuntimeStatusCache::key(&activation);
+        // A shutdown reaches it at once, also while a pass waits for something.
+        let cancel = self.cancel.child_token();
         let task_cancel = cancel.clone();
         let stop_reason = Arc::new(std::sync::Mutex::new(ShutdownReason::DaemonStopping));
         let task_stop_reason = Arc::clone(&stop_reason);
@@ -914,7 +949,7 @@ impl ExtensionSupervisor {
             .await
             else {
                 task_cleanup_proof.set(CleanupProgress::Proven);
-                return true;
+                return;
             };
 
             // The task that owns the completed service immediately consumes
@@ -923,23 +958,21 @@ impl ExtensionSupervisor {
             // complete, so no JoinHandle can hide a surviving process group.
             if authority.cleanup().await {
                 task_cleanup_proof.set(CleanupProgress::Proven);
-                true
             } else {
                 let mut retained = retained_cleanup.lock().await;
                 retained.push(RetainedCleanup {
-                    key: task_key,
+                    key,
                     authority,
                     cleanup_proof: Arc::clone(&task_cleanup_proof),
                 });
                 task_cleanup_proof.set(CleanupProgress::Retained);
-                false
             }
         });
         ManagedService {
-            key,
             descriptor,
             cancel,
             stop_reason,
+            stop_by: None,
             history,
             cleanup_proof,
             task,
@@ -966,8 +999,7 @@ impl ExtensionSupervisor {
             .clone();
         let generation =
             |package_id: &str| generations.get(package_id).copied().unwrap_or_default();
-        let (revision, activations) =
-            Self::load_activations(config_dir.to_path_buf(), projects.clone()).await?;
+        let (revision, activations) = self.load_activations(config_dir, projects).await?;
         let mut desired = BTreeMap::new();
         for activation in activations {
             let key = ServiceKey {
@@ -978,8 +1010,11 @@ impl ExtensionSupervisor {
         }
 
         // Start every obsolete owner's bounded cleanup before joining one.
-        let mut stale = Vec::new();
-        for (key, managed) in services.iter() {
+        let mut histories = Vec::new();
+        for (key, managed) in services.iter_mut() {
+            if managed.stop_by.is_some() {
+                continue;
+            }
             let generation = generation(&key.package_id);
             let activation = desired.get(key);
             if activation.is_some_and(|activation| {
@@ -997,30 +1032,28 @@ impl ExtensionSupervisor {
                 ShutdownReason::Reconfigure
             };
             request_service_stop(managed, reason);
-            stale.push((key.clone(), reason));
+            histories.push((
+                key.clone(),
+                PendingRestartHistory {
+                    package_digest: managed.descriptor.package_digest.clone(),
+                    generation: managed.descriptor.generation,
+                    history: Arc::clone(&managed.history),
+                },
+            ));
         }
+        self.pending_histories.lock().await.extend(histories);
         let mut stopped_packages = BTreeSet::new();
-        for (key, reason) in stale {
-            if let Some(managed) = services.remove(&key) {
-                self.pending_histories.lock().await.insert(
-                    key.clone(),
-                    PendingRestartHistory {
-                        package_digest: managed.descriptor.package_digest.clone(),
-                        generation: managed.descriptor.generation,
-                        history: Arc::clone(&managed.history),
-                    },
-                );
-                if self.stop_managed(managed, reason).await.is_ok() {
-                    stopped_packages.insert(key.package_id);
-                } else {
-                    unproven.insert(key);
-                }
+        for (key, proven) in self.join_stopping(services).await {
+            if proven {
+                stopped_packages.insert(key.package_id);
+            } else {
+                unproven.insert(key);
             }
         }
         // Restart history survives a changed scope and a delayed cleanup, but
-        // not a disabled service, a new digest or a reset.
+        // not a disabled service, a new digest or a reset that ends it.
         self.pending_histories.lock().await.retain(|key, pending| {
-            pending.generation == generation(&key.package_id).number
+            pending.generation >= generation(&key.package_id).history
                 && desired
                     .get(key)
                     .is_some_and(|activation| pending.package_digest == activation.package_digest)
@@ -1104,35 +1137,30 @@ impl ExtensionSupervisor {
                 }
             }
         }
-        // Broadcast cancellation to every owner before awaiting any one group.
-        // Each bounded cleanup then progresses concurrently; a slow first
-        // service cannot consume the whole daemon shutdown budget while later
-        // services remain running.
-        for managed in services.values() {
+        // Every service saw the cancellation at once, so the cleanups run side
+        // by side.
+        for managed in services.values_mut() {
             request_service_stop(managed, ShutdownReason::DaemonStopping);
         }
-        for (_, managed) in services {
-            let _ = self
-                .stop_managed(managed, ShutdownReason::DaemonStopping)
-                .await;
-        }
+        self.join_stopping(&mut services).await;
     }
 
     pub(crate) async fn shutdown(&self) {
         self.cancel.cancel();
-        let deadline = tokio::time::Instant::now() + SUPERVISOR_SHUTDOWN_TIMEOUT;
-        if let Some(mut task) = self.root_task.lock().await.take() {
-            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-                tracing::warn!(
+        let mut root_task = self.root_task.lock().await;
+        if let Some(task) = root_task.as_mut() {
+            match tokio::time::timeout(SUPERVISOR_SHUTDOWN_TIMEOUT, task).await {
+                Ok(_) => *root_task = None,
+                // Never abort the owner task: dropping its nested JoinHandles
+                // would detach native processes. The daemon still has turns to
+                // save and must not wait for it any longer.
+                Err(_) => tracing::warn!(
                     reason = "supervisor_shutdown_timeout",
                     "extension supervisor shutdown exceeded its deadline; retaining cleanup ownership"
-                );
-                // Never abort the owner task: dropping its nested JoinHandles
-                // would detach native processes. Attach and cleanup paths are
-                // independently bounded, so retain and join authority here.
-                let _ = task.await;
+                ),
             }
         }
+        drop(root_task);
 
         let retained = std::mem::take(&mut *self.retained_cleanup.lock().await);
         let mut retries = JoinSet::new();
@@ -3202,6 +3230,7 @@ fn spawn_service(
 ) -> io::Result<Child> {
     #[cfg(target_os = "linux")]
     let executable_fd = activation.executable.as_raw_fd();
+    #[cfg(target_os = "linux")]
     let package_fd = activation.package_directory.as_raw_fd();
     #[cfg(target_os = "linux")]
     let data_fd = roots._data_handle.as_raw_fd();
@@ -3231,13 +3260,22 @@ fn spawn_service(
     for (name, value) in environment {
         command.env(name, value.as_os_str());
     }
-    // SAFETY: every descriptor stays owned in the parent through spawn. Linux
+    // Volfs paths need no inherited descriptor, so nothing has to run between
+    // fork and exec, and std starts the service with `posix_spawn`. After a fork
+    // it would wait on a pipe that macOS cannot create close-on-exec in one step:
+    // a service started at the same moment can inherit that pipe and hold this
+    // start up for its whole life.
+    #[cfg(target_os = "macos")]
+    command
+        .current_dir(macos_file_id_path(&activation.package_directory)?)
+        .process_group(0);
+    // SAFETY: every descriptor stays owned in the parent through spawn. The child
     // clears CLOEXEC only for descriptors named in the environment or executable
-    // path; macOS volfs paths need no inherited descriptor. Both platforms then
-    // change cwd and process group. The package cwd descriptor stays CLOEXEC.
+    // path, then changes cwd and process group. The package cwd descriptor stays
+    // CLOEXEC.
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
-            #[cfg(target_os = "linux")]
             for descriptor in [data_fd, cache_fd, temp_fd, executable_fd] {
                 inherit_descriptor(descriptor)?;
             }
@@ -4004,10 +4042,12 @@ mod tests {
                 let id_root = root.join("store").join(&id);
                 let staging = id_root.join("staging");
                 fs::create_dir_all(&staging).unwrap();
+                // These services get one start only, and a busy Mac can take
+                // seconds to check a new script before it lets it run.
                 fs::write(
                     staging.join("ocean-extension.toml"),
                     format!(
-                        "schema_version = 1\nid = \"{id}\"\nname = \"Recovery Fixture\"\nversion = \"0.1.0\"\nmin_ocean_version = \"0.1.0\"\n\n[[services]]\nid = \"lifecycle\"\nentry = \"service\"\nevents = []\n[services.health]\nkind = \"process\"\nstartup_timeout_ms = 5000\n"
+                        "schema_version = 1\nid = \"{id}\"\nname = \"Recovery Fixture\"\nversion = \"0.1.0\"\nmin_ocean_version = \"0.1.0\"\n\n[[services]]\nid = \"lifecycle\"\nentry = \"service\"\nevents = []\n[services.health]\nkind = \"process\"\nstartup_timeout_ms = 30000\n"
                     ),
                 )
                 .unwrap();
@@ -4177,6 +4217,23 @@ mod tests {
                 .await?
                 .complete()
         }
+
+        /// Stop one service as a pass does.
+        async fn stop_managed(
+            &self,
+            mut managed: ManagedService,
+            reason: ShutdownReason,
+        ) -> Result<(), ProjectSnapshotError> {
+            request_service_stop(&mut managed, reason);
+            let mut services = BTreeMap::from([(RecoveryFixture::key("a"), managed)]);
+            let stops = self.join_stopping(&mut services).await;
+            assert!(services.is_empty(), "the service outlived its limit");
+            if stops[0].1 {
+                Ok(())
+            } else {
+                Err(ProjectSnapshotError::CleanupIncomplete)
+            }
+        }
     }
 
     fn package_status(supervisor: &ExtensionSupervisor, package_id: &str) -> RuntimeStatus {
@@ -4200,19 +4257,14 @@ mod tests {
 
     async fn stop_recovery_services(
         supervisor: &ExtensionSupervisor,
-        services: BTreeMap<ServiceKey, ManagedService>,
+        mut services: BTreeMap<ServiceKey, ManagedService>,
     ) {
-        for managed in services.values() {
+        for managed in services.values_mut() {
             request_service_stop(managed, ShutdownReason::DaemonStopping);
         }
-        for (_, managed) in services {
-            assert_eq!(
-                supervisor
-                    .stop_managed(managed, ShutdownReason::DaemonStopping)
-                    .await,
-                Ok(())
-            );
-        }
+        let stops = supervisor.join_stopping(&mut services).await;
+        assert!(stops.iter().all(|(_, proven)| *proven), "{stops:?}");
+        assert!(services.is_empty(), "a service outlived its limit");
         assert_eq!(supervisor.retry_retained_cleanup().await, Ok(()));
     }
 
@@ -4442,7 +4494,7 @@ done
 
         // Restore the captured temp generation BEFORE reconciliation. Its
         // first step consumes this authority successfully; only afterwards
-        // does the stale scope join the already-finished false task result.
+        // does the stale scope join the already-finished task.
         restore_active_temp_generation(&named, &retained);
         fs::write(fixture.data("a").join("allow-ready"), b"ready now").unwrap();
         let ack = supervisor
@@ -4493,13 +4545,13 @@ done
         let mut services = BTreeMap::from([(
             key.clone(),
             ManagedService {
-                key: key.clone(),
                 descriptor: ServiceDescriptor::from_activation(&activation, 0),
                 cancel: CancellationToken::new(),
                 stop_reason: Arc::new(std::sync::Mutex::new(ShutdownReason::DaemonStopping)),
+                stop_by: None,
                 history: Arc::default(),
                 cleanup_proof: CleanupProof::new(&key.package_id, &supervisor.activity),
-                task: tokio::spawn(async { false }),
+                task: tokio::spawn(async {}),
             },
         )]);
         let first = supervisor
@@ -4528,9 +4580,6 @@ done
             )
             .await;
         fixture.wait_starts("c", 2).await;
-        for managed in services.values() {
-            request_service_stop(managed, ShutdownReason::DaemonStopping);
-        }
         for (_, managed) in services {
             supervisor
                 .stop_managed(managed, ShutdownReason::DaemonStopping)
@@ -4650,25 +4699,21 @@ done
         let activations =
             read_service_activations(fixture.config.path(), &HashSet::from([fixture.before]))
                 .unwrap();
-        let services: Vec<_> = activations
+        let mut services: BTreeMap<_, _> = activations
             .into_iter()
-            .map(|activation| supervisor.spawn_managed(activation, Arc::default(), 0))
+            .map(|activation| {
+                let key = RuntimeStatusCache::key(&activation);
+                (key, supervisor.spawn_managed(activation, Arc::default(), 0))
+            })
             .collect();
         fixture.wait_starts("a", 1).await;
         fixture.wait_starts("b", 1).await;
         let (named_a, retained_a) = fixture.replace_temp("a");
         let (named_b, retained_b) = fixture.replace_temp("b");
-        for managed in &services {
+        for managed in services.values_mut() {
             request_service_stop(managed, ShutdownReason::DaemonStopping);
         }
-        let mut stops = Vec::new();
-        for managed in services {
-            stops.push(
-                supervisor
-                    .stop_managed(managed, ShutdownReason::DaemonStopping)
-                    .await,
-            );
-        }
+        let stops = supervisor.join_stopping(&mut services).await;
         restore_active_temp_generation(&named_b, &retained_b);
         let retry = supervisor.retry_retained_cleanup().await;
         let remaining: Vec<_> = supervisor
@@ -4690,7 +4735,10 @@ done
             .collect();
         restore_active_temp_generation(&named_a, &retained_a);
         let recovered = supervisor.retry_retained_cleanup().await;
-        assert_eq!(stops, [Err(ProjectSnapshotError::CleanupIncomplete); 2]);
+        assert_eq!(
+            stops,
+            ["a", "b"].map(|suffix| (RecoveryFixture::key(suffix), false))
+        );
         assert_eq!(retry, Err(ProjectSnapshotError::CleanupIncomplete));
         assert_eq!(remaining, [RecoveryFixture::key("a")]);
         assert_eq!(after_shutdown, [RecoveryFixture::key("a")]);
@@ -5159,6 +5207,49 @@ done
     }
 
     #[tokio::test]
+    async fn a_disable_in_one_scope_starts_a_new_activation_but_retries_no_open_circuit() {
+        let fixture = RecoveryFixture::new();
+        let supervisor = fixture.supervisor();
+        let projects = HashSet::from([fixture.before]);
+        let mut services = BTreeMap::new();
+        supervisor
+            .reconcile(fixture.config.path(), &projects, &mut services)
+            .await
+            .unwrap();
+        fixture.wait_starts("a", 1).await;
+        fixture.wait_starts("b", 1).await;
+        let old = package_status(&supervisor, "example.a").activation_epoch;
+        {
+            let mut history = services[&RecoveryFixture::key("a")].history.lock().unwrap();
+            history.circuit_open = true;
+            history.blocked_reason = Some(RuntimeReason::UnexpectedExit);
+        }
+        // One scope was disabled and enabled again before any pass ran, so the
+        // registry reads as before.
+        supervisor.record_reset("example.a", ActivationReset::Narrowed);
+        let report = supervisor
+            .run_pass(fixture.config.path(), &projects, &mut services)
+            .await
+            .unwrap();
+        wait_for_runtime_state(&supervisor.status, RuntimeState::CircuitOpen).await;
+        let new = package_status(&supervisor, "example.a").activation_epoch;
+        // A full disable is a reason to try it again.
+        supervisor.record_reset("example.a", ActivationReset::Disabled);
+        supervisor
+            .run_pass(fixture.config.path(), &projects, &mut services)
+            .await
+            .unwrap();
+        fixture.wait_starts("a", 2).await;
+        stop_recovery_services(&supervisor, services).await;
+        assert_eq!(
+            report.stopped_packages,
+            BTreeSet::from(["example.a".to_owned()])
+        );
+        assert_ne!(new, old);
+        assert_eq!(fixture.first_stop_reason("a"), "reconfigure");
+    }
+
+    #[tokio::test]
     async fn a_reset_survives_a_command_that_never_reached_the_queue() {
         let fixture = RecoveryFixture::new();
         let supervisor = fixture.supervisor();
@@ -5229,8 +5320,7 @@ done
             .unwrap();
         fixture.wait_starts("a", 2).await;
         stop_recovery_services(&supervisor, services).await;
-        // The read may also have given up on the lock.
-        assert!(during.map_or(true, |report| report.stopped_packages.is_empty()));
+        assert!(during.unwrap().stopped_packages.is_empty());
         assert_eq!(
             next.stopped_packages,
             BTreeSet::from(["example.a".to_owned()])
@@ -5321,8 +5411,136 @@ done
         .await;
     }
 
+    /// A start that never returns keeps its thread and never sees that it has to
+    /// stop. The test makes one by holding the history that every start reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_that_never_returns_holds_up_neither_other_changes_nor_the_shutdown() {
+        let fixture = RecoveryFixture::new();
+        let supervisor = fixture.supervisor();
+        let projects = HashSet::from([fixture.before]);
+        let a = read_service_activations(fixture.config.path(), &projects)
+            .unwrap()
+            .into_iter()
+            .find(|activation| activation.package_id == "example.a")
+            .unwrap();
+        let history = Arc::new(std::sync::Mutex::new(RestartHistory::default()));
+        supervisor.pending_histories.lock().await.insert(
+            RecoveryFixture::key("a"),
+            PendingRestartHistory {
+                package_digest: a.package_digest,
+                generation: 0,
+                history: Arc::clone(&history),
+            },
+        );
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn({
+            let history = Arc::clone(&history);
+            move || {
+                let _held = history.lock().unwrap();
+                let _ = released.recv();
+            }
+        });
+        wait_until("the history is held", || history.try_lock().is_err()).await;
+        supervisor
+            .start(fixture.config.path().to_owned(), projects)
+            .await;
+        fixture.wait_starts("b", 1).await;
+
+        fixture.commit(8, &["example.a"]);
+        let a = supervisor
+            .reconcile_registry(8, "example.a", Some(ActivationReset::Disabled))
+            .await;
+        // A is enabled again while its first start still hangs.
+        fixture.commit(9, &["example.b"]);
+        let begun = tokio::time::Instant::now();
+        let b = supervisor
+            .reconcile_registry(9, "example.b", Some(ActivationReset::Disabled))
+            .await;
+        let b_gone = !group_has_live_members(fixture.starts("b")[0]).unwrap();
+        let a_again = supervisor.reconcile_registry(9, "example.a", None).await;
+        let ended = tokio::time::timeout(Duration::from_secs(60), supervisor.shutdown())
+            .await
+            .is_ok();
+        let waited = begun.elapsed();
+        let owned = !supervisor.snapshot("example.a").stopped;
+        drop(release);
+        wait_until("the start returns", || {
+            supervisor.snapshot("example.a").stopped
+        })
+        .await;
+
+        assert_eq!(a, SupervisorReconcile::CleanupIncomplete);
+        assert_eq!(b, SupervisorReconcile::Complete { reaped: true });
+        assert!(b_gone);
+        assert_eq!(a_again, a, "a second A was started next to the first");
+        assert!(ended, "the shutdown waits for ever");
+        assert!(waited < STOP_TIMEOUT, "waited for A again: {waited:?}");
+        assert!(owned);
+        assert!(fixture.starts("a").is_empty());
+    }
+
     #[tokio::test]
-    async fn blocked_startup_pass_is_retried_without_a_new_command() {
+    async fn a_shutdown_reaches_every_service_while_a_pass_waits() {
+        let fixture = RecoveryFixture::new();
+        let supervisor = fixture.supervisor();
+        supervisor
+            .start(
+                fixture.config.path().to_owned(),
+                HashSet::from([fixture.before]),
+            )
+            .await;
+        fixture.wait_starts("a", 1).await;
+        fixture.wait_starts("b", 1).await;
+        fixture.commit(8, &["example.b"]);
+        // Every pass needs this lock after it asked the obsolete services to
+        // stop, so this one cannot end.
+        let held = supervisor.pending_histories.lock().await;
+        let change = tokio::spawn({
+            let supervisor = Arc::clone(&supervisor);
+            async move {
+                supervisor
+                    .reconcile_registry(8, "example.b", Some(ActivationReset::Disabled))
+                    .await
+            }
+        });
+        wait_until("the change stops B", || {
+            supervisor.snapshot("example.b").stopped
+        })
+        .await;
+        let shutdown = tokio::spawn({
+            let supervisor = Arc::clone(&supervisor);
+            async move { supervisor.shutdown().await }
+        });
+        wait_until("the shutdown stops A", || {
+            supervisor.snapshot("example.a").stopped
+        })
+        .await;
+        let waiting = !change.is_finished();
+        drop(held);
+        shutdown.await.unwrap();
+        assert!(waiting);
+        assert_eq!(
+            change.await.unwrap(),
+            SupervisorReconcile::Complete { reaped: true }
+        );
+        assert_eq!(fixture.first_stop_reason("a"), "daemon_stopping");
+    }
+
+    /// The clock is simulated, so the limit passes as soon as nothing else runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_gives_up_on_a_supervisor_that_never_ends_and_keeps_it() {
+        let supervisor = RecoveryFixture::new().supervisor();
+        let root_task = tokio::spawn(std::future::pending());
+        *supervisor.root_task.lock().await = Some(root_task);
+        tokio::time::timeout(SUPERVISOR_SHUTDOWN_TIMEOUT * 2, supervisor.shutdown())
+            .await
+            .expect("the shutdown waits for ever");
+        let root_task = supervisor.root_task.lock().await;
+        assert!(!root_task.as_ref().unwrap().is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_pass_waits_for_a_registry_that_a_change_holds() {
         let fixture = RecoveryFixture::new();
         let lock = File::open(fixture.config.path().join("extensions/.state.lock")).unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
@@ -5338,18 +5556,46 @@ done
             supervisor.snapshot("example.a").reconciling
         })
         .await;
-        let blocked = supervisor.reconcile_registry(7, "example.a", None).await;
+        let change = tokio::spawn({
+            let supervisor = Arc::clone(&supervisor);
+            async move { supervisor.reconcile_registry(7, "example.a", None).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let waiting = !change.is_finished();
         let unread = supervisor.reconciled_revision();
-        let idle = supervisor.status_cache().snapshot().is_empty();
         drop(lock);
+        let change = change.await.unwrap();
+        let read = supervisor.reconciled_revision();
         fixture.wait_starts("a", 1).await;
         fixture.wait_starts("b", 1).await;
-        let read = supervisor.reconciled_revision();
         supervisor.shutdown().await;
-        assert_eq!(blocked, SupervisorReconcile::Blocked { owned: false });
+        assert!(waiting, "gave up on a registry that was only busy");
         assert_eq!(unread, None);
-        assert!(idle);
+        assert_eq!(change, SupervisorReconcile::Complete { reaped: false });
         assert_eq!(read, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_does_not_wait_for_a_held_registry() {
+        let fixture = RecoveryFixture::new();
+        let lock = File::open(fixture.config.path().join("extensions/.state.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let supervisor = fixture.supervisor();
+        supervisor
+            .start(
+                fixture.config.path().to_owned(),
+                HashSet::from([fixture.before]),
+            )
+            .await;
+        wait_until("a pass waits for the registry", || {
+            supervisor.snapshot("example.a").reconciling
+        })
+        .await;
+        let begun = tokio::time::Instant::now();
+        supervisor.shutdown().await;
+        assert!(begun.elapsed() < RECONCILE_TIMEOUT / 3);
+        assert!(!supervisor.snapshot("example.a").reconciling);
+        assert!(fixture.starts("a").is_empty());
     }
 
     #[test]
@@ -6571,6 +6817,63 @@ printf '%s\n' '{"protocol":"ocean.extension.service","version":1,"frame":"shutdo
 
         assert!(spawn_service(&activation, &roots, &environment).is_err());
         assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn a_service_starts_in_its_package_folder_and_its_own_process_group() {
+        let (temp, activation) =
+            executable_fixture("#!/bin/sh\npwd -P > \"$HOME/folder\"\nread -r _\n");
+        let config = temp.path().join("config");
+        fs::create_dir_all(config.join("extensions")).unwrap();
+        let roots = assigned_roots(
+            &config,
+            &activation.package_id,
+            &activation.service_id,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        let mut child = spawn_service(&activation, &roots, &[]).unwrap();
+        let pid = child.id().unwrap() as libc::pid_t;
+        // SAFETY: this only reads, and the child runs until its input ends.
+        let group = unsafe { libc::getpgid(pid) };
+        drop(child.stdin.take());
+        child.wait().await.unwrap();
+        assert_eq!(group, pid);
+        let folder = config.join("extensions/state/example.noop/data/folder");
+        assert_eq!(
+            Path::new(fs::read_to_string(folder).unwrap().trim_end()),
+            fs::canonicalize(&activation.package_path).unwrap()
+        );
+    }
+
+    /// After a fork the start waits for a pipe that a service started at the same
+    /// moment can hold open for its whole life.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_service_is_started_without_a_fork() {
+        use std::cell::Cell;
+
+        thread_local!(static FORKS: Cell<usize> = const { Cell::new(0) });
+        extern "C" fn count_fork() {
+            FORKS.set(FORKS.get() + 1);
+        }
+        // SAFETY: before each fork, the handler only counts on the thread that
+        // forks.
+        let registered = unsafe { libc::pthread_atfork(Some(count_fork), None, None) };
+        assert_eq!(registered, 0);
+        let (temp, activation) = executable_fixture("#!/bin/sh\nexit 0\n");
+        let config = temp.path().join("config");
+        fs::create_dir_all(config.join("extensions")).unwrap();
+        let roots = assigned_roots(
+            &config,
+            &activation.package_id,
+            &activation.service_id,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        let mut child = spawn_service(&activation, &roots, &[]).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(FORKS.get(), 0);
     }
 
     #[tokio::test]
