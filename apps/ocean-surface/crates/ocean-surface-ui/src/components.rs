@@ -1469,6 +1469,7 @@ fn ConfirmView(component_id: String, kind_props: Value, daemon: Daemon) -> impl 
 fn MapView(component_id: String, kind_props: Value, daemon: Daemon) -> impl IntoView {
     let dom_id = format!("ocean-map-{}", sanitize_id(&component_id));
     let maps_key = daemon.maps_key;
+    let on_device = daemon.on_device;
     let maps_map_id = daemon.maps_map_id;
 
     // Selection callback → component event back to the agent. JS calls it with
@@ -1511,7 +1512,13 @@ fn MapView(component_id: String, kind_props: Value, daemon: Daemon) -> impl Into
             <Show
                 when=move || !maps_key.get().trim().is_empty()
                 fallback=move || view! {
-                    <div class="component-fallback">"map unavailable — Maps API key not configured"</div>
+                    <div class="component-fallback">
+                        {move || if on_device.get() {
+                            "Maps are not available on this device."
+                        } else {
+                            "map unavailable — Maps API key not configured"
+                        }}
+                    </div>
                 }
             >
                 <div id={dom_id.clone()} class="ocean-map">

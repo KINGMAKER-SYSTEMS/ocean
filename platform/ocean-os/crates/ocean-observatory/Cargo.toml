@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 base64 = "0.22"
 chrono.workspace = true
+fs2.workspace = true
 hmac = "0.12"
 libc = "0.2"
 parking_lot.workspace = true

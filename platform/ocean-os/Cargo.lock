@@ -3651,6 +3651,7 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "eventsource-stream",
+ "flate2",
  "fs2",
  "futures",
  "getrandom 0.3.4",
@@ -3883,6 +3884,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "fs2",
  "hmac",
  "libc",
  "parking_lot",
