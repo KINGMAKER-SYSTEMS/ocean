@@ -293,6 +293,24 @@ fn a_moved_session_is_listed_in_the_folder_it_was_last_moved_to() {
     assert_eq!(folder(&[moved("/home/ada/factory/scratch/usage")]), None);
 }
 
+#[test]
+fn a_session_kept_in_two_folders_is_listed_once_as_it_was_last() {
+    let home = Home::new();
+    for (project, age, words) in [("-work-old", 60, "Before"), ("-work-new", 5, "After")] {
+        let lines = [claude_says("/work", json!(words))];
+        home.write(&format!(".claude/projects/{project}/c.jsonl"), age, &lines);
+    }
+    home.codex(
+        "2026/12/24",
+        "c",
+        1,
+        &[codex_meta("c", "/work"), codex_says("Mine")],
+    );
+    let listed = home.sessions();
+    let titles: Vec<_> = listed.iter().filter_map(|s| s.title.as_deref()).collect();
+    assert_eq!(titles, ["Mine", "After"]);
+}
+
 /// Claude Code keeps a pasted picture and the folder on the same line.
 #[test]
 fn a_session_that_begins_with_a_large_picture_is_listed() {

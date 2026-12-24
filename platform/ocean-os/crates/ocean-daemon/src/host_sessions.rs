@@ -15,7 +15,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -48,7 +48,7 @@ const END_BYTES: u64 = 64 * 1024;
 const LINE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 70;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Program {
     Claude,
@@ -137,6 +137,7 @@ fn sessions(home: &Path, now: SystemTime, seen: &mut SeenFiles) -> Vec<HostSessi
     let codex_names = codex_names(home);
     let mut known = std::mem::take(seen);
     let mut listed = Vec::new();
+    let mut ids = HashSet::new();
     for file in files {
         if listed.len() == MAX_SESSIONS {
             break;
@@ -149,7 +150,10 @@ fn sessions(home: &Path, now: SystemTime, seen: &mut SeenFiles) -> Vec<HostSessi
             if file.program == Program::Codex {
                 facts.title = codex_names.get(&facts.id).cloned().or(facts.title);
             }
-            listed.push(host_session(&file, facts, now));
+            // An older copy of a session opens the same one again.
+            if ids.insert((file.program, facts.id.clone())) {
+                listed.push(host_session(&file, facts, now));
+            }
         }
         seen.insert(
             file.path,
