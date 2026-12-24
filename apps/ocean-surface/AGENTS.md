@@ -1883,6 +1883,23 @@ The platform scripts find a card by its `blockquote` class and by its `cite`,
 Verify with `cargo test --locked -p ocean-surface-ui` and
 `node scripts/social-cards.test.mjs`.
 
+## Connected devices
+
+Phones and laptops get this app from the daemon's door for connected devices, not from
+the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
+
+- The door's `/api/config` has a `device`, which sets `Daemon::on_device`. It has no
+  map key and no call settings.
+- A 401 `device_not_connected` from `/api/config` goes to `/connect?next=<this page>`.
+  The page and its script belong to the daemon, and `public/sw.js` leaves both alone.
+- Every page there has a content security policy. Scripts run only from this app's own
+  files and from `index.html` as it was built. Code that loads a script from another
+  site must still show something useful when it is blocked, as the TikTok and Instagram
+  cards show their link.
+
+Verify with `cargo test --locked -p ocean-surface-ui` and
+`node --test scripts/sw-connect.test.mjs`.
+
 ## File Preview Deep-Link (Lane D)
 
 **Contract:** FileTreeView captures `daemon.cwd` at mount, creates an

@@ -12,6 +12,7 @@ pub(crate) mod routes;
 mod tailnet;
 #[cfg(test)]
 mod tests;
+mod web;
 
 use std::{
     collections::HashMap,

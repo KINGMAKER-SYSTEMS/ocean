@@ -19,6 +19,7 @@ use crate::{
     devices::{
         sha256,
         tests::{daemon, join, knock, send, ANA, OWNER},
+        web::tests::write_app,
         LOOK_AGAIN,
     },
 };
@@ -146,8 +147,14 @@ impl Ocean {
     fn door(&self) -> Arc<Door> {
         Arc::new(Door {
             port: self.port,
+            web_dir: Some(self.web_dir()),
             ..Door::new(self.folder.path(), self.tailnet.clone())
         })
+    }
+
+    /// Without [`write_app`] there is nothing in it.
+    fn web_dir(&self) -> PathBuf {
+        self.folder.path().join("dist")
     }
 
     /// Stop and start again with the same folders.
@@ -218,6 +225,7 @@ impl Ocean {
             host: self.host(),
             sign_in: Some(ANA.into()),
             devices: self.state.devices.clone(),
+            web: Arc::new(Web::load(Some(&self.web_dir()), "studio")),
             closed: CancellationToken::new(),
         };
         router(routes, checks).with_state(self.state.clone())
@@ -294,7 +302,9 @@ async fn the_owner_opens_the_door_and_closes_it() {
         } },
     });
     *ocean.tailnet.serve.lock().unwrap() = other.clone();
-    let closed = json!({ "on": false, "address": null, "sign_in": null, "problem": null });
+    let closed = json!({
+        "on": false, "address": null, "sign_in": null, "web_app": null, "problem": null,
+    });
     assert_eq!(ocean.shown().await, closed);
     // It was never open: there is nothing to do and nothing to ask.
     let (status, answer) = ocean.access(false).await;
@@ -303,7 +313,9 @@ async fn the_owner_opens_the_door_and_closes_it() {
 
     let (status, mut answer) = ocean.access(true).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    let open = json!({ "on": true, "address": ADDRESS, "sign_in": ANA, "problem": null });
+    let open = json!({
+        "on": true, "address": ADDRESS, "sign_in": ANA, "web_app": false, "problem": null,
+    });
     assert_eq!(ocean.shown().await, open);
     assert_eq!(
         answer.as_object_mut().unwrap().remove("ok"),
@@ -642,7 +654,12 @@ async fn only_a_connected_device_reads() {
         (format!("{COOKIE}={waiting}"), "waiting"),
         (format!("{COOKIE}2={secret}"), "another name"),
     ] {
-        for route in ["GET /health", "GET /v1/devices", "GET /elsewhere"] {
+        for route in [
+            "GET /health",
+            "GET /v1/devices",
+            "GET /v1/elsewhere",
+            "GET /api/config",
+        ] {
             let mut headers = ocean.headers("");
             headers.insert("cookie", cookie.parse().unwrap());
             let answer = ocean.ask(route, headers).await;
@@ -718,6 +735,86 @@ async fn no_other_page_asks_in_the_name_of_a_device() {
     assert!(ocean.state.devices.check(&secret, ANA).is_ok());
 }
 
+// ── The web app ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn whoever_passes_the_first_check_gets_the_web_app_and_no_data() {
+    let mut ocean = Ocean::new();
+    write_app(ocean.folder.path());
+    let (_, answer) = ocean.access(true).await;
+    assert_eq!(answer["web_app"], true);
+    ocean.restart().await;
+    assert_eq!(ocean.shown().await["web_app"], true);
+
+    // A link in another app, on a device that never was here.
+    let mut stranger = ocean.headers("");
+    for name in ["cookie", "origin"] {
+        stranger.remove(name);
+    }
+    stranger.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    for (path, kind) in [
+        ("/", "text/html"),
+        ("/?session=a1", "text/html"),
+        ("/connect", "text/html"),
+        ("/connect.js", "text/javascript"),
+        ("/sw.js", "text/javascript"),
+        ("/../devices.json", "text/html"),
+        ("/%2e%2e/devices.json", "text/html"),
+    ] {
+        let answer = ocean
+            .send(&format!("GET {path}"), stranger.clone(), json!({}))
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK, "{path}");
+        let headers = answer.headers();
+        let got = headers["content-type"].to_str().unwrap();
+        assert!(got.starts_with(kind), "{path} {got}");
+        assert!(headers.contains_key("content-security-policy"), "{path}");
+        assert!(!answer.text().await.unwrap().contains("private"), "{path}");
+    }
+    for route in ["GET /health", "GET /api/config", "GET /v1/sessions"] {
+        let answer = ocean.ask(route, stranger.clone()).await;
+        let code = "not_allowed_from_device";
+        refused(answer, StatusCode::FORBIDDEN, code, route);
+        let answer = ocean.ask(route, ocean.headers("")).await;
+        let code = "device_not_connected";
+        refused(answer, StatusCode::UNAUTHORIZED, code, route);
+    }
+    stranger.insert("tailscale-user-login", HeaderValue::from_static(BOB));
+    for route in ["GET /", "GET /connect"] {
+        let answer = ocean.ask(route, stranger.clone()).await;
+        refused(answer, StatusCode::FORBIDDEN, "other_sign_in", route);
+    }
+}
+
+/// The preview of a link must not use its code up either.
+#[tokio::test]
+async fn opening_the_connect_page_leaves_the_code_alone() {
+    let ocean = Ocean::open().await;
+    let (code, _) = ocean.state.devices.make_code(None).unwrap();
+    for route in ["GET /connect", "GET /connect.js", "GET /v1/devices/self"] {
+        let status = ocean.ask(route, ocean.headers("")).await.0;
+        assert_eq!(status, StatusCode::OK, "{route}");
+    }
+    let (status, ..) = ocean.knock(&code, ocean.headers("")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_web_app_learns_which_device_and_computer_it_runs_with() {
+    let ocean = Ocean::open().await;
+    for (name, send) in [("iPhone", true), ("Ana's phone", false)] {
+        let (_, secret) = join(&ocean.state.devices, name, send);
+        let answer = ocean.ask("GET /api/config", ocean.headers(&secret)).await;
+        let config = json!({
+            "daemon_url": "",
+            "has_auth": true,
+            "device": { "name": name, "send": send },
+            "computer": "studio",
+        });
+        assert_eq!(answer, (StatusCode::OK, config));
+    }
+}
+
 // ── What a device gets ───────────────────────────────────────────────────
 
 #[tokio::test]
@@ -738,9 +835,14 @@ async fn a_device_gets_what_the_rules_name_and_nothing_else() {
         assert!(routes.contains(rule) || rule.contains(" /api/"), "{rule}");
         assert_eq!(ask(rule).await.0, StatusCode::IM_A_TEAPOT, "{rule}");
     }
-    let others = routes.iter().filter(|route| !rules.contains(route));
+    // The web app is at `/`.
+    let others = routes
+        .iter()
+        .filter(|route| !rules.contains(route) && **route != "GET /");
     for route in others.chain(&[
-        "GET /elsewhere",
+        "GET /v1/elsewhere",
+        "GET /api/elsewhere",
+        "POST /",
         "GET /v1/devices/self/elsewhere",
         "OPTIONS /health",
         "POST /health",

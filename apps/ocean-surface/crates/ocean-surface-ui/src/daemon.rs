@@ -224,6 +224,9 @@ pub(crate) struct ProxyConfig {
     livekit_token_path: String,
     #[serde(default)]
     tldraw_sync_uri: String,
+    /// Only Ocean's door for connected devices sends this.
+    #[serde(default)]
+    device: Option<serde::de::IgnoredAny>,
 }
 
 /// Resolved before mounting either native view.
@@ -270,10 +273,26 @@ async fn native_endpoint_before_timeout<T>(
 
 async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
+    if response.status() == 401 {
+        let refusal: Value = response.json().await.ok()?;
+        let location = web_sys::window()?.location();
+        let here = location.href().ok()?;
+        let here = here.strip_prefix(&location.origin().ok()?)?;
+        location.replace(&connect_page(&refusal, here)?).ok()?;
+        // Nothing here can go on without it.
+        std::future::pending::<()>().await;
+    }
     if !response.ok() {
         return None;
     }
     response.json().await.ok()
+}
+
+/// Where a device that is not connected to Ocean goes from the page `here`, and
+/// comes back from. Other servers refuse with another error.
+fn connect_page(refusal: &Value, here: &str) -> Option<String> {
+    let next = percent_encode_query_component(here);
+    (refusal["error"] == "device_not_connected").then(|| format!("/connect?next={next}"))
 }
 
 /// A component interaction event sent from the client to the daemon.
@@ -2299,6 +2318,8 @@ pub struct Daemon {
     /// Google Maps JS API key from /api/config, used by the map component to
     /// load the Maps script. Empty until bootstrap (and when no key is set).
     pub maps_key: RwSignal<String>,
+    /// This is a connected device, which has no maps.
+    pub on_device: RwSignal<bool>,
     /// Map ID for the map's visual style (from /api/config).
     pub maps_map_id: RwSignal<String>,
     /// Default LiveKit room id for Ocean collaboration surfaces.
@@ -2945,6 +2966,7 @@ impl Daemon {
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
+            on_device: RwSignal::new(false),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -3045,6 +3067,7 @@ impl Daemon {
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
+            on_device: RwSignal::new(false),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -3119,6 +3142,7 @@ impl Daemon {
             // An empty URL routes daemon requests through the page's proxy.
             self.url.set(cfg.daemon_url.trim().to_owned());
             self.maps_key.set(cfg.maps_key.trim().to_owned());
+            self.on_device.set(cfg.device.is_some());
             self.maps_map_id.set(cfg.maps_map_id.trim().to_owned());
             self.livekit_room_id
                 .set(cfg.livekit_room_id.trim().to_owned());
@@ -12831,6 +12855,39 @@ mod tests {
             .now_or_never(),
             Some(Some(NativeBootstrap::Proxy(config))) if config.daemon_url.is_empty() && config.has_auth
         ));
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_goes_to_the_connect_page_and_back() {
+        let refusal = json!({ "ok": false, "error": "device_not_connected" });
+        assert_eq!(
+            connect_page(&refusal, "/?session=a1&x=b#c").as_deref(),
+            Some("/connect?next=%2F%3Fsession%3Da1%26x%3Db%23c")
+        );
+        for other in [
+            json!({ "error": "unauthorized" }),
+            json!("sign in"),
+            json!({}),
+        ] {
+            assert_eq!(connect_page(&other, "/"), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_the_door_for_devices_makes_this_a_connected_device() {
+        let daemon = Daemon::dummy();
+        for (config, on_device) in [
+            (r#"{"daemon_url":"","has_auth":true}"#, false),
+            (
+                r#"{"daemon_url":"","has_auth":true,"computer":"studio",
+                    "device":{"name":"iPhone","send":false}}"#,
+                true,
+            ),
+        ] {
+            daemon.finish_endpoint_bootstrap(serde_json::from_str(config).unwrap());
+            assert_eq!(daemon.on_device.get_untracked(), on_device);
+            assert_eq!(daemon.url.get_untracked(), "");
+        }
     }
 
     #[test]
