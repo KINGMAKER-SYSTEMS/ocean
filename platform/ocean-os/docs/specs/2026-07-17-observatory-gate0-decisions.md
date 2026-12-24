@@ -393,8 +393,8 @@ ever removed a row, and nothing ever ends the row of a chat or of the daemon its
 one held back all pruning until the next restart, which then closed it as `canceled`. Corrected:
 
 - Only a row with a `turn_id` can be unfinished. Only such a row holds events back, and only such a
-  row is closed by the restart sweep. A snapshot reports the rows of chats and daemons as
-  `finished`.
+  row is closed by the restart sweep. A chat is `finished` from the event that opens it. A
+  snapshot also reports the daemon's row, and chats stored as `admitted` before, as `finished`.
 - Every other row leaves with its last event, so after 7 days, or earlier under the 1 GiB bound.
 
 ---

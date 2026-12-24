@@ -39,9 +39,9 @@ manifest (`docs/specs/2026-07-17-observatory-gate1-implementation-manifest.md`).
   manifest §4.1 (and why) are documented on `SCHEMA_V2` and in the Task 9
   review doc's "F2 migration (2026-09-25)" section.
 - Only a row with a `turn_id` can be unfinished (`UNFINISHED` in
-  `src/store.rs`). Chats and the daemon have rows that nothing ever ends:
-  they hold no history back, the restart sweep does not get them, and a
-  snapshot reports them as `finished`.
+  `src/store.rs`). Nothing ever ends the daemon's own row, or that of a chat
+  which an older version stored as `admitted`: they hold no history back, the
+  restart sweep does not get them, and a snapshot reports them as `finished`.
 - Retention never crosses the `first_cursor` of an unfinished turn; a NULL
   `first_cursor` on such a row blocks pruning. Every other row leaves once its
   last event is pruned, the edge to it first.
@@ -53,10 +53,11 @@ manifest (`docs/specs/2026-07-17-observatory-gate1-implementation-manifest.md`).
   measurement use the second, read-only connection; a checkpoint that meets an
   open read gives up until the next pass. Everything that writes or
   checkpoints stays on the first connection.
-- `compact` is the only `VACUUM`: once per file, to turn on `auto_vacuum`, and
-  only while no turn is unfinished and the disk has room for two copies of the
-  live pages. From then on every commit gives back the pages it freed; the
-  file gets shorter at the next checkpoint. `open` does not change the mode.
+- `compact` is the only `VACUUM`: once per file, to turn on `auto_vacuum`, if
+  the disk has room for two copies of the live pages. Appends wait while it
+  runs, so the daemon calls it at startup, before any turn. From then on every
+  commit gives back the pages it freed; the file gets shorter at the next
+  checkpoint. `open` does not change the mode.
 - On Unix, secret and token files are published by write → `sync_all` → link/rename
   → fsync of the parent directory; a new entry is not durable without the
   last step. Token claims need `expires_at > issued_at`.

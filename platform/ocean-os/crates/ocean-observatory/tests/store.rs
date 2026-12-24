@@ -234,8 +234,8 @@ fn rows_and_their_links_leave_with_the_last_event() {
     assert_eq!(violations, 0);
 }
 
-/// 100,000 rows and their links: the first pass that finds nothing unfinished
-/// rewrites the file once, and after that it shrinks with what is removed.
+/// 100,000 rows and their links: one rewrite of the file, and after that it
+/// shrinks with what is removed.
 #[test]
 fn the_file_shrinks_with_what_retention_removes() {
     let d = tempdir().unwrap();
@@ -258,34 +258,29 @@ fn the_file_shrinks_with_what_retention_removes() {
     assert!(file_len() * 5 < full, "{} of {full} bytes", file_len());
 }
 
-/// Appends wait for the rewrite, so it waits for a moment without an
-/// unfinished turn. An open chat is not one. The file opens again as before.
+/// The rewrite changes nothing that the store holds, and lasts.
 #[test]
-fn the_rewrite_waits_for_an_unfinished_turn() {
+fn a_rewritten_file_opens_as_before() {
     let d = tempdir().unwrap();
     let path = d.path().join("obs.db");
     let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
-    let auto_vacuum = || {
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .pragma_query_value(None, "auto_vacuum", |r| r.get::<_, bool>(0))
-            .unwrap()
-    };
     for event in chat_and_daemon(0) {
         s.append_event(event).unwrap();
     }
     s.append_event(event_for("start", "turn", 0, false))
         .unwrap();
-    assert!(!s.compact().unwrap());
-    assert!(!auto_vacuum());
-    s.append_event(event_for("end", "turn", 0, true)).unwrap();
     let rows = phases(&s);
     assert!(s.compact().unwrap());
-    assert!(auto_vacuum());
     drop(s);
+
     let s = ObservatoryStore::open(&path, RetentionPolicy::default()).unwrap();
-    assert_eq!(s.events_after(Cursor::new(0), None).unwrap().len(), 4);
+    assert_eq!(s.events_after(Cursor::new(0), None).unwrap().len(), 3);
     assert_eq!(phases(&s), rows);
+    let auto_vacuum: bool = rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    assert!(auto_vacuum);
 }
 
 /// A snapshot of 30,000 rows holds nothing that an append needs: appends go on

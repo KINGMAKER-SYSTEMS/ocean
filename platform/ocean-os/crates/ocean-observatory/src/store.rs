@@ -353,8 +353,8 @@ impl ObservatoryStore {
     /// Make the file shrink with what is removed from it. Once `auto_vacuum`
     /// is on, every commit gives the pages it freed back by itself, but an
     /// existing file only gets that from one full `VACUUM`. Appends wait while
-    /// it runs, so it needs a moment without an unfinished turn, and disk space
-    /// for its two copies of the live pages. `false`: not possible yet.
+    /// it runs, so call this before any turn starts. `false`: the disk has no
+    /// room for the two copies of the live pages that it needs.
     pub fn compact(&self) -> Result<bool> {
         let db = self.db.lock();
         let available = fs2::available_space(db.path().unwrap_or_default())?;
@@ -398,8 +398,8 @@ impl ObservatoryStore {
                 });
             }
         }
-        // A chat or the daemon never finishes (see `UNFINISHED`), so its
-        // stored phase does not mean that anything is at work.
+        // See `UNFINISHED`: such a stored phase of the daemon, or of a chat
+        // from an older version, does not mean that anything is at work.
         let mut s = db.prepare(
             "SELECT execution_id,root_execution_id,parent_execution_id,
                     CASE WHEN turn_id='' AND phase IN ('admitted','running') THEN 'finished' ELSE phase END,
@@ -452,9 +452,8 @@ const RETENTION_BATCH: u64 = 1_000;
 /// How many events one size-bound step removes before measuring again.
 const SIZE_BATCH: u64 = 64;
 
-/// Only a turn can be unfinished. A chat and the daemon itself have rows too,
-/// but no event ever ends those, so their stored phase stays `admitted` or
-/// `running`.
+/// Only a turn can be unfinished. The daemon itself has a row too, and so do the
+/// chats that older versions stored as `admitted`, but no event ever ends those.
 const UNFINISHED: &str = "phase IN ('admitted','running') AND turn_id <> ''";
 
 /// G4: how far the log ever reached, from EVERY durable record of it, not only
@@ -587,12 +586,7 @@ fn turn_on_auto_vacuum(db: &Connection, available: u64) -> Result<bool> {
     if db.pragma_query_value(None, "auto_vacuum", |r| r.get(0))? {
         return Ok(true);
     }
-    let unfinished: bool = db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM execution_nodes WHERE {UNFINISHED})"),
-        [],
-        |r| r.get(0),
-    )?;
-    if unfinished || available < 2 * live_bytes(db)? {
+    if available < 2 * live_bytes(db)? {
         return Ok(false);
     }
     db.execute_batch("PRAGMA auto_vacuum=FULL; VACUUM;")?;

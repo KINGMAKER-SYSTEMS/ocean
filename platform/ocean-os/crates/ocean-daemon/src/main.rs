@@ -1343,18 +1343,7 @@ async fn main() -> anyhow::Result<()> {
     let observatory_store = observatory_services.store_handle();
 
     if let Some(store) = observatory_store.as_ref() {
-        let interrupted = observatory_adapter.mark_interrupted(store.as_ref());
-        if interrupted > 0 {
-            tracing::info!(
-                interrupted,
-                "observatory restart sweep closed stale executions"
-            );
-        }
-        if let Err(error) =
-            store.append_event(observatory_adapter.daemon_started(env!("CARGO_PKG_VERSION")))
-        {
-            tracing::error!(%error, "observatory daemon-started append failed");
-        }
+        observatory_adapter.begin_boot(store, env!("CARGO_PKG_VERSION"));
 
         let (_replay, observatory_rx) = agent_event_bus.subscribe_with_full_replay();
         tokio::spawn(observatory_adapter::run_durability_pump(

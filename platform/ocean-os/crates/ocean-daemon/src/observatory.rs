@@ -141,8 +141,7 @@ impl ObservatoryServices {
 /// How often the retention pass runs. Pruning is cheap when nothing is due,
 /// and the Gate 0 bounds are days and gigabytes, so hourly is ample.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// First pass shortly after boot, off the startup critical path, and the next
-/// pass while the store still waits for a moment to compact its file.
+/// First pass shortly after boot, off the startup critical path.
 const RETENTION_FIRST_DELAY: Duration = Duration::from_secs(60);
 
 /// Manifest §4.3 WAL checkpoint cadence.
@@ -175,10 +174,9 @@ pub(crate) async fn run_checkpoints(
     }
 }
 
-/// G3: apply the store's retention policy on a schedule until `cancel`, and
-/// let the file shrink with it. Each pass runs on a blocking thread (it reads
-/// and deletes SQLite rows); a failed pass is logged and the next one tries
-/// again.
+/// G3: apply the store's retention policy on a schedule until `cancel`.
+/// Each pass runs on a blocking thread (it reads and deletes SQLite rows);
+/// a failed pass is logged and the next one tries again.
 pub(crate) async fn run_retention(
     store: Arc<ObservatoryStore>,
     cancel: tokio_util::sync::CancellationToken,
@@ -191,21 +189,9 @@ pub(crate) async fn run_retention(
         }
         delay = RETENTION_INTERVAL;
         let pass_store = Arc::clone(&store);
-        let pass = tokio::task::spawn_blocking(move || {
-            Ok::<_, ocean_observatory::StoreError>((
-                pass_store.apply_retention()?,
-                pass_store.compact()?,
-            ))
-        });
-        match pass.await {
-            Ok(Ok((pruned, compacted))) => {
-                if pruned > 0 {
-                    tracing::info!(pruned, "observatory retention pruned events");
-                }
-                if !compacted {
-                    delay = RETENTION_FIRST_DELAY;
-                }
-            }
+        match tokio::task::spawn_blocking(move || pass_store.apply_retention()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(pruned)) => tracing::info!(pruned, "observatory retention pruned events"),
             Ok(Err(error)) => tracing::warn!(%error, "observatory retention pass failed"),
             Err(error) => tracing::warn!(%error, "observatory retention pass panicked"),
         }
@@ -1133,52 +1119,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(store.retention_boundary().unwrap(), Some(Cursor::new(1)));
-        cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("retention loop ends on shutdown")
-            .unwrap();
-    }
-
-    /// The loop also lets the file shrink: as long as a turn is unfinished it
-    /// asks again after a minute, not only at the next hourly pass.
-    #[tokio::test(start_paused = true)]
-    async fn scheduled_retention_compacts_the_file_once_no_turn_runs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("obs.db");
-        let store =
-            Arc::new(ObservatoryStore::open(&path, RetentionPolicy::default()).expect("open"));
-        store
-            .append_event(envelope("turn", EventKind::ExecutionAdmitted))
-            .expect("append");
-        let compacted = || {
-            rusqlite::Connection::open(&path)
-                .expect("open")
-                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, bool>(0))
-                .expect("auto_vacuum")
-        };
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn(run_retention(Arc::clone(&store), cancel.clone()));
-        // On the paused clock, with some real time for a pass to finish.
-        let ten_seconds = || async {
-            tokio::time::advance(Duration::from_secs(10)).await;
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        for _ in 0..30 {
-            ten_seconds().await;
-        }
-        assert!(!compacted(), "a turn runs");
-        store
-            .append_event(envelope("turn", EventKind::ExecutionFinished))
-            .expect("append");
-        // Ends well before the hourly pass.
-        for _ in 0..300 {
-            if compacted() {
-                break;
-            }
-            ten_seconds().await;
-        }
-        assert!(compacted(), "no turn runs");
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
