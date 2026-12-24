@@ -75,8 +75,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   newline is the difference. The same input must give the same text, because the
   repeat guard compares results.
   Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
-- `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
-  refuses a call missing a `required` property of the tool's own schema before
+- `src/tool_hints.rs` builds advisory feedback only. Its `closest_names` is the
+  shared "did you mean" lookup; `ocean-agent` uses it for `agent.toml` keys.
+  Phase 1 of the agent loop refuses a call missing a `required` property of the tool's own schema before
   any preview or permission check; nothing is filled in. An unknown tool name
   keeps the plain `unknown tool: <name>` result (no rename, no execution, no
   permission check) and may add one advisory line naming up to three close
