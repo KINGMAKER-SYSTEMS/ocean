@@ -6,21 +6,30 @@
 //! while the Chromium backend is replaced by the OceanWebKit browser host.
 //!
 //! **Permission contract:** actuation tools (navigate, click, type, key, eval_js,
-//! tab open/switch/close, capture start, enable-downloads) are permission-gated.
-//! Read-only perception/inspect (read_page, screenshot, console, network, scroll)
-//! and the read-only shell listers are permission-free.
+//! tab open/switch/close, enable-downloads) are permission-gated. Read-only
+//! perception/inspect (read_page, screenshot, console, network, scroll), the
+//! network capture and the read-only shell listers are permission-free. The shared
+//! browser is also a person's, so there the reads only reach tabs that Ocean opened,
+//! switched to, acted on or had as its active one, and starting the capture, which
+//! listens to every tab, is gated.
 //!
 //! **BrowserActivity contract:** every tool that performs a *live browser action*
 //! (a CDP round-trip to the running Chrome) emits a `BrowserActivity { active: true }`
 //! side-effect so the daemon can drive the side-panel handoff. This includes the
-//! read-only-but-live tools `browser_list_tabs` (enumerates tabs over CDP) and
-//! `browser_response_body` (issues `Network.getResponseBody`).
+//! read-only-but-live tool `browser_list_tabs` (enumerates tabs over CDP).
 //!
-//! Two tools are *exempt* because they read a purely in-memory buffer with no CDP
-//! round-trip — the live action that populated the buffer already flagged activity:
-//!   - `browser_captured_requests` (reads the netcap snapshot)
-//!   - `browser_downloads` (reads the download-tracking snapshot)
+//! Four tools are *exempt* because they only touch what is in memory, with no CDP
+//! round-trip:
+//!   - `browser_captured_requests` and `browser_response_body` (the network capture)
+//!   - `browser_downloads` (the list of downloads)
+//!   - `browser_enable_downloads` (where those that complete go)
+//!
+//! **Tab contract:** every tool that acts on a page takes an optional `tab`, an id
+//! from `browser_list_tabs`, and otherwise acts on the active tab. The table in
+//! `contract_cases` holds for the shared, the private and the leased browser.
 
+#[cfg(all(test, feature = "legacy-chromium"))]
+mod contract_cases;
 #[cfg(any(test, feature = "legacy-chromium"))]
 mod delta;
 pub mod downloads;
@@ -53,7 +62,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 #[cfg(feature = "legacy-chromium")]
-use ocean_browser::{BrowserHandle, LaunchConfig};
+use ocean_browser::{BrowserHandle, LaunchConfig, TabId};
+use serde_json::{json, Value};
 #[cfg(feature = "legacy-chromium")]
 use tokio::sync::Mutex;
 #[cfg(feature = "legacy-chromium")]
@@ -94,6 +104,9 @@ pub struct BrowserProviderConfig {
     pub idle_secs: u64,
     /// Where private profiles are created (`None` = the system temp dir).
     pub temp_root: Option<PathBuf>,
+    /// Where the files that chats download from private browsers are kept, one
+    /// folder for each (`None` = where Chrome puts them).
+    pub files_root: Option<PathBuf>,
     /// Unpacked extension to preload. Only forwarded when `headful` is true.
     pub extension_dir: Option<PathBuf>,
     /// Explicit Chrome binary (`None` = auto-detect).
@@ -146,6 +159,7 @@ impl Default for BrowserProviderConfig {
             max_sessions: 4,
             idle_secs: 900,
             temp_root: None,
+            files_root: None,
             extension_dir: None,
             chrome_executable: None,
             remote: None,
@@ -672,9 +686,7 @@ impl<H: PoolHandle> BrowserPool<H> {
 
     async fn shutdown_all(&self) {
         let all: Vec<Arc<SessionSlot<H>>> = self.slots().drain().map(|(_, slot)| slot).collect();
-        for slot in all {
-            slot.close().await;
-        }
+        futures::future::join_all(all.iter().map(|slot| slot.close())).await;
         if let Some(remote) = &self.remote {
             remote.release_all().await;
         }
@@ -759,6 +771,7 @@ impl LazyBrowser {
     pub async fn get(&self) -> Result<Arc<BrowserHandle>, String> {
         self.inner.start_maintenance();
         let cfg = self.inner.cfg.clone();
+        let session_id = self.session_id.clone();
         self.inner
             .pool
             .get(
@@ -768,7 +781,7 @@ impl LazyBrowser {
                         .await
                         .map_err(|error| error.to_string())
                 },
-                move || async move { launch_local(&cfg).await },
+                move || async move { launch_local(&cfg, &session_id).await },
             )
             .await
     }
@@ -796,13 +809,22 @@ fn local_launch_config(cfg: &BrowserProviderConfig) -> LaunchConfig {
 /// shared Chrome in shared mode, otherwise launch a fresh Chrome on a private
 /// per-session profile.
 #[cfg(feature = "legacy-chromium")]
-async fn launch_local(cfg: &BrowserProviderConfig) -> Result<BrowserHandle, String> {
+async fn launch_local(
+    cfg: &BrowserProviderConfig,
+    session_id: &str,
+) -> Result<BrowserHandle, String> {
     let launch = local_launch_config(cfg);
     if cfg.is_shared() {
         BrowserHandle::launch(launch).await
     } else {
-        BrowserHandle::launch_isolated(launch, cfg.temp_root.clone(), cfg.seed_profile.clone())
-            .await
+        let files = cfg.files_root.as_deref();
+        BrowserHandle::launch_isolated(
+            launch,
+            cfg.temp_root.clone(),
+            cfg.seed_profile.clone(),
+            files.map(|root| ocean_browser::chat_folder(root, session_id)),
+        )
+        .await
     }
     .map_err(|error| format!("could not start browser: {error}"))
 }
@@ -818,12 +840,65 @@ pub struct BrowserToolCtx {
     pub context_window: Option<u32>,
 }
 
+#[cfg(feature = "legacy-chromium")]
+impl BrowserToolCtx {
+    /// The browser for a tool that acts on a page: on the tab that `args` names,
+    /// or on the active one.
+    async fn page(&self, args: &Value) -> Result<BrowserHandle, String> {
+        let browser = self.lazy.get().await?;
+        match given(args, "tab") {
+            Some(tab) => browser
+                .tab(&TabId(tab.to_string()))
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(BrowserHandle::clone(&browser)),
+        }
+    }
+
+    /// The same for a tool that asks for no permission. In the shared browser the
+    /// tabs that Ocean never used are a person's own.
+    async fn page_to_read(&self, args: &Value) -> Result<BrowserHandle, String> {
+        if let (true, Some(tab)) = (self.is_shared(), given(args, "tab")) {
+            if !self.lazy.get().await?.has_driven(&TabId(tab.to_string())) {
+                return Err(format!(
+                    "tab {tab} is not one that Ocean has used, and a person uses this \
+                     browser too; browser_switch_tab asks for permission to go there"
+                ));
+            }
+        }
+        self.page(args).await
+    }
+
+    fn is_shared(&self) -> bool {
+        self.lazy.inner.cfg.is_shared()
+    }
+}
+
+/// An optional text argument. Models fill one that they do not need with "".
+#[cfg(feature = "legacy-chromium")]
+fn given<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
+    let value = args.get(name).and_then(Value::as_str);
+    value.filter(|value| !value.trim().is_empty())
+}
+
+/// The parameter that every tool that acts on a page has.
+fn tab_parameter() -> Value {
+    json!({ "type": "string", "description": "Tab id from browser_list_tabs (default: the active tab)" })
+}
+
 /// Stub context for builds without a browser engine: the tools keep their
 /// schemas registered (stable prompt/tool contract) and return
 /// `browser_host_unavailable` on execute.
 #[cfg(not(feature = "legacy-chromium"))]
 #[derive(Clone)]
 pub struct BrowserToolCtx;
+
+#[cfg(not(feature = "legacy-chromium"))]
+impl BrowserToolCtx {
+    fn is_shared(&self) -> bool {
+        false
+    }
+}
 
 /// Build a text result that also flags browser activity for the handoff.
 #[cfg(feature = "legacy-chromium")]
@@ -2185,12 +2260,13 @@ mod remote_pool_tests {
             },
             None,
             None,
+            None,
         )
         .await
         .expect("headless Chrome starts");
         let profile = pool_browser.profile_dir().expect("isolated profile");
         assert!(profile.is_dir());
-        let cdp_ws_url = pool_browser.websocket_address().await;
+        let cdp_ws_url = pool_browser.websocket_address().to_string();
         let pool = MockPool::start(move |_| {
             let mut lease = lease_json(1);
             lease["cdp_ws_url"] = json!(cdp_ws_url);

@@ -310,7 +310,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`) its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
@@ -495,14 +495,14 @@ target.
   the session and opens it again only from the new folder or another worktree of
   the same repository. The title is the user's last name for the session, else
   the program's, else the first typed words. Names and moves are appended as a
-  session goes on, so both ends of a file are searched for them. A file is read
-  again only when its size or time changed. AgentsWorld's folders, helper
-  sessions and `claude -p` runs are skipped, and so is a session whose id would
-  need quoting in a shell.
-  Codex compresses sessions after about a week (`.jsonl.zst`); those are not
-  listed. Titles are private: keep them out of logs, errors and the
-  Observatory, and do not derive `Debug` on a type that holds one. Only a
-  request made on this computer gets an answer; others get 403
+  session goes on, so both ends of a file are searched for them. A session with
+  files in two folders is listed once, from the file that changed last. A file
+  is read again only when its size or time changed. AgentsWorld's folders,
+  helper sessions and `claude -p` runs are skipped, and so is a session whose id
+  would need quoting in a shell. Codex compresses sessions after about a week
+  (`.jsonl.zst`); those are not listed. Titles are private: keep them out of
+  logs, errors and the Observatory, and do not derive `Debug` on a type that
+  holds one. Only a request made on this computer gets an answer; others get 403
   `not_this_computer`. `host_guard::asked_on_this_computer` decides that, for
   the extension changes too, and names the front that it cannot tell apart.
   `cargo test --locked -p ocean-daemon host_sessions` runs the unit tests and
@@ -1119,6 +1119,8 @@ target.
   supervisor that does not confirm this process and its restart, three restarts
   within an hour, or a report that cannot be saved. `/health` must never wait
   without a limit or panic, because a missing answer now ends the daemon.
+  Nothing drops the turns then, nor in `force_exit`, so both kill the commands
+  that turns wait for.
   Verify all three with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
   and `cargo test --locked -p ocean-daemon --test daemon_log`.
@@ -1612,7 +1614,12 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   (`attach_running_dir`); an unknown id answers `no-browser`. Omitting it
   follows the active session, or the shared profile while agents still share
   one Chrome. Idle session browsers are reaped until shutdown, and graceful
-  exit calls `shutdown_browsers`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
+  exit calls `shutdown_browsers`. Before its first browser the daemon calls
+  `ocean_browser::remove_leftovers`, which ends the Chromes and deletes the
+  `ocean-chrome-<pid>-*` directories in the temp directory and in
+  `<state dir>/browser-files` whose Ocean is gone, and `remove_old_files`, which
+  deletes the files that chats downloaded more than seven days ago; it
+  signals a process only when that exact folder is its `--user-data-dir`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
   without the feature, the filter runs against `browser_stream_stub.rs` instead.
   Per-session tab isolation and profile cleanup: `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation`.
 

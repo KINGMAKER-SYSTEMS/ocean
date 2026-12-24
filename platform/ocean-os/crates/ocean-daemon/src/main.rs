@@ -1238,7 +1238,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
     // Exclude other addresses/config aliases before runtime/store initialization.
-    // It comes before the log: why a daemon does not start is always said in the
+    // It comes before the log: why a daemon may not use its data is said in the
     // output it was given.
     copies::claim_data()?;
     #[cfg(unix)]
@@ -1262,6 +1262,20 @@ async fn main() -> anyhow::Result<()> {
     let session_config_dir = ocean_agent::config_dir_from_env();
     let settings = startup::load_settings(&session_config_dir);
     startup::install_delete_guard(&settings, &session_config_dir, short_revision());
+
+    // Before this process starts its first browser.
+    #[cfg(all(
+        feature = "legacy-chromium",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _ = tokio::task::spawn_blocking(|| {
+        ocean_browser::remove_leftovers(&std::env::temp_dir());
+        if let Some(files) = ocean_agent::browser_files_dir() {
+            ocean_browser::remove_leftovers(&files);
+            ocean_browser::remove_old_files(&files);
+        }
+    })
+    .await;
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -1902,15 +1916,22 @@ async fn supervised_drain(
                 ceiling_secs = ceiling.as_secs(),
                 "shutdown exceeded hard ceiling; force-exiting (a turn task is wedged)"
             );
-            std::process::exit(SHUTDOWN_FORCE_EXIT_CODE);
+            force_exit();
         }
 
         // Escape hatch 2: a second signal mid-drain escalates to immediate exit.
         _ = wait_for_signal() => {
             tracing::warn!("second shutdown signal during drain; force-exiting now");
-            std::process::exit(SHUTDOWN_FORCE_EXIT_CODE);
+            force_exit();
         }
     }
+}
+
+/// End the process while turns still run. Nothing drops them, so their commands
+/// are killed here.
+fn force_exit() -> ! {
+    ocean_runtime::tools::bash::kill_running_commands();
+    std::process::exit(SHUTDOWN_FORCE_EXIT_CODE)
 }
 
 /// A timer that fires after `dur`, or — when `dur` is zero — never fires. Used
