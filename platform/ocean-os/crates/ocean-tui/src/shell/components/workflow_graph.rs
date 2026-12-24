@@ -1,6 +1,5 @@
-//! Read-only renderer for Observatory execution topology: readable text rows
-//! plus the host and factory cards in the compact rail, the spatial graph when
-//! expanded into the center.
+//! Read-only renderer for Observatory execution topology: the spatial graph in
+//! the center. What runs, by title, is the FLOW rail (`flow.rs`).
 
 use std::collections::HashMap;
 
@@ -12,16 +11,15 @@ use ratatui::{
     symbols::Marker,
     widgets::{
         canvas::{Canvas, Context, Line as CanvasLine, Points},
-        Block, Paragraph,
+        Block,
     },
     Frame,
 };
 
 use crate::shell::{
-    action::{Action, Nav},
+    action::Action,
     component::Component,
     components::chat::sanitize_line,
-    flow_panel::{self, FactoryCounts, HostStatus},
     panel,
     spatial::{cell_aspect, Projection},
     theme,
@@ -38,41 +36,9 @@ const MAX_RENDER_EDGES: usize = 1024;
 pub struct WorkflowGraphComponent {
     pub graph: WorkflowGraph,
     pub focused: bool,
-    /// True while drawn in the center; Enter from the compact rail sets this
-    /// through the app rather than mutating layout from inside the component.
-    pub expanded: bool,
-    /// Last sample of the daemon machine; `None` until the daemon answers.
-    pub host: Option<HostStatus>,
-    /// AgentsWorld counts; `None` hides the factory line.
-    pub factory: Option<FactoryCounts>,
-    /// Clock-dependent text the compact rail last painted (`clock_text`).
-    painted_clock: Vec<Option<String>>,
-}
-
-/// The compact rail's clock-dependent text: which rows are listed (finished
-/// rows age out) and the elapsed label each shows. Labels count seconds for
-/// the first hour and minutes after, so a long run changes once a minute.
-fn clock_text(rows: &[flow_panel::AgentRow]) -> Vec<Option<String>> {
-    rows.iter()
-        .map(|row| row.elapsed_secs.map(flow_panel::elapsed_label))
-        .collect()
 }
 
 impl WorkflowGraphComponent {
-    /// Whether the compact rail's clock-dependent text at `now` differs from
-    /// what it last painted, i.e. whether the passage of time alone would
-    /// change the screen. Event-driven changes repaint through their actions.
-    pub fn clock_moved(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        !self.expanded
-            && clock_text(&flow_panel::agent_rows(&self.graph.nodes, now)) != self.painted_clock
-    }
-
-    /// Record the clock-dependent text as painted at `now`, as `draw` does.
-    #[cfg(test)]
-    pub fn mark_clock_painted(&mut self, now: chrono::DateTime<chrono::Utc>) {
-        self.painted_clock = clock_text(&flow_panel::agent_rows(&self.graph.nodes, now));
-    }
-
     pub fn state_label(&self) -> String {
         let active = self.graph.active_count();
         let hidden = self.graph.nodes.len().saturating_sub(MAX_RENDER_NODES);
@@ -133,8 +99,6 @@ impl Component for WorkflowGraphComponent {
             KeyCode::Char('+') | KeyCode::Char('=') => WorkflowGraphCommand::Zoom(1.0 / DOLLY_STEP),
             KeyCode::Char('-') => WorkflowGraphCommand::Zoom(DOLLY_STEP),
             KeyCode::Char('0') => WorkflowGraphCommand::ResetView,
-            KeyCode::Char('f') if !self.expanded => return Some(Action::Navigate(Nav::Files)),
-            KeyCode::Enter if !self.expanded => return Some(Action::ExpandWorkflowGraph),
             _ => return None,
         };
         Some(Action::WorkflowGraphCommand(command))
@@ -150,23 +114,6 @@ impl Component for WorkflowGraphComponent {
             Block::default().style(Style::default().bg(theme::BG_DARK)),
             body,
         );
-        if !self.expanded {
-            let rows = flow_panel::agent_rows(&self.graph.nodes, chrono::Utc::now());
-            self.painted_clock = clock_text(&rows);
-            let lines = flow_panel::lines(
-                &rows,
-                self.host.as_ref(),
-                self.factory,
-                body.width as usize,
-                body.height as usize,
-            );
-            frame.render_widget(
-                Paragraph::new(lines).style(Style::default().bg(theme::BG_DARK)),
-                body,
-            );
-            panel::footer(frame, area, "enter graph · f files");
-            return;
-        }
         if self.graph.nodes.is_empty() {
             panel::footer(frame, area, "waiting for execution");
             return;
@@ -277,68 +224,7 @@ fn phase_color(phase: ExecutionPhase) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::workflow_graph::WorkflowNode;
     use crossterm::event::KeyModifiers;
-    use ocean_observatory::{Producer, ProducerKind, TruthProvenance};
-
-    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).expect("timestamp")
-    }
-
-    /// A component whose graph holds one running agent started at `at(0)`,
-    /// so its rail row shows an elapsed label that grows with `now`.
-    fn running_component() -> WorkflowGraphComponent {
-        let mut component = WorkflowGraphComponent::default();
-        component.graph.nodes = vec![WorkflowNode {
-            execution_id: "agent".into(),
-            parent_execution_id: None,
-            phase: ExecutionPhase::Running,
-            producer: Producer {
-                kind: ProducerKind::Extension,
-                id: "crew".into(),
-            },
-            truth: TruthProvenance::ExtensionAttested,
-            labels: vec!["agent".into()],
-            duration_millis: None,
-            model: None,
-            tool: None,
-            outstanding_tools: HashMap::new(),
-            legacy_tool: None,
-            tool_sequence: 0,
-            waiting_permission: false,
-            started_at: Some(at(0)),
-            last_activity_at: Some(at(0)),
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        }];
-        component
-    }
-
-    #[test]
-    fn clock_moved_is_false_right_after_painting() {
-        let mut component = running_component();
-        component.mark_clock_painted(at(125));
-        assert!(!component.clock_moved(at(125)));
-    }
-
-    #[test]
-    fn clock_moved_is_true_once_the_elapsed_text_changes() {
-        let mut component = running_component();
-        component.mark_clock_painted(at(125));
-        // The label counts seconds, so one second changes it (`2m05` -> `2m06`).
-        assert!(component.clock_moved(at(126)));
-        // A longer advance crosses into the hours format (`1h00`).
-        assert!(component.clock_moved(at(125 + 3600)));
-    }
-
-    #[test]
-    fn clock_moved_is_false_while_expanded() {
-        let mut component = running_component();
-        component.mark_clock_painted(at(125));
-        component.expanded = true;
-        assert!(!component.clock_moved(at(125 + 3600)));
-    }
 
     #[test]
     fn navigation_emits_an_action_without_mutating_component_state() {

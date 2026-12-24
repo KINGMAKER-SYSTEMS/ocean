@@ -144,6 +144,7 @@ async fn a_persons_chat_that_ended_badly_is_listed_until_it_was_seen() {
     let failed = entry(&answer, &chats[0]).unwrap();
     assert_eq!(failed["kind"], "failed");
     assert_eq!(failed["title"], TITLE);
+    assert_eq!(failed["folder"], "/w/coast");
     assert_eq!(failed["since_ms"], chats[0].ended_ms);
     assert!(failed.get("until_ms").is_none());
 

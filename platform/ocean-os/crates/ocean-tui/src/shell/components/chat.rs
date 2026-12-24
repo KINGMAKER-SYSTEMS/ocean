@@ -3574,6 +3574,7 @@ impl ChatComponent {
             // BeamReady follow-up comes back here for the QR render.
             "/beam" => Some(Action::BeamSession),
             "/files" => Some(Action::Navigate(Nav::Files)),
+            "/flow" => Some(Action::Navigate(Nav::Flow)),
             "/graph" => Some(Action::Navigate(Nav::Graph)),
             "/board" => Some(Action::OpenBoard {
                 room_key: if args.is_empty() {
@@ -7844,6 +7845,10 @@ mod tests {
         assert!(matches!(
             chat.run_slash("/resume", ""),
             Some(Action::OpenResume)
+        ));
+        assert!(matches!(
+            chat.run_slash("/flow", ""),
+            Some(Action::Navigate(Nav::Flow))
         ));
         assert!(matches!(
             chat.run_slash("/sessions", ""),

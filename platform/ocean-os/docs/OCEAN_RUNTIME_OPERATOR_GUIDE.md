@@ -1239,7 +1239,8 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
   }],
   "needs_you": [{
     "id": "stuck:5f0c...:91be...:1798152184000", "kind": "stuck",
-    "chat": "5f0c...", "title": "Fix the build", "since_ms": 1798152184000,
+    "chat": "5f0c...", "title": "Fix the build", "folder": "/home/ada/app",
+    "since_ms": 1798152184000,
     "text": "`bash` is still at work, and nothing came from it since."
   }]
 }

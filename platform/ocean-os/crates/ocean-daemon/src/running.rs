@@ -99,6 +99,7 @@ struct NeedsYou {
     #[serde(skip)]
     turn: Option<RequestId>,
     title: String,
+    folder: Option<String>,
     since_ms: i64,
     text: String,
     /// When it is over by itself.
@@ -245,18 +246,19 @@ struct Facts {
 impl Facts {
     fn joined(self, runtime: &AgentRuntime) -> Overview {
         let chats = self.sessions.sessions;
-        let title = |chat: Option<SessionId>| {
-            let chat = chat.and_then(|chat| chats.get(&chat));
-            chat.map(|chat| chat.title.clone()).unwrap_or_default()
+        let about = |chat: Option<SessionId>, id| {
+            let known = chat.and_then(|chat| chats.get(&chat));
+            Turn {
+                chat,
+                id,
+                title: known.map(|chat| chat.title.clone()).unwrap_or_default(),
+                folder: known.and_then(folder).map(str::to_owned),
+            }
         };
         let mut needs_you = Vec::new();
         for asked in self.permissions {
-            let about = Turn {
-                chat: asked.session_id,
-                id: asked.request_id,
-                title: title(asked.session_id),
-            };
-            needs_you.push(about.needs_you(
+            let turn = about(asked.session_id, asked.request_id);
+            needs_you.push(turn.needs_you(
                 Kind::Question,
                 asked.permission_id.to_string(),
                 asked.created_at.timestamp_millis(),
@@ -267,13 +269,9 @@ impl Facts {
         for request in &self.requests {
             let signs = runtime.turn_signs(request.request_id);
             if let Some(signs) = &signs {
-                let about = || Turn {
-                    chat: request.session_id,
-                    id: request.request_id,
-                    title: title(request.session_id),
-                };
-                needs_you.extend(open_question(about(), signs));
-                needs_you.extend(silence(about(), signs));
+                let turn = || about(request.session_id, request.request_id);
+                needs_you.extend(open_question(turn(), signs));
+                needs_you.extend(silence(turn(), signs));
             }
             let chat = request.session_id.and_then(|chat| chats.get(&chat));
             running.push(at_work(request, signs, chat));
@@ -307,6 +305,7 @@ struct Turn {
     chat: Option<SessionId>,
     id: RequestId,
     title: String,
+    folder: Option<String>,
 }
 
 impl Turn {
@@ -319,6 +318,7 @@ impl Turn {
             chat: self.chat,
             turn: Some(self.id),
             title: self.title,
+            folder: self.folder,
             since_ms,
             text,
             until_ms: None,
@@ -352,6 +352,7 @@ fn failure((chat, ending): (SessionSummary, BadEnding)) -> NeedsYou {
     let turn = Turn {
         chat: Some(chat.id),
         id: ending.turn,
+        folder: folder(&chat).map(str::to_owned),
         title: chat.title,
     };
     let since_ms = ending.ended_ms;
@@ -372,6 +373,7 @@ fn empty_plan(login: CoolingAccount) -> NeedsYou {
         chat: None,
         turn: None,
         title: provider,
+        folder: None,
         since_ms,
         text: format!("The plan of the login `{account}` is used up."),
         until_ms: Some(login.until_ms),
