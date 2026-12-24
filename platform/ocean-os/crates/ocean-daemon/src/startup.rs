@@ -30,6 +30,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use ocean_agent::Settings;
 use ocean_longhouse::LonghouseMode;
 use ocean_runtime::tools::delete_guard::{self, GuardConfig, GuardState};
 
@@ -474,17 +475,32 @@ fn warn_partial_features() {
     }
 }
 
+/// Read `ocean.toml` for this daemon, and log what of it is not in effect.
+pub fn load_settings(config_dir: &Path) -> Settings {
+    let state_dir = crate::device_actions::state_dir();
+    let settings = Settings::load_at_start(config_dir, state_dir.as_deref());
+    for problem in &settings.problems {
+        tracing::error!(%problem, "a setting in ocean.toml is not in effect");
+    }
+    if let Some(refusal) = settings.refusal() {
+        tracing::error!("{refusal}");
+    }
+    settings
+}
+
 /// Protect the bash tool of every session in this process. The guard logs when
 /// it becomes active or broken; this logs what the operator chose or got wrong.
-pub fn install_delete_guard(config_dir: &Path, revision: &str) {
-    let section = ocean_agent::DeleteGuardSection::load(config_dir);
+pub fn install_delete_guard(settings: &Settings, config_dir: &Path, revision: &str) {
     // Without its own path or a state folder the guard reports `broken`.
     let program = env::current_exe().unwrap_or_default();
     let state = crate::device_actions::state_dir().unwrap_or_default();
     let mut config = GuardConfig::from_env(program, revision, state, config_dir.to_path_buf());
-    config.protect = section.protect;
-    config.keep_children = section.keep_children;
-    config.problems = section.problems;
+    config.protect = settings.config.delete_guard.protect.clone();
+    config.keep_children = settings.config.delete_guard.keep_children.clone();
+    config.problems = settings
+        .delete_guard_problems()
+        .map(ToString::to_string)
+        .collect();
     let status = delete_guard::install(config).status();
     if status.state == GuardState::Off {
         tracing::warn!("delete guard is off; shell commands can delete protected folders");

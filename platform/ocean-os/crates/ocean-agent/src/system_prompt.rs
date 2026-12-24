@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{DaemonConfig, ProjectCompatibility, ProjectSource},
+    config::{ProjectCompatibility, ProjectSource},
     project_instruction::{InstructionFile, ProjectInstructions},
 };
 
@@ -41,10 +41,10 @@ pub(super) fn build_turn_system_prompt(
     memory: PromptMemoryContext,
     route: &RuntimeState,
 ) -> String {
-    let config = DaemonConfig::load(config_dir).unwrap_or_else(|error| {
-        tracing::warn!(%error, "project compatibility unavailable");
-        DaemonConfig::default()
-    });
+    let settings = Settings::load(config_dir);
+    for problem in settings.project_problems() {
+        tracing::warn!(%problem, "a project setting is not in effect");
+    }
     let memory_db = match &memory {
         PromptMemoryContext::Operator(path) => Some(path.as_path()),
         _ => None,
@@ -53,7 +53,7 @@ pub(super) fn build_turn_system_prompt(
         Some(cwd),
         client_text,
         memory_db,
-        &config.project_compatibility,
+        &settings.config.project_compatibility,
         Some(&serving_route_line(route)),
     );
     match memory {
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn project_instruction_native_precedence_and_per_directory_fallback() {
         use super::{
-            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
+            load_project_prompt, select_project_instruction, ProjectInstructions, Settings,
         };
         use std::fs;
 
@@ -628,9 +628,7 @@ mod tests {
 
         let config_path = config.path().join("ocean.toml");
         fs::write(&config_path, settings).unwrap();
-        let grants = DaemonConfig::load(config.path())
-            .unwrap()
-            .project_compatibility;
+        let grants = Settings::load(config.path()).config.project_compatibility;
         let resolver = ProjectInstructions::resolve(&nested, &grants).unwrap();
         let error = select_project_instruction(&resolver, &nested)
             .err()
@@ -659,9 +657,7 @@ mod tests {
         );
 
         fs::write(&config_path, project_config(&root, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(config.path())
-            .unwrap()
-            .project_compatibility;
+        let grants = Settings::load(config.path()).config.project_compatibility;
         let prompt = load_project_prompt(&nested, &grants);
         assert!(prompt.contains("Claude fallback"));
         assert!(!prompt.contains("Codex fallback"));
@@ -724,7 +720,7 @@ mod tests {
 
     #[test]
     fn project_instruction_linked_worktree_requires_its_own_grant() {
-        use super::{load_project_prompt, DaemonConfig};
+        use super::{load_project_prompt, Settings};
         use std::{fs, process::Command};
 
         let sandbox = TempDir::new().unwrap();
@@ -772,28 +768,26 @@ mod tests {
         let main = project_config(&root, r#"["claude"]"#);
         let path = sandbox.join("ocean.toml");
         fs::write(&path, &main).unwrap();
-        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        let grants = Settings::load(sandbox).config.project_compatibility;
         assert!(load_project_prompt(&root, &grants).contains("main fallback"));
         assert!(load_project_prompt(&worktree, &grants).is_empty());
 
         fs::write(&path, main + &project_config(&worktree, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        let grants = Settings::load(sandbox).config.project_compatibility;
         assert!(load_project_prompt(&worktree, &grants).contains("linked fallback"));
     }
 
     #[test]
     fn project_instruction_config_rejects_malformed_and_duplicate_entries() {
-        use super::DaemonConfig;
+        use super::Settings;
         use std::fs;
 
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let path = root.join("ocean.toml");
         let valid = project_config(&root, r#"["codex"]"#);
-        assert!(DaemonConfig::load(&root)
-            .unwrap()
-            .project_compatibility
-            .is_empty());
+        fs::write(&path, &valid).unwrap();
+        assert_eq!(Settings::load(&root).config.project_compatibility.len(), 1);
         let cases = [
             (
                 project_config(Path::new("relative"), r#"["codex"]"#),
@@ -801,23 +795,24 @@ mod tests {
             ),
             (
                 project_config(&root.join("missing"), r#"["codex"]"#),
-                "resolve",
+                "cannot be resolved",
             ),
             (project_config(&path, r#"["codex"]"#), "canonical directory"),
-            (project_config(&root, "[]"), "nonempty"),
-            (project_config(&root, r#"["pi"]"#), "unknown variant"),
-            (project_config(&root, r#""codex""#), "invalid type"),
-            (format!("{valid}unknown = true\n"), "unknown field"),
-            (project_config(&root, r#"["codex", "codex"]"#), "duplicate"),
-            (valid.repeat(2), "duplicate"),
+            (project_config(&root, "[]"), "must not be empty"),
+            (project_config(&root, r#"["pi"]"#), "unknown value"),
+            (project_config(&root, r#""codex""#), "wrong type"),
+            (format!("{valid}unknown = true\n"), "unknown setting"),
+            (project_config(&root, r#"["codex", "codex"]"#), "twice"),
+            (valid.repeat(2), "another entry has this `root`"),
         ];
-        for (settings, expected) in cases {
-            fs::write(&path, settings).unwrap();
-            let error = format!("{:#}", DaemonConfig::load(&root).unwrap_err());
-            assert!(
-                error.contains(expected),
-                "expected {expected:?}, got {error}"
-            );
+        for (text, expected) in cases {
+            fs::write(&path, text).unwrap();
+            let settings = Settings::load(&root);
+            assert!(settings.config.project_compatibility.is_empty());
+            for problem in &settings.problems {
+                assert!(problem.reason.contains(expected), "{expected:?}: {problem}");
+            }
+            assert!(!settings.problems.is_empty(), "{expected:?}");
         }
     }
 
@@ -825,8 +820,8 @@ mod tests {
     #[test]
     fn project_instruction_canonical_cwd_alias_and_outside_links() {
         use super::{
-            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
-            ProjectSource,
+            load_project_prompt, select_project_instruction, ProjectInstructions, ProjectSource,
+            Settings,
         };
         use std::{fs, os::unix::fs::symlink};
 
@@ -844,11 +839,11 @@ mod tests {
 
         let settings = base.join("ocean.toml");
         fs::write(&settings, project_config(&alias, r#"["claude"]"#)).unwrap();
-        assert!(
-            format!("{:#}", DaemonConfig::load(&base).unwrap_err()).contains("canonical directory")
-        );
+        assert!(Settings::load(&base).problems[0]
+            .reason
+            .contains("canonical directory"));
         fs::write(&settings, project_config(&root, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(&base).unwrap().project_compatibility;
+        let grants = Settings::load(&base).config.project_compatibility;
         assert!(load_project_prompt(&alias, &grants).contains("authorized body"));
 
         let leaf = root.join("CLAUDE.md");
