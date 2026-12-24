@@ -6,7 +6,7 @@
 //! is complete. So nothing half-written is ever left in a chat's folder.
 
 use std::fmt::Write;
-use std::fs::{self, DirBuilder, File, Metadata};
+use std::fs::{self, DirBuilder, DirEntry, File, Metadata};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -42,34 +42,45 @@ pub fn remove_old_files(root: &Path) {
     remove_before(root, SystemTime::now() - KEEP);
 }
 
+fn entries(folder: &Path) -> impl Iterator<Item = DirEntry> {
+    fs::read_dir(folder).into_iter().flatten().flatten()
+}
+
 fn remove_before(root: &Path, limit: SystemTime) {
-    let entries = |folder: &Path| fs::read_dir(folder).into_iter().flatten().flatten();
     for chat in entries(root) {
         if !chat.file_name().to_string_lossy().starts_with(CHAT_PREFIX) {
             continue;
         }
-        // This is the entry itself: links are not followed, here and below.
-        let Ok(folder) = chat.metadata() else {
-            continue;
-        };
-        if !folder.is_dir() {
-            continue;
+        if chat.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_old(&chat, limit);
         }
-        for entry in entries(&chat.path()) {
-            let removed = match entry.metadata() {
-                Ok(file) if changed(&file) >= limit => continue,
-                Ok(file) if file.is_dir() => fs::remove_dir_all(entry.path()),
-                Ok(_) => fs::remove_file(entry.path()),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = removed {
-                tracing::warn!(%error, "could not delete an old downloaded file");
-            }
+    }
+}
+
+/// Delete this file if it is old. Of a folder, delete the old files in it, and
+/// itself once it is old and empty: a file further down may be newer.
+fn remove_old(entry: &DirEntry, limit: SystemTime) {
+    // This is the entry itself: links are not followed.
+    let Ok(found) = entry.metadata() else {
+        return;
+    };
+    if found.is_dir() {
+        for inner in entries(&entry.path()) {
+            remove_old(&inner, limit);
         }
-        if changed(&folder) < limit {
-            // Works only when it is empty.
-            let _ = fs::remove_dir(chat.path());
+    }
+    if changed(&found) >= limit {
+        return;
+    }
+    let removed = match found.is_dir() {
+        true => fs::remove_dir(entry.path()),
+        false => fs::remove_file(entry.path()),
+    };
+    match removed {
+        Err(error) if error.kind() != ErrorKind::DirectoryNotEmpty => {
+            tracing::warn!(%error, "could not delete an old downloaded file");
         }
+        _ => {}
     }
 }
 
@@ -102,8 +113,7 @@ pub(crate) fn incoming_dir(root: &Path) -> Result<PrivateDir, BrowserError> {
 
 /// The bytes that the files in this folder take.
 pub(crate) fn size(folder: &Path) -> u64 {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let files = entries.filter_map(|entry| entry.metadata().ok());
+    let files = entries(folder).filter_map(|entry| entry.metadata().ok());
     files.filter(Metadata::is_file).map(|file| file.len()).sum()
 }
 
@@ -132,6 +142,12 @@ pub(crate) fn store(file: &Path, folder: &Path, name: &str) -> std::io::Result<P
         return Ok(path);
     }
     Err(Error::new(ErrorKind::AlreadyExists, "every name is taken"))
+}
+
+/// A name that a server sent, as far as a file here may have it.
+pub(crate) fn file_name(name: &str) -> String {
+    let (stem, ending) = split(name);
+    format!("{stem}{ending}")
 }
 
 /// The last part of a name as its stem and its ending with the dot.
@@ -215,6 +231,26 @@ mod tests {
             let mode = fs::metadata(&folder).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn a_new_file_in_an_old_folder_is_kept() {
+        let scratch = Scratch::new();
+        let unpacked = scratch.0.join("chat-a/unpacked");
+        fs::create_dir_all(unpacked.join("deep")).unwrap();
+        for name in ["old", "deep/old", "deep/edited"] {
+            fs::write(unpacked.join(name), "1").unwrap();
+        }
+        // These times have whole seconds.
+        std::thread::sleep(Duration::from_millis(1_100));
+        fs::write(unpacked.join("deep/edited"), "2").unwrap();
+        let limit = changed(&fs::metadata(unpacked.join("deep/edited")).unwrap());
+        remove_before(&scratch.0, limit);
+        assert_eq!(
+            fs::read_to_string(unpacked.join("deep/edited")).unwrap(),
+            "2"
+        );
+        assert!(!unpacked.join("old").exists() && !unpacked.join("deep/old").exists());
     }
 
     #[test]

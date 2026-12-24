@@ -90,7 +90,15 @@ pub struct CapturedRequests {
 struct Entry {
     /// Chrome's id. The hops of a redirect share it, so only the last one is open.
     id: String,
+    /// The DevTools session that reported it, and the frame and document that sent it.
+    session: String,
+    frame: String,
+    document: String,
     seen: CapturedRequest,
+    /// It asked for a document, and the frame shows that now.
+    arrived: bool,
+    /// Its body was asked for, so Chrome still answers.
+    asked: bool,
     text: String,
 }
 
@@ -98,6 +106,12 @@ impl Entry {
     fn answered(&mut self, response: &Value) {
         self.seen.status = response["status"].as_i64();
         self.seen.mime_type = string(&response["mimeType"]);
+    }
+
+    /// Whether this asks for a document that the frame does not show yet. Chrome
+    /// names a document after its request.
+    fn is_next_page_of(&self, frame: &str) -> bool {
+        self.id == self.document && !self.arrived && self.frame == frame
     }
 
     fn finish(&mut self, body: Option<Body>) {
@@ -147,15 +161,25 @@ impl Log {
         newest_first.find(|entry| entry.seen.state == RequestState::Loading && *id == entry.id)
     }
 
-    /// Take an event of the `Network` domain. True when the body of its request
-    /// is complete and should be fetched now.
-    fn event(&mut self, tab: &TabId, method: &str, params: &Value) -> bool {
-        let id = &params["requestId"];
-        if method == "Network.requestWillBeSent" {
-            self.sent(tab, params);
-            return false;
+    /// Take an event of the `Network` or `Page` domain. True when the body of its
+    /// request is complete and should be fetched now.
+    fn event(&mut self, session: &str, part: &Part, method: &str, params: &Value) -> bool {
+        match method {
+            "Network.requestWillBeSent" => self.sent(session, &part.tab, params),
+            "Page.frameNavigated" => self.moved_on(session, part, &params["frame"]),
+            "Page.frameDetached" if params["reason"] == "remove" => {
+                self.fail_open("its page is gone", |entry| {
+                    !entry.asked && params["frameId"] == entry.frame
+                });
+            }
+            _ => return self.loading(method, params),
         }
-        let Some(entry) = self.open(id) else {
+        false
+    }
+
+    /// Take what happened to a request that was sent. True as in [`Self::event`].
+    fn loading(&mut self, method: &str, params: &Value) -> bool {
+        let Some(entry) = self.open(&params["requestId"]) else {
             return false;
         };
         match method {
@@ -176,18 +200,52 @@ impl Log {
             "Network.loadingFinished" if entry.seen.bytes > MAX_BODY => {
                 entry.finish(Some(Body::TooLarge));
             }
-            "Network.loadingFinished" => return true,
+            "Network.loadingFinished" => {
+                entry.asked = true;
+                return true;
+            }
             _ => {}
         }
         false
     }
 
-    fn sent(&mut self, tab: &TabId, params: &Value) {
+    fn fail_open(&mut self, error: &str, gone: impl Fn(&Entry) -> bool) {
+        let open = self.entries.iter_mut();
+        for entry in open.filter(|entry| entry.seen.state == RequestState::Loading) {
+            if gone(entry) {
+                entry.fail(error);
+            }
+        }
+    }
+
+    /// A frame shows a new document. Chrome says nothing more about what the one
+    /// before it had still running, nor about the frames that were in it.
+    fn moved_on(&mut self, session: &str, part: &Part, frame: &Value) {
+        let (id, document) = (string(&frame["id"]), string(&frame["loaderId"]));
+        if let Some(entry) = self.open(&frame["loaderId"]) {
+            entry.arrived = true;
+        }
+        self.fail_open("the page moved on", |entry| {
+            let within = entry.frame == id || (part.root == id && entry.session == session);
+            within && entry.document != document && !entry.asked && !entry.is_next_page_of(&id)
+        });
+    }
+
+    /// The process of a frame is no longer there. Its next page may be another
+    /// process's by now.
+    fn part_closed(&mut self, session: &str, part: &Part) {
+        self.fail_open("its page is gone", |entry| {
+            entry.session == session && !entry.is_next_page_of(&part.root)
+        });
+    }
+
+    fn sent(&mut self, session: &str, tab: &TabId, params: &Value) {
         let (id, url) = (&params["requestId"], string(&params["request"]["url"]));
         let redirect = &params["redirectResponse"];
         if let Some(entry) = self.open(id) {
             if redirect.is_null() {
                 // Two processes report the page of a frame that changes over.
+                entry.session = session.to_string();
                 return;
             }
             entry.answered(redirect);
@@ -209,6 +267,9 @@ impl Log {
         self.count += 1;
         self.entries.push_back(Entry {
             id: string(id),
+            session: session.to_string(),
+            frame: string(&params["frameId"]),
+            document: string(&params["loaderId"]),
             seen: CapturedRequest {
                 request_id: format!("{}-{}", self.id, self.count),
                 tab: tab.clone(),
@@ -221,6 +282,8 @@ impl Log {
                 error: None,
                 body: None,
             },
+            arrived: false,
+            asked: false,
             text: String::new(),
         });
         self.let_go();
@@ -266,11 +329,7 @@ impl Log {
     fn tab_closed(&mut self, tab: &TabId) {
         self.started_after_load.retain(|loaded| loaded != tab);
         self.internal.remove(tab);
-        for entry in &mut self.entries {
-            if entry.seen.tab == *tab && entry.seen.state == RequestState::Loading {
-                entry.fail("the tab was closed");
-            }
-        }
+        self.fail_open("the tab was closed", |entry| entry.seen.tab == *tab);
     }
 
     fn text_of(&self, request_id: &str) -> std::result::Result<String, String> {
@@ -328,12 +387,20 @@ fn decoded(answer: &Value) -> Option<String> {
     String::from_utf8(bytes.ok()?).ok()
 }
 
+/// What a DevTools session listens to: a tab, or a frame of it that runs in a
+/// process of its own.
+struct Part {
+    tab: TabId,
+    /// The frame that it starts with.
+    root: String,
+}
+
 /// Feeds a [`Log`] from a DevTools connection.
 struct Watcher {
     connection: Connection<Event>,
     log: Arc<Mutex<Log>>,
-    /// The tab that each session belongs to.
-    tabs: HashMap<String, TabId>,
+    /// By session.
+    parts: HashMap<String, Part>,
     /// The bodies that were asked for, by request.
     bodies: HashMap<CallId, String>,
     /// Commands without which a tab is not listened to yet.
@@ -367,9 +434,10 @@ impl Watcher {
             &event.params["targetInfo"],
         );
         let around = event.session.as_ref();
-        let tab = match around.and_then(|around| self.tabs.get(around)) {
-            Some(tab) => tab.clone(),
-            None => TabId(string(&target["targetId"])),
+        let root = string(&target["targetId"]);
+        let tab = match around.and_then(|around| self.parts.get(around)) {
+            Some(part) => part.tab.clone(),
+            None => TabId(root.clone()),
         };
         if around.is_none() {
             let url = target["url"].as_str().unwrap_or_default();
@@ -381,17 +449,23 @@ impl Watcher {
                 self.log().started_after_load.push(tab.clone());
             }
         }
-        self.tabs.insert(session.clone(), tab);
-        let listen = self.send(Some(&session), "Network.enable", json!({}));
-        self.starting.insert(listen);
+        self.parts.insert(session.clone(), Part { tab, root });
+        for listen in ["Network.enable", "Page.enable"] {
+            let call = self.send(Some(&session), listen, json!({}));
+            self.starting.insert(call);
+        }
         self.follow(Some(&session), "iframe");
         self.send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
     }
 
     fn detached(&mut self, event: &Event) {
-        let tab = self.tabs.remove(&string(&event.params["sessionId"]));
-        if let Some(tab) = tab.filter(|_| event.session.is_none()) {
-            self.log().tab_closed(&tab);
+        let session = string(&event.params["sessionId"]);
+        let Some(part) = self.parts.remove(&session) else {
+            return;
+        };
+        match event.session {
+            None => self.log().tab_closed(&part.tab),
+            Some(_) => self.log().part_closed(&session, &part),
         }
     }
 
@@ -412,10 +486,10 @@ impl Watcher {
                 "Target.detachedFromTarget" => self.detached(&event),
                 method => {
                     let session = event.session.as_deref().unwrap_or_default();
-                    let Some(tab) = self.tabs.get(session) else {
+                    let Some(part) = self.parts.get(session) else {
                         return;
                     };
-                    if self.log().event(tab, method, &event.params) {
+                    if self.log().event(session, part, method, &event.params) {
                         let request = json!({ "requestId": event.params["requestId"] });
                         let call = self.send(Some(session), "Network.getResponseBody", request);
                         let request = string(&event.params["requestId"]);
@@ -453,7 +527,7 @@ impl Capture {
             let mut watcher = Watcher {
                 connection: connection.map_err(|error| BrowserError::Cdp(error.to_string()))?,
                 log: log.clone(),
-                tabs: HashMap::new(),
+                parts: HashMap::new(),
                 bodies: HashMap::new(),
                 starting: HashSet::new(),
             };
@@ -530,6 +604,16 @@ mod tests {
         TabId("TAB".into())
     }
 
+    /// Send an event of the tab's own session, or of a frame in another process.
+    fn event(log: &mut Log, session: &str, method: &str, params: &Value) -> bool {
+        let root = if session.is_empty() { "TAB" } else { session };
+        let part = Part {
+            tab: tab(),
+            root: root.into(),
+        };
+        log.event(session, &part, method, params)
+    }
+
     fn sent(log: &mut Log, id: &str, url: &str, more: Value) {
         let mut params = json!({
             "requestId": id,
@@ -547,7 +631,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
-        assert!(!log.event(&tab(), "Network.requestWillBeSent", &params));
+        assert!(!event(log, "", "Network.requestWillBeSent", &params));
     }
 
     /// An answer with this type and size arrives; returns whether its body is wanted.
@@ -563,10 +647,11 @@ mod tests {
         ] {
             let mut params = params;
             params["requestId"] = id.into();
-            log.event(&tab(), &format!("Network.{method}"), &params);
+            event(log, "", &format!("Network.{method}"), &params);
         }
-        log.event(
-            &tab(),
+        event(
+            log,
+            "",
             "Network.loadingFinished",
             &json!({ "requestId": id }),
         )
@@ -655,7 +740,7 @@ mod tests {
         // The second process of a frame reports the same request again.
         sent(&mut log, "1", "https://site.test/new", json!({}));
         let failed = json!({ "requestId": "1", "errorText": "net::ERR_FAILED" });
-        log.event(&tab(), "Network.loadingFailed", &failed);
+        event(&mut log, "", "Network.loadingFailed", &failed);
         sent(&mut log, "2", "https://site.test/open", json!({}));
         log.tab_closed(&tab());
 
@@ -692,6 +777,46 @@ mod tests {
                 row("open", None, "failed", Some("the tab was closed")),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_document_ends_what_the_one_before_it_had_running() {
+        let mut log = Log::new(20);
+        let mut send = |id: &str, frame: &str, document: &str| {
+            let from = json!({ "frameId": frame, "loaderId": document });
+            sent(&mut log, id, &format!("https://site.test/{id}"), from);
+        };
+        send("of the page", "TAB", "OLD");
+        send("of a frame", "INNER", "INNER-1");
+        send("complete", "TAB", "OLD");
+        send("NEW", "TAB", "NEW");
+        send("meanwhile", "TAB", "OLD");
+        send("LATER", "TAB", "LATER");
+        assert!(answered(&mut log, "complete", "text/plain", 2));
+        let navigated =
+            |frame: &str, document: &str| json!({ "frame": { "id": frame, "loaderId": document } });
+        let method = "Page.frameNavigated";
+        event(&mut log, "", method, &navigated("TAB", "NEW"));
+        let running = |log: &Log| {
+            let entries = log.entries.iter();
+            let open = entries.filter(|entry| entry.seen.state == RequestState::Loading);
+            open.map(|entry| entry.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(running(&log), ["complete", "NEW", "LATER"]);
+        log.body("complete", Some(&json!({ "body": "ok" })));
+        assert_eq!(log.entries[2].seen.body, Some(Body::Kept));
+
+        // A frame moves on, and one goes away.
+        for (id, frame) in [("1", "A"), ("2", "B"), ("3", "C")] {
+            let from = json!({ "frameId": frame, "loaderId": "FRAME-1" });
+            sent(&mut log, id, "https://site.test/", from);
+        }
+        event(&mut log, "", method, &navigated("A", "FRAME-2"));
+        for (frame, reason) in [("B", "remove"), ("C", "swap")] {
+            let detached = json!({ "frameId": frame, "reason": reason });
+            event(&mut log, "", "Page.frameDetached", &detached);
+        }
+        assert_eq!(running(&log), ["NEW", "LATER", "3"]);
     }
 
     #[test]

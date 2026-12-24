@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
 use crate::error::BrowserError;
-use crate::perception::{call_js, click_decision, FIND_ONE_FN, READ_DOCUMENT_FN};
+use crate::perception::{call_js, click_decision, AREA_FN, FIND_ONE_FN, READ_DOCUMENT_FN};
 use crate::reading::{
     Content, Document, Frame, Reading, MAX_ELEMENTS, MAX_ELEMENT_CHARS, MAX_FRAMES, MAX_TEXT_CHARS,
 };
@@ -30,7 +30,11 @@ const TOTAL_TIME: Duration = Duration::from_secs(20);
 const READ_TOGETHER: usize = 16;
 /// How long to wait for an element to stop moving after scrolling to it.
 const STILL_TIME: Duration = Duration::from_secs(2);
-const STILL_POLL: Duration = Duration::from_millis(50);
+/// Waits until a page was drawn twice, or no longer when nothing is drawn.
+const DRAWN: &str = "new Promise((done) => {
+  requestAnimationFrame(() => requestAnimationFrame(done));
+  setTimeout(done, 250);
+})";
 
 /// Any DevTools event, unparsed.
 #[derive(Debug, Deserialize)]
@@ -109,31 +113,16 @@ struct Area {
 }
 
 impl Area {
-    /// The area around the corners of a DevTools quad.
-    fn of(quad: &Value) -> Option<Self> {
-        let corners: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
-        let first = corners.chunks_exact(2).next()?;
-        let mut area = Self {
-            left: first[0],
-            top: first[1],
-            right: first[0],
-            bottom: first[1],
-        };
-        for corner in corners.chunks_exact(2) {
-            area.left = area.left.min(corner[0]);
-            area.top = area.top.min(corner[1]);
-            area.right = area.right.max(corner[0]);
-            area.bottom = area.bottom.max(corner[1]);
-        }
-        Some(area)
-    }
-
-    fn moved(self, x: f64, y: f64) -> Self {
+    fn around(corners: [Point; 4]) -> Self {
+        let [xs, ys] = [
+            corners.map(|corner| corner.x),
+            corners.map(|corner| corner.y),
+        ];
         Self {
-            left: self.left + x,
-            top: self.top + y,
-            right: self.right + x,
-            bottom: self.bottom + y,
+            left: xs.into_iter().fold(f64::INFINITY, f64::min),
+            top: ys.into_iter().fold(f64::INFINITY, f64::min),
+            right: xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            bottom: ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
         }
     }
 
@@ -153,11 +142,112 @@ impl Area {
     }
 }
 
+/// The corners of a DevTools quad: from the upper left one on, clockwise.
+fn corners(quad: &Value) -> Option<[Point; 4]> {
+    let numbers: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let corners = numbers
+        .chunks_exact(2)
+        .map(|corner| Point::new(corner[0], corner[1]));
+    corners.collect::<Vec<_>>().try_into().ok()
+}
+
+/// How the positions in a frame become those around it, or in the window. The
+/// page around a frame may have moved, scaled and turned it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Map {
+    /// Where the frame's own corner is.
+    origin: Point,
+    /// What one CSS pixel to the right and one down are.
+    right: Point,
+    down: Point,
+}
+
+impl Map {
+    const SAME: Self = Self {
+        origin: Point { x: 0.0, y: 0.0 },
+        right: Point { x: 1.0, y: 0.0 },
+        down: Point { x: 0.0, y: 1.0 },
+    };
+
+    /// That of a frame which is shown in the content of a DevTools box model.
+    fn of(model: &Value) -> Option<Self> {
+        let [content, border] = [corners(&model["content"])?, corners(&model["border"])?];
+        // The model has the size of the border's box before it was scaled.
+        let step = |to: usize, size: &Value| {
+            let [from, to, before, after] = [content[0], content[to], border[0], border[to]];
+            let shown = (after.x - before.x).hypot(after.y - before.y);
+            let inner = (to.x - from.x).hypot(to.y - from.y);
+            let size = inner / shown * size.as_f64()?;
+            let step = Point::new((to.x - from.x) / size, (to.y - from.y) / size);
+            (step.x.is_finite() && step.y.is_finite()).then_some(step)
+        };
+        Some(Self {
+            origin: content[0],
+            right: step(1, &model["width"])?,
+            down: step(3, &model["height"])?,
+        })
+    }
+
+    fn point(&self, at: Point) -> Point {
+        Point::new(
+            self.origin.x + at.x * self.right.x + at.y * self.down.x,
+            self.origin.y + at.x * self.right.y + at.y * self.down.y,
+        )
+    }
+
+    fn area(&self, area: Area) -> Area {
+        let Area {
+            left,
+            top,
+            right,
+            bottom,
+        } = area;
+        let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
+        Area::around(corners.map(|(x, y)| self.point(Point::new(x, y))))
+    }
+
+    /// This one for what `inner` leads to.
+    fn after(&self, inner: Self) -> Self {
+        let origin = self.point(inner.origin);
+        let step = |step: Point| {
+            let to = self.point(Point::new(inner.origin.x + step.x, inner.origin.y + step.y));
+            Point::new(to.x - origin.x, to.y - origin.y)
+        };
+        Self {
+            origin,
+            right: step(inner.right),
+            down: step(inner.down),
+        }
+    }
+
+    /// The way back; `None` when nothing is left of the frame.
+    fn back(&self) -> Option<Self> {
+        let Self {
+            origin,
+            right,
+            down,
+        } = *self;
+        let size = right.x * down.y - right.y * down.x;
+        let back = |x: f64, y: f64| {
+            Point::new(
+                (x * down.y - y * down.x) / size,
+                (y * right.x - x * right.y) / size,
+            )
+        };
+        (size != 0.0).then(|| Self {
+            origin: back(-origin.x, -origin.y),
+            right: back(1.0, 0.0),
+            down: back(0.0, 1.0),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Place {
-    /// Where the frame is, and what the window shows of it.
+    /// How the frame's positions become those in the window, and what the window
+    /// shows of it.
     Shown {
-        area: Area,
+        map: Map,
         visible: Area,
     },
     Hidden,
@@ -356,21 +446,20 @@ impl Tab {
                 ..Area::default()
             };
             Place::Shown {
-                area,
+                map: Map::SAME,
                 visible: area,
             }
         });
         let mut places = vec![window];
         let inner: Vec<usize> = (1..self.frames.len()).collect();
-        for (n, area) in (1..).zip(self.areas(&inner).await) {
-            let place = match (self.frames[n].around, area) {
-                (Some((around, holder)), Ok(area)) if area.is_visible() => {
+        for (n, shown) in (1..).zip(self.shown(&inner).await) {
+            let place = match (self.frames[n].around, shown) {
+                (Some((around, holder)), Ok((area, map))) if area.is_visible() => {
                     match (places[self.sessions[holder].root], places[around]) {
-                        (Place::Shown { area: root, .. }, Place::Shown { visible, .. }) => {
-                            let area = area.moved(root.left, root.top);
+                        (Place::Shown { map: root, .. }, Place::Shown { visible, .. }) => {
                             Place::Shown {
-                                area,
-                                visible: area.within(visible),
+                                map: root.after(map),
+                                visible: root.area(area).within(visible),
                             }
                         }
                         (Place::Hidden, _) | (_, Place::Hidden) => Place::Hidden,
@@ -386,9 +475,10 @@ impl Tab {
     }
 
     /// The area of the element each of these frames is shown in, without borders,
-    /// counted from the root of the session that holds the element. Chrome
-    /// refuses when the page does not show that element.
-    async fn areas(&mut self, frames: &[usize]) -> Vec<Result<Area, Failure>> {
+    /// and how the frame's positions become those there: in the root of the
+    /// session that holds the element. Chrome refuses when the page does not show
+    /// that element.
+    async fn shown(&mut self, frames: &[usize]) -> Vec<Result<(Area, Map), Failure>> {
         let holder = |tab: &Self, n: usize| tab.frames[n].around.map(|(_, holder)| holder);
         let calls = frames.iter().map(|&n| {
             let frame = json!({ "frameId": self.frames[n].id });
@@ -401,12 +491,13 @@ impl Tab {
             (holder(self, n), "DOM.getBoxModel", node)
         });
         let boxes = self.all(calls.collect()).await;
-        let areas = owners.into_iter().zip(boxes).map(|(owner, model)| {
-            let model = owner.and(model)?;
-            Area::of(&model["model"]["content"])
+        let shown = owners.into_iter().zip(boxes).map(|(owner, model)| {
+            let model = &owner.and(model)?["model"];
+            let area = corners(&model["content"]).map(Area::around);
+            area.zip(Map::of(model))
                 .ok_or_else(|| Failure::Refused("the frame has no area".into()))
         });
-        areas.collect()
+        shown.collect()
     }
 
     /// Scroll to the one element that `selector` matches in a frame (the page
@@ -445,16 +536,23 @@ impl Tab {
         let still_by = Instant::now() + STILL_TIME;
         let mut last = None;
         loop {
-            let quads = self
-                .call(Some(session), "DOM.getContentQuads", element.clone())
-                .await?;
-            let quads = quads["quads"].as_array().into_iter().flatten();
-            let area = quads
-                .filter_map(Area::of)
-                .find(Area::is_visible)
-                .ok_or_else(|| BrowserError::Cdp("the element is not visible".into()))?;
-            let (x, y) = self.offset(session).await?;
-            let area = area.moved(x, y);
+            let area = json!({
+                "objectId": found["objectId"],
+                "functionDeclaration": AREA_FN,
+                "returnByValue": true,
+            });
+            let area = self
+                .call(Some(session), "Runtime.callFunctionOn", area)
+                .await;
+            let area = area.and_then(evaluated)?["value"].take();
+            let [left, top, right, bottom] = serde_json::from_value(area)
+                .map_err(|_| BrowserError::Cdp("the element is not visible".into()))?;
+            let area = self.map_of(n).await?.area(Area {
+                left,
+                top,
+                right,
+                bottom,
+            });
             if last == Some(area) || Instant::now() > still_by {
                 return Ok(Point::new(
                     (area.left + area.right) / 2.0,
@@ -462,22 +560,33 @@ impl Tab {
                 ));
             }
             last = Some(area);
-            tokio::time::sleep(STILL_POLL).await;
+            self.drawn(session).await;
         }
     }
 
-    /// Where the positions of a session start in the window.
-    async fn offset(&mut self, mut session: usize) -> Result<(f64, f64), Failure> {
-        let (mut x, mut y) = (0.0, 0.0);
-        loop {
-            let root = self.sessions[session].root;
-            let Some((_, holder)) = self.frames[root].around else {
-                return Ok((x, y));
-            };
-            let area = self.areas(&[root]).await.remove(0)?;
-            (x, y) = (x + area.left, y + area.top);
+    /// Wait until a session and those around it have drawn what they scrolled to.
+    /// One process hears of the other's scrolling late, and a click goes to what
+    /// was drawn last.
+    async fn drawn(&mut self, mut session: usize) {
+        let drawn = json!({ "expression": DRAWN, "awaitPromise": true });
+        let mut calls = vec![(Some(session), "Runtime.evaluate", drawn.clone())];
+        while let Some((_, holder)) = self.frames[self.sessions[session].root].around {
+            calls.push((Some(holder), "Runtime.evaluate", drawn.clone()));
             session = holder;
         }
+        self.all(calls).await;
+    }
+
+    /// How the positions in a frame become those in the window.
+    async fn map_of(&mut self, mut frame: usize) -> Result<Map, Failure> {
+        let mut whole = Map::SAME;
+        while let Some((_, holder)) = self.frames[frame].around {
+            let (_, map) = self.shown(&[frame]).await.remove(0)?;
+            whole = map.after(whole);
+            // That was within the session that holds the frame's element.
+            frame = self.sessions[holder].root;
+        }
+        Ok(whole)
     }
 
     /// The command that makes a script world of our own in a frame. The page's
@@ -564,12 +673,17 @@ fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
-/// What the window shows of a frame, counted from the frame's own corner.
+/// What the window shows of a frame, in the frame's own positions.
 fn view(place: Place) -> [f64; 4] {
-    let Place::Shown { area, visible } = place else {
-        return [0.0; 4];
+    let back = match place {
+        Place::Shown { map, visible } => map.back().map(|back| (back, visible)),
+        Place::Hidden | Place::Unknown => None,
     };
-    let view = visible.moved(-area.left, -area.top);
+    let Some((back, visible)) = back.filter(|(_, visible)| visible.is_visible()) else {
+        // It would start behind everything.
+        return [1e9, 1e9, 0.0, 0.0];
+    };
+    let view = back.area(visible);
     [view.left, view.top, view.right, view.bottom]
 }
 
@@ -592,4 +706,41 @@ fn fit(document: &mut Document, text_room: usize, element_room: usize) {
         document.text_cut = true;
     }
     document.elements.truncate(element_room);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_in_a_scaled_and_turned_frame_lead_to_the_window_and_back() {
+        // 100 by 50 with a border of 10, at half the size, turned to the right.
+        let model = json!({
+            "border": [200, 100, 200, 160, 165, 160, 165, 100],
+            "content": [195, 105, 195, 155, 170, 155, 170, 105],
+            "width": 120,
+            "height": 70,
+        });
+        let map = Map::of(&model).unwrap();
+        assert_eq!(map.point(Point::new(0.0, 0.0)), Point::new(195.0, 105.0));
+        assert_eq!(map.point(Point::new(100.0, 50.0)), Point::new(170.0, 155.0));
+        assert_eq!(map.point(Point::new(20.0, 10.0)), Point::new(190.0, 115.0));
+
+        let moved = Map {
+            origin: Point::new(-5.0, 7.0),
+            ..Map::SAME
+        };
+        let both = moved.after(map);
+        assert_eq!(both.point(Point::new(20.0, 10.0)), Point::new(185.0, 122.0));
+        let there = Area {
+            left: 20.0,
+            top: 10.0,
+            right: 60.0,
+            bottom: 30.0,
+        };
+        assert_eq!(both.back().unwrap().area(both.area(there)), there);
+
+        let nothing = json!({ "border": [0, 0, 0, 0, 0, 0, 0, 0], "content": [0, 0, 0, 0, 0, 0, 0, 0], "width": 0, "height": 0 });
+        assert_eq!(Map::of(&nothing), None);
+    }
 }

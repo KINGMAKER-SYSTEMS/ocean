@@ -327,3 +327,116 @@ async fn frames_that_were_not_read_are_named() {
     wait_for_title(&browser, "clicked").await;
     browser.close().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn clicks_reach_frames_that_are_scaled_or_turned() {
+    let looks = [
+        "left:10px;top:10px;transform:scale(0.5)",
+        "left:400px;top:10px;transform:rotate(90deg) translateY(-300px) scale(0.4,0.25)",
+        "left:10px;top:320px;zoom:0.5",
+    ];
+    let mut pages = Vec::new();
+    let mut top = String::from(
+        "<body><script>onmessage = (event) => document.title = event.data</script>
+         <style>iframe { position:absolute; width:600px; height:500px; border:9px solid;
+           transform-origin:0 0 }</style>",
+    );
+    // Each once in a process of its own and once in that of the page.
+    for (n, look) in looks.iter().enumerate() {
+        for site in ["OTHER", "HERE"] {
+            let name = format!("{site}{n}").to_lowercase();
+            top += &format!("<iframe src=\"{site}/{name}\" style=\"{look}\"></iframe>");
+            let button = format!(
+                "<button onclick=\"parent.postMessage('{name}', '*')\"
+                   style=\"position:absolute;left:500px;top:440px;width:60px;height:30px\">{name}</button>"
+            );
+            pages.push((format!("/{name}"), button));
+        }
+    }
+    top += "<script>const all = [...document.querySelectorAll('iframe')];
+        const only = (n) => all.forEach((frame, i) => frame.hidden = i !== n)</script>";
+    let mut all: Vec<_> = pages
+        .iter()
+        .map(|(path, html)| (path.as_str(), html.clone()))
+        .collect();
+    all.push(("/", top));
+    let browser = open(&serve(&all)).await;
+    let mut wrong = Vec::new();
+    for (n, (path, _)) in pages.iter().enumerate() {
+        browser.eval_js(&format!("only({n})")).await.unwrap();
+        let name = &path[1..];
+        let page = read(&browser, ReadRequest::default()).await;
+        let button = page.elements.iter().find(|element| element.text == name);
+        let button = button.unwrap_or_else(|| panic!("{name}: {page:?}"));
+        browser.eval_js("document.title = 'none'").await.unwrap();
+        let clicked = browser.click_selector(&button.r#ref).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let title = browser.eval_js("document.title").await.unwrap();
+        if !button.on_screen || clicked.is_err() || title != format!("\"{name}\"") {
+            wrong.push(format!("{name}: {} {clicked:?} {title}", button.on_screen));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    browser.close().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn two_tabs_are_used_side_by_side() {
+    let lines: String = (0..900).map(|n| format!("<p>line {n:05}</p>")).collect();
+    let button = "<button onclick=\"document.title = 'clicked'\">Go</button>";
+    let site = serve(&[
+        ("/a", format!("<title>a</title>{button}{lines}")),
+        ("/b", format!("<title>b</title>{button}{lines}")),
+    ]);
+    let browser = open(&format!("{site}/a")).await;
+    let a = browser.list_tabs().await.unwrap().active_tab.unwrap();
+    let in_a = read(&browser, ReadRequest::default()).await;
+    let b = browser.open_tab(&format!("{site}/b")).await.unwrap();
+    wait_for_title(&browser, "b").await;
+    let in_b = read(&browser, ReadRequest::default()).await;
+
+    // Reading the one tab ends nothing in the other.
+    for (page, tab) in [(&in_a, &a), (&in_b, &b)] {
+        let from = page.next.as_deref();
+        let part = read(&browser, ReadRequest { from, find: None }).await;
+        assert_eq!((part.url.as_str(), part.note), (page.url.as_str(), None));
+        let tab = browser.tab(tab).await.unwrap();
+        tab.click_selector(&ref_of(page, "Go")).await.unwrap();
+        wait_for_title(&tab, "clicked").await;
+    }
+    let wrong = browser.click_selector(&ref_of(&in_a, "Go")).await;
+    assert!(
+        matches!(&wrong, Err(BrowserError::RefOfTab(tab)) if *tab == a.0),
+        "{wrong:?}"
+    );
+
+    // What was used in the back does not look like the tab in front, which is what
+    // another DevTools client shows to a person.
+    let other = BrowserHandle::connect(browser.websocket_address())
+        .await
+        .unwrap();
+    let back = browser.tab(&a).await.unwrap();
+    back.press_key("Tab").await.unwrap();
+    back.type_text("x").await.unwrap();
+    let missing = back.click_selector("#none").await;
+    assert!(
+        matches!(missing, Err(BrowserError::ElementNotFound(_))),
+        "{missing:?}"
+    );
+    for (tab, front) in [(&a, "false"), (&b, "true")] {
+        let seen = other.tab(tab).await.unwrap();
+        assert_eq!(seen.eval_js("document.hasFocus()").await.unwrap(), front);
+    }
+
+    browser.close_tab(&a).await.unwrap();
+    read(&browser, ReadRequest::default()).await;
+    let budget = read_budget(None);
+    let from = in_a.next.as_deref();
+    let over = browser
+        .read_page(&budget, ReadRequest { from, find: None })
+        .await;
+    assert!(matches!(over, Err(BrowserError::ReadingOver)), "{over:?}");
+    browser.close().await;
+}

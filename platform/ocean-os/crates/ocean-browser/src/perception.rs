@@ -202,6 +202,13 @@ pub const FIND_ONE_FN: &str = r#"(selector) => {
   return found.length === 1 ? found[0] : found.length;
 }"#;
 
+/// JS that says where the first visible part of an element is in its own frame: the
+/// left, upper, right and lower edge.
+pub const AREA_FN: &str = r#"function () {
+  const part = [...this.getClientRects()].find((r) => r.width > 1 && r.height > 1);
+  return part ? [part.left, part.top, part.right, part.bottom] : null;
+}"#;
+
 /// A JS expression that calls `function` with one argument, which cannot break
 /// out of the script.
 pub fn call_js(function: &str, argument: &serde_json::Value) -> String {

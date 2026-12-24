@@ -56,8 +56,12 @@ pub use shell::{BrowserContext, TabId, TabInfo};
 pub type Result<T> = std::result::Result<T, BrowserError>;
 
 #[cfg(feature = "legacy-chromium")]
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "legacy-chromium")]
+use std::sync::{Arc, PoisonError};
 
+#[cfg(feature = "legacy-chromium")]
+use chromiumoxide::cdp::browser_protocol::emulation::SetFocusEmulationEnabledParams as PretendFocus;
 #[cfg(feature = "legacy-chromium")]
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams as KeyEvent, DispatchKeyEventType as KeyEventType,
@@ -68,6 +72,8 @@ use chromiumoxide::layout::Point;
 use chromiumoxide::page::Page;
 #[cfg(feature = "legacy-chromium")]
 use downloads::Place;
+#[cfg(feature = "legacy-chromium")]
+use futures::FutureExt;
 #[cfg(feature = "legacy-chromium")]
 use tokio::sync::Mutex;
 
@@ -89,8 +95,12 @@ pub struct BrowserHandle {
     netcap: Arc<Mutex<Option<netcap::Capture>>>,
     /// `None` once closed.
     downloads: Arc<Mutex<Option<downloads::Downloads>>>,
-    /// The last page read, which the agent can go on with.
-    reading: Arc<Mutex<Option<Arc<reading::Reading>>>>,
+    /// The last reading of each tab, by the tab's id. The agent can go on with it.
+    readings: Arc<Mutex<HashMap<String, Arc<reading::Reading>>>>,
+    /// The tabs this handle was the driver of, by id.
+    driven: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Held while the mouse or the keyboard is used.
+    input: Arc<Mutex<()>>,
 }
 
 #[cfg(feature = "legacy-chromium")]
@@ -146,7 +156,9 @@ impl BrowserHandle {
             one_tab: false,
             netcap: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(Some(downloads))),
-            reading: Arc::new(Mutex::new(None)),
+            readings: Default::default(),
+            driven: Default::default(),
+            input: Default::default(),
         })
     }
 
@@ -154,11 +166,24 @@ impl BrowserHandle {
     /// active tab stays what it is.
     pub async fn tab(&self, id: &TabId) -> Result<Self> {
         let page = self.page_of(id).await?;
+        self.drive(&page);
         Ok(Self {
             page: Arc::new(Mutex::new(Some(page))),
             one_tab: true,
             ..self.clone()
         })
+    }
+
+    fn drive(&self, page: &Page) {
+        let mut driven = self.driven.lock().unwrap_or_else(PoisonError::into_inner);
+        driven.insert(page.target_id().inner().clone());
+    }
+
+    /// Whether this tab was ever the active one here, or acted on by its id. In a
+    /// browser that a person uses too, the other tabs are theirs.
+    pub fn has_driven(&self, id: &TabId) -> bool {
+        let driven = self.driven.lock().unwrap_or_else(PoisonError::into_inner);
+        driven.contains(&id.0)
     }
 
     /// The private profile directory of an isolated launch (`None` for the
@@ -183,7 +208,7 @@ impl BrowserHandle {
             self.page.lock().await.take();
             self.netcap.lock().await.take();
             self.downloads.lock().await.take();
-            self.reading.lock().await.take();
+            self.readings.lock().await.clear();
         };
         futures::join!(ended, forget);
     }
@@ -236,8 +261,6 @@ impl BrowserHandle {
                     {
                         continue;
                     }
-                    // One that got clicks from here still says that it has it.
-                    let _ = pretend_focus(&p, false).await;
                     let is_focused = p
                         .evaluate("document.hasFocus()")
                         .await
@@ -261,6 +284,7 @@ impl BrowserHandle {
                 .await
                 .map_err(|e| BrowserError::Cdp(e.to_string()))?,
         };
+        self.drive(&page);
         *guard = Some(page.clone());
         Ok(page)
     }
@@ -268,10 +292,16 @@ impl BrowserHandle {
     /// The active page, ready for the mouse and the keyboard. Chrome never answers
     /// a click in a tab that is behind another one, and drops what comes before a
     /// new page was painted.
-    async fn page_for_input(&self) -> Result<Page> {
+    async fn page_for_input(&self) -> Result<InputPage> {
         use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
-        let page = self.active_page().await?;
-        pretend_focus(&page, true).await?;
+        let turn = self.input.clone().lock_owned().await;
+        let page = InputPage {
+            page: self.active_page().await?,
+            _turn: turn,
+        };
+        page.execute(PretendFocus::new(true))
+            .await
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
         // A page with nothing on it never says that it was painted.
         let painted = EvaluateParams::builder()
             .expression(
@@ -374,9 +404,10 @@ impl BrowserHandle {
         let page = self.page_for_input().await?;
         let frame = match reading::parse_ref(selector) {
             Some((id, frame)) => {
-                let kept = self.reading.lock().await.clone();
-                let kept = kept.as_ref().ok_or(BrowserError::StaleRef)?;
-                let frame = kept.frame_id(id, frame).ok_or(BrowserError::StaleRef)?;
+                let readings = self.readings.lock().await;
+                let mut readings = readings.values();
+                let found = readings.find_map(|kept| Some((kept, kept.frame_id(id, frame)?)));
+                let (kept, frame) = found.ok_or(BrowserError::StaleRef)?;
                 if kept.tab != page.target_id().as_ref() {
                     return Err(BrowserError::RefOfTab(kept.tab.clone()));
                 }
@@ -393,7 +424,8 @@ impl BrowserHandle {
 
     /// Click a raw viewport coordinate (works on canvas/video/anything).
     pub async fn click_xy(&self, x: f64, y: f64) -> Result<()> {
-        click(&self.page_for_input().await?, Point::new(x, y)).await
+        let page = self.page_for_input().await?;
+        click(&page, Point::new(x, y)).await
     }
 
     /// Type text into the currently focused element (real keystrokes). Each
@@ -426,15 +458,21 @@ impl BrowserHandle {
     }
 
     /// Hybrid structured read of the page and its frames, no larger than `budget`.
-    /// The whole reading is kept until the next one; `request.from` goes on in it.
+    /// The whole reading is kept until the tab's next one; `request.from` goes on
+    /// in it.
     pub async fn read_page(
         &self,
         budget: &ReadBudget,
         request: ReadRequest<'_>,
     ) -> Result<PageRead> {
-        if request.from.is_some() {
+        if let Some(from) = request.from {
             self.chrome.browser()?;
-            let kept = self.reading.lock().await.clone();
+            let readings = self.readings.lock().await;
+            let kept = readings
+                .values()
+                .find(|kept| kept.goes_on_at(from))
+                .cloned();
+            drop(readings);
             let kept = kept.ok_or(BrowserError::ReadingOver)?;
             let mut read = kept.answer(request, budget)?;
             let now = self.whole_page(&kept.tab, None).await;
@@ -452,9 +490,11 @@ impl BrowserHandle {
             .whole_page(page.target_id().as_ref(), Some(&id))
             .await?;
         let read = whole.answer(request, budget);
-        let mut kept = self.reading.lock().await;
+        let tabs = self.snapshot_pages().await?;
+        let mut readings = self.readings.lock().await;
         self.chrome.browser()?;
-        *kept = Some(Arc::new(whole));
+        readings.retain(|tab, _| tabs.iter().any(|page| page.target_id().as_ref() == tab));
+        readings.insert(whole.tab.clone(), Arc::new(whole));
         read
     }
 
@@ -534,6 +574,7 @@ impl BrowserHandle {
 
     /// Make `page` the active page that subsequent page-level tools act on.
     pub(crate) async fn set_active_page(&self, page: Page) {
+        self.drive(&page);
         *self.page.lock().await = Some(page);
     }
 
@@ -551,15 +592,29 @@ impl BrowserHandle {
     }
 }
 
-/// Have a page behave as if it was in front and had the focus, or no longer.
+/// A page that behaves as if it was in front and had the focus, until this is
+/// dropped. Every DevTools client sees that, also the one that looks for the tab
+/// in front to show it to a person.
 #[cfg(feature = "legacy-chromium")]
-async fn pretend_focus(page: &Page, enabled: bool) -> Result<()> {
-    use chromiumoxide::cdp::browser_protocol::emulation::SetFocusEmulationEnabledParams;
-    let pretended = page
-        .execute(SetFocusEmulationEnabledParams::new(enabled))
-        .await;
-    pretended.map_err(|error| BrowserError::Cdp(error.to_string()))?;
-    Ok(())
+struct InputPage {
+    page: Page,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl std::ops::Deref for InputPage {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl Drop for InputPage {
+    fn drop(&mut self) {
+        // The first poll puts the command in line, before whatever comes next.
+        let _ = self.page.execute(PretendFocus::new(false)).now_or_never();
+    }
 }
 
 #[cfg(feature = "legacy-chromium")]

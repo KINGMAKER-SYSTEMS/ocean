@@ -92,8 +92,12 @@ impl LaunchConfig {
 }
 
 /// Chrome looks for its parts next to its real file, so links are followed. A
-/// snap is the exception: its link's name says which program it is.
+/// snap is the exception: its link's name says which program it is. On Windows
+/// Chrome's sandbox does not take the kind of path that this would give.
 fn real_program(program: &Path) -> Result<PathBuf, BrowserError> {
+    if cfg!(windows) {
+        return Ok(program.to_path_buf());
+    }
     let real = program
         .canonicalize()
         .map_err(|error| BrowserError::Launch(format!("{}: {error}", program.display())))?;

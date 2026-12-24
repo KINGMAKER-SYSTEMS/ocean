@@ -42,7 +42,7 @@ pub struct Download {
     /// `None` when the server did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
-    /// Why there is no file.
+    /// Why there is no file, or no path to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }
@@ -52,14 +52,23 @@ impl Download {
         self.state = DownloadState::Failed;
         self.problem = Some(problem.into());
     }
+
+    fn is_running(&self) -> bool {
+        self.state == DownloadState::InProgress
+    }
 }
 
-/// The downloads of a browser since it started.
+/// How many downloads that have ended are listed.
+const MAX_ENDED: usize = 50;
+
+/// The downloads of a browser since it started, the oldest first.
 #[derive(Clone, Debug, Serialize)]
 pub struct DownloadList {
     /// Where complete files are put; `None` when the browser decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// How many older ones are no longer listed.
+    pub dropped: usize,
     pub downloads: Vec<Download>,
 }
 
@@ -78,6 +87,7 @@ pub(crate) enum Place {
 #[derive(Default)]
 struct Log {
     items: Vec<Download>,
+    dropped: usize,
     /// Where an agent wants complete files instead.
     wanted: Option<PathBuf>,
 }
@@ -86,7 +96,7 @@ impl Log {
     fn begin(&mut self, event: &EventDownloadWillBegin) {
         self.items.push(Download {
             guid: event.guid.clone(),
-            name: event.suggested_filename.clone(),
+            name: files::file_name(&event.suggested_filename),
             url: cut(&event.url, MAX_URL_CHARS),
             state: DownloadState::InProgress,
             path: None,
@@ -94,17 +104,23 @@ impl Log {
             total_bytes: None,
             problem: None,
         });
+        let ended = self.items.iter().filter(|item| !item.is_running()).count();
+        if ended > MAX_ENDED {
+            let oldest = self.items.iter().position(|item| !item.is_running());
+            self.items.remove(oldest.expect("some have ended"));
+            self.dropped += 1;
+        }
     }
 
     fn running(&self) -> impl Iterator<Item = &Download> {
         let items = self.items.iter();
-        items.filter(|item| item.state == DownloadState::InProgress)
+        items.filter(|item| item.is_running())
     }
 
     /// The download with this id, as long as it has not ended.
     fn open(&mut self, guid: &str) -> Option<&mut Download> {
         let mut items = self.items.iter_mut();
-        items.find(|item| item.guid == guid && item.state == DownloadState::InProgress)
+        items.find(|item| item.guid == guid && item.is_running())
     }
 
     /// Where complete files go; `None` when they stay where Chrome put them.
@@ -115,15 +131,13 @@ impl Log {
         })
     }
 
-    /// Whether what is running still fits into the room of the chat.
+    /// Whether what is running still fits into the room of the chat. A folder that
+    /// an agent chose has no limit.
     fn fits(&self, place: &Place) -> bool {
-        let Place::Chat { folder, .. } = place else {
+        let (Place::Chat { folder, .. }, None) = (place, &self.wanted) else {
             return true;
         };
-        let stored = match &self.wanted {
-            Some(_) => 0,
-            None => files::size(folder),
-        };
+        let stored = files::size(folder);
         let running = self.running();
         let sizes = running.map(|item| item.received_bytes.max(item.total_bytes.unwrap_or(0)));
         stored.saturating_add(sizes.sum()) <= files::CHAT_LIMIT
@@ -245,22 +259,19 @@ impl Watcher {
     }
 
     async fn complete(&self, event: &EventDownloadProgress, fits: bool) {
+        let without_path = |problem: &str| {
+            self.update(&event.guid, |item| {
+                item.state = DownloadState::Completed;
+                item.problem = Some(problem.into());
+            });
+        };
         let file = match &self.place {
             Place::Chat { incoming, .. } => incoming.join(&event.guid),
             Place::Chrome => match &event.file_path {
                 Some(path) => PathBuf::from(path),
-                None => {
-                    return self.update(&event.guid, |item| {
-                        item.fail("the browser did not say where it put the file")
-                    });
-                }
+                None => return without_path("the browser did not say where it put the file"),
             },
-            Place::Leased => {
-                return self.update(&event.guid, |item| {
-                    item.state = DownloadState::Completed;
-                    item.problem = Some("the file is on the leased computer, not here".into());
-                });
-            }
+            Place::Leased => return without_path("the file is on the leased computer, not here"),
         };
         let (folder, name) = {
             let log = self.log.borrow();
@@ -325,15 +336,93 @@ impl BrowserHandle {
         if let Ok(Err(_)) = tokio::time::timeout(patience, ended).await {
             return Err(BrowserError::Closed);
         }
-        let (folder, mut downloads) = {
+        let (folder, dropped, mut downloads) = {
             let log = log.borrow();
-            (log.folder(&place), log.items.clone())
+            (log.folder(&place), log.dropped, log.items.clone())
         };
         for item in &mut downloads {
             if let Some(path) = item.path.take_if(|path| !path.is_file()) {
                 item.problem = Some(format!("it is no longer at {}", path.display()));
             }
         }
-        Ok(DownloadList { folder, downloads })
+        Ok(DownloadList {
+            folder,
+            dropped,
+            downloads,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn begin(log: &mut Log, guid: &str) {
+        let event = json!({
+            "frameId": "FRAME",
+            "guid": guid,
+            "url": "https://site.test/file",
+            "suggestedFilename": format!("{guid}.csv"),
+        });
+        log.begin(&serde_json::from_value(event).unwrap());
+    }
+
+    fn progress(guid: &str, state: &str, bytes: u64) -> EventDownloadProgress {
+        let event = json!({
+            "guid": guid,
+            "totalBytes": bytes,
+            "receivedBytes": bytes,
+            "state": state,
+        });
+        serde_json::from_value(event).unwrap()
+    }
+
+    #[test]
+    fn a_chosen_folder_has_no_limit() {
+        let place = Place::Chat {
+            incoming: PathBuf::new(),
+            folder: PathBuf::new(),
+        };
+        let mut log = Log::default();
+        begin(&mut log, "large");
+        assert!(log.fits(&place));
+        log.items[0].total_bytes = Some(files::CHAT_LIMIT + 1);
+        assert!(!log.fits(&place) && log.fits(&Place::Chrome));
+        log.wanted = Some("/workspace".into());
+        assert!(log.fits(&place));
+    }
+
+    #[test]
+    fn the_oldest_downloads_that_ended_go_first_and_are_counted() {
+        let mut log = Log::default();
+        begin(&mut log, "running");
+        for n in 0..MAX_ENDED + 3 {
+            begin(&mut log, &n.to_string());
+            log.items.last_mut().unwrap().state = DownloadState::Completed;
+        }
+        begin(&mut log, "last");
+        let names: Vec<_> = log.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!((log.dropped, names.len()), (3, MAX_ENDED + 2));
+        assert_eq!(names[..2], ["running.csv", "3.csv"]);
+        assert_eq!(names.last(), Some(&"last.csv"));
+    }
+
+    #[tokio::test]
+    async fn a_complete_file_without_a_path_did_not_fail() {
+        for place in [Place::Chrome, Place::Leased] {
+            let watcher = Watcher {
+                chrome: Weak::new(),
+                place,
+                log: Default::default(),
+            };
+            watcher.log.send_modify(|log| begin(log, "file"));
+            watcher.progress(&progress("file", "completed", 4)).await;
+            let log = watcher.log.borrow();
+            assert_eq!(log.items[0].state, DownloadState::Completed);
+            assert_eq!(log.items[0].path, None);
+            assert!(log.items[0].problem.is_some());
+        }
     }
 }

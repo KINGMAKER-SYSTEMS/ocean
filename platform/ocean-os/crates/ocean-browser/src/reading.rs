@@ -185,6 +185,11 @@ impl Reading {
         frame.flatten().map(String::as_str)
     }
 
+    /// Whether `from` is a place in this reading.
+    pub fn goes_on_at(&self, from: &str) -> bool {
+        self.place(from).is_some()
+    }
+
     /// Whether another reading of the page found the same. Scrolling is no change.
     pub fn same_content(&self, other: &Self) -> bool {
         let said = |reading: &Self| {

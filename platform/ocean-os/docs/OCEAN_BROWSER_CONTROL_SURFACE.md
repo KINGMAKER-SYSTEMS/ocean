@@ -54,7 +54,7 @@ We embed Chromium (CEF / WebView2 / equivalent), we do **not** fork the engine.
 A read marks each element it finds with `data-ocean-ref="<reading>-<frame>-<n>"`,
 and that attribute selector is the element's `ref`. `<reading>` is random for
 each read, `<frame>` is the number of the frame (0 is the page itself), and a new
-read removes the older marks. So:
+read of the tab removes its older marks. So:
 
 - a ref matches one element of one read, never a look-alike;
 - after the page redraws the element, or is read again, the old ref matches
@@ -62,8 +62,8 @@ read removes the older marks. So:
 - a selector that matches several elements clicks nothing and says how many.
 
 A click by ref looks in the frame that the ref names, scrolls to the element,
-waits until it stands still and clicks its middle; the position of the frame in
-the window is added. Any other selector is looked up in the page itself. Both
+waits until it stands still and clicks its middle, wherever the page has moved,
+scaled or turned the frame. Any other selector is looked up in the page itself. Both
 also look in open shadow roots. Closed shadow roots cannot be read.
 
 ### What a page read holds
@@ -77,14 +77,14 @@ frame that could not be read is named there with the reason, and so are frames,
 text and elements over the limits. Frames that the page does not show are only
 counted. `frames` has the counts.
 
-The browser keeps the last reading, and an answer is one part of it, sized to the
+The browser keeps the last reading of each tab, and an answer is one part of it, sized to the
 model's context window: up to 40 elements and 1,500 characters of text at 16K
 tokens or less, 80 and 3,000 up to 64K, 120 and 6,000 above that. When there is
 more, `truncated` gives the totals and `next` the place to go on.
 
 - `from: <next>` goes on in the same reading. When the page has changed since, the
   answer still comes from that reading and has a `note` that says so. After a
-  newer read, or in another browser, the place is refused.
+  newer read of the tab, or in another browser, the place is refused.
 - `find: <words>` returns only the elements and places in the text with these
   words, in any case and with any white space between them, each place with 120
   characters on either side. `matches` counts them all. It works with `from` too.
@@ -161,7 +161,9 @@ browser." Highest-value target: **multi-tab**.
 `browser_console` and `browser_network` take an optional `tab`, an id from
 `browser_list_tabs`, and act there while the active tab stays what it is. Without
 `tab` they act on the active one. An id that is not open is refused, and so is a
-ref that was read in another tab; the answer names the tab to pass.
+ref that was read in another tab; the answer names the tab to pass. In the shared
+browser, tools that ask for no permission also refuse a tab that Ocean has not
+used; `OCEAN_CHROME.md` says why.
 
 ### Downloads
 
@@ -169,6 +171,8 @@ Downloads are on from the start of the browser. `browser_downloads` lists each
 one with `name`, `url`, `state` (`in_progress`, `completed`, `canceled`,
 `failed`), sizes and `path`. A `path` is always a file that is there; without one
 `problem` says why. The call waits up to 30 seconds while something is running.
+Of the downloads that have ended the last 50 are listed, and `dropped` counts the
+older ones.
 
 - A private browser puts complete files into the chat's folder,
   `<state dir>/browser-files/chat-<session>/`, never over another file. A chat
@@ -181,7 +185,8 @@ one with `name`, `url`, `state` (`in_progress`, `completed`, `canceled`,
 - The files of a leased browser stay on its computer, and the list says so.
 
 `browser_enable_downloads` with `dir` puts the files that complete from then on
-into that folder instead; without `dir` it goes back.
+into that folder instead; without `dir` it goes back. A folder that was chosen
+this way has no limit.
 
 ### Requests and answers
 
@@ -195,7 +200,8 @@ tabs that open later. `browser_captured_requests` answers with:
 - `stopped: true` when the capture lost its connection; start it again.
 - `requests`, one row for each and for every hop of a redirect: `request_id`,
   `tab`, `method`, `url`, `status`, `mime_type`, `bytes`, `state` (`loading`,
-  `finished`, `failed` with `error`) and `body`: `kept`, `too_large` (over 1 MB),
+  `finished`, `failed` with `error`, also for what was still running when its page
+  moved on, or its frame or tab was closed) and `body`: `kept`, `too_large` (over 1 MB),
   `not_text`, or `failed` when Chrome did not hand it out.
 
 Bodies are fetched as soon as they are complete, so `browser_response_body` has

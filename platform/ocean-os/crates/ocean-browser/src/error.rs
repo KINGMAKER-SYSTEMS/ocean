@@ -28,7 +28,7 @@ pub enum BrowserError {
     RefOfTab(String),
     #[error("no tab {0}; browser_list_tabs names those that are open")]
     NoTab(String),
-    #[error("`from` names no reading that is still kept; call browser_read_page without it")]
+    #[error("`from` names no reading that is still kept, as each tab keeps its last one; call browser_read_page without it")]
     ReadingOver,
     #[error("invalid `find`: {0}")]
     InvalidFind(String),

@@ -44,6 +44,7 @@ fn answer(
     }
     let request = String::from_utf8_lossy(&request);
     let path = request.split_whitespace().nth(1).unwrap_or_default();
+    let path = path.split('?').next().unwrap_or_default();
     let Some((_, headers, parts)) = answers.iter().find(|(known, ..)| *known == path) else {
         return write!(stream, "HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n");
     };
@@ -249,6 +250,109 @@ async fn a_chat_with_no_room_left_gets_no_more_files() {
     assert_eq!(stored.state, DownloadState::Completed, "{stored:?}");
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 2);
     browser.close().await;
+}
+
+/// A page with a request that never ends, and so has a frame of its own process,
+/// one of another process, and one within that.
+fn restless_site() -> String {
+    let page = |name: &str, frames: &str| {
+        let never = format!("<title>{name}</title><script>fetch('/endless?{name}')</script>");
+        vec![never + frames]
+    };
+    let near = "<iframe id=near src=/near></iframe><iframe id=far src=OTHER/far></iframe>";
+    serve(vec![
+        ("/restless", HTML, page("top", near)),
+        ("/near", HTML, page("near", "")),
+        ("/far", HTML, page("far", "<iframe src=/deep></iframe>")),
+        ("/deep", HTML, page("deep", "")),
+        ("/next", HTML, vec!["<title>next</title>".into()]),
+        ("/endless", HTML, vec![]),
+    ])
+}
+
+const RESTLESS: [&str; 4] = ["top", "near", "far", "deep"];
+
+/// Wait until the page that came next is there with its text.
+async fn wait_for_next(browser: &BrowserHandle) {
+    let started = Instant::now();
+    loop {
+        let captured = browser.captured_requests().await.unwrap();
+        if find(&captured, "/next").body == Some(Body::Kept) {
+            return;
+        }
+        assert!(started.elapsed() < PATIENCE, "{captured:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until these requests are listed and only `running` of them still load.
+async fn wait_for_running(browser: &BrowserHandle, running: &[&str]) -> CapturedRequests {
+    let started = Instant::now();
+    loop {
+        let captured = browser.captured_requests().await.unwrap();
+        let state = |name: &&str| {
+            let mut rows = captured.requests.iter();
+            let row = rows.find(|row| row.url.ends_with(&format!("/endless?{name}")));
+            row.map(|row| row.state == RequestState::Loading)
+        };
+        let expected = |name: &&str| Some(running.contains(name));
+        if RESTLESS.iter().all(|name| state(name) == expected(name)) {
+            return captured;
+        }
+        assert!(started.elapsed() < PATIENCE, "{running:?}: {captured:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn what_a_page_leaves_behind_is_not_loading_for_ever() {
+    let site = restless_site();
+    let other = site.replace("localhost", "127.0.0.1");
+    let files = Files::new("left");
+    // A fresh browser each time: what is left keeps its connections, and Chrome
+    // opens only six to one server.
+    let fresh = |chat: String| {
+        let (files, site) = (&files, &site);
+        async move {
+            let browser = files.open(&chat, &format!("{site}/next")).await;
+            browser.start_netcap(200).await.unwrap();
+            let page = format!("{site}/restless");
+            browser.navigate(&page).await.unwrap();
+            wait_for_running(&browser, &RESTLESS).await;
+            browser
+        }
+    };
+    // The same site stays in its process, the other one does not.
+    for (n, next) in [&site, &other].into_iter().enumerate() {
+        let browser = fresh(format!("page-{n}")).await;
+        browser.navigate(&format!("{next}/next")).await.unwrap();
+        let captured = wait_for_running(&browser, &[]).await;
+        let left = find(&captured, "/endless?top");
+        assert_eq!(left.error.as_deref(), Some("the page moved on"));
+        let refused = browser.response_body(&left.request_id).await.unwrap_err();
+        assert!(refused.to_string().contains("moved on"), "{refused}");
+        wait_for_next(&browser).await;
+        browser.close().await;
+    }
+
+    let near = ("near", ["top", "far", "deep"].as_slice());
+    for (frame, running) in [near, ("far", &["top", "near"])] {
+        let browser = fresh(format!("{frame}-removed")).await;
+        let remove = format!("document.getElementById('{frame}').remove()");
+        browser.eval_js(&remove).await.unwrap();
+        wait_for_running(&browser, running).await;
+        browser.close().await;
+        // The frame's next page is one of either site.
+        for (n, next) in [&site, &other].into_iter().enumerate() {
+            let browser = fresh(format!("{frame}-{n}")).await;
+            let show = format!("document.getElementById('{frame}').src = '{next}/next'");
+            browser.eval_js(&show).await.unwrap();
+            wait_for_running(&browser, running).await;
+            wait_for_next(&browser).await;
+            browser.close().await;
+        }
+    }
 }
 
 fn find<'a>(captured: &'a CapturedRequests, path: &str) -> &'a CapturedRequest {
