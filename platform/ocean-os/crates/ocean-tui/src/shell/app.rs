@@ -2287,7 +2287,10 @@ impl App {
             // Elapsed labels count seconds, then minutes after an hour, and
             // finished rows age out: check once a second whether the text
             // would differ rather than repainting on a fixed cadence.
-            if self.flow_rail_visible() && self.workflow_graph.clock_moved(wall) {
+            let now_ms = u64::try_from(wall.timestamp_millis()).unwrap_or_default();
+            if self.chat.clock_moved(now_ms)
+                || (self.flow_rail_visible() && self.workflow_graph.clock_moved(wall))
+            {
                 dirty = true;
             }
             self.request_git_status();
@@ -10574,6 +10577,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "add", "text": "tray task"}),
                 },
+                started_at_ms: None,
             },
         )));
         app.dispatch(Action::AgentEvent(Box::new(
@@ -10650,6 +10654,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "add", "text": "keep hidden"}),
                 },
+                started_at_ms: None,
             },
         )));
         app.dispatch(Action::AgentEvent(Box::new(
@@ -10690,6 +10695,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "clear"}),
                 },
+                started_at_ms: None,
             },
         )));
         app.dispatch(Action::AgentEvent(Box::new(
@@ -10716,6 +10722,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "add", "text": "graph update"}),
                 },
+                started_at_ms: None,
             },
         )));
         assert!(app.tray.is_visible(), "fresh update remounts the tray");
@@ -10749,6 +10756,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "add", "text": "leak"}),
                 },
+                started_at_ms: None,
             },
         )));
         let screen = render_app_to_string(&mut app, 100, 28);
@@ -12037,6 +12045,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action": "add", "text": "resumed"}),
                 },
+                started_at_ms: None,
             },
         )));
         app.dispatch(Action::AgentEvent(Box::new(
@@ -16541,6 +16550,7 @@ mod tests {
                     name: "todo".into(),
                     args_json: serde_json::json!({"action":"add","text":"stale todo"}),
                 },
+                started_at_ms: None,
             },
         )));
         app.dispatch(Action::AgentEvent(Box::new(

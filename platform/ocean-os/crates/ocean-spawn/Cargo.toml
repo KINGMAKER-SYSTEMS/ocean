@@ -1,0 +1,15 @@
+[package]
+name = "ocean-spawn"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Starts the programs that Ocean runs, and stops them with everything they started"
+
+[dependencies]
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
 use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
+use crate::progress::ToolProgress;
 use crate::tools::default_tools;
 use crate::tools::grep::{GrepTool, SearchEngine};
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
@@ -796,7 +797,7 @@ pub const SPILL_HEAD_BYTES: usize = 16_000;
 /// Minimizer M2 extends this one wrapper (rather than stacking a second one)
 /// with an optional command-minimization policy that only the registry
 /// attaches, only to the built-in argv-mode `bash`, only under the default-off
-/// gate. Its fixed order in [`AgentTool::execute_for_run`] is: execute the
+/// gate. Its fixed order in [`AgentTool::execute_reporting`] is: execute the
 /// inner tool exactly once; preserve the artifact-read bypass; if any text
 /// block exceeds [`SPILL_THRESHOLD_BYTES`] perform only today's spill; otherwise
 /// attempt a sealed provider-only projection. The ordinary result is never
@@ -945,6 +946,15 @@ impl AgentTool for SpillingTool {
         tool_call_id: &str,
         args: Value,
     ) -> Result<ToolExecutionResult, String> {
+        self.execute_reporting(tool_call_id, args, ToolProgress::default())
+            .await
+    }
+    async fn execute_reporting(
+        &self,
+        tool_call_id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         // A `read artifact://<id>` is the model deliberately pulling spilled
         // content back. Re-spilling that output would be circular — it would
         // mint a fresh artifact of an artifact and stop the model ever
@@ -964,7 +974,11 @@ impl AgentTool for SpillingTool {
             .minimization
             .as_ref()
             .and_then(|_| crate::output_economy::invocation_for_args(&args));
-        let mut result = self.inner.execute(tool_call_id, args).await?;
+        let mut result = self
+            .inner
+            .execute_reporting(tool_call_id, args, progress)
+            .await?
+            .into_result();
         if is_artifact_read {
             return Ok(ToolExecutionResult::plain(result));
         }

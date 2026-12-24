@@ -106,6 +106,7 @@ impl ObservatoryAdapter {
                 session_id,
                 turn_id,
                 call,
+                ..
             } => {
                 let call_id = call.id.to_string();
                 self.tool_names
@@ -512,6 +513,7 @@ mod tests {
                 session_id: session,
                 turn_id: turn,
                 call,
+                started_at_ms: None,
             })
             .expect("started");
         let started_json = serde_json::to_string(&started).expect("json");
@@ -661,6 +663,7 @@ mod tests {
                 session_id: session,
                 turn_id: turn,
                 call_id: ToolCallId(Uuid::new_v4()),
+                offset: Some(0),
                 chunk: "streamed output".to_owned(),
             },
             AgentTurnEvent::BrowserActivity {

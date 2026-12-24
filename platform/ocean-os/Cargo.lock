@@ -3969,6 +3969,7 @@ dependencies = [
  "ocean-minimizer",
  "ocean-protocol",
  "ocean-search",
+ "ocean-spawn",
  "png",
  "proptest",
  "regex",
@@ -3997,6 +3998,14 @@ dependencies = [
  "ocean-walker",
  "regex",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-spawn"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
 ]
 
 [[package]]

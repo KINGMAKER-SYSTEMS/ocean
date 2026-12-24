@@ -1,11 +1,13 @@
 //! Event buses — the daemon's broadcast/pub-sub backbone.
 //!
-//! Two parallel buses:
+//! Three parallel buses:
 //! - `EventBus` — legacy `OceanEvent` broadcast (SSE `/v1/events`).
 //! - `AgentEventBus` — full-fidelity `AgentTurnEvent` broadcast (SSE
 //!   `/v1/agent/events`), with `Last-Event-ID` replay via a bounded ring buffer.
+//! - `ToolOutputBus` — what running tool calls print (SSE `/v1/agent/events`, for
+//!   readers of one session), without replay.
 //!
-//! Both provide `subscribe_with_replay` for atomic subscribe + snapshot so no
+//! The first two provide `subscribe_with_replay` for atomic subscribe + snapshot so no
 //! event slips between joining the live broadcast and catching up.
 
 use std::{
@@ -14,9 +16,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
+use ocean_agent_sdk::{
+    live_output::LiveOutput, AgentSessionId, AgentTurnEvent, AgentTurnId, ToolCallId,
+};
 use ocean_core::EventEnvelope;
 use tokio::sync::broadcast;
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 use uuid::Uuid;
 
 // ── constants ───────────────────────────────────────────────────────────────
@@ -498,6 +503,106 @@ impl AgentEventBus {
     }
 }
 
+// ── ToolOutputBus ────────────────────────────────────────────────────────────
+
+/// How many pieces may wait for a slow reader, at most 8 KiB each.
+const TOOL_OUTPUT_PIECES: usize = 256;
+
+/// How much of each running call a reader gets that joins.
+const TOOL_OUTPUT_KEPT: usize = 16 * 1024;
+
+/// What running tool calls print. Apart from [`AgentEventBus`], so that it cannot
+/// push out an event there, neither for a slow reader nor from the replay ring. A
+/// piece that a reader misses does not matter: the next one replaces the text, and
+/// the result of the call has all of it.
+#[derive(Clone)]
+pub(crate) struct ToolOutputBus {
+    tx: broadcast::Sender<AgentTurnEvent>,
+    running: Arc<Mutex<HashMap<Uuid, RunningCall>>>,
+}
+
+struct RunningCall {
+    session_id: AgentSessionId,
+    turn_id: AgentTurnId,
+    output: LiveOutput,
+}
+
+impl RunningCall {
+    fn chunk(&self, call_id: Uuid, offset: u64, chunk: String) -> AgentTurnEvent {
+        AgentTurnEvent::ToolCallChunk {
+            session_id: self.session_id,
+            turn_id: self.turn_id,
+            call_id: ToolCallId(call_id),
+            offset: Some(offset),
+            chunk,
+        }
+    }
+}
+
+impl ToolOutputBus {
+    pub(crate) fn new() -> Self {
+        Self {
+            tx: broadcast::channel(TOOL_OUTPUT_PIECES).0,
+            running: Arc::default(),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<Uuid, RunningCall>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn emit(
+        &self,
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        call_id: &ToolCallId,
+        offset: u64,
+        chunk: String,
+    ) {
+        let mut running = self.running();
+        let call = running.entry(call_id.0).or_insert_with(|| RunningCall {
+            session_id,
+            turn_id,
+            output: LiveOutput::default(),
+        });
+        call.output.add(Some(offset), &chunk, TOOL_OUTPUT_KEPT);
+        // Sent under the lock, so that a reader that joins gets this piece once. An
+        // error only says that nobody reads.
+        let _ = self.tx.send(call.chunk(call_id.0, offset, chunk));
+    }
+
+    /// Forget the output of a call. Do this before its result goes out.
+    pub(crate) fn finish_call(&self, call_id: &ToolCallId) {
+        self.running().remove(&call_id.0);
+    }
+
+    /// Forget the calls of a turn that ended before they did.
+    pub(crate) fn finish_turn(&self, turn_id: AgentTurnId) {
+        self.running().retain(|_, call| call.turn_id != turn_id);
+    }
+
+    /// The newest output of every running call of `session`, then each new piece.
+    /// Nothing for a reader without a session.
+    pub(crate) fn subscribe(
+        &self,
+        session: Option<AgentSessionId>,
+    ) -> impl Stream<Item = AgentTurnEvent> {
+        let running = self.running();
+        let live = BroadcastStream::new(self.tx.subscribe());
+        let kept: Vec<_> = running
+            .iter()
+            .filter(|(_, call)| Some(call.session_id) == session)
+            .map(|(id, call)| call.chunk(*id, call.output.offset(), call.output.text().into()))
+            .collect();
+        let live = live
+            .filter_map(Result::ok)
+            .filter(move |event| event.session_id() == session);
+        tokio_stream::iter(kept).chain(live)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +634,64 @@ mod tests {
             turn_id: AgentTurnId::new_v4(),
             delta: text.into(),
         }
+    }
+
+    /// What a reader has got so far, as `(offset, chunk)`.
+    fn waiting(reader: &mut (impl Stream<Item = AgentTurnEvent> + Unpin)) -> Vec<(u64, String)> {
+        let mut pieces = Vec::new();
+        while let Some(Some(event)) = futures::FutureExt::now_or_never(reader.next()) {
+            let AgentTurnEvent::ToolCallChunk { offset, chunk, .. } = event else {
+                panic!("only pieces");
+            };
+            pieces.push((offset.unwrap(), chunk));
+        }
+        pieces
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_joins_gets_the_output_of_its_running_calls_once() {
+        let bus = ToolOutputBus::new();
+        let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
+        let call = ToolCallId::new_v4();
+        let emit = |offset, chunk: &str| bus.emit(session, turn, &call, offset, chunk.into());
+        emit(0, "one\n");
+        emit(4, "two\n");
+        let mut reader = Box::pin(bus.subscribe(Some(session)));
+        let mut of_another_session = Box::pin(bus.subscribe(Some(AgentSessionId::new_v4())));
+        let mut of_no_session = Box::pin(bus.subscribe(None));
+        emit(8, "three\n");
+        let expected = [(0, "one\ntwo\n".to_owned()), (8, "three\n".to_owned())];
+        assert_eq!(waiting(&mut reader), expected);
+        assert_eq!(waiting(&mut of_another_session), []);
+        assert_eq!(waiting(&mut of_no_session), []);
+
+        let ended = ToolCallId::new_v4();
+        bus.emit(session, turn, &ended, 0, "other\n".into());
+        bus.finish_call(&ended);
+        let all = [(0, "one\ntwo\nthree\n".to_owned())];
+        assert_eq!(waiting(&mut Box::pin(bus.subscribe(Some(session)))), all);
+        bus.finish_turn(turn);
+        assert_eq!(waiting(&mut Box::pin(bus.subscribe(Some(session)))), []);
+        assert!(bus.running().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_of_tool_output_gets_the_newest_pieces() {
+        let bus = ToolOutputBus::new();
+        let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
+        let call = ToolCallId::new_v4();
+        let mut slow = Box::pin(bus.subscribe(Some(session)));
+        let piece = format!("{}\n", "x".repeat(99));
+        for number in 0..1000 {
+            bus.emit(session, turn, &call, number * 100, piece.clone());
+        }
+        let pieces = waiting(&mut slow);
+        assert_eq!(pieces.len(), TOOL_OUTPUT_PIECES);
+        assert_eq!(pieces.last(), Some(&(99_900, piece)));
+        let kept = waiting(&mut Box::pin(bus.subscribe(Some(session))));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0 + kept[0].1.len() as u64, 100_000);
+        assert!(kept[0].1.len() <= TOOL_OUTPUT_KEPT);
     }
 
     /// Characterize finite byte pressure at the bounded downstream bus. The

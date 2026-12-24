@@ -373,7 +373,7 @@ async fn new_order_receives_permission_and_turn_completes() {
     let client = DaemonClient::new(base);
 
     // 1) Subscribe to BOTH streams BEFORE submit — exactly what `run_turn` does.
-    let mut agent = client.event_stream().await.expect("agent stream");
+    let mut agent = client.event_stream(None).await.expect("agent stream");
     let mut control = client.ocean_event_stream().await.expect("control stream");
     // Make sure the control subscription is actually live before we submit so
     // the broadcast can route the PermissionRequest to us.
@@ -463,7 +463,7 @@ async fn synchronous_submit_failure_does_not_hang() {
 
     // Subscribe to the agent stream first, like run_turn — it will stay SILENT
     // because the rejected turn emits no events.
-    let mut agent = client.event_stream().await.expect("agent stream");
+    let mut agent = client.event_stream(None).await.expect("agent stream");
 
     // Submit off-task, exactly as run_turn does.
     let mut submit_handle = Some(tokio::spawn({

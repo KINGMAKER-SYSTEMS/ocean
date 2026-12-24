@@ -15,6 +15,7 @@ pub mod capability;
 pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
+pub mod progress;
 mod repeat_guard;
 mod round_retry;
 mod step_warnings;
@@ -36,6 +37,7 @@ pub use fake_tool_provider::{
     FAKE_TOOL_CALL_ID, FAKE_TOOL_CONTENT, FAKE_TOOL_MODEL, FAKE_TOOL_TARGET_PATH,
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
+pub use progress::ToolProgress;
 pub use tool_hints::closest_names;
 pub use types::{
     tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult, AllowAllPolicy, Concurrency,

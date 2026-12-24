@@ -117,9 +117,9 @@ Tagged by a snake_case `type` field. The ones an integrator cares about most:
 | `turn_started` | The turn began; carries `turn_id`, `session_id`, and the live `model`. |
 | `assistant_text_delta` | Incremental assistant output (`delta`) — append to your buffer. |
 | `thinking_delta` | Incremental extended-thinking output; show separately/collapsed. |
-| `tool_call_started` | A tool call was dispatched (`call: ToolCall`). |
-| `tool_call_chunk` | Streaming output from a running tool call. |
-| `tool_call_finished` | A tool call completed (`result: ToolResult`). |
+| `tool_call_started` | A tool call was dispatched (`call: ToolCall`, `started_at_ms` for a clock). |
+| `tool_call_chunk` | What a running call printed (`chunk`), only on a stream with `session_id`. Append it if `offset` (in UTF-8 bytes) is where your text ends, otherwise replace the text; ignore it if the call is not running. `live_output::LiveOutput` does this. |
+| `tool_call_finished` | A tool call completed (`result: ToolResult`). The result has the whole output and replaces the chunks. |
 | `turn_finished` | The turn ended; carries final `status`, plus `wall_ms` / token counts when known. |
 | `session_created` | A session was implicitly created by a turn with `session_id: null`. |
 | `component_render` / `component_unmount` | Agent-driven interactive UI (see `docs/AGENT_RENDER_PROTOCOL.md`). |

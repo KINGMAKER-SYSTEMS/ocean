@@ -94,6 +94,7 @@ reqwest = { workspace = true, features = ["multipart"] }
 # S2 P2-B: parse Bedrock's durable room SSE stream. Already locked through
 # ocean-protocol/ocean-mcp; direct here because the daemon owns the supervisor.
 eventsource-stream = "0.2"
+futures = "0.3"
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
@@ -111,9 +112,6 @@ tempfile = "3"
 # which `sessions_list_reads_each_file_once_per_request` counts with. Dev-only: the
 # production daemon never enables it, and it adds no dependency.
 ocean-agent = { workspace = true, features = ["test-observe"] }
-# OCEAN-130: the fake-tool block→decide→proceed test scripts a provider stream
-# via `futures::stream::iter`. Test-only; the production daemon never builds one.
-futures = "0.3"
 # OCEAN-227: drive the real router via `ServiceExt::oneshot` to prove the
 # `/v1/council/convene` alias is wired (and reads the response body). Both crates
 # are already in the workspace lock as transitive deps of axum, so this adds no

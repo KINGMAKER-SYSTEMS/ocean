@@ -16,6 +16,7 @@ path = "src/lib.rs"
 ocean-minimizer.workspace = true
 ocean-ast = { path = "../ocean-ast" }
 ocean-search = { path = "../ocean-search" }
+ocean-spawn = { path = "../ocean-spawn" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true

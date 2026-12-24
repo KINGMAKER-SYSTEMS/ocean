@@ -46,7 +46,8 @@ Status: active contract for runtime and first-party surfaces.
 6. The global `/v1/agent/events` stream (no `session_id`, opt in with `?all=1`)
    is for debug, the Longhouse deck, and legacy clients only. Session-bearing
    events and council-wide extension events are delivered there only when
-   `?all=1` is set.
+   `?all=1` is set. It never has `tool_call_chunk`, the live output of a running
+   call: only a stream with `session_id` has that.
 7. `client_type` describes render/communication medium. It is not a session id, workspace id, LiveKit participant id, or canvas id. See [Naming the client](#naming-the-client).
 
 ## Runtime Flow

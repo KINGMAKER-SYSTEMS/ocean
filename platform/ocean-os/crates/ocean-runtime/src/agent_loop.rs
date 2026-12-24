@@ -13,11 +13,13 @@ use ocean_protocol::{
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::task::unconstrained;
 use tracing::{instrument, Instrument};
 
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
+use crate::progress::ToolProgress;
 use crate::round_retry::RoundRetry;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
@@ -1819,12 +1821,24 @@ pub async fn run_agent_with_history(
                 } else {
                     None
                 };
+                let (events, sid) = (&events, &sid);
                 let run = run_one(
                     tool.clone(),
                     id.clone(),
                     name.clone(),
                     args.clone(),
                     &round_span,
+                    move |offset, chunk| {
+                        emit(
+                            events,
+                            AgentEvent::ToolOutput {
+                                session_id: sid.clone(),
+                                tool_call_id: id.clone(),
+                                offset,
+                                chunk,
+                            },
+                        );
+                    },
                 );
                 futs.push(async move {
                     let mut outcome = run.await;
@@ -2187,6 +2201,7 @@ async fn run_one(
     name: String,
     args: Value,
     round_span: &tracing::Span,
+    send: impl FnMut(u64, String),
 ) -> Outcome {
     let tool_span = tracing::info_span!(
         parent: round_span,
@@ -2197,10 +2212,19 @@ async fn run_one(
     match tool {
         Some(tool) => {
             let deadline = tool.execute_timeout(&args);
-            let result = tokio::time::timeout(
-                deadline,
-                tool.execute_for_run(&id, args).instrument(tool_span),
-            )
+            let (progress, reporter) = ToolProgress::new();
+            let call = tool
+                .execute_reporting(&id, args, progress)
+                .instrument(tool_span);
+            let result = tokio::time::timeout(deadline, async {
+                tokio::select! {
+                    // Once there is a result, no piece may follow it.
+                    biased;
+                    result = call => result,
+                    // Otherwise Tokio holds back its timer while the tool is busy.
+                    never = unconstrained(reporter.run(send)) => match never {},
+                }
+            })
             .await
             .unwrap_or_else(|_| {
                 tracing::warn!(tool_name = %name, tool_call_id = %id, ?deadline, "tool execution timed out");
@@ -3692,6 +3716,7 @@ mod tests {
                 "hung".into(),
                 Value::Null,
                 &tracing::Span::none(),
+                |_, _| {},
             ),
         )
         .await
