@@ -108,9 +108,7 @@ pub use room_resources::{
 mod rooms;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 
-/// How long to wait for a single MCP server to connect + list its tools at
-/// startup. A server that exceeds this contributes no tools (non-fatal) rather
-/// than wedging daemon startup.
+/// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An observed refusal is evidence about fallback eligibility, never a probe.
@@ -691,7 +689,9 @@ pub struct AgentRuntime {
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
-    startup_native_mcp: std::collections::HashSet<String>,
+    /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
+    /// capabilities are assembled.
+    tool_servers: Option<Arc<ConfiguredServers>>,
     /// Per-session turn serialization. A turn against a session must hold this
     /// session's lock across load → run → save, so two concurrent turns on the
     /// same session can't both load the same history and clobber each other's
@@ -806,7 +806,7 @@ impl AgentRuntime {
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
-            startup_native_mcp: Default::default(),
+            tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
@@ -841,7 +841,7 @@ impl AgentRuntime {
     }
 
     /// What `ocean.toml` asked for when the runtime was built, and what of it
-    /// is not in effect.
+    /// was not in effect then. [`Self::settings_problems`] has what is not now.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -908,11 +908,11 @@ impl AgentRuntime {
         AdmittedRoomResources::from_admission(admission, authority, catalog)
     }
 
-    /// Connect configured MCP servers and fold their tools into the capability
-    /// registry, on top of the built-ins. Without any configured in
-    /// `ocean.toml` the registry stays built-ins-only. Each server is
-    /// connected with a timeout and non-fatally — a server that fails to start
-    /// logs a warning and contributes no tools, never blocking startup.
+    /// Fold plugins and the tools of the configured MCP servers into the
+    /// capability registry, on top of the built-ins. Without any configured in
+    /// `ocean.toml` the registry stays built-ins-only. The servers connect side
+    /// by side in the background, so none of them holds up the start; see
+    /// [`Self::tool_servers`].
     ///
     /// Consuming builder so the daemon can do
     /// `AgentRuntime::from_env()?.with_extensions(longhouse).await` before sharing
@@ -930,7 +930,7 @@ impl AgentRuntime {
     ) -> Self {
         let built = build_capability_registry(
             &self.config_dir,
-            &self.settings.config,
+            &self.settings,
             longhouse,
             &self.owned_plugins,
         )
@@ -938,7 +938,7 @@ impl AgentRuntime {
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
         self.memory_factory = built.memory_factory;
-        self.startup_native_mcp = built.startup_native_mcp;
+        self.tool_servers = Some(built.tool_servers);
         self
     }
 
@@ -4059,7 +4059,6 @@ impl AgentRuntime {
         let (project_tools, project_mcp_leases) = project_mcp::connect(
             &self.config_dir,
             Path::new(&req.cwd),
-            &self.startup_native_mcp,
             &project_cancel,
             &control,
         )
@@ -4123,7 +4122,15 @@ impl AgentRuntime {
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
         };
-        let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let mut missing_tools = std::collections::BTreeSet::new();
+        let mut tools = if tools_disabled {
+            Vec::new()
+        } else {
+            let named = [tool_allowlist.as_deref(), strict_tool_allowlist.as_deref()];
+            missing_tools = self.prepare_tool_servers(named, &project_cancel).await;
+            self.capabilities.tools_for_session(&tool_ctx).await
+        };
+        missing_tools.retain(|name| !tools.iter().any(|tool| tool.name() == name));
         if lean_tool_route(
             &snapshot.provider_config.selection,
             snapshot.model.context_window,
@@ -4251,6 +4258,8 @@ impl AgentRuntime {
                 use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
                 known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
             }
+            // Named in the system prompt instead.
+            known_tools.extend(missing_tools.iter().cloned());
             // Built-ins that only some surfaces or workspaces offer are real
             // tools: absent here, but not typos.
             known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
@@ -4314,6 +4323,7 @@ impl AgentRuntime {
         if room_mail.is_some() && !tools_disabled {
             system_prompt::append_room_mail_context(&mut system_prompt);
         }
+        system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
             rules += instructions.len();
@@ -5772,21 +5782,16 @@ impl PermissionPolicy for StaticPermissionPolicy {
     }
 }
 
-/// Assemble the capability registry: built-ins first, then one provider per
-/// configured MCP server. Built-ins-first ordering means an MCP server can never
-/// shadow a built-in tool name (the registry dedups first-wins).
-///
-/// Secrets are resolved by env-var name from the daemon's process environment
-/// (`std::env::var`), which is loaded from `tools.env`. Names only ever leave
-/// this layer; values are injected straight into the child by `ocean-mcp` and
-/// are never logged.
+/// Assemble the capability registry: built-ins first, then the configured MCP
+/// servers. Built-ins-first ordering means an MCP server can never shadow a
+/// built-in tool name (the registry dedups first-wins).
 struct BuiltCapabilities {
     registry: CapabilityRegistry,
     /// The same provider the registry serves browser tools from, kept so the
     /// daemon can close, list and take over session browsers.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
-    startup_native_mcp: std::collections::HashSet<String>,
+    tool_servers: Arc<ConfiguredServers>,
 }
 
 /// Marks one running turn on the session's browser. Ocean has no "session
@@ -5890,10 +5895,11 @@ fn search_engine(setting: &str) -> SearchEngine {
 
 async fn build_capability_registry(
     config_dir: &Path,
-    cfg: &DaemonConfig,
+    settings: &Settings,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
+    let cfg = &settings.config;
     let mut providers: Vec<Arc<dyn CapabilityProvider>> =
         vec![Arc::new(builtin_provider(config_dir))];
 
@@ -5971,51 +5977,12 @@ async fn build_capability_registry(
         ));
     }
 
-    // Load tools.env once. Process env takes precedence (an explicitly exported
-    // var overrides the file), so the closure falls back to the file only when
-    // the var isn't already set. We log only how many keys were loaded — never
-    // names or values.
-    let file_env = load_tools_env(config_dir);
-    let mut search_servers = HashMap::new();
-
-    for server in &cfg.mcp.server {
-        let lookup = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .or_else(|| file_env.get(name).cloned())
-        };
-        let search_recipient = cfg.web_search.as_ref().is_some_and(|search| {
-            search
-                .providers
-                .iter()
-                .any(|target| target.server == server.name)
-        });
-        let connected = if search_recipient {
-            ocean_mcp::McpProvider::connect_for_web_search(server, lookup, MCP_CONNECT_TIMEOUT)
-                .await
-        } else {
-            ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await
-        };
-        match connected {
-            Ok(provider) => {
-                let provider = Arc::new(provider);
-                if search_recipient {
-                    search_servers.insert(server.name.clone(), provider.clone());
-                }
-                providers.push(provider);
-            }
-            Err(e) => {
-                // Connect only errors for an unusable *config* (e.g. stdio with
-                // no command); server-side failures are already folded into an
-                // empty provider inside connect().
-                tracing::error!(server = %server.name, error = %e, "skipping misconfigured MCP server");
-            }
-        }
-    }
+    let tool_servers = Arc::new(ConfiguredServers::start(config_dir, settings));
+    providers.push(tool_servers.provider());
     if let Some(search) = &cfg.web_search {
         providers.push(Arc::new(web_search::WebSearchProvider::new(
             search.clone(),
-            search_servers,
+            tool_servers.provider(),
         )));
     }
 
@@ -6044,12 +6011,7 @@ async fn build_capability_registry(
         registry: CapabilityRegistry::new(providers),
         browser,
         memory_factory,
-        startup_native_mcp: cfg
-            .mcp
-            .server
-            .iter()
-            .map(|server| server.name.clone())
-            .collect(),
+        tool_servers,
     }
 }
 
@@ -6316,7 +6278,7 @@ fn load_tools_env(config_dir: &Path) -> HashMap<String, String> {
         map.insert(key.to_string(), val.to_string());
     }
     if !map.is_empty() {
-        tracing::info!(path = %path.display(), keys = map.len(), "loaded tools.env");
+        tracing::debug!(path = %path.display(), keys = map.len(), "loaded tools.env");
     }
     map
 }
@@ -6953,6 +6915,8 @@ mod tests {
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    #[cfg(unix)]
+    mod tool_servers;
     #[cfg(unix)]
     mod turn_hooks;
     #[cfg(unix)]
@@ -8503,8 +8467,8 @@ mod tests {
     }
 
     async fn registry_with_config(config_dir: &Path) -> BuiltCapabilities {
-        let config = Settings::load(config_dir).config;
-        build_capability_registry(config_dir, &config, None, &OwnedPlugins::default()).await
+        let settings = Settings::load(config_dir);
+        build_capability_registry(config_dir, &settings, None, &OwnedPlugins::default()).await
     }
 
     /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
@@ -12645,7 +12609,7 @@ done
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
-            startup_native_mcp: Default::default(),
+            tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             settings,
@@ -17632,13 +17596,16 @@ done
     }
 }
 
+mod client_text;
 pub mod project_command;
 pub mod project_instruction;
 mod project_mcp;
+mod system_prompt;
+mod tool_servers;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
-mod client_text;
-mod system_prompt;
+use tool_servers::ConfiguredServers;
+pub use tool_servers::ToolServers;
 
 #[cfg(test)]
 mod native_cli_tests {

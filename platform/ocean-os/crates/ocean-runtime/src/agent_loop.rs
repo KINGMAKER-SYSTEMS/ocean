@@ -20,6 +20,7 @@ use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
 use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
+use crate::tool_files::StoredFiles;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
     RetryScope, ToolSideEffect, WaitPhase,
@@ -2226,15 +2227,18 @@ async fn run_one(
                 Ok(execution) => {
                     let (
                         AgentToolResult {
-                            content,
+                            mut content,
                             details,
                             terminate,
                             side_effects,
+                            files,
                             output,
                             ..
                         },
                         projection,
                     ) = execution.into_parts();
+                    // Only a turn without an artifact store still has files here.
+                    content.extend(StoredFiles::put(files, &name, None).notice());
                     Outcome {
                         content,
                         is_error: false,
@@ -3723,6 +3727,52 @@ mod tests {
         assert!(outcome.is_error);
         assert!(!outcome.terminate);
         assert!(outcome.content[0].as_text().unwrap().contains("exceeded"));
+    }
+
+    #[tokio::test]
+    async fn a_file_without_an_artifact_store_is_reported_not_dropped() {
+        struct FileTool;
+
+        #[async_trait::async_trait]
+        impl AgentTool for FileTool {
+            fn name(&self) -> &str {
+                "export"
+            }
+            fn description(&self) -> &str {
+                "fixture"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({})
+            }
+            async fn execute(
+                &self,
+                _: &str,
+                _: Value,
+            ) -> std::result::Result<AgentToolResult, String> {
+                Ok(AgentToolResult {
+                    files: vec![crate::ToolFile {
+                        name: "report.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        bytes: vec![1, 2, 3],
+                    }],
+                    ..Default::default()
+                })
+            }
+        }
+
+        let outcome = run_one(
+            Some(Arc::new(FileTool)),
+            "call".into(),
+            "export".into(),
+            Value::Null,
+            &tracing::Span::none(),
+        )
+        .await;
+        let text = outcome.content[0].as_text().unwrap();
+        assert!(
+            text.contains("report.pdf") && text.contains("not kept"),
+            "{text}"
+        );
     }
 
     #[test]

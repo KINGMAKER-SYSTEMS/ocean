@@ -19,6 +19,7 @@ mod repeat_guard;
 mod request_measure;
 mod round_retry;
 mod step_warnings;
+mod tool_files;
 mod tool_hints;
 pub mod tools;
 pub mod types;
@@ -38,8 +39,10 @@ pub use fake_tool_provider::{
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
 pub use request_measure::{MessageSizes, RequestMeasure, BYTES_PER_TOKEN};
+pub use tool_files::ToolFile;
 pub use tool_hints::closest_names;
 pub use types::{
-    tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult, AllowAllPolicy, Concurrency,
-    PermissionDecision, PermissionPolicy, SteerRefusal, SteeringInbox, SteeringMessage,
+    default_tool_timeout, tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult,
+    AllowAllPolicy, Concurrency, PermissionDecision, PermissionPolicy, SteerRefusal, SteeringInbox,
+    SteeringMessage,
 };

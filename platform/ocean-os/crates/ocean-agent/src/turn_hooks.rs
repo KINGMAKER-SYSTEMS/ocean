@@ -28,7 +28,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::{
     session::{self, Session},
-    settings, AgentRuntime, Settings, SettingsProblem,
+    AgentRuntime, Settings, SettingsProblem,
 };
 
 /// What silent means, for the `Notification` hooks and for `GET /v1/running`: a
@@ -112,9 +112,7 @@ impl TurnHooks {
         let mut in_effect = lock(&self.in_effect);
         let now = Settings::load(&self.config_dir);
         let problems = now.hook_problems();
-        let broken = problems
-            .iter()
-            .find(|problem| problem.section == settings::FILE);
+        let broken = now.broken();
         if problems != in_effect.problems {
             if let Some(SettingsProblem { line, .. }) = broken {
                 tracing::warn!(
