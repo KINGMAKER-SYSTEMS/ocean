@@ -317,7 +317,10 @@ transcripts by session id.
 - `agent.toml` refuses an unknown key, also inside `[[subprocess_capability]]`,
   and names the nearest known one, because a misspelled limit must not read as no
   limit. A new setting is a field of `agentdir::AgentConfig`. Its errors are one
-  line and never quote the file's other lines. `agentdir::validate` reports
+  line and never quote a value or the file's other lines, because the file can
+  hold a key and the errors reach clients that may not read it. For the same
+  reason `SubprocessCapability::effective_name` takes nothing from the arguments
+  in `command`. `agentdir::validate` reports
   settings that parse but do nothing, such as `yolo = true`.
 - `config_dir_from_env` delegates directory selection to
   `ocean_providers::default_config_dir`, keeping state and default auth under

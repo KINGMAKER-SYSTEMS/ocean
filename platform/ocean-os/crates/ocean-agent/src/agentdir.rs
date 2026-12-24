@@ -204,8 +204,9 @@ pub struct SubprocessCapability {
 
 impl SubprocessCapability {
     /// The name that namespaces this capability's tools: the explicit `name` if
-    /// set, else the `command`'s file stem, else the raw `command`. Never empty
-    /// for a non-empty `command`.
+    /// set, else the file stem of the `command`, else its first word. Clients
+    /// that may not read the agent's file see this name, and what stands after
+    /// the first word can be a key. Never empty for a non-empty `command`.
     pub fn effective_name(&self) -> String {
         if let Some(name) = self
             .name
@@ -215,12 +216,14 @@ impl SubprocessCapability {
         {
             return name.to_string();
         }
-        Path::new(&self.command)
+        let mut words = self.command.split_whitespace();
+        let program = words.next().unwrap_or(&self.command);
+        Path::new(program)
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.command.clone())
+            .unwrap_or(program)
+            .to_string()
     }
 
     /// The `capabilities` entry that authorizes this capability's tools.
@@ -365,9 +368,6 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
     })
 }
 
-/// Parse one `agent.toml`. The error is a single line, because callers put it in
-/// a refusal: the line number, what is wrong and, for a misspelled key, the
-/// known key closest to it.
 /// The parser quotes a value that does not fit. An agent file can hold a key for
 /// one of the agent's programs, and this error reaches clients that may not read
 /// the file, so it only says what was expected.
@@ -381,6 +381,9 @@ fn wrong_value(message: &str) -> Option<String> {
         })
 }
 
+/// Parse one `agent.toml`. The error is a single line, because callers put it in
+/// a refusal: the line number, what is wrong and, for a misspelled key, the
+/// known key closest to it.
 fn parse_config(name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
     toml::from_str(raw).map_err(|error| {
         let message = error.message();
@@ -1064,6 +1067,25 @@ mod tests {
         assert_eq!(caps[1].effective_name(), "enrich");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_capability_is_never_named_after_its_arguments() {
+        for (command, name) in [
+            ("./serve --token=KEY", "serve"),
+            ("./serve --token=a/KEY.x", "serve"),
+            (" tools/serve.py\tKEY", "serve"),
+            (".. KEY", ".."),
+        ] {
+            let mut capability = SubprocessCapability {
+                command: command.into(),
+                ..Default::default()
+            };
+            assert_eq!(capability.effective_name(), name, "{command}");
+            assert_eq!(capability.capability(), format!("subprocess:{name}"));
+            capability.name = Some("search".into());
+            assert_eq!(capability.effective_name(), "search");
+        }
     }
 
     #[test]
