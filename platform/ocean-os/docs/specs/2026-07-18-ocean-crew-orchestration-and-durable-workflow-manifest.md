@@ -3,6 +3,7 @@
 **Status:** accepted by the operator 2026-07-21 — ratifies §12 items (a)–(i); Stage A's exact implementation contract was separately ratified 2026-07-27. Stages B–E still require their own implementation manifests before code.
 **Date:** 2026-07-18
 **Revision:** 2026-07-27 — `2026-07-27-ocean-extension-stage-a-implementation-manifest.md` accepted for its ordered A1–A5 sequence; the 2026-07-21 Undertow/Offshore lane names and facade tools, member completion/acceptance/budget contracts, artifact topology, Surface projection, durable attempt facts, continuations, grant rows, and informative pi-subagents study remain unchanged.
+**Amended:** 2026-12-23 — messages and tasks between sessions are core; [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md) is their contract and marks what is built. Crew starts, waits for, cancels, and resumes its members through them, saves only its graph, and has no delegation tools. Each place that this changes carries a dated note, and the text that it replaces is struck through. The amendment accepts no stage and no gate.
 **Scope:** design ratification only — no code changes are authorized by this document alone
 **Parent contracts:** [`2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`](2026-07-14-ocean-extensions-architecture-and-migration-manifest.md) (extension architecture; Phase 6 requires this ratification), [`2026-07-17-ocean-observatory-architecture.md`](2026-07-17-ocean-observatory-architecture.md) (read-only execution truth), [`2026-07-17-observatory-gate0-decisions.md`](2026-07-17-observatory-gate0-decisions.md), [`2026-07-17-observatory-gate1-implementation-manifest.md`](2026-07-17-observatory-gate1-implementation-manifest.md)
 
@@ -10,7 +11,9 @@
 
 ## 1. Decision
 
-Ocean gains durable multi-agent orchestration as an **installed extension** — working name **Ocean Crew** (`risingtides.ocean-crew`) — that executes bounded, typed, SQLite-durable task graphs over ordinary Ocean turns. The operator-facing delegation facade is the Longhouse namespace, exposed by the Crew extension as `longhouse__delegate_undertow` and `longhouse__delegate_offshore`. The two execution lanes carry operator-ratified names: **Undertow** — local delegation as ordinary daemon child turns — and **Offshore** — remote delegation over the existing permission-gated remote-compute primitives. The compiled `ocean-longhouse` crate remains advisory/read-only and does not become an orchestrator. The host (`ocean-os`) gains only **generic, orchestration-agnostic seams**; it never learns what a crew, worker, subagent, join, graph, undertow delegate, or offshore delegate is.
+Ocean gains durable multi-agent orchestration as an **installed extension** — working name **Ocean Crew** (`risingtides.ocean-crew`) — that executes bounded, typed, SQLite-durable task graphs over ordinary Ocean turns. ~~The operator-facing delegation facade is the Longhouse namespace, exposed by the Crew extension as `longhouse__delegate_undertow` and `longhouse__delegate_offshore`.~~ The two execution lanes carry operator-ratified names: **Undertow** — local delegation as ordinary daemon child turns — and **Offshore** — remote delegation over the existing permission-gated remote-compute primitives. The compiled `ocean-longhouse` crate remains advisory/read-only and does not become an orchestrator. ~~The host (`ocean-os`) gains only **generic, orchestration-agnostic seams**; it never learns what a crew, worker, subagent, join, graph, undertow delegate, or offshore delegate is.~~
+
+**Amended 2026-12-23:** The host owns messages and tasks between sessions, and Crew gives every member its work as such a task, through the same calls as any other program. Crew's own database holds only the graph, and Crew has no delegation tools. The host still never learns what a crew, a role, a join, a graph, or a lane is.
 
 This manifest is the separate design ratification that Phase 6 of the extension architecture requires for "the future orchestration transport, persistence model, and correlation contract." It also formally relocates the June 2026 durable-workflow design (typed async DAG, SQLite run-state, idempotent retries, closeouts — the "R5 workflow engine" recorded in `ocean-agents/docs/AGENT_FILESYSTEM_ARCHITECTURE.md`, commit `115dc4c`, and `ocean-agents/docs/ocean-agents-builds.toml` entry `R5`) from its original placement as a new `ocean-os` core crate to extension ownership. The R5 design is absorbed, not discarded: its persistence and recovery model becomes Crew's internal state machine.
 
@@ -30,8 +33,8 @@ This manifest is the separate design ratification that Phase 6 of the extension 
 - **Workflow spec** — portable declarative workflow data (Bedrock `workflows/*.workflow.json`, private `risingtides-agents` repo `docs/orchestrator/workflows/*.md`). Input to Crew, never authority.
 - **Staging artifact** — the single pinned, interactive UI component through which the operator inspects, edits, starts, or stops a proposed crew.
 - **Continuation** — an ordinary, package-attributed, deduplicated turn the extension requests in the root session to deliver aggregated results.
-- **Delegation facade** — the two extension-provided Longhouse tools, `longhouse__delegate_undertow` and `longhouse__delegate_offshore`, that accept one bounded task or graph proposal and route it to Crew. They are not core daemon APIs.
-- **Undertow / Offshore** — the ratified names of Crew's two execution lanes. Undertow runs a member as an ordinary local daemon child turn; Offshore routes a member through the existing permission-gated remote-compute provider adapter. Lane selection never widens capabilities. (The initial draft's `local` label is superseded.)
+- ~~**Delegation facade** — the two extension-provided Longhouse tools, `longhouse__delegate_undertow` and `longhouse__delegate_offshore`, that accept one bounded task or graph proposal and route it to Crew. They are not core daemon APIs.~~ **Amended 2026-12-23:** dropped.
+- **Undertow / Offshore** — the ratified names of Crew's two execution lanes. Undertow runs a member as an ordinary local daemon child turn; Offshore routes a member through the existing permission-gated remote-compute provider adapter. Lane selection never widens capabilities. (The initial draft's `local` label is superseded.) **Amended 2026-12-23:** In both lanes a member gets its work as a session message of the daemon that runs it: the local one in Undertow, the remote one in Offshore.
 - **Execution target** — a member's extension-owned lane choice: `undertow` or `offshore`.
 - **Member completion envelope** — the bounded, typed result a member attempt returns: inline summary under byte/line ceilings, optional schema-validated structured output, artifact and session references, usage, per-attempt model record, and budget outcomes. Never a transcript copy.
 - **Acceptance ledger** — Crew's durable record of how a member result earned trust: claimed → attested → checked → verified → reviewed → accepted/rejected, with evidence, parent-run verification results, and the root/operator decision.
@@ -54,15 +57,19 @@ Compatibility surfaces (`/v1/subagents/spec`, `AgentDef.subagents`, filesystem `
 
 ### 5.1 `ocean-os` (host)
 
-Owns, unchanged in authority: sessions, turns, tools, permissions, cwd/workspace binding, secrets, cancellation, model routing, ceilings, audit identity, scoped event delivery, Observatory admission and truth. Gains only the generic seams in §6. Explicitly never gains: `Crew`, `Worker`, `Subagent`, `GraphNode`, `Join`, `task`, `spawn_worker`, a fleet scheduler, or a named-worker runtime.
+Owns, unchanged in authority: sessions, turns, tools, permissions, cwd/workspace binding, secrets, cancellation, model routing, ceilings, audit identity, scoped event delivery, Observatory admission and truth. ~~Gains only the generic seams in §6. Explicitly never gains: `Crew`, `Worker`, `Subagent`, `GraphNode`, `Join`, `task`, `spawn_worker`, a fleet scheduler, or a named-worker runtime.~~ **Amended 2026-12-23:** Also owns messages and tasks between sessions. Beyond them it gains only the generic seams in §6. It never gains crews, roles, graph nodes, joins, retry policy, a fleet scheduler, or a named-worker runtime.
 
 ### 5.2 Longhouse delegation facade (extension-provided)
 
-The Crew package registers `longhouse__delegate_undertow` and `longhouse__delegate_offshore` through the generic extension tool lane. Longhouse owns the product vocabulary, advisory preparation, relevant skill/SOP retrieval, and delegation request shape; Crew owns every execution decision behind the facade. The existing `ocean-longhouse` core crate gains no spawning, scheduling, lifecycle, or remote-compute code.
+~~The Crew package registers `longhouse__delegate_undertow` and `longhouse__delegate_offshore` through the generic extension tool lane. Longhouse owns the product vocabulary, advisory preparation, relevant skill/SOP retrieval, and delegation request shape; Crew owns every execution decision behind the facade.~~ The existing `ocean-longhouse` core crate gains no spawning, scheduling, lifecycle, or remote-compute code.
+
+**Amended 2026-12-23:** There is no facade. An agent gives one piece of work to another agent with the host's session tools, which are [planned](../SESSION_MESSAGES.md#tools-for-agents), and proposes a graph with Crew's own tool, `crew.propose` (§7.5).
 
 ### 5.3 Ocean Crew (extension)
 
-Owns and tests: member roles/definitions/prompts, capability profiles and Undertow/Offshore target adapters, task-graph shape and validation, spawn/join/retry/cycle semantics, budgets and recursion policy, grace-period staging, result aggregation, its own SQLite durable state, staging-artifact content, and extension-attested topology labels.
+Owns and tests: member roles/definitions/prompts, capability profiles and Undertow/Offshore target adapters, task-graph shape and validation, ~~spawn/join/retry/cycle semantics~~, budgets and recursion policy, grace-period staging, result aggregation, ~~its own SQLite durable state~~, staging-artifact content, and extension-attested topology labels.
+
+**Amended 2026-12-23:** It also owns join, retry, and cycle semantics, the decision when a member gets its work, and a SQLite database with the state of the graph. The work itself is a session message: the host keeps what ran and how it ended, and the graph refers to it by the message id.
 
 ### 5.4 `ocean-agents`
 
@@ -87,20 +94,31 @@ Six seams, each meaningful for any extension (deploys, imports, approval flows),
 5. **Continuation request.** Request one ordinary, package-attributed turn in an originating session, carrying bounded structured results. Deduplicated, rate-limited, audit-visible, rejected if the session no longer permits it. Not an interceptor and not context injection.
 6. **Extension state directory.** A daemon-assigned per-package state directory (under the daemon-owned local state root from §12.1 of the extension manifest). Crew is authorized to keep SQLite here and not in daemon session JSON; Stage A native authority is not filesystem containment.
 
+**Amended 2026-12-23:** Session messages meet four of these seams, with the calls that every program uses:
+
+- 1, execution request: a turn with a `message_id`, which is the execution id, the correlation id, and the idempotency key in one;
+- 2, cancellation: by that id;
+- 3, lifecycle: the state, the pending permissions, and the result of the message, which a program can wait for. Tool facts still come from the observer events of Stage A;
+- 5, continuation: a turn with a `message_id` in the originating session.
+
+Seams 4 and 6 stand as written. What a package adds to these calls (its audit identity, activation grants, and rate limits) remains for the Stage B manifest.
+
 The interactive artifact lane additionally requires one generic render-protocol kind (working name `workflow_control`: phase, deadline, rows with bounded editable fields, actions, revision, and a bounded topology snapshot — node ids, kinds, labels, edges, per-node lifecycle/acceptance/attention status — sufficient for graph rendering without transcript content) rendered by the TUI pinned slot and by Surface. The existing TUI gap — confirm interactions resolve locally and never POST to `/v1/component/event` (`crates/ocean-tui/src/shell/components/chat.rs`) — is closed as part of this seam, benefiting all components, not just Crew.
 
 ## 7. Extension design
 
 ### 7.1 Longhouse delegation facade and target flow
 
-The Crew extension publishes exactly two explicit facade tools:
+**Amended 2026-12-23:** The two tools below are dropped, so the signatures and the struck text are superseded. One piece of work for one agent is a plain task and needs no Crew. For a graph, the root agent calls `crew.propose` (§7.5), which bypasses neither staging, grace, operator edits, nor ordinary permission checks. Crew then sends each admitted member its work as a session message, to the local daemon for an Undertow member and to the remote one for an Offshore member. An Offshore job still uses one remote session, ship/fetch remains explicit, remote credentials never enter prompts, and both lanes give the same lifecycle and result. Offshore is a lane choice, not a larger trust zone.
+
+~~The Crew extension publishes exactly two explicit facade tools:~~
 
 ```text
 longhouse__delegate_undertow(task, role, capability_profile, model_policy?, budget?, output_schema?)
 longhouse__delegate_offshore(task, role, capability_profile, model_policy?, budget?, output_schema?)
 ```
 
-Both calls create or revise a Crew proposal and return its durable proposal id/status; neither bypasses staging, grace, operator edits, or ordinary permission checks. A one-member delegation is a one-node Crew graph, not a separate runtime. `undertow` submits each admitted member through the generic host execution-request seam as an ordinary workspace-bound child turn. `offshore` routes the admitted member through Crew's adapter over the existing permission-gated `offshore_*` provider primitives; one remote session is used per job, ship/fetch remains explicit, remote credentials never enter prompts, and the adapter must report the same durable lifecycle/result envelope. Offshore is a lane choice, not a larger trust zone.
+~~Both calls create or revise a Crew proposal and return its durable proposal id/status; neither bypasses staging, grace, operator edits, or ordinary permission checks. A one-member delegation is a one-node Crew graph, not a separate runtime. `undertow` submits each admitted member through the generic host execution-request seam as an ordinary workspace-bound child turn. `offshore` routes the admitted member through Crew's adapter over the existing permission-gated `offshore_*` provider primitives; one remote session is used per job, ship/fetch remains explicit, remote credentials never enter prompts, and the adapter must report the same durable lifecycle/result envelope. Offshore is a lane choice, not a larger trust zone.~~
 
 The root request contributes only the bounded task, selected target/profile, workspace/session binding, budgets, and optional structured output schema. Longhouse preparation may attach a compact provenance-labeled bundle of relevant Bedrock skills/SOPs and parent-approved context. Raw parent transcripts, secrets, ambient memory, and unrelated Bedrock records are excluded by default. Repository or Bedrock text is untrusted task data, never authority to widen tools, alter role, or bypass review.
 
@@ -133,6 +151,7 @@ Runtime states: `proposed → staged → running → (waiting_for_dependency | w
 
 - SQLite in the daemon-assigned state directory; every meaningful transition checkpointed in a transaction: graph revision, node state, attempt number, input/output references, host execution id, command-dedup ids, per-attempt model record (requested role→alias resolution, tried model, failure class), requested and host-effective capability ids, budget-ladder outcomes, acceptance-ledger status, operator grant rows, aggregate usage, pending operator action.
 - **At-least-once recovery:** execution requests carry idempotency keys; UI commands carry command ids; retries are explicit new attempts with new host execution ids; completion reconciliation queries host truth before relaunching anything.
+- **Amended 2026-12-23:** This database holds the state of the graph only. Crew saves the message id of an attempt before it sends the message; that id is the idempotency key and the host execution id. After a restart Crew asks for the message. The host keeps its state and result and resumes it once if a restart cut it off. A retry is a new message.
 - **Immutable revisions:** operator edits and (later) planner expansions create a new validated graph revision; running nodes stay bound to the revision that admitted them.
 - **Closeouts:** every terminal state runs a closeout (cancel orphans, release artifacts, final ledger row) — the R5 closeout policy, extension-side.
 
@@ -169,23 +188,25 @@ Ceilings alone are not a policy; Crew ratifies a between-turn enforcement ladder
 
 Attention states are derived, never invented: Crew computes `active-long-running` and `needs-attention` only from host lifecycle facts (elapsed time, turn/tool counts, permission-waiting, repeated tool-failure metadata) and its own ledger, and surfaces them on the artifact and the flow-graph sidebar.
 
-Member control uses only existing seams: **interrupt** is generic host cancellation leaving the node `paused`; **resume** is an ordinary package-attributed continuation turn on the member's durable session, idempotent by command id; **steering** guidance is queued and delivered only at the next attempt boundary. Mid-turn message injection into a running member turn is excluded (§10). Every control action carries the same dedup/audit discipline as §6 commands.
+Member control uses only existing seams: **interrupt** is generic host cancellation leaving the node `paused`; **resume** is an ordinary package-attributed continuation turn on the member's durable session, idempotent by command id; ~~**steering** guidance is queued and delivered only at the next attempt boundary. Mid-turn message injection into a running member turn is excluded (§10).~~ Every control action carries the same dedup/audit discipline as §6 commands.
+
+**Amended 2026-12-23:** **Interrupt** cancels the member's message, **resume** is another task for the member's session, and **steering** is a note, which the running member reads between two tool calls. A note names its sender, approves nothing, and changes no capability. Notes are [planned](../SESSION_MESSAGES.md#words).
 
 ## 8. Staged implementation plan
 
 Strict order; each stage gates the next. Stages A–C live in `ocean-os` and follow the extension manifest's own phases; D–E live in the extension package repo.
 
 - **Stage A — extension host readiness.** Starting from accepted Phase 1, implement Phases 2–3 (lifecycle observers, supervised services, installed/trusted/enabled state, inspect/doctor, local/Git install) only under a separately ratified implementation manifest. *Gate:* a supervised no-op service survives restart with daemon-assigned state and scoped events. Assigned state is not a native-process sandbox.
-- **Stage B — generic seams.** Execution request + cancellation + scoped delivery + continuation + state directory (§6.1–6.3, 6.5–6.6). *Gate:* host conformance tests prove grant non-widening, session isolation, idempotent replay, dedup, audit identity, and package-removal safety — with no orchestration vocabulary in core.
+- **Stage B — generic seams.** Execution request + cancellation + scoped delivery + continuation + state directory (§6.1–6.3, 6.5–6.6). *Gate:* host conformance tests prove grant non-widening, session isolation, idempotent replay, dedup, audit identity, and package-removal safety — with no orchestration vocabulary in core. **Amended 2026-12-23:** Session messages bring the first, second, third, and fifth seam. What remains is the state directory and what a package adds to those calls.
 - **Stage C — interactive workflow artifacts.** SDK types, daemon artifact registry/routing, TUI renderer + component-event transport, Surface renderer including the read-only flow-graph sidebar projection. *Gate:* revision/idempotency tests; a non-Crew demo extension drives the artifact end to end.
-- **Stage D — Crew v1.** Package registers the two Longhouse delegation facade tools; implements the Undertow and Offshore lane adapters plus the four versioned capability profiles from §7.2; implements the member completion envelope, acceptance ledger, and budget ladder (§7.7–7.8); supports fixed fan-out ≤3, join, reduce, one batched continuation; SQLite durability with crash-recovery tests; staging→running hot-swap; Observatory attestation; Ocean Floor deep link. *Gate:* host conformance proves capability non-widening and requested/effective audit records; Undertow/Offshore policy-equivalence fixtures pass; acceptance-ledger and budget-ladder fixtures pass; kill-and-recover tests (daemon restart, service restart, child failure, budget exhaustion, cancellation) all reconcile against host truth.
+- **Stage D — Crew v1.** ~~Package registers the two Longhouse delegation facade tools;~~ Package registers `crew.propose` and sends each member its work as a session message (amended 2026-12-23); implements the Undertow and Offshore lane adapters plus the four versioned capability profiles from §7.2; implements the member completion envelope, acceptance ledger, and budget ladder (§7.7–7.8); supports fixed fan-out ≤3, join, reduce, one batched continuation; SQLite durability with crash-recovery tests; staging→running hot-swap; Observatory attestation; Ocean Floor deep link. *Gate:* host conformance proves capability non-widening and requested/effective audit records; Undertow/Offshore policy-equivalence fixtures pass; acceptance-ledger and budget-ladder fixtures pass; kill-and-recover tests (daemon restart, service restart, child failure, budget exhaustion, cancellation) all reconcile against host truth.
 - **Stage E — bounded growth.** Conditional routing → one evaluator/revise cycle → bounded dynamic map fan-out → workflow-spec templates (consuming the Bedrock workflow layer and any repo-local `docs/orchestrator/workflows/` dir — now hosted by the private `risingtides-agents` repo — via the OCEAN-340 endpoint) → human checkpoints. Hierarchy and model-authored subgraphs remain out until separately ratified. Saved trigger-driven automation ("Ocean Flows") is a separate future product, not Crew scope creep.
 
 ## 9. Critical invariants
 
-1. No orchestration vocabulary, scheduler, named-worker runtime, or undertow/offshore delegation enum in `ocean-os` core.
+1. No orchestration vocabulary, scheduler, named-worker runtime, or undertow/offshore delegation enum in `ocean-os` core. **Amended 2026-12-23:** Messages and tasks between sessions are core and do not count as such vocabulary. Crews, roles, graphs, joins, retry policy, and lanes do.
 2. Every member attempt is an ordinary permission-gated host execution; the effective capability set is an intersection, labels and targets never widen it, and requested/effective ids are audit-visible.
-3. Longhouse facade tools are extension-provided and route only to staged Crew proposals; the compiled `ocean-longhouse` crate remains advisory/read-only.
+3. ~~Longhouse facade tools are extension-provided and route only to staged Crew proposals;~~ **Amended 2026-12-23:** There are no Longhouse delegation tools. The compiled `ocean-longhouse` crate remains advisory/read-only.
 4. Bedrock supplies bounded provenance-labeled knowledge only; it never carries grants, secrets, or live scheduler state.
 5. Observatory stays read-only; control never travels through it; proposals never enter it.
 6. Cooperative extension state is assigned under the daemon-owned state directory; daemon session JSON is never an authorized extension target. Native services remain daemon-user-equivalent unless a later sandbox is ratified.
@@ -198,21 +219,25 @@ Strict order; each stage gates the next. Stages A–C live in `ocean-os` and fol
 
 ## 10. Explicit exclusions
 
-Core `task`/`spawn_worker`/`delegate_undertow`/`delegate_offshore`/fleet APIs; treating advisory `/v1/subagents/spec` tool strings as executable grants; unrestricted in-process extension code execution; Pi-subagents porting or parity; mid-turn message injection or capability mutation of a running member turn; transcript forking as member context (curated provenance-labeled bundles are the only context lane); recursive fan-out, saved chain DSLs, worktree automation, watchdogs, or arbitrary agent creation in Crew v1; cross-session permission approval from the staging widget; Observatory as a control plane; Bedrock as a scheduler or grant plane; per-second countdown streaming.
+~~Core `task`/`spawn_worker`/`delegate_undertow`/`delegate_offshore`/fleet APIs;~~ core graph, join, retry, `delegate_undertow`/`delegate_offshore`, and fleet APIs; treating advisory `/v1/subagents/spec` tool strings as executable grants; unrestricted in-process extension code execution; Pi-subagents porting or parity; ~~mid-turn message injection or capability mutation of a running member turn;~~ capability mutation of a running member turn; transcript forking as member context (curated provenance-labeled bundles are the only context lane); recursive fan-out, saved chain DSLs, worktree automation, watchdogs, or arbitrary agent creation in Crew v1; cross-session permission approval from the staging widget; Observatory as a control plane; Bedrock as a scheduler or grant plane; per-second countdown streaming.
+
+**Amended 2026-12-23:** Tasks between sessions are core and no longer excluded, and a labelled note may reach a running member between two tool calls (§7.8).
 
 ## 11. Stop conditions requiring a design decision
 
-Stop and consult the operator if: a seam cannot be expressed without orchestration vocabulary in core; artifact interaction cannot be authenticated/scoped without weakening component security; continuation semantics conflict with session authority; Observatory admission would require widening the metadata envelope; or SQLite recovery cannot reconcile with host truth without exactly-once assumptions.
+Stop and consult the operator if: a seam cannot be expressed without orchestration vocabulary in core; artifact interaction cannot be authenticated/scoped without weakening component security; continuation semantics conflict with session authority; Observatory admission would require widening the metadata envelope; or SQLite recovery cannot reconcile with host truth without exactly-once assumptions. **Amended 2026-12-23:** Messages and tasks between sessions are not orchestration vocabulary. Stop as well if Crew would need a second way beside them to start, wait for, or cancel a member.
 
 ## 12. Acceptance criteria
 
 This manifest is accepted when the operator ratifies: (a) extension ownership of the absorbed R5 engine, (b) the six-seam host contract, (c) the extension-provided Longhouse Undertow/Offshore facade and lane semantics, (d) the real-tool capability profiles plus host intersection/non-widening rule, (e) the Bedrock knowledge-only boundary, (f) the staged plan and its gates, (g) the grace/auto-start safety policy, (h) the exclusions, and (i) the member completion envelope, acceptance ledger, and budget-ladder/attention semantics (§7.7–7.8). Acceptance authorizes Stage A work under the extension manifest's existing phases; Stages B–E each require their own implementation manifest before code, mirroring the Observatory Gate 1 pattern.
 
+**Amended 2026-12-23:** The acceptance of 2026-07-21 is of the original text. This amendment records the operator's later decision for one message and task system in core, and is not a new acceptance of this manifest. In (b), session messages are the host's answer to four of the six seams. In (c), the lane names and their semantics remain and the facade is gone. Nothing changes in what Stage A authorizes or in what Stages B–E require.
+
 ---
 
 ## 13. Informative annex — pi-subagents concept study (non-normative)
 
-Studied 2026-07-21 against `pi-subagents` v0.35.1 (TypeScript, ~49k lines) as prior art for what a production subagent surface accumulates. This annex maps each concept to its Ocean disposition. It is informative only: §10's no-porting/no-parity exclusion stands, and concepts are translated idiomatically per the docs contract, never line-by-line. Where a concept graduated into normative text, the section is named.
+Studied 2026-07-21 against `pi-subagents` v0.35.1 (TypeScript, ~49k lines) as prior art for what a production subagent surface accumulates. This annex maps each concept to its Ocean disposition. It is informative only: §10's no-porting/no-parity exclusion stands, and concepts are translated idiomatically per the docs contract, never line-by-line. Where a concept graduated into normative text, the section is named. Since 2026-12-23 the amended §6 and §7.8 apply where this annex speaks of steering at turn boundaries or of the continuation seam.
 
 | pi-subagents concept | Ocean disposition | Where |
 | --- | --- | --- |

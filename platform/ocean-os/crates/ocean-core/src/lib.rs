@@ -254,6 +254,29 @@ impl PromptResponse {
     pub fn failure_message(&self) -> &str {
         self.terminal_error.as_deref().unwrap_or(&self.stderr)
     }
+
+    /// What may be saved about a failure: the kind, and the HTTP status of a
+    /// provider's refusal, but never the body the provider sent.
+    pub fn saved_failure(&self) -> Option<String> {
+        if self.ok {
+            return None;
+        }
+        Some(match self.code {
+            Some(code) if self.stop_reason == "provider_rejected" => {
+                format!("provider returned an error (status {code})")
+            }
+            _ => self.stop_reason.clone(),
+        })
+    }
+
+    /// The stop reason that a [`Self::saved_failure`] came from.
+    pub fn saved_stop_reason(failure: &str) -> &str {
+        if failure.starts_with("provider returned an error (status ") {
+            "provider_rejected"
+        } else {
+            failure
+        }
+    }
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.
@@ -655,6 +678,20 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+}
+
+impl DurableSessionTurn {
+    /// What a continuation of this turn quotes of its request, and whether that
+    /// is all of it: the whole request until its user message is in the
+    /// transcript, then only the start of its first line.
+    pub fn quoted_request(&self) -> (String, bool) {
+        const EXCERPT_CHARS: usize = 280;
+        if self.accepted_user_boundary.is_none() {
+            return (self.prompt.clone(), true);
+        }
+        let first_line = self.prompt.lines().next().unwrap_or("").trim();
+        (first_line.chars().take(EXCERPT_CHARS).collect(), false)
+    }
 }
 
 /// Whether a [`SessionGoal`] still steers the session.
@@ -2288,6 +2325,24 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_quoted_whole_until_the_transcript_has_its_request() {
+        let mut turn: DurableSessionTurn = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::nil(),
+            "started_ms": 1,
+            "finished_ms": null,
+            "prompt": "  paint the shed\nand its door",
+            "accepted_user_boundary": null,
+        }))
+        .unwrap();
+        assert_eq!(turn.quoted_request(), (turn.prompt.clone(), true));
+
+        turn.accepted_user_boundary = Some(1);
+        assert_eq!(turn.quoted_request(), ("paint the shed".into(), false));
+        turn.prompt = "é".repeat(300);
+        assert_eq!(turn.quoted_request(), ("é".repeat(280), false));
+    }
+
+    #[test]
     fn factory_owner_repo_parses_components_after_factory_worktrees() {
         let some = |s: &str| Some(s.to_string());
         assert_eq!(
@@ -2446,6 +2501,26 @@ mod tests {
             "timeout"
         );
         assert_eq!(failure_response(None, "").failure_message(), "");
+    }
+
+    #[test]
+    fn prompt_response_saved_failure_has_the_reason_but_never_the_provider_body() {
+        let body = "provider returned an error (status 429): private body";
+        let mut response = failure_response(Some(body), body);
+        response.code = Some(429);
+        for (reason, saved) in [
+            (
+                "provider_rejected",
+                "provider returned an error (status 429)",
+            ),
+            ("provider_error", "provider_error"),
+        ] {
+            response.stop_reason = reason.into();
+            assert_eq!(response.saved_failure().as_deref(), Some(saved));
+            assert_eq!(PromptResponse::saved_stop_reason(saved), reason);
+        }
+        response.ok = true;
+        assert_eq!(response.saved_failure(), None);
     }
 
     #[test]

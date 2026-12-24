@@ -3,7 +3,9 @@
 **Date:** 2026-07-03 · **Status:** Research complete; implementation audit refreshed 2026-07-16, walker/search M1 refreshed 2026-07-19 · **Owner:** Smaths / Ocean
 **Source:** deep source inspection of [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT, ~15.7k★) by 5 parallel research agents reading actual `.rs`/`.ts` files — not docs. This is the standing backlog: every feature worth reverse-engineering into Ocean, mapped to a destination crate, so features never need to be re-named one by one.
 
-> **Ownership update (2026-07-13):** backlog entries that place subagent definitions, `task`/spawn, lifecycle, or orchestration in core are superseded. Those capabilities must ship as extensions over generic permission-gated execution/capability seams; do not port their original core placement.
+> **Ownership update (2026-07-13):** backlog entries that place subagent definitions, `task`/spawn, lifecycle, or orchestration in core are superseded. ~~Those capabilities must ship as extensions over generic permission-gated execution/capability seams;~~ do not port their original core placement.
+>
+> **Ownership update (2026-12-23):** messages and tasks between sessions are core, in Ocean's own design ([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)) and not as a port of OMP's `task` or IRC. Definitions, graphs, joins, retries, and budgets belong to folder agents and extensions.
 
 ## Organizing principle: harness profiles
 
@@ -347,7 +349,7 @@ Source: `packages/agent/` (loop, compaction primitives) + `packages/coding-agent
   exploration batches, retaining user input and the report in active context.
   Session history keeps the original calls and results, and tool side effects
   remain in effect. The runtime offers the pair on eligible operator TUI/ACP
-  turns. Yield and worker orchestration are extension-owned.
+  turns. Typed yields and worker graphs are extension-owned.
 - **Compaction pipeline** — ordered: (1) **promote** to `contextPromotionTarget` sibling
   (ephemeral model switch, skips compaction entirely), (2) **prune** (drop old tool outputs,
   superseded-first, keep protectTokens recent), (3) **shake** (replace whole tool results +
@@ -414,7 +416,7 @@ summary exists to keep the backlog honest.
 | W4 — roles/catalog | **Partial** | Flat `[roles]`, per-turn model/advisor control, provider readiness, OAuth/API-key routing, retry, and cross-provider fallback are live. | No cycle-safe role aliases, thinking suffix grammar, per-role fallback, `tiny` role, path policy, configurable rich catalog, promotion target, or timed fallback cooldown/revert. |
 | W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are an optional engine behind it; search supports explicit cross-line mode. | IDE07 adds single-file Tree-sitter queries on code-intelligence-enabled bound turns and permission-gated preview/apply on token-bound Surface turns. Walker-backed grep by default and walker-backed glob, mtime-ranked search, generic preview/resolve, rename-file/code-actions/raw request, and mutation-counter write-through diagnostics are pending. |
 | W6 — rules/TTSR | **Absent** | The profile names `stream_rules`; no runtime engine is wired. | Typed rule capability taxonomy, `rule://`, three-tier delivery, abort/rewind/inject, and a builtin pack remain unimplemented. |
-| W7 — orchestration | **Superseded in core** | Session-scoped todo plus `retain`/`recall` are live Ocean-shaped mechanisms. | General task/spawn/IRC/typed-yield orchestration is extension-owned under the current architecture. CoW isolation, reflect/hindsight, and plan mode need separately approved extension-facing designs rather than the original core placement. |
+| W7 — orchestration | **Superseded in core** | Session-scoped todo plus `retain`/`recall` are live Ocean-shaped mechanisms. | Tasks and messages between agents follow [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md); typed yields, joins, and graphs are extension-owned. CoW isolation, reflect/hindsight, and plan mode need separately approved extension-facing designs rather than the original core placement. |
 
 ### Corrections to the 2026-07-05 snapshot
 
@@ -449,7 +451,7 @@ as a separate W2 architecture gap.
   an optional `expected_turn_id` and compares it against the registered inbox
   while enqueueing. The same turn identity feeds the delivered/dropped ledger.
   Multiplayer callers can supply the ID from the turn acknowledgement or SSE
-  once their daemon supports the field. Worker orchestration remains extension-owned.
+  once their daemon supports the field. Worker graphs remain extension-owned.
 - MP01 adapts OMP's `/collab` authority model into `ocean-agent-sdk::shared_session`:
   view/control grants, a disclosure policy, a three-command guest allowlist, and a
   host-authoritative evaluator. The contracts and the trusted-TLS-alpha versus
@@ -484,7 +486,8 @@ as a separate W2 architecture gap.
    authorization for all file tools is separate work: point-of-use descriptor/handle-relative
    confinement for adversarial roots, intermediate renames, symlink/reparse swaps, and every
    supported OS. Do not mistake traversal or leaf-open selection for confinement.
-3. Treat every W7 item as extension work; do not revive the superseded core task/spawn design.
+3. Tasks and messages between agents follow [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md). Treat every other W7 item as extension work; do
+   not revive the superseded core task/spawn design.
 
 ## Scoping principle (John, 2026-07-03)
 
@@ -518,9 +521,10 @@ harness mechanisms rather than adding hidden commands.
    LSP authority.
 6. **W6 — rules + TTSR: absent.** Requires a separate design for streaming rewind, persistence,
    prompt-cache behavior, and rule trust.
-7. **W7 — orchestration: original placement superseded.** Extensions own definitions, dispatch,
-   lifecycle, budgets, joins, and policy. Core may add only generic permission-gated seams that an
-   approved extension design requires.
+7. **W7 — orchestration: original placement superseded.** Core owns messages and tasks between
+   sessions ([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)). Extensions own definitions, graphs, budgets, joins,
+   and policy. Beyond that core may add only generic permission-gated seams that an approved
+   extension design requires.
 
 ## What Ocean already has (do not rebuild)
 

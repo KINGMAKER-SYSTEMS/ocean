@@ -73,6 +73,9 @@ session files, and binds every child to a fixed folder-agent profile that omits
 the subagent plugin to prevent recursive fan-out. Install and validation commands
 are in [`../plugins/ocean-subagents/README.md`](../plugins/ocean-subagents/README.md).
 
+The plugin keeps its own ledger of the work that it hands out. Session messages take over that job,
+and the plugin goes when Ocean ships helpers; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
+
 ---
 
 ## 1. The `plugin.toml` manifest
