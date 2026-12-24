@@ -3788,11 +3788,12 @@ impl AgentRuntime {
         // On a detected surface switch (Fix 3), lead with a one-line notice.
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
-        // keeps the message, and the goal in it, that was already accepted.
-        let goal_block = if reuse_accepted_user {
+        // keeps the message, and the goal in it, that was already accepted. What
+        // an undo changed since the last turn comes next, once.
+        let notes = if reuse_accepted_user {
             String::new()
         } else {
-            session.next_goal_block()
+            session.next_goal_block() + &session.next_undone_block()
         };
         let user_text = {
             let flag = system_prompt::surface_flag(req.client_type.as_deref());
@@ -3802,7 +3803,7 @@ impl AgentRuntime {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
-            out.push_str(&goal_block);
+            out.push_str(&notes);
             out.push_str(&req.prompt);
             out
         };
@@ -3977,7 +3978,7 @@ impl AgentRuntime {
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
         // This is the seam that replaced the old hardcoded `default_tools()`.
-        let undo = self.undo_recorder(&session, &req);
+        let undo = self.undo_recorder(&session, &req, display_title.as_deref().unwrap_or(""));
         let tool_ctx = SessionContext {
             cwd: PathBuf::from(&req.cwd),
             session_id: Some(session_id.to_string()),

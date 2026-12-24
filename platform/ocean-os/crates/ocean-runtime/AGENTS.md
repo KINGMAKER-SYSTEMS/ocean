@@ -222,9 +222,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate with `cargo test --locked -p ocean-runtime --lib tools::` and
   `cargo test --locked -p ocean-daemon --test delete_guard`.
 - `src/undo.rs` and `src/undo/` record what each tool call changes in a project,
-  so that a turn can be taken back. The module doc describes the store;
+  and take turns back. The module doc describes the store;
   `../../docs/OPERATIONS.md`, "Undo record", what people are told. Rules:
-  - The project is only read. `Git::project` reads its settings and never writes
+  - Recording only reads the project. `Git::project` reads its settings and never writes
     its index. Everything else is `Git::own`, which works on Ocean's repository
     with neither the project's nor the user's settings. Neither may run a hook,
     a filter or a file monitor.
@@ -239,6 +239,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     reason goes to `UndoStore::not_recorded`.
   - Several daemons can share one store, and any of them can stop at any time.
     Replace an index only by a finished one, and end each open call.
+  - `plan.rs` decides and writes nothing into the project. `take_back.rs` makes the
+    plan again and carries it out only when the digest is the same and every file
+    is still what the plan was made for. It puts all new files into a folder in the
+    project first and renames them from there. A plan that may lose somebody's work
+    names the file in `left_alone` instead.
+  - Only `files.rs` writes into a project, and never through a link: it opens each
+    folder below the top without following one, and looks at each file once more
+    right before it is replaced.
+  - An undo is recorded as a call of its own turn, with the tool name `UNDO`.
+  - The plan and the list of changes are types of `ocean-agent-sdk`
+    (`src/undo.rs`), because the clients show them as they are.
   - Tests use a temporary home with temporary projects, never a real one.
     Validate with `cargo test --locked -p ocean-runtime --lib undo`.
 - `src/private_files.rs` says which files and folders hold credentials, for the

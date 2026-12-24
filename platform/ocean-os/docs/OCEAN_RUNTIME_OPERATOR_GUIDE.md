@@ -865,6 +865,8 @@ GET    /v1/sessions                       list sessions
 GET    /v1/sessions/{id}                  session detail / transcript
 POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
+POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
 
 # Folder-as-agent definitions
 GET    /v1/agents                         list discoverable agent folders

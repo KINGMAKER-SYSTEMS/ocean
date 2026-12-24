@@ -1,10 +1,11 @@
-//! A private record of what every tool call changes in a project, so that a turn
-//! can be taken back.
+//! A private record of what every tool call changes in a project, and the way to
+//! take a turn back.
 //!
 //! Before and after each call that may write files, Ocean copies the project
 //! folder into a bare Git repository of its own. The project is only read: its
 //! branch, staging area, files, reflog and hooks stay as they are, and no
-//! program that it configures runs.
+//! program that it configures runs. Only [`UndoStore::undo`] writes files into
+//! it, and nothing else of it.
 //!
 //! Below the store's folder, which only the owner can read:
 //!
@@ -23,21 +24,27 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
+mod changes;
+mod files;
 mod folder;
 mod git;
 mod keep;
+mod plan;
 mod record;
 mod repository;
+mod take_back;
 #[cfg(all(test, unix))]
 mod tests;
 
 use folder::Shared;
 use git::{Git, Program};
+pub use plan::Refusal;
 pub use record::{OpenCall, Record, RecordedCall, Recorder};
 use repository::{write_attributes, Repository};
 
@@ -113,7 +120,7 @@ pub struct Snapshot {
 
 /// The state of one file: its Git mode (which holds the executable bit and
 /// tells a link from a file) and the id of its content.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileState {
     pub mode: String,
     pub id: String,
@@ -138,9 +145,19 @@ pub struct UndoStore {
     /// The number of the newest call.
     newest: AtomicU64,
     folders: Mutex<HashMap<PathBuf, Arc<Shared>>>,
-    not_recorded: Mutex<VecDeque<(Uuid, UndoError)>>,
+    not_recorded: Mutex<VecDeque<NotRecorded>>,
     /// Calls that have ended and are being written down.
     ending: TaskTracker,
+}
+
+/// A turn in which something was not recorded.
+#[derive(Clone)]
+struct NotRecorded {
+    session: Uuid,
+    turn: Uuid,
+    prompt: String,
+    at: u64,
+    why: UndoError,
 }
 
 impl UndoStore {
@@ -205,27 +222,47 @@ impl UndoStore {
         checkout.run().await.map(drop)
     }
 
-    /// Records one turn of a chat that works in `cwd`.
-    pub fn recorder(self: &Arc<Self>, session: Uuid, turn: Uuid, cwd: &Path) -> Arc<Recorder> {
-        Recorder::new(self.clone(), session, turn, cwd.to_path_buf())
+    /// Records one turn of a chat that works in `cwd`. The first line of `prompt`
+    /// names the turn.
+    pub fn recorder(
+        self: &Arc<Self>,
+        session: Uuid,
+        turn: Uuid,
+        cwd: &Path,
+        prompt: &str,
+    ) -> Arc<Recorder> {
+        Recorder::new(self.clone(), session, turn, cwd, prompt, Vec::new())
     }
 
     /// The recorded calls of one chat, oldest first.
     pub async fn calls(&self, session: Uuid) -> Result<Vec<RecordedCall>, UndoError> {
-        let mut calls = Vec::new();
+        let history = self.history(session).await?;
+        Ok(history.into_iter().map(|(call, _)| call).collect())
+    }
+
+    /// The recorded calls of one chat, oldest first, and the files that each of
+    /// them changed.
+    async fn history(&self, session: Uuid) -> Result<Vec<(RecordedCall, Vec<Change>)>, UndoError> {
+        let mut history = Vec::new();
         for repository in self.repositories()? {
-            calls.extend(repository.calls(&format!("refs/undo/{session}")).await?);
+            let calls = repository.calls(&format!("refs/undo/{session}")).await?;
+            let ends: Vec<&str> = calls.iter().filter_map(|c| c.end.as_deref()).collect();
+            let mut changes = repository.changes_of(&ends).await?;
+            history.extend(calls.into_iter().map(|call| {
+                let changes = call.end.as_ref().and_then(|end| changes.remove(end));
+                (call, changes.unwrap_or_default())
+            }));
         }
-        calls.sort_by_key(|call| call.n);
-        Ok(calls)
+        history.sort_by_key(|(call, _)| call.n);
+        Ok(history)
     }
 
     /// The last reason why something in a turn was not recorded. Only recent
     /// ones are known.
     pub fn not_recorded(&self, turn: Uuid) -> Option<UndoError> {
         let reasons = lock(&self.not_recorded);
-        let last = reasons.iter().rev().find(|(of, _)| *of == turn);
-        last.map(|(_, why)| why.clone())
+        let last = reasons.iter().rev().find(|reason| reason.turn == turn);
+        last.map(|reason| reason.why.clone())
     }
 
     /// Waits until every call that has ended is written down.
@@ -233,19 +270,28 @@ impl UndoStore {
         self.ending.wait().await;
     }
 
-    fn note(&self, turn: Uuid, why: UndoError) {
+    async fn settle_for(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.settle()).await;
+    }
+
+    fn note(&self, of: &Recorder, why: UndoError) {
         let mut reasons = lock(&self.not_recorded);
-        let reason = (turn, why);
-        if reasons.contains(&reason) {
+        let turn = of.turn;
+        if reasons.iter().any(|r| r.turn == turn && r.why == why) {
             return;
         }
-        let why = &reason.1;
         if why.lasts() {
             tracing::debug!(%turn, %why, "the changes of a turn are not recorded");
         } else {
             tracing::warn!(%turn, %why, "a change could not be recorded");
         }
-        reasons.push_back(reason);
+        reasons.push_back(NotRecorded {
+            session: of.session,
+            turn,
+            prompt: of.prompt.clone(),
+            at: now(),
+            why,
+        });
         if reasons.len() > REASONS_KEPT {
             reasons.pop_front();
         }

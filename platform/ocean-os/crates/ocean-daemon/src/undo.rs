@@ -1,11 +1,21 @@
-//! The daemon's care for the undo store, where turns record what they change.
+//! The daemon's care for the undo store, where turns record what they change, and
+//! the routes that list the changes and take them back.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ocean_runtime::undo::UndoStore;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use ocean_agent_sdk::undo::UndoRequest;
+use ocean_core::SessionId;
+use ocean_runtime::undo::{Refusal, UndoError, UndoStore};
+use serde::Serialize;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
+
+type Answer = (StatusCode, Json<Value>);
 
 /// How large the store may get. What the last day changed stays even beyond it.
 const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
@@ -17,7 +27,7 @@ const CLEAN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// Opens the store. Without it turns run as usual, and nothing is recorded.
-pub(crate) fn open(config_dir: &Path) -> Option<Arc<UndoStore>> {
+pub(crate) fn open(config_dir: &std::path::Path) -> Option<Arc<UndoStore>> {
     let folder = crate::device_actions::state_dir()?.join("undo");
     let home = std::env::var_os("HOME").map(PathBuf::from);
     UndoStore::open(&folder, home.as_deref(), config_dir)
@@ -54,4 +64,60 @@ pub(crate) async fn settle(store: Option<Arc<UndoStore>>) {
     if tokio::time::timeout(SETTLE, store.settle()).await.is_err() {
         tracing::warn!("some changes were not written down before shutdown");
     }
+}
+
+/// `GET /v1/sessions/{id}/changes`: a
+/// [`SessionChanges`](ocean_agent_sdk::undo::SessionChanges).
+pub(crate) async fn changes(
+    State(state): State<crate::AppState>,
+    Path(session): Path<SessionId>,
+) -> Answer {
+    answer(session, state.runtime.session_changes(session).await)
+}
+
+/// `POST /v1/sessions/{id}/undo`: an [`UndoPlan`](ocean_agent_sdk::undo::UndoPlan),
+/// carried out when the request has its digest.
+pub(crate) async fn undo(
+    State(state): State<crate::AppState>,
+    Path(session): Path<SessionId>,
+    Json(request): Json<UndoRequest>,
+) -> Answer {
+    let Ok(lease) = state.runtime.try_session_operation(session) else {
+        let busy = "this chat is still working; stop it or wait until it is done";
+        return refuse(StatusCode::CONFLICT, busy);
+    };
+    // Goes on when the client hangs up: half an undo helps nobody.
+    let work = tokio::spawn(async move { state.runtime.undo_with_lease(&lease, &request).await });
+    let done = work.await;
+    answer(
+        session,
+        done.unwrap_or_else(|error| Err(UndoError::from(error).into())),
+    )
+}
+
+fn answer(session: SessionId, result: Result<Option<impl Serialize>, Refusal>) -> Answer {
+    #[derive(Serialize)]
+    struct Found<T> {
+        ok: bool,
+        #[serde(flatten)]
+        found: T,
+    }
+    match result {
+        Ok(Some(found)) => (StatusCode::OK, Json(json!(Found { ok: true, found }))),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, "session not found"),
+        // The cause can hold paths and names of this computer.
+        Err(Refusal::Store(UndoError::Failed(why))) => {
+            tracing::warn!(%session, %why, "undo failed");
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "that did not work and nothing was written; the daemon's log says why",
+            )
+        }
+        Err(why @ Refusal::NotRecorded) => refuse(StatusCode::NOT_FOUND, &why.to_string()),
+        Err(why) => refuse(StatusCode::CONFLICT, &why.to_string()),
+    }
+}
+
+fn refuse(status: StatusCode, error: &str) -> Answer {
+    (status, Json(json!({ "ok": false, "error": error })))
 }

@@ -29,6 +29,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
+    app::rewind::RewindAction,
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -3457,6 +3458,7 @@ impl ChatComponent {
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
             "/memory" => Some(Action::OpenMemory),
+            "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/lsp" => Some(Action::OpenLsp),
             "/image" => {
                 let path = if args.trim().is_empty() {

@@ -1,5 +1,6 @@
 //! One private repository: the copies of one project, and the calls between them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -89,7 +90,54 @@ impl Repository {
     /// The files that differ between two copies.
     pub(super) async fn diff(&self, before: &str, after: &str) -> Result<Vec<Change>, UndoError> {
         let diff = self.git().args(["diff-tree", "-r", "-z", before, after]);
-        changes(&diff.run().await?.stdout)
+        let changes = changes(&diff.run().await?.stdout)?;
+        Ok(changes.into_values().flatten().collect())
+    }
+
+    /// The files that each of these commits changed, by the id of the commit.
+    pub(super) async fn changes_of(
+        &self,
+        commits: &[&str],
+    ) -> Result<HashMap<String, Vec<Change>>, UndoError> {
+        if commits.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let diff = self.git().args(["diff-tree", "--stdin", "-r", "-z"]);
+        changes(&diff.input(commits.join("\n") + "\n").run().await?.stdout)
+    }
+
+    /// The files of a copy.
+    pub(super) async fn files(&self, tree: &str) -> Result<HashMap<String, FileState>, UndoError> {
+        let list = self.git().args(["ls-tree", "-r", "-z", tree]).run().await?;
+        let list = std::str::from_utf8(&list.stdout).map_err(|_| unclear())?;
+        let files = list.split_terminator('\0').map(|file| {
+            // `<mode> <type> <id>\t<path>`
+            let (state, path) = file.split_once('\t')?;
+            let mut state = state.split(' ');
+            let (mode, id) = (state.next()?.to_string(), state.nth(1)?.to_string());
+            Some((path.to_string(), FileState { mode, id }))
+        });
+        files.collect::<Option<_>>().ok_or_else(unclear)
+    }
+
+    /// Writes each of these files into the folder `dest` under its number.
+    pub(super) async fn write_out(
+        &self,
+        files: impl Iterator<Item = (usize, &FileState)>,
+        dest: &Path,
+    ) -> Result<(), UndoError> {
+        std::fs::create_dir_all(dest)?;
+        let lines = files.map(|(n, file)| format!("{} {}\t{n}\0", file.mode, file.id));
+        let lines: String = lines.collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let work = self.scratch()?;
+        let index = work.path().join("index");
+        let git = || self.git_in(dest, &index);
+        let list = git().args(["update-index", "-z", "--index-info"]);
+        list.input(lines).run().await?;
+        git().args(["checkout-index", "-a"]).run().await.map(drop)
     }
 
     /// The copy `base` with only `changes` made to it.
@@ -156,16 +204,26 @@ pub(super) fn write_attributes(git_dir: &Path) -> std::io::Result<()> {
     )
 }
 
-/// Reads the output of `git diff-tree -r -z`.
-fn changes(output: &[u8]) -> Result<Vec<Change>, UndoError> {
-    let unclear = || UndoError::Failed("Git described a change unclearly".into());
+fn unclear() -> UndoError {
+    UndoError::Failed("Git described a change unclearly".into())
+}
+
+/// Reads the output of `git diff-tree -r -z`. Changes stand below the id of their
+/// commit, or below "" when Git compared two copies.
+fn changes(output: &[u8]) -> Result<HashMap<String, Vec<Change>>, UndoError> {
     let text = std::str::from_utf8(output).map_err(|_| unclear())?;
-    let mut fields = text.split('\0');
-    let mut changes = Vec::new();
-    while let (Some(states), Some(path)) = (fields.next(), fields.next()) {
-        // `:<old mode> <new mode> <old id> <new id> <letter>`
-        let states: Vec<&str> = states.trim_start_matches(':').split(' ').collect();
-        let [old_mode, new_mode, old_id, new_id, _] = states[..] else {
+    let mut fields = text.split_terminator('\0');
+    let mut changes = HashMap::<_, Vec<_>>::new();
+    let mut commit = "";
+    while let Some(field) = fields.next() {
+        // `:<old mode> <new mode> <old id> <new id> <letter>`, then the path
+        let Some(states) = field.strip_prefix(':') else {
+            commit = field;
+            continue;
+        };
+        let states: Vec<&str> = states.split(' ').collect();
+        let ([old_mode, new_mode, old_id, new_id, _], Some(path)) = (&states[..], fields.next())
+        else {
             return Err(unclear());
         };
         let state = |mode: &str, id: &str| {
@@ -174,7 +232,7 @@ fn changes(output: &[u8]) -> Result<Vec<Change>, UndoError> {
                 id: id.to_string(),
             })
         };
-        changes.push(Change {
+        changes.entry(commit.to_string()).or_default().push(Change {
             path: path.to_string(),
             before: state(old_mode, old_id),
             after: state(new_mode, new_id),

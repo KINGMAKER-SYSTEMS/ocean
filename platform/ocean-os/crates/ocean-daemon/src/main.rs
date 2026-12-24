@@ -222,7 +222,8 @@ mod slack_canvas_fulfillment;
 mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
-/// Care for the store where turns record what they change.
+/// The store where turns record what they change, and the routes that take turns
+/// back.
 mod undo;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
@@ -907,6 +908,8 @@ fn app_router(
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
         .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/changes", get(undo::changes))
+        .route("/v1/sessions/{id}/undo", post(undo::undo))
         // Folder-as-agent classification (read-only): list + resolve agents from
         // the agents root. See docs/specs/folder-as-agent.md.
         .route("/v1/agents", get(agents_list))
@@ -2108,6 +2111,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
         "GET /v1/sessions/{id}/sync",
+        "GET /v1/sessions/{id}/changes",
+        "POST /v1/sessions/{id}/undo",
         "GET /v1/agents",
         "GET /v1/agents/{name}",
         "GET /v1/auth/providers",
@@ -2288,6 +2293,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
             "GET /v1/sessions/{id}/sync",
+            "GET /v1/sessions/{id}/changes",
+            "POST /v1/sessions/{id}/undo",
             "GET /v1/agents",
             "GET /v1/agents/{name}",
             "GET /v1/auth/providers",
@@ -34396,13 +34403,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 166 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, and the two undo routes.
         assert_eq!(
             banner.len(),
-            164,
+            166,
             "route baseline changed; review the manifest"
         );
 

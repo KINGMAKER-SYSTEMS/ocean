@@ -487,8 +487,7 @@ fail with `cannot execute binary file`.
 ## Undo record
 
 Ocean keeps a private record of what every turn changes in a project, so that a
-turn can be taken back. This version only writes the record. Nothing can be
-undone with it yet.
+turn can be taken back.
 
 Before and after each tool call that may write files, and around each launch of
 Grok, Cursor or Antigravity, Ocean copies the project folder into a Git
@@ -496,7 +495,7 @@ repository of its own below `~/.local/state/ocean/undo` (`$XDG_STATE_HOME/ocean/
 when that is set). Only the owner can read this folder. All worktrees of a
 project share one repository there.
 
-The project itself is only read. Its branch, staging area, files, reflog and
+Recording only reads the project. Its branch, staging area, files, reflog and
 hooks stay as they are, and no hook, filter or file monitor that it or your Git
 settings name is run.
 
@@ -507,7 +506,7 @@ These are not recorded:
 - Factory turns, because their worktrees are thrown away.
 - What a program that a command left running writes while no tool call runs.
 
-These files are left out of the copies, so they could not come back:
+These files are left out of the copies, so they do not come back:
 
 - Files that Git ignores, unless the project tracks them.
 - Files larger than 32 MiB.
@@ -530,6 +529,32 @@ sooner, but what the last day changed always stays. The daemon cleans up ten
 minutes after it starts and then once a day. So a file that you delete from a
 project stays in the record for about two weeks. To erase the record at once,
 stop the daemon and delete the `undo` folder.
+
+### Take a turn back
+
+Type `/rewind` in the terminal, pick a turn and press Enter to see the plan. Enter
+again carries it out. The turn need not be the last one, and later turns stay as
+they are. Other clients use `GET /v1/sessions/{id}/changes` and
+`POST /v1/sessions/{id}/undo`: without a `digest` the second one only returns the
+plan, with the plan's `digest` it carries out exactly that plan. When a file of the
+plan has changed meanwhile, it answers 409 and writes nothing.
+
+- A file that nobody touched after the turn becomes what it was before. A file
+  that the turn created is deleted.
+- When somebody edited other lines later, only the turn's own changes go.
+- When the same lines were edited later, or a file that is not text, the file is
+  left alone. So is a file that another chat may have changed at the same time, and
+  one from a call during which Ocean stopped. The plan names each with the reason.
+- Commits, databases, everything outside the project and anything already sent
+  stay. An undo never touches the project's branch or staging area.
+- What you change by hand while a command or an outside program of the turn runs
+  counts as a change of the turn, because Ocean cannot tell the two apart. Look
+  for such files in the plan.
+- A chat that still works cannot be taken back. Other chats may go on.
+
+The undo is a turn of its own in the list, so `/rewind` can take it back too. The
+next prompt of the chat tells the model which files changed. On Windows changes
+cannot be taken back yet.
 
 ## Project instructions
 

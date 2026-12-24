@@ -1,7 +1,7 @@
 //! One recorded call: a copy before it, a copy after it, and whose change it was.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,10 +19,14 @@ use super::{lock, Change, LeftOut, Snapshot, UndoError, UndoStore, Why};
 use crate::types::{MutationSink, ToolSideEffect};
 
 /// How long a tool waits for the copy before it.
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 
-/// Tools that report each file they write through [`MutationSink`].
-const EDIT_TOOLS: [&str; 3] = ["write", "edit", "hashline_edit"];
+/// Tools that report each file they write through [`MutationSink`], and the undo.
+const EDIT_TOOLS: [&str; 4] = ["write", "edit", "hashline_edit", UNDO];
+/// Stands for a tool in the record of an undo. No tool can have this name.
+pub(super) const UNDO: &str = "ocean undo";
+/// A longer first line of a prompt is cut.
+const PROMPT_CHARS: usize = 200;
 
 /// What the store keeps about a call besides its two copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +34,12 @@ pub struct Record {
     pub tool: String,
     /// The id of the tool call in the chat.
     pub call: String,
+    /// The first line of what the person wrote in this turn.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+    /// The turns that this undo takes back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undoes: Vec<Uuid>,
     /// The top of the project folder.
     pub folder: PathBuf,
     /// The project's current commit before and after the call.
@@ -79,9 +89,11 @@ impl RecordedCall {
 /// Records the calls of one turn.
 pub struct Recorder {
     store: Arc<UndoStore>,
-    session: Uuid,
+    pub(super) session: Uuid,
     pub(super) turn: Uuid,
     cwd: PathBuf,
+    pub(super) prompt: String,
+    undoes: Vec<Uuid>,
     folder: OnceCell<Arc<Folder>>,
     /// Set when nothing in this turn can be recorded.
     off: AtomicBool,
@@ -94,12 +106,22 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn new(store: Arc<UndoStore>, session: Uuid, turn: Uuid, cwd: PathBuf) -> Arc<Self> {
+    pub(super) fn new(
+        store: Arc<UndoStore>,
+        session: Uuid,
+        turn: Uuid,
+        cwd: &Path,
+        prompt: &str,
+        undoes: Vec<Uuid>,
+    ) -> Arc<Self> {
+        let first_line = prompt.trim().lines().next().unwrap_or_default().trim_end();
         Arc::new(Self {
             store,
             session,
             turn,
-            cwd,
+            cwd: cwd.to_path_buf(),
+            prompt: first_line.chars().take(PROMPT_CHARS).collect(),
+            undoes,
             folder: OnceCell::new(),
             off: AtomicBool::new(false),
             late: Mutex::default(),
@@ -121,7 +143,7 @@ impl Recorder {
             Ok(open) => Some(open),
             Err(why) => {
                 self.off.fetch_or(why.lasts(), Ordering::Relaxed);
-                self.store.note(self.turn, why);
+                self.store.note(self, why);
                 *lock(&self.unrecorded) = self.folder.get().map(|folder| {
                     let call = Running {
                         n: self.store.next_number(),
@@ -135,7 +157,11 @@ impl Recorder {
         }
     }
 
-    async fn open(self: &Arc<Self>, tool: &str, call: &str) -> Result<OpenCall, UndoError> {
+    pub(super) async fn open(
+        self: &Arc<Self>,
+        tool: &str,
+        call: &str,
+    ) -> Result<OpenCall, UndoError> {
         if lock(&self.late)
             .as_ref()
             .is_some_and(|copy| !copy.is_finished())
@@ -189,6 +215,8 @@ impl Recorder {
         let record = Record {
             tool,
             call,
+            prompt: self.prompt.clone(),
+            undoes: self.undoes.clone(),
             folder: folder.root.clone(),
             head_before: before.head.clone(),
             head_after: None,
@@ -211,6 +239,11 @@ impl Recorder {
             record,
         })))
     }
+
+    /// Names files that the running call wrote.
+    pub(super) fn report(&self, files: impl IntoIterator<Item = String>) {
+        lock(&self.reported).extend(files);
+    }
 }
 
 #[async_trait]
@@ -220,7 +253,7 @@ impl MutationSink for Recorder {
             return;
         };
         let name = self.folder.get().and_then(|folder| folder.name_of(path));
-        lock(&self.reported).extend(name);
+        self.report(name);
     }
 
     async fn drain(&self) -> Option<String> {
@@ -246,6 +279,15 @@ struct Opened {
     record: Record,
 }
 
+impl OpenCall {
+    /// Forgets a call that wrote nothing.
+    pub(super) async fn discard(mut self) {
+        let Some(call) = self.0.take() else { return };
+        // A call that stays open is ended when Ocean starts again.
+        let _ = call.folder.repository.set_ref(&call.name, None).await;
+    }
+}
+
 impl Drop for OpenCall {
     fn drop(&mut self) {
         let Some(call) = self.0.take() else { return };
@@ -261,7 +303,7 @@ impl Opened {
         let Err(why) = self.finish(reported).await else {
             return;
         };
-        self.recorder.store.note(self.recorder.turn, why.clone());
+        self.recorder.store.note(&self.recorder, why.clone());
         // The call stays in the store, but nobody can tell what it changed.
         self.record.unsure = Some(why.to_string());
         let _ = self.write(&self.before.tree).await;

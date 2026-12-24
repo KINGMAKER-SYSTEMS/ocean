@@ -3,6 +3,7 @@ use ocean_core::{SessionGoal, SessionId};
 use std::io::{Read, Write};
 
 mod goal;
+mod undone;
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 
 /// Provenance of [`Session::title`].
@@ -120,6 +121,9 @@ pub struct Session {
     /// here, so it holds no goal. See [`Session::settle_room_use`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) room_session: bool,
+    /// Files that an undo changed since the last turn. The next prompt names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) undone: Vec<String>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -178,6 +182,8 @@ struct SessionWire {
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+    #[serde(default)]
+    undone: Vec<String>,
 }
 
 impl From<SessionWire> for Session {
@@ -218,6 +224,7 @@ impl From<SessionWire> for Session {
             goal: raw.goal,
             goal_in_context: raw.goal_in_context,
             room_session: raw.room_session,
+            undone: raw.undone,
         };
         session.settle_room_use();
         session
@@ -282,6 +289,7 @@ impl Session {
             goal: None,
             goal_in_context: false,
             room_session: false,
+            undone: Vec::new(),
         }
     }
 
@@ -1664,8 +1672,8 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(goal::strip_goal_block(
-                strip_surface_flag(strip_surface_switch_notice(cur)),
+            strip_longhouse_block(strip_browser_context_block(undone::strip_undone_block(
+                goal::strip_goal_block(strip_surface_flag(strip_surface_switch_notice(cur))),
             ))),
         ));
         if peeled.len() == cur.len() {
@@ -2247,6 +2255,7 @@ mod history_search_tests {
             goal: None,
             goal_in_context: false,
             room_session: false,
+            undone: Vec::new(),
         }
     }
 

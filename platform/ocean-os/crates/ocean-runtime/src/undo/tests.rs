@@ -14,6 +14,7 @@ use super::*;
 use crate::types::{mutation_effect, MutationSink, SharedMutationSink};
 
 mod in_the_loop;
+mod taking_back;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -95,7 +96,7 @@ impl World {
     }
 
     fn turn(&self, chat: Uuid) -> Arc<Recorder> {
-        self.store.recorder(chat, Uuid::new_v4(), &self.project)
+        self.store.recorder(chat, Uuid::new_v4(), &self.project, "")
     }
 
     /// Runs `work` as one call of `chat`. `None` when the store keeps nothing.
@@ -367,6 +368,11 @@ async fn nothing_that_a_project_configures_runs() {
     assert_eq!(changed(&call).await, ["b.txt"]);
     let copy = world.home.join("copy");
     world.store.export(&snapshot, &copy).await.unwrap();
+    let plan = world.store.plan_undo(call.session, &[call.turn]).await;
+    let digest = plan.unwrap().digest;
+    let undone = world.store.undo(call.session, &[call.turn], &digest).await;
+    assert_eq!(undone.unwrap().files.len(), 1);
+    world.store.settle().await;
     world.store.clean(0).await.unwrap();
     for kind in kinds {
         assert!(!ran(kind).exists(), "a {kind} ran");
@@ -485,7 +491,7 @@ async fn a_call_knows_its_turn_and_the_projects_commits() {
     let (chat, turn) = (Uuid::new_v4(), Uuid::new_v4());
     let head = || world.git(&["rev-parse", "HEAD"]).trim().to_string();
     let first = head();
-    let recorder = world.store.recorder(chat, turn, &world.project);
+    let recorder = world.store.recorder(chat, turn, &world.project, "");
     let call = recorder.before("bash", "toolu_1").await.unwrap();
     world.git(&["commit", "-q", "--allow-empty", "-m", "nothing"]);
     drop(call);
@@ -989,7 +995,7 @@ async fn a_call_that_a_stopped_process_left_open_is_unsure() {
     // The other call's folder is gone when Ocean starts again.
     world.git(&["worktree", "add", "-q", "../other"]);
     let folder = world.home.join("dev/other");
-    let recorder = world.store.recorder(other, Uuid::new_v4(), &folder);
+    let recorder = world.store.recorder(other, Uuid::new_v4(), &folder, "");
     let lost_call = recorder.before("bash", "2").await.unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
     for chat in [chat, other] {
@@ -1000,7 +1006,7 @@ async fn a_call_that_a_stopped_process_left_open_is_unsure() {
 
     let next = open(&world.home);
     let running = Uuid::new_v4();
-    let recorder = next.recorder(running, Uuid::new_v4(), &world.project);
+    let recorder = next.recorder(running, Uuid::new_v4(), &world.project, "");
     let _running_call = recorder.before("bash", "3").await.unwrap();
     next.recover().await.unwrap();
     assert!(!next.calls(running).await.unwrap()[0].has_ended());

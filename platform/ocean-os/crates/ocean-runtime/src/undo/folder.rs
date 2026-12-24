@@ -29,7 +29,7 @@ const TOO_LARGE_FOR: Duration = Duration::from_secs(10 * 60);
 #[derive(Default)]
 pub(super) struct Shared {
     /// Held while the folder is copied.
-    copies: Arc<tokio::sync::Mutex<Copies>>,
+    pub(super) copies: Arc<tokio::sync::Mutex<Copies>>,
     /// The number of the last copy that was begun. The numbers put all copies of
     /// the folder in one order.
     pub(super) newest: AtomicU64,
@@ -46,7 +46,7 @@ pub(super) struct Copies {
     pub(super) from_scratch: u64,
     /// Since when the folder is too large. Only a full listing can tell, which
     /// takes too long to make one in every turn.
-    too_large: Option<(Instant, UndoError)>,
+    pub(super) too_large: Option<(Instant, UndoError)>,
 }
 
 /// A finished copy. The folder is not copied again while `copies` is held.

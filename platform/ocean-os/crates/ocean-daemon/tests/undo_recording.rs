@@ -1,11 +1,12 @@
-//! What the real `ocean-daemon` program records of its turns. The turns run a
-//! stub in place of an outside program, so no model is called.
+//! What the real `ocean-daemon` program records of its turns, and how it takes
+//! them back. The turns run a stub in place of an outside program, so no model is
+//! called.
 #![cfg(unix)]
 
 use std::{
     io::Write,
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -83,6 +84,12 @@ impl Daemon {
         answer.send().await.ok()?.json().await.ok()
     }
 
+    async fn undo(&self, chat: Uuid, request: Value) -> (u16, Value) {
+        let undo = format!("{}/v1/sessions/{chat}/undo", self.base);
+        let answer = self.client.post(undo).json(&request).send().await.unwrap();
+        (answer.status().as_u16(), answer.json().await.unwrap())
+    }
+
     /// Starts a turn. Returns the ids of its chat and of the turn.
     async fn start_turn(&self, cwd: &Path, client: &str, prompt: &str) -> (Uuid, Uuid) {
         let turn = json!({"prompt": prompt, "cwd": cwd, "client_type": client});
@@ -134,10 +141,10 @@ async fn first_call(store: &UndoStore, chat: Uuid) -> (RecordedCall, Vec<String>
     (call, files)
 }
 
-#[tokio::test]
-async fn the_daemon_records_turns_and_ends_the_call_that_a_crash_left_open() {
-    let folder = tempfile::tempdir().unwrap();
-    let home = folder.path().canonicalize().unwrap();
+/// Puts the stub, a project and the folders of a daemon into `folder`. Returns the
+/// home and the project.
+fn set_up(folder: &Path) -> (PathBuf, PathBuf) {
+    let home = folder.canonicalize().unwrap();
     for name in ["bin", "config", "project"] {
         std::fs::create_dir(home.join(name)).unwrap();
     }
@@ -157,6 +164,65 @@ async fn the_daemon_records_turns_and_ends_the_call_that_a_crash_left_open() {
     let mut git = Command::new("git");
     let git = git.args(["init", "-q"]).current_dir(&project);
     assert!(git.env("HOME", &home).status().unwrap().success());
+    (home, project)
+}
+
+#[tokio::test]
+async fn a_turn_is_listed_planned_and_taken_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let (home, project) = set_up(folder.path());
+    let daemon = Daemon::start(&home).await;
+    let (chat, turn) = daemon.turn(&project, "tui", "change a file").await;
+    let list = format!("sessions/{chat}/changes");
+    let listed = daemon.get(&list).await.unwrap();
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["turns"][0]["turn_id"], json!(turn));
+    assert_eq!(listed["turns"][0]["prompt"], "change a file");
+    let created = json!([{"path": "a.txt", "change": "created"}]);
+    assert_eq!(listed["turns"][0]["files"], created);
+
+    let (status, plan) = daemon.undo(chat, json!({"turns": [turn]})).await;
+    assert_eq!(status, 200, "{plan}");
+    let delete = json!([{"path": "a.txt", "action": "delete"}]);
+    assert_eq!(plan["files"], delete);
+    let act = json!({"turns": [turn], "digest": plan["digest"]});
+    let file = project.join("a.txt");
+    std::fs::write(&file, "changed\nby hand\n").unwrap();
+    let (status, refused) = daemon.undo(chat, act.clone()).await;
+    assert_eq!((status, &refused["ok"]), (409, &json!(false)), "{refused}");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(kept, "changed\nby hand\n");
+    std::fs::write(&file, "changed\n").unwrap();
+    let (status, done) = daemon.undo(chat, act.clone()).await;
+    assert_eq!((status, &done["files"]), (200, &delete), "{done}");
+    assert!(done["undo_turn_id"].is_string());
+    assert!(!file.exists());
+    let listed = daemon.get(&list).await.unwrap();
+    assert_eq!(listed["turns"][0]["undoes"], json!([turn]));
+    assert_eq!(listed["turns"][1]["taken_back"], true);
+
+    let (status, _) = daemon.undo(Uuid::new_v4(), act).await;
+    assert_eq!(status, 404);
+    let (other, turn) = daemon.turn(&project, "factory", "change a file").await;
+    let (status, _) = daemon.undo(other, json!({"turns": [turn]})).await;
+    assert_eq!(status, 404);
+    let listed = daemon.get(&format!("sessions/{other}/changes")).await;
+    assert!(listed.unwrap()["off"].is_string());
+
+    // Not while the chat still works.
+    let prompt = "change a file and then wait";
+    let (chat, turn) = daemon.start_turn(&project, "tui", prompt).await;
+    let waiting = project.join("waiting");
+    wait_for("the program", async || waiting.exists().then_some(())).await;
+    let (status, refused) = daemon.undo(chat, json!({"turns": [turn]})).await;
+    assert_eq!(status, 409, "{refused}");
+    std::fs::remove_file(waiting).unwrap();
+}
+
+#[tokio::test]
+async fn the_daemon_records_turns_and_ends_the_call_that_a_crash_left_open() {
+    let folder = tempfile::tempdir().unwrap();
+    let (home, project) = set_up(folder.path());
     let folder = home.join(".local/state/ocean/undo");
     let store = UndoStore::open(&folder, Some(&home), &home.join("config")).unwrap();
 

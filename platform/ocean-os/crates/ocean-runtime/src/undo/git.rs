@@ -99,8 +99,8 @@ impl Git {
         self.input(paths.join("\0") + "\0")
     }
 
-    pub(super) fn input(mut self, input: String) -> Self {
-        self.input = input.into_bytes();
+    pub(super) fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = input.into();
         self
     }
 

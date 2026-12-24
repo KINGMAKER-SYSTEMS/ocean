@@ -19,6 +19,8 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
+pub(in crate::shell) mod rewind;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -821,6 +823,7 @@ pub struct App {
     /// `/memory` browser overlay: fetched entries, a client-side search filter
     /// (typed into the overlay), the selection cursor, and hit-testing rects.
     memory_open: bool,
+    rewind: Option<rewind::Rewind>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
@@ -1100,6 +1103,7 @@ impl App {
             advisor_hit: Vec::new(),
             advisor_ctl: None,
             memory_open: false,
+            rewind: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1395,6 +1399,7 @@ impl App {
                 || self.models_open
                 || self.advisor_open
                 || self.memory_open
+                || self.rewind.is_some()
                 || self.lsp_open
                 || self.providers_open;
             if (overlay_open || self.image_view.is_some()) && !self.previous_placements.is_empty() {
@@ -1718,6 +1723,10 @@ impl App {
                 CrosstermEvent::Paste(_) => return,
                 _ => {}
             }
+        }
+        if self.rewind.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.rewind_event(&evt);
+            return;
         }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
@@ -4486,6 +4495,7 @@ impl App {
             // `/memory`: open the retained-memory browser and fetch the store
             // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
+            Action::Rewind(action) => self.rewind_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -8693,6 +8703,9 @@ impl App {
         if self.memory_open {
             self.draw_memory(frame);
         }
+        if let Some(view) = &mut self.rewind {
+            view.draw(frame);
+        }
         if self.lsp_open {
             self.draw_lsp(frame);
         }
@@ -11022,6 +11035,7 @@ mod tests {
     mod goal;
     mod model_pull;
     mod rename;
+    mod rewind;
 
     #[tokio::test]
     async fn models_picker_confirms_what_the_endpoint_may_unload() {

@@ -118,6 +118,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   default `http://127.0.0.1:8790`, override via `OCEAN_SURFACE_URL`) and the
   Tauri desktop app consumes the `ocean://session/<id>` deep link. Both URL
   shapes are a cross-repo contract — change them only with ocean-surface.
+- `/rewind` (`shell/app/rewind.rs`) lists the turns that changed files, shows the
+  daemon's plan for one and sends that plan's digest back. The daemon decides
+  everything; the overlay only shows its words. A refusal drops the plan, because
+  the project may have changed. Verify with
+  `cargo test --locked -p ocean-tui rewind`.
 - `/beam` is the cross-device half of that contract: it copies the same
   `?session=<id>` URL and renders it as an inverted Unicode half-block QR in
   the transcript (dark modules on a light field for dark terminals). Point

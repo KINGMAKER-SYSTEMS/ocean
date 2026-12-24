@@ -14,6 +14,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use futures::StreamExt;
+use ocean_agent_sdk::undo::{SessionChanges, UndoPlan, UndoRequest};
 use ocean_agent_sdk::{
     AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId, AgentTurnEvent,
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
@@ -1513,6 +1514,22 @@ pub struct SessionTitleResponse {
     pub title: String,
 }
 
+async fn read_undo_answer<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, String> {
+    // The first copy of a large project takes a while.
+    let answer = request.timeout(Duration::from_secs(180)).send().await;
+    let answer = answer.map_err(|_| "could not reach daemon".to_string())?;
+    let accepted = answer.status().is_success();
+    let body = answer.text().await;
+    let body = body.map_err(|_| "could not read the daemon's answer".to_string())?;
+    if !accepted {
+        let too_old = || "this daemon does not support /rewind yet; update and restart it".into();
+        return Err(rejection_reason(&body).unwrap_or_else(too_old));
+    }
+    serde_json::from_str(&body).map_err(|_| "the daemon's answer was not understood".into())
+}
+
 /// The daemon's stated reason in a rejected request's JSON body (`error`),
 /// bounded so a long "valid ids" listing cannot flood the transcript notice.
 fn rejection_reason(body: &str) -> Option<String> {
@@ -1896,6 +1913,25 @@ impl DaemonClient {
             serde_json::from_str(&body).map_err(|_| "invalid session goal response".to_string())?;
         let goal = config.get("goal").ok_or(TOO_OLD)?;
         serde_json::from_value(goal.clone()).map_err(|_| "invalid session goal response".into())
+    }
+
+    /// What the turns of a session changed in its project.
+    pub async fn session_changes(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<SessionChanges, String> {
+        let url = format!("{}/v1/sessions/{session_id}/changes", self.base);
+        read_undo_answer(self.http.get(url)).await
+    }
+
+    /// Plan to take turns back, or carry out the plan whose digest `request` has.
+    pub async fn undo_turns(
+        &self,
+        session_id: AgentSessionId,
+        request: &UndoRequest,
+    ) -> Result<UndoPlan, String> {
+        let url = format!("{}/v1/sessions/{session_id}/undo", self.base);
+        read_undo_answer(self.http.post(url).json(request)).await
     }
 
     /// Persist a title on the daemon-owned session and return the authoritative

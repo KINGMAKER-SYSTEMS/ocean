@@ -322,6 +322,9 @@ target.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.
+  It also owns `GET /v1/sessions/{id}/changes` and `POST /v1/sessions/{id}/undo`
+  (`{turns, digest?}`). An undo needs the session's lease, so a chat that works
+  gets 409, and goes on when the client hangs up. A 500 never carries the cause.
   Verify with `cargo test --locked -p ocean-daemon --test undo_recording`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
