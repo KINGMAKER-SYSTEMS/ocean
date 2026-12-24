@@ -4066,9 +4066,8 @@ async fn agents_list() -> Json<serde_json::Value> {
     // Resolve each discovered agent into a compact summary so a surface can
     // render an agent picker without an N+1 fetch per agent. A folder that fails
     // to resolve (e.g. malformed agent.toml) is surfaced WITH its error rather
-    // than silently dropped, so the operator sees the broken one. Only the first
-    // line of the error, which names the place: the rest quotes the file, and
-    // that line can hold a key for one of the agent's programs.
+    // than silently dropped, so the operator sees the broken one. The error names
+    // the line and what was expected there, never the value in the file.
     let agents: Vec<serde_json::Value> = ocean_agent::agentdir::discover(&root)
         .into_iter()
         .map(|name| match ocean_agent::agentdir::resolve(&root, &name) {
@@ -4079,7 +4078,7 @@ async fn agents_list() -> Json<serde_json::Value> {
                 "skills": def.skills.len(),
                 "subagents": def.subagents,
             }),
-            Err(e) => json!({ "name": name, "error": e.to_string().lines().next() }),
+            Err(e) => json!({ "name": name, "error": e.to_string() }),
         })
         .collect();
     Json(json!({
@@ -31560,21 +31559,26 @@ esac
         assert_eq!(bad.0["ok"], json!(false));
 
         // A folder that does not parse is listed with the place of the mistake
-        // and without the line there.
+        // and without what the file says there.
         let broken = tmp.path().join("broken");
         std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(broken.join("agent.toml"), "\ndescription = \"private\n").unwrap();
-        let list = agents_list().await;
-        let error = list.0["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find_map(|agent| agent["error"].as_str())
-            .unwrap();
-        assert!(
-            error.contains("broken") && error.contains("line 2") && !error.contains("private"),
-            "{error}"
-        );
+        for file in [
+            "\ndescription = \"private\n",
+            "[[subprocess_capability]]\nenv = \"TOKEN=private\"\ncommand = \"./serve\"\n",
+        ] {
+            std::fs::write(broken.join("agent.toml"), file).unwrap();
+            let list = agents_list().await;
+            let error = list.0["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|agent| agent["error"].as_str())
+                .unwrap();
+            assert!(
+                error.contains("broken") && error.contains("line 2") && !error.contains("private"),
+                "{error}"
+            );
+        }
     }
 
     // ---- OCEAN-245: opt-in Longhouse pre-turn consult turn-hook ----------------

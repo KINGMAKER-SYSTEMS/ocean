@@ -91,7 +91,10 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
 through, `tailnet.rs` the way to that port, `routes.rs` the owner's routes. They
-are not the phones in `devices.toml`, which Rooms use as tools.
+are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
+actions). Both use paths under `/v1/devices` and the folder `devices/` in the
+state folder: `devices.json` and `devices.lock` belong here, `keys/` and
+`known_hosts/` to device actions.
 
 - `devices/devices.json` in the state folder is read for every question and
   changed only under `devices.lock`, because all Oceans of one user share it.
