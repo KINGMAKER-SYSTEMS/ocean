@@ -3082,17 +3082,19 @@ impl AgentRuntime {
             .map(session::session_sync_snapshot))
     }
 
-    /// Compact a session to a model-generated summary and recent window.
-    /// Checkpoint-enabled sessions retain their original transcript and store
-    /// compaction in the provider projection. Uses the configured model in a
-    /// one-shot no-tools call. The session is saved atomically; if interrupted
-    /// mid-compact the prior state survives.
+    /// Let a model-written summary stand for the older messages of a session in
+    /// what the model reads from now on. Every saved row stays; the summary is
+    /// stored beside them and repeats the latest request word for word when it
+    /// hides it. Uses the configured model in a one-shot no-tools call. The
+    /// session is saved atomically; if interrupted mid-compact the prior state
+    /// survives.
     ///
     /// Failure posture: unknown session, provider-not-ready, provider errors,
-    /// timeouts, and empty summaries all return `ok:false` WITHOUT touching the
-    /// stored transcript. Corrupt session storage is an `Err` (never wiped).
-    /// When the whole transcript already fits inside the protected window the
-    /// call is an `ok:true` no-op and no model call is made.
+    /// timeouts, and a summary that is cut off, empty or not much shorter than
+    /// what it stands for all return `ok:false` WITHOUT touching the stored
+    /// session. Corrupt session storage is an `Err` (never wiped). When there is
+    /// nothing older than the protected window to summarize the call is an
+    /// `ok:true` no-op and no model call is made.
     pub async fn compact_session(
         &self,
         id: SessionId,
@@ -3130,7 +3132,7 @@ impl AgentRuntime {
             fence: None,
         };
 
-        let Some(session) = session::load_resumable(&self.config_dir, id)? else {
+        let Some(mut session) = session::load_resumable(&self.config_dir, id)? else {
             return Ok(fail("session not found".into(), &start));
         };
 
@@ -3145,24 +3147,30 @@ impl AgentRuntime {
         snapshot.refresh_local_context(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
-        // Protected window FIRST: if nothing would be elided (short session),
-        // compacting would only grow the transcript — return a no-op without
-        // spending a model call.
-        let mut active_messages = match &session.context_history {
-            Some(history) => history.project(&session.messages),
-            None => session.messages.clone(),
-        };
+        // Protected window FIRST: if a summary would stand for nothing but an
+        // earlier summary or a request that it must repeat anyway, return a
+        // no-op without spending a model call.
+        let mut history = session.context_history.take().unwrap_or_default();
+        let mut view =
+            history.project_with(&session.messages, |index| session.messages[index].clone());
         let selection = &snapshot.provider_config.selection;
-        strip_unsent_thinking(&selection.provider, None, &mut active_messages);
-        let split = compact_protected_split(&active_messages, model.context_window);
-        if split == 0 {
+        strip_unsent_thinking(&selection.provider, None, &mut view.messages);
+        let split = compact_protected_split(&view.messages, model.context_window);
+        let request = view.hidden_request(&session.messages, split, model.context_window);
+        let replaced_tokens = view.messages[..split]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>()
+            .saturating_sub(request.as_ref().map_or(0, estimate_message_tokens));
+        let elided_messages = split.saturating_sub(usize::from(view.summarized));
+        if elided_messages == 0 || replaced_tokens == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
                 ok: true,
                 session_id: id,
                 wall_ms: start.elapsed().as_millis() as u64,
                 elided_messages: 0,
-                stderr: "nothing to compact: the transcript fits in the protected window".into(),
+                stderr: "nothing to compact: the recent messages are kept as they are".into(),
                 sync: Some(sync),
                 fence: None,
             });
@@ -3181,7 +3189,7 @@ impl AgentRuntime {
         // instruction so providers that require a trailing user message accept
         // the request. DeepSeek ignores reasoning in a request without tools, so
         // there it must not use up the summary budget either.
-        let mut summarize_messages = active_messages;
+        let mut summarize_messages = view.messages;
         if should_strip_assistant_thinking(&selection.provider, &selection.model)
             || selection.provider == ProviderId::DeepSeek
         {
@@ -3193,9 +3201,15 @@ impl AgentRuntime {
 
         let mut ctx = Context {
             system_prompt: Some(
-                "You are a session summarizer. Summarize this conversation concisely, \
-                 preserving key facts, decisions, open tasks, and the user's goals. \
-                 Output a plain text summary without markdown formatting."
+                "You summarize a conversation between a user and an AI agent, so that the \
+                 agent can go on with the work from your summary and the newest messages. \
+                 Include, as far as the conversation has them: the user's goal; the user's \
+                 instructions that are still in force; decisions and their reasons; the files \
+                 that were changed; the commands and results that matter; what was tried and \
+                 failed; what is left to do. Carry over what still matters from an earlier \
+                 summary. Be concise, but keep exact names, paths, numbers and error messages. \
+                 Do not continue the work and do not answer the user. Output plain text \
+                 without markdown formatting."
                     .into(),
             ),
             messages: summarize_messages,
@@ -3207,7 +3221,13 @@ impl AgentRuntime {
         // Reserve the summary output and system prompt before dispatch, just as
         // a normal turn does. Unlike a live turn, compaction must refuse if this
         // budget would drop source history that its summary would replace.
-        let summary_max_tokens = (model.max_tokens / 4).max(1);
+        // A quarter of the window at most: a local model may give half of its
+        // window to the reply, and then a full chat would never fit.
+        let summary_max_tokens = model
+            .max_tokens
+            .min(COMPACT_MAX_OUTPUT_TOKENS)
+            .min(model.context_window / 4)
+            .max(1);
         let source_message_count = ctx.messages.len();
         ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
             &ctx.messages,
@@ -3265,21 +3285,10 @@ impl AgentRuntime {
                 Ok(stream) => stream,
                 Err(e) => return Err(format!("compact: provider dispatch failed: {e}")),
             };
-            let mut text = String::new();
             while let Some(event) = stream.next().await {
                 match event {
-                    Ok(AssistantMessageEvent::TextDelta { delta, .. }) => text.push_str(&delta),
-                    Ok(AssistantMessageEvent::Done { message, .. }) => {
-                        // Some providers emit only a terminal message and no
-                        // deltas — fall back to the finalized text.
-                        if text.is_empty() {
-                            for c in &message.content {
-                                if let Content::Text { text: t } = c {
-                                    text.push_str(t);
-                                }
-                            }
-                        }
-                        break;
+                    Ok(AssistantMessageEvent::Done { reason, message }) => {
+                        return finished_summary(reason, &message.content, replaced_tokens);
                     }
                     Ok(AssistantMessageEvent::Error { error, .. }) => {
                         return Err(error
@@ -3290,7 +3299,7 @@ impl AgentRuntime {
                     Err(e) => return Err(format!("compact: provider stream failed: {e}")),
                 }
             }
-            Ok(text)
+            Err(SUMMARY_CUT_OFF.into())
         };
         let summary = match tokio::time::timeout(
             std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS),
@@ -3298,7 +3307,7 @@ impl AgentRuntime {
         )
         .await
         {
-            Ok(Ok(text)) => text.trim().to_string(),
+            Ok(Ok(text)) => text,
             Ok(Err(stderr)) => return Ok(fail(stderr, &start)),
             Err(_elapsed) => {
                 return Ok(fail(
@@ -3308,55 +3317,28 @@ impl AgentRuntime {
             }
         };
 
-        if summary.is_empty() {
-            return Ok(fail(
-                "compact: model returned an empty summary".into(),
-                &start,
-            ));
-        }
-
-        let elided_messages = split as u64;
-        let summary = Message::Assistant(ocean_protocol::AssistantMessage {
-            content: vec![Content::text(summary)],
-            api: model.api.clone(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
-            usage: ocean_protocol::Usage::default(),
-            stop_reason: ocean_protocol::StopReason::Stop,
-            error_message: None,
-            timestamp: ocean_protocol::now_ms(),
-        });
-        let mut updated = session;
-        if let Some(history) = &mut updated.context_history {
-            history.compact(split, summary);
-        } else {
-            // Preserve the legacy compact format for sessions without checkpoint history.
-            if let Some(turn) = updated.durable_turn.as_mut() {
-                turn.accepted_user_boundary = turn
-                    .accepted_user_boundary
-                    .filter(|boundary| *boundary > split)
-                    .map(|boundary| boundary - split + 2);
-            }
-            updated.messages.splice(
-                ..split,
-                [
-                    Message::user_text(
-                        "The session was compacted. Below is a summary of the \
-                                    conversation that was replaced to save context.",
-                    ),
-                    summary,
-                ],
-            );
-        }
-        updated.updated_ms = ocean_protocol::now_ms();
-        session::save(&self.config_dir, &updated)?;
-        let sync = session::session_sync_snapshot(&updated);
+        history.compact(
+            split,
+            |hidden| {
+                format!(
+                    "[Ocean summary of {hidden} earlier messages, written by {}. The user did \
+                     not write this.]",
+                    model.id
+                )
+            },
+            request,
+            &summary,
+        );
+        session.context_history = Some(history);
+        session.updated_ms = ocean_protocol::now_ms();
+        session::save(&self.config_dir, &session)?;
+        let sync = session::session_sync_snapshot(&session);
 
         Ok(ocean_core::CompactResponse {
             ok: true,
             session_id: id,
             wall_ms: start.elapsed().as_millis() as u64,
-            elided_messages,
+            elided_messages: elided_messages as u64,
             stderr: String::new(),
             sync: Some(sync),
             fence: None,
@@ -3843,7 +3825,20 @@ impl AgentRuntime {
         let mut history = session.messages.clone();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
-        let elided = compact_history(&mut history, snapshot.model.context_window);
+        // Rows that a summary stands for stay saved but are not sent. They must
+        // not count here, or a compacted chat would lose its newer tool output.
+        let sent = session
+            .context_history
+            .as_ref()
+            .map(|saved| saved.project(&history));
+        let elided = if outgrows_half(
+            sent.as_deref().unwrap_or(&history),
+            snapshot.model.context_window,
+        ) {
+            compact_history(&mut history, snapshot.model.context_window)
+        } else {
+            0
+        };
         if elided > 0 {
             tracing::info!(%session_id, elided, "elided old tool results in provider context");
         }
@@ -3852,7 +3847,8 @@ impl AgentRuntime {
         }
 
         // Keep the original prefix available until a successful mark activates
-        // append-only history. Sessions that never mark retain the row cap.
+        // append-only history. Sessions that never mark a checkpoint and are
+        // never compacted retain the row cap.
         let preserve_original = checkpoint_tools
             || matches!(
                 selection.provider,
@@ -6831,14 +6827,46 @@ const MAX_SESSION_MESSAGES: usize = 200;
 /// (`ocean_runtime::types::AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`).
 const COMPACT_TIMEOUT_SECS: u64 = 300;
 
+/// Output room of an operator compaction, for the summary and any thinking.
+const COMPACT_MAX_OUTPUT_TOKENS: u32 = 16_000;
+
+const SUMMARY_CUT_OFF: &str = "the summary was cut off; the conversation is unchanged";
+
+/// The text of a finished summary. One that could stand for the conversation
+/// without holding it is refused: a cut-off or missing summary, and one that is
+/// not under half the size of the `replaced` tokens.
+fn finished_summary(
+    reason: StopReason,
+    content: &[Content],
+    replaced: usize,
+) -> Result<String, String> {
+    if reason == StopReason::Length {
+        return Err(SUMMARY_CUT_OFF.into());
+    }
+    let calls_tool = content
+        .iter()
+        .any(|part| matches!(part, Content::ToolCall { .. }));
+    let text: String = content.iter().filter_map(Content::as_text).collect();
+    let text = text.trim();
+    if reason != StopReason::Stop || calls_tool || text.is_empty() {
+        return Err("the model wrote no summary; the conversation is unchanged".into());
+    }
+    if text.len() / 4 * 2 >= replaced {
+        return Err(
+            "the summary is not much shorter than what it replaces; the conversation is unchanged"
+                .into(),
+        );
+    }
+    Ok(text.into())
+}
+
 /// Operator compaction keeps at most this many most-recent messages verbatim.
 const COMPACT_PROTECT_MAX_MESSAGES: usize = 20;
 
 /// Index where operator compaction (`compact_session`) splits the transcript:
-/// `messages[..split]` is replaced by the model summary, `messages[split..]`
-/// is the protected recent window kept verbatim. `0` means nothing would be
-/// elided (the whole transcript fits the protected window — compaction is a
-/// no-op).
+/// the model summary stands for `messages[..split]`, `messages[split..]` is the
+/// protected recent window kept verbatim. `0` means nothing would be elided (the
+/// whole transcript fits the protected window — compaction is a no-op).
 ///
 /// The window is bounded by BOTH [`COMPACT_PROTECT_MAX_MESSAGES`] and 20% of
 /// the model context window (by the shared [`estimate_tokens`] heuristic),
@@ -6916,14 +6944,10 @@ fn estimate_message_tokens(message: &Message) -> usize {
 ///
 /// Returns how many tool results were elided this pass.
 fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
-    let window = context_window as usize;
-    let trigger = window / 2;
-    let protect = window / 5;
-
-    let total: usize = messages.iter().map(estimate_message_tokens).sum();
-    if total <= trigger {
+    if !outgrows_half(messages, context_window) {
         return 0;
     }
+    let protect = context_window as usize / 5;
 
     // Find the protection boundary: the oldest index whose suffix (newest
     // messages) still fits the protected budget. Everything before it is
@@ -6957,6 +6981,12 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
         }
     }
     elided
+}
+
+/// Whether `messages` take more than half of the context window.
+fn outgrows_half(messages: &[Message], context_window: u32) -> bool {
+    let tokens: usize = messages.iter().map(estimate_message_tokens).sum();
+    tokens > context_window as usize / 2
 }
 
 fn replace_capped_session_history(
@@ -7011,6 +7041,7 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod client_names;
+    mod compact_session;
     mod context_checkpoint;
     #[cfg(unix)]
     mod search_engine;
@@ -10550,87 +10581,6 @@ mod tests {
         (session.id, path)
     }
 
-    #[tokio::test]
-    async fn compact_session_replaces_transcript_with_summary_and_protected_window() {
-        let (rt, calls) = compact_runtime(
-            "compact-happy",
-            vec![
-                ocean_protocol::AssistantMessageEvent::TextDelta {
-                    content_index: 0,
-                    delta: "SUMMARY OF THE OLD CONVERSATION".into(),
-                },
-                ocean_protocol::AssistantMessageEvent::Done {
-                    reason: ocean_protocol::StopReason::Stop,
-                    message: scripted_assistant(""),
-                },
-            ],
-        );
-        let original: Vec<Message> = (0..6).map(|_| big_user(200)).collect();
-        let expected_split = compact_protected_split(&original, rt.snapshot().model.context_window);
-        assert!(expected_split > 0, "fixture must actually need compaction");
-        let (id, _path) = seeded_session(&rt, original.clone());
-        let mut marked = session::load(&rt.config_dir, id).unwrap();
-        AgentRuntime::mark_turn_started(
-            &mut marked,
-            RequestId::new_v4(),
-            "latest ask",
-            None,
-            None,
-            false,
-            None,
-            None,
-        );
-        marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(original.len());
-        session::save(&rt.config_dir, &marked).unwrap();
-
-        let res = rt.compact_session(id).await.expect("compact runs");
-        assert!(res.ok, "compact must succeed: {}", res.stderr);
-        assert_eq!(res.elided_messages, expected_split as u64);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // Reload FROM DISK: the atomic save is the observable contract.
-        let saved = session::load(&rt.config_dir, id).expect("reload compacted session");
-        assert_eq!(
-            saved.messages.len(),
-            2 + (original.len() - expected_split),
-            "marker + summary + protected window"
-        );
-        let Message::User { content, .. } = &saved.messages[0] else {
-            panic!("first message must be the compaction marker");
-        };
-        assert!(content[0]
-            .as_text()
-            .unwrap()
-            .contains("The session was compacted"));
-        let Message::Assistant(summary) = &saved.messages[1] else {
-            panic!("second message must carry the summary");
-        };
-        assert_eq!(
-            summary.content[0].as_text(),
-            Some("SUMMARY OF THE OLD CONVERSATION")
-        );
-        assert_eq!(
-            saved.durable_turn.as_ref().unwrap().accepted_user_boundary,
-            Some(original.len() - expected_split + 2)
-        );
-        // A checkpoint removed with the prefix must never select the summary user.
-        marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(1);
-        session::save(&rt.config_dir, &marked).unwrap();
-        assert!(rt.compact_session(id).await.unwrap().ok);
-        let removed = rt.session_detail(id).unwrap();
-        assert_eq!(removed.durable_turn.unwrap().accepted_user_boundary, None);
-        // The protected tail is the original suffix, verbatim.
-        let tail = &saved.messages[2..];
-        for (kept, orig) in tail.iter().zip(&original[expected_split..]) {
-            assert_eq!(
-                serde_json::to_string(kept).unwrap(),
-                serde_json::to_string(orig).unwrap(),
-                "protected messages must be byte-identical"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&rt.config_dir);
-    }
-
     #[derive(Default)]
     struct CapturingCompactProvider {
         request: std::sync::Mutex<
@@ -11011,13 +10961,12 @@ mod tests {
         });
         let mut original = vec![Message::Assistant(call), result];
         original.extend((0..4).map(|_| big_user(600)));
-        let split = compact_protected_split(&original, 2_000);
         let (id, _) = seeded_session(&rt, original.clone());
         let res = rt.compact_session(id).await.unwrap();
         assert!(res.ok, "{}", res.stderr);
         let request = provider.request.lock().unwrap();
         let (model, ctx, options) = request.as_ref().expect("provider called");
-        assert_eq!(options.max_tokens, Some(200));
+        assert_eq!(options.max_tokens, Some(500), "a quarter of the window");
         let mut untrimmed = original.clone();
         let instruction = ctx.messages.last().expect("summary instruction");
         let Message::User { content, .. } = instruction else {
@@ -11032,7 +10981,7 @@ mod tests {
             &untrimmed,
             ctx.system_prompt.as_deref().unwrap(),
             model.context_window,
-            200,
+            500,
         );
         assert_eq!(
             serde_json::to_value(&ctx.messages).unwrap(),
@@ -11049,7 +10998,7 @@ mod tests {
             .any(|m| matches!(m, Message::ToolResult(_))));
         let tokens: usize = ctx.messages.iter().map(estimate_message_tokens).sum();
         assert!(
-            tokens + estimate_tokens(&ctx.system_prompt.as_deref().unwrap()) + 200 + 100 <= 2_000
+            tokens + estimate_tokens(&ctx.system_prompt.as_deref().unwrap()) + 500 + 100 <= 2_000
         );
         assert_eq!(
             serde_json::to_value(ctx.messages.last()).unwrap(),
@@ -11057,8 +11006,8 @@ mod tests {
         );
         let saved = session::load(&rt.config_dir, id).unwrap();
         assert_eq!(
-            serde_json::to_value(&saved.messages[2..]).unwrap(),
-            serde_json::to_value(&original[split..]).unwrap()
+            serde_json::to_value(&saved.messages).unwrap(),
+            serde_json::to_value(&original).unwrap()
         );
         let _ = std::fs::remove_dir_all(&rt.config_dir);
     }
@@ -11124,7 +11073,7 @@ mod tests {
                 let mut state = rt.state.write().unwrap();
                 state.provider_config = provider_config(provider_id, model, true);
                 state.model.context_window = 2_000;
-                state.model.max_tokens = 800;
+                state.model.max_tokens = 400;
             }
             let provider = Arc::new(CapturingCompactProvider::default());
             rt.test_compact_provider = Some(TestCompactProvider(provider));
@@ -11132,18 +11081,18 @@ mod tests {
                 reasoned_answer(rows_from, "recent answer", 40_000),
                 Message::user_text("recent ask"),
             ];
-            let mut original: Vec<_> = (0..4).map(|_| big_user(1_300)).collect();
-            original.extend(recent.clone());
-            let (id, _) = seeded_session(&rt, original);
+            let mut original: Vec<_> = (0..3).map(|_| big_user(1_300)).collect();
+            original.extend(recent);
+            let (id, _) = seeded_session(&rt, original.clone());
 
             let res = rt.compact_session(id).await.unwrap();
             assert!(res.ok, "{model}: {}", res.stderr);
-            assert_eq!(res.elided_messages, 4, "{model}");
+            assert_eq!(res.elided_messages, 3, "{model}");
             // The saved rows keep the reasoning for their own provider.
             let saved = session::load(&rt.config_dir, id).unwrap();
             assert_eq!(
-                serde_json::to_value(&saved.messages[2..]).unwrap(),
-                serde_json::to_value(recent).unwrap()
+                serde_json::to_value(&saved.messages).unwrap(),
+                serde_json::to_value(original).unwrap()
             );
             let _ = std::fs::remove_dir_all(&rt.config_dir);
         }
@@ -11260,7 +11209,10 @@ mod tests {
         let (model, _, options) = request.as_ref().expect("provider called");
         assert_eq!(model.id, pinned.model.id);
         assert_eq!(model.context_window, pinned.model.context_window);
-        assert_eq!(options.max_tokens, Some(pinned.model.max_tokens / 4));
+        assert_eq!(
+            options.max_tokens,
+            Some(pinned.model.max_tokens.min(COMPACT_MAX_OUTPUT_TOKENS))
+        );
         assert_eq!(options.api_key.as_deref(), Some("hermetic-compact-key"));
         assert_eq!(
             options.base_url.as_deref(),

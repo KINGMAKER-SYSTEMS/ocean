@@ -977,7 +977,7 @@ POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join to
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions
 GET    /v1/sessions/{id}                  session detail / transcript
-POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
+POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
 
 # Folder-as-agent definitions

@@ -2782,6 +2782,66 @@ async fn a_long_session_goal_does_not_cost_the_turn_its_instruction() {
     }
 }
 
+/// In a long turn after a compaction, the summary is all the model has of the
+/// messages it stands for: it stays in every request, beside the turn's own
+/// instruction, while the oldest tool rounds are dropped.
+#[tokio::test]
+async fn a_tight_window_keeps_the_summary_of_a_compacted_session() {
+    const PROMPT: &str = "Read with bulk three times.";
+    let saved = vec![
+        user("Port the parser."),
+        Message::Assistant(assistant_msg(
+            vec![Content::text("Started.")],
+            StopReason::Stop,
+        )),
+        user(PROMPT),
+    ];
+    // window / 20 = 400 estimated tokens; window / 4 = 2,000.
+    for (words, kept) in [(500, true), (1_200, false)] {
+        let provider = Arc::new(MockProvider::new(vec![
+            bulk_call("bulk-1"),
+            bulk_call("bulk-2"),
+            bulk_call("bulk-3"),
+            vec![done(vec![Content::text("done")], StopReason::Stop)],
+        ]));
+        let model = Model::openai_compat(
+            "mesh",
+            "local-model",
+            "http://peer.invalid/v1",
+            8_000,
+            1_000,
+        );
+        let mut cfg = AgentConfig::new(model, "test system")
+            .with_provider(provider.clone())
+            .with_tools(vec![Arc::new(BulkTool { bytes: 10_000 })]);
+        let view = cfg
+            .context_history
+            .project_with(&saved, |index| saved[index].clone());
+        cfg.context_history.compact(
+            2,
+            |hidden| format!("[{hidden} hidden]"),
+            view.hidden_request(&saved, 2, 8_000),
+            &"summary ".repeat(words),
+        );
+        let run = ocean_runtime::run_agent_with_history(&cfg, saved.clone(), None)
+            .await
+            .expect("agent run succeeds");
+        assert_eq!(
+            serde_json::to_value(&run.messages[..3]).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+        let contexts = provider.contexts();
+        assert!(user_texts(&contexts[0])[0].starts_with("[2 hidden]"));
+        let last = contexts.last().unwrap();
+        assert!(tool_results(last) < 3, "something was trimmed");
+        let texts = user_texts(last);
+        assert_eq!(texts.last().unwrap(), PROMPT);
+        assert_eq!(texts.len(), 1 + usize::from(kept), "{texts:?}");
+        let size: usize = last.messages.iter().map(estimated_tokens).sum();
+        assert!(size <= 8_000 - 1_000 - 400, "{size}");
+    }
+}
+
 /// Runs three tool rounds of about 3,000 estimated tokens each on `provider`
 /// against a scripted server that counts 1.5 tokens for each estimated one,
 /// and returns every provider request.

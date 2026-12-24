@@ -980,31 +980,54 @@ pub async fn run_agent_with_history(
         // counted, so the restored request stays inside the same budget: the
         // margin it would otherwise eat also covers the tool schemas the trim
         // does not count, and a local server refuses a prompt past its window.
+        // The summary of a compacted session comes back the same way: it is all
+        // the model has of the messages it stands for.
         let latest_operator_input = match &projected {
             Some(history) => history.latest_operator_input,
             None => provider_history.iter().rposition(|message| {
                 matches!(message, Message::User { .. }) && !message.is_runtime_note()
             }),
         };
-        // A session goal inside the instruction does not count toward the
-        // margin: it has a size limit of its own, and a long one must not cost
-        // the model both the goal and the task. The quarter-window bound keeps
-        // the whole message from crowding out the tool output.
-        if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
-            let cost = local_trim.trim_estimate(&provider_history[index]);
-            let goal = ocean_protocol::session_goal::newest(&provider_history[index..=index])
-                .map_or(0, |(_, block)| estimate_tokens_json(&block));
+        let summary = projected
+            .as_ref()
+            .and_then(|history| history.summarized.then_some(0));
+        let protected = [summary, latest_operator_input];
+        if protected
+            .iter()
+            .flatten()
+            .any(|index| !kept.contains(index))
+        {
+            // A summary and a session goal inside the instruction do not count
+            // toward the margin: they have size limits of their own, and a long
+            // goal must not cost the model both the goal and the task. The
+            // quarter-window bound keeps the whole message from crowding out the
+            // tool output.
             let window = trim_window as usize;
-            if cost.saturating_sub(goal) <= window / 20 && cost <= window / 4 {
+            let protected: Vec<_> = protected
+                .into_iter()
+                .flatten()
+                .map(|index| (index, local_trim.trim_estimate(&provider_history[index])))
+                .filter(|&(index, cost)| {
+                    let goal =
+                        ocean_protocol::session_goal::newest(&provider_history[index..=index])
+                            .map_or(0, |(_, block)| estimate_tokens_json(&block));
+                    (Some(index) == summary || cost.saturating_sub(goal) <= window / 20)
+                        && cost <= window / 4
+                })
+                .collect();
+            let reserve: usize = protected.iter().map(|(_, cost)| cost).sum();
+            if reserve > 0 {
                 kept = trim_indices_to_context_window(
                     provider_history,
                     &system_prompt,
                     trim_window,
-                    trim_reply.saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
+                    trim_reply.saturating_add(u32::try_from(reserve).unwrap_or(u32::MAX)),
                     |message| local_trim.trim_estimate(message),
                 );
-                if !kept.contains(&index) {
-                    kept.insert(0, index);
+                for (index, _) in protected.into_iter().rev() {
+                    if !kept.contains(&index) {
+                        kept.insert(0, index);
+                    }
                 }
             }
         }
@@ -2607,7 +2630,7 @@ fn with_output_footer(content: Vec<Content>, output_meta: Option<&OutputMeta>) -
 /// same shape that goes on the wire, so it captures content, tool args, and
 /// tool results without matching every `Content` variant. Deliberately
 /// conservative-ish; we keep a generous safety margin below the real window.
-fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
+pub(crate) fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map(|s| s.len()).unwrap_or(0) / 4
 }
 
@@ -2852,7 +2875,7 @@ fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool)
                     let mut result = result.clone();
                     for part in &mut result.content {
                         if let Content::Text { text } = part {
-                            cut_text(text, cap);
+                            cut_text(text, cap, "tool result");
                         }
                     }
                     Message::ToolResult(result)
@@ -2899,9 +2922,9 @@ fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool)
 
 /// Keeps about `cap` bytes of `text`, three quarters from its head and a
 /// quarter from its tail (at char boundaries), with a note in place of the
-/// middle. Leaves `text` alone when the note would not make it shorter in
-/// bytes.
-fn cut_text(text: &mut String, cap: usize) {
+/// middle that calls the text a `what`. Leaves `text` alone when the note would
+/// not make it shorter in bytes.
+pub(crate) fn cut_text(text: &mut String, cap: usize, what: &str) {
     let total = text.len();
     let mut head = (cap - cap / 4).min(total);
     while head > 0 && !text.is_char_boundary(head) {
@@ -2913,7 +2936,7 @@ fn cut_text(text: &mut String, cap: usize) {
     }
     let cut = tail - head;
     let note = format!(
-        "\n\n[{cut} of this tool result's {total} bytes were cut here to fit the model's \
+        "\n\n[{cut} of this {what}'s {total} bytes were cut here to fit the model's \
          context window]\n\n"
     );
     if head + note.len() + (total - tail) >= total {
@@ -3543,22 +3566,22 @@ mod tests {
     fn a_cut_never_lengthens_a_result_and_keeps_whole_characters() {
         // Shorter than its note: left alone even at a cap of zero.
         let mut short = "Wrote 40000 bytes".to_string();
-        cut_text(&mut short, 0);
+        cut_text(&mut short, 0, "tool result");
         assert_eq!(short, "Wrote 40000 bytes");
         // Over the cap by less than the note would save: left alone.
         let mut near = "n".repeat(200);
-        cut_text(&mut near, 150);
+        cut_text(&mut near, 150, "tool result");
         assert_eq!(near, "n".repeat(200));
         // Two-byte characters: the cut lands between them, never inside one
         // (`replace_range` would panic), and the result shrinks to about cap.
         let mut wide = "é".repeat(5_000);
-        cut_text(&mut wide, 1_001);
+        cut_text(&mut wide, 1_001, "tool result");
         assert!(wide.starts_with("éé") && wide.ends_with("éé"), "{wide}");
         assert!(wide.contains("of this tool result's 10000 bytes were cut here"));
         assert!(wide.len() < 1_001 + 120, "{}", wide.len());
         // A cap of zero leaves only the note.
         let mut all = "z".repeat(5_000);
-        cut_text(&mut all, 0);
+        cut_text(&mut all, 0, "tool result");
         assert!(
             all.trim()
                 .starts_with("[5000 of this tool result's 5000 bytes"),

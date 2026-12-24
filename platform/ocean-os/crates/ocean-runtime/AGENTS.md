@@ -305,6 +305,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in `TurnCheckpoint`. Provider projection retains intervening user messages
   and the report. Session rows, pending steering, permission decisions, and
   completed filesystem and tool effects retain their existing authority.
+- A compaction summary (`ContextHistory::compact`) is all the model has of the
+  rows it stands for. When the request trim would drop it, it comes back like the
+  turn's instruction, as long as it fits a quarter of the window.
 - Mid-turn steering (`AgentConfig::steering`, `SteeringInbox`): at the top of
   every round after the first, the loop moves waiting messages into the
   transcript as user messages after the previous round's tool results, emits

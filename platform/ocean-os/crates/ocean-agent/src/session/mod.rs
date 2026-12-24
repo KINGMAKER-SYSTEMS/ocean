@@ -30,7 +30,8 @@ pub struct Session {
     #[serde(default)]
     pub config_revision: u64,
     pub messages: Vec<Message>,
-    /// Present once a session marks a checkpoint and retains original rows.
+    /// Present once a session marks a checkpoint or is compacted. From then on
+    /// it retains its original rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context_history: Option<ocean_runtime::context_checkpoint::ContextHistory>,
     /// Workspace anchor — git toplevel if the cwd is inside a repo,

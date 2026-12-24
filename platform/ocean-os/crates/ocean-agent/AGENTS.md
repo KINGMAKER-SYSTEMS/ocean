@@ -93,10 +93,10 @@ transcripts by session id.
   `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
-  History capping and legacy manual compaction remap that checkpoint with row
-  movement, clearing it when the accepted row is removed (never matching text).
+  History capping remaps that checkpoint with row movement, clearing it when the
+  accepted row is removed (never matching text). Compaction moves no row.
   Verify `cargo test --locked -p ocean-agent --lib cap_session_history` and
-  `cargo test --locked -p ocean-agent --lib compact_session_replaces_transcript_with_summary_and_protected_window`.
+  `cargo test --locked -p ocean-agent --lib compact_session_hides_older_rows`.
   `interrupted_turn_sessions` exposes the same candidates read-only before the sweep
   settles them (the daemon's #635 restart continuation reads its identity from
   it); admission over a SETTLED marker requires a NEW request id, while an open
@@ -355,8 +355,8 @@ transcripts by session id.
   it. Verify with `cargo test --locked -p ocean-agent --lib client_`.
 - For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
   with the original transcript under the existing session operation lease. After
-  the first successful mark, the session retains original rows across model/surface changes,
-  automatic tool-result elision, and explicit compaction. Session detail and
+  the first successful mark or explicit compaction, the session retains original rows
+  across model/surface changes and automatic tool-result elision. Session detail and
   search read the original rows. Verify with `cargo test --locked -p ocean-agent
   --lib checkpoint_rewind_`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
@@ -566,24 +566,34 @@ transcripts by session id.
   placeholder with no metadata, at most 512 rows and 1 MiB text, with explicit
   front-row/text truncation counts. Tool rows, raw messages, tool context,
   provider thinking, image bytes, and MIME metadata never enter this response.
-- `compact_session` is owned here: one-shot no-tools model call, atomically
-  replaces session transcript with summary + protected recent window. The
+- `compact_session` is owned here: a one-shot no-tools model call writes a
+  summary that stands for the older rows in what the model reads
+  (`ContextHistory::compact`). It never removes or changes a saved row, and a
+  compacted session is append-only from then on. The summary is one user message:
+  a heading that says a model wrote it, the latest real user message with its
+  original blocks if that one is hidden (at most 25,000 estimated tokens or an
+  eighth of the window, with a note where it was cut), then the summary text. The
   session lock must be held for the entire load-call-save cycle. The
   session pin is resolved through `SessionModelConfig` with the same model,
   provider credentials and routing as a normal turn; unpinned sessions use the
   current runtime selection. Summarizer requests pass through
-  `trim_to_context_window`, reserving the system prompt and summary output
-  (`model.max_tokens / 4`). If trimming would omit any source message,
+  `trim_to_context_window`, reserving the system prompt and summary output (the
+  model's own limit, at most 16,000 tokens and a quarter of the window). If
+  trimming would omit any source message,
   refuse before provider dispatch and preserve the session bytes; a partial
   suffix summary must never replace unsummarized history. Oversized tool
   arguments are subject to the same refusal, not silent deletion.
   The protected window keeps at most 20 messages and at most 20% of the context
   window (always the newest message) and never begins on an orphan tool
-  result. A fully-protected transcript is an `ok:true` no-op with no model
-  call. Provider readiness fails closed before the call; the call is bounded
-  by the 300-second turn budget; every failure path (not-ready, provider
-  error, timeout, empty summary) leaves the stored transcript untouched, and
-  corrupt storage is an `Err`, never a wipe.
+  result. When only an earlier summary or a request that would be repeated is
+  older than that window, it is an `ok:true` no-op with no model call. Provider
+  readiness fails closed before the call; the call is bounded by the 300-second
+  turn budget. A reply counts as a summary only if it ended by itself, calls no
+  tool, has text, and is under half the size of what it stands for. Every failure
+  path (not-ready, provider error, timeout, a cut-off or refused summary) leaves
+  the stored session byte for byte as it was, and corrupt storage is an `Err`,
+  never a wipe. Rows that a summary hides do not count toward the elision of old
+  tool results. Verify with `cargo test --locked -p ocean-agent --lib compact_session_`.
 
 - The opaque final-admission Room tool handle appends thread voice, owner-granted
   outbound tools, device actions and AgentsWorld floor levers after the ambient

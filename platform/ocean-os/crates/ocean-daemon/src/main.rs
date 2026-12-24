@@ -5733,7 +5733,7 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
 }
 
 /// `POST /v1/sessions/{id}/compact` — one-shot no-tools model-summary
-/// compaction of a session transcript. The session is replaced atomically;
+/// compaction of what the model reads of a session. Every saved message stays;
 /// interrupted compacts leave the prior state intact.
 ///
 /// Status mapping: `429` at concurrent-turn capacity (same limiter as
