@@ -151,8 +151,8 @@ impl World {
 }
 
 fn open(home: &Path) -> Arc<UndoStore> {
-    let config = home.join(".config/ocean-rs");
-    UndoStore::open(&home.join(".local/state/ocean/undo"), Some(home), &config).unwrap()
+    let own = [".config/ocean-rs", "state"].map(|folder| home.join(folder));
+    UndoStore::open(&home.join(".local/state/ocean/undo"), home, &own).unwrap()
 }
 
 /// Another process writes the script. If this one did, a program that starts in
@@ -537,10 +537,13 @@ async fn what_is_left_out_is_named_and_not_stored() {
     for path in [".env", "deep/.env.local", "server.pem", "auth.json"] {
         world.write(path, secret);
     }
-    let settings = world.home.join(".config/ocean-rs");
-    std::fs::create_dir_all(&settings).unwrap();
-    std::fs::write(settings.join("ocean.toml"), secret).unwrap();
-    std::fs::hard_link(settings.join("ocean.toml"), world.project.join("linked")).unwrap();
+    // The project has a second name for a file of the daemon.
+    for (folder, name) in [(".config/ocean-rs", "settings"), ("state/devices", "key")] {
+        let folder = world.home.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), secret).unwrap();
+        std::fs::hard_link(folder.join(name), world.project.join(name)).unwrap();
+    }
     let large = File::create(world.project.join("large.bin")).unwrap();
     large.set_len(32 * 1024 * 1024 + 1).unwrap();
     world.git(&["init", "-q", "empty repository"]);
@@ -569,7 +572,8 @@ async fn what_is_left_out_is_named_and_not_stored() {
         ("deep/.env.local", Why::Private),
         ("server.pem", Why::Private),
         ("auth.json", Why::Private),
-        ("linked", Why::Private),
+        ("settings", Why::Private),
+        ("key", Why::Private),
         ("large.bin", Why::TooLarge),
         ("empty repository/", Why::NestedRepository),
         ("repository/", Why::NestedRepository),
@@ -641,7 +645,7 @@ async fn the_store_is_private_and_never_copies_itself() {
     let inside = world.project.join("state/undo");
     let config = world.project.join("settings");
     world.write("settings/ocean.toml", "x");
-    let store = UndoStore::open(&inside, Some(&world.home), &config).unwrap();
+    let store = UndoStore::open(&inside, &world.home, &[config]).unwrap();
     for _ in 0..2 {
         let snapshot = store.snapshot(&world.project).await.unwrap();
         let expected = [("settings/", Why::Private), ("state/undo/", Why::Private)];
@@ -652,6 +656,9 @@ async fn the_store_is_private_and_never_copies_itself() {
 #[tokio::test]
 async fn only_projects_are_recorded() {
     let world = World::new(&[]);
+    // Without the home folder nobody could tell what is private.
+    let missing = world.home.join("missing");
+    assert!(UndoStore::open(&world.home.join("store"), &missing, &[]).is_err());
     let refused = |folder: &str| {
         let folder = world.home.join(folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -667,7 +674,7 @@ async fn only_projects_are_recorded() {
     let plain = world.home.join("plain");
     world.git_in(&odd, &["config", "core.worktree", plain.to_str().unwrap()]);
     assert_eq!(refused("dev/odd").await, no_repository);
-    for folder in [".ssh", ".config/ocean-rs"] {
+    for folder in [".ssh", ".config/ocean-rs", "state/devices"] {
         assert_eq!(refused(folder).await, no_repository);
         world.git_in(&world.home.join(folder), &["init", "-q"]);
         assert_eq!(refused(folder).await, Some(UndoError::Private));

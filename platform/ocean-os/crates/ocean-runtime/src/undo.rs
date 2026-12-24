@@ -137,7 +137,9 @@ pub struct Change {
 /// Where the private repositories are kept, and what is being recorded now.
 pub struct UndoStore {
     root: PathBuf,
-    config_dir: PathBuf,
+    /// Folders that no project may be copied from: this store, and the other
+    /// folders of the daemon itself.
+    own: Vec<PathBuf>,
     program: Program,
     /// When this process opened the store. An open call that is older was left
     /// by a process that stopped.
@@ -162,23 +164,29 @@ struct NotRecorded {
 
 impl UndoStore {
     /// Opens the store in the folder `root` and creates it if needed. `home` and
-    /// `config_dir` say which folders are private.
-    pub fn open(root: &Path, home: Option<&Path>, config_dir: &Path) -> std::io::Result<Arc<Self>> {
+    /// `own`, the daemon's own folders, say what is private. Only a Unix system can
+    /// take a turn back, so nothing is recorded elsewhere.
+    pub fn open(root: &Path, home: &Path, own: &[PathBuf]) -> std::io::Result<Arc<Self>> {
+        if !cfg!(unix) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let home = home.canonicalize()?;
         std::fs::create_dir_all(root.join("tmp"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
         }
+        let root = root.canonicalize()?;
         let ending = TaskTracker::new();
         // `wait` on a closed tracker ends as soon as no task is left.
         ending.close();
         Ok(Arc::new(Self {
-            root: root.canonicalize()?,
-            config_dir: config_dir.to_path_buf(),
+            own: own.iter().chain([&root]).cloned().collect(),
+            root,
             program: Program {
                 path: "git".into(),
-                home: home.and_then(|home| home.canonicalize().ok()),
+                home,
             },
             opened: now(),
             newest: AtomicU64::new(0),

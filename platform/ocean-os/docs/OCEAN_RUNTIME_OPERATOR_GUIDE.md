@@ -57,6 +57,8 @@ Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remo
 
 The daemon is a local trust boundary. Two env vars control how strict it is.
 **Both default to the safe setting** — you only set them to loosen the daemon.
+Neither changes port 4783, which leads in from your private network. It is closed
+until you open it and has checks of its own: see [Connected devices](#connected-devices).
 
 #### Permission approval modes
 
@@ -577,6 +579,11 @@ before exiting, in two stages, instead of dropping it mid-stream:
    running. After connections drain, the daemon waits for these registered turn
    tasks to finish before exiting (it does **not** abort them).
 
+Extension services are stopped between the two stages. A new extension change is
+refused from the signal on; one that is already being saved finishes, and the
+daemon waits up to 10s for it while it stops the services. A service that does not
+stop holds up the rest of the shutdown for about 15s at most.
+
 The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
@@ -610,6 +617,64 @@ until it finishes, disconnects, or the grace budget elapses.
 cargo run -p ocean-cli -- sessions
 curl http://127.0.0.1:4780/v1/sessions
 ```
+
+### Changing extensions
+
+Only a terminal on the daemon's own machine can install, trust, enable or disable
+an extension. A change has to reach the daemon at its loopback address, name that
+address in `Host`, and carry the key from `operator.key`. The web client and other
+machines are refused. So is a front on this machine that keeps the name its caller
+used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header; an HTTPS
+`tailscale serve` does. A daemon that listens only on another address therefore
+takes no changes. There is no `ocean-rs` command for changes yet, and no way to
+update or remove an extension.
+
+The daemon cannot tell a front from a local terminal when it forwards plain TCP,
+such as `socat`, or when it sends a loopback `Host` and none of those headers, such
+as nginx without further settings. Behind one of these only the operator key keeps
+other machines out. Do not put one before a daemon whose operator key other
+machines have, such as a [login hub](OPERATIONS.md#login-hub).
+
+```bash
+KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
+change() {
+  curl -s -X POST "http://127.0.0.1:4780/v1/extensions/$1" \
+    -H "X-Ocean-Operator: $KEY" -H 'content-type: application/json' -d "$2"
+}
+
+# Copy a folder and record it. This grants nothing and runs nothing.
+change install '{"expected_state_revision":0,"source":{"kind":"local-path","path":"/absolute/folder"}}'
+
+# Show what a grant would change, and save nothing. The digest is in the answer
+# to the install.
+change example.noop/trust '{"expected_state_revision":1,"digest":"sha256:<hex>","service_grants":[{"service_id":"lifecycle","native_process_ack":true,"secret_bindings":[]}]}'
+# To grant it, send the same body with "confirm_grant_diff":"<preview.confirmation>".
+
+# Run it everywhere, or in one project with {"kind":"project","project_id":"<uuid>"}.
+change example.noop/enable '{"expected_state_revision":2,"scope":{"kind":"global"}}'
+change example.noop/disable '{"expected_state_revision":3,"scope":{"kind":"global"}}'
+```
+
+A service that you acknowledge runs with every right of the daemon's user; what
+its package declares does not confine it. Where the package is already enabled, a
+confirmed trust takes effect at once: services start, restart or stop.
+
+Each change names the `state_revision` it expects, from the previous answer or
+from `GET /v1/extensions`. After any other change it is refused with
+`state_revision_conflict`. The answer says what became of it:
+
+- `200`: it is saved, and a service that you disabled is gone. After an enable or a
+  confirmed trust the service was only handed over to be started:
+  `GET /v1/extensions/{id}/status` shows whether it became healthy.
+- `202`: it is saved, but a service still has to start or stop. Do not send it
+  again; `GET /v1/extensions/{id}/status` shows the rest.
+- An error: `mutation.committed` is `false` if nothing was saved, and `true` if a
+  change was saved but not finished (`registry_recovery_required`). That can be an
+  earlier change, because the daemon finishes that one first: the change that you
+  just sent may then not be saved. The next change or start of the daemon tries
+  again. If the same error comes back, the registry files in
+  `~/.config/ocean-rs/extensions` need repair. `null` means that this is not known,
+  also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
 
 ### TUI steering client
 
@@ -780,11 +845,15 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (read-only; never executes package code; `runtime` and `services` are the supervisor's cached status)
+# Extensions (`runtime` and `services` are the supervisor's cached status; a POST needs the operator key and the loopback address, see "Changing extensions")
 GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
 GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached
+POST   /v1/extensions/install             copy a local folder and record it {expected_state_revision, source:{kind:"local-path", path}}; runs nothing
+POST   /v1/extensions/{id}/trust          show what a grant changes, or apply it with the confirm_grant_diff of that preview
+POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope:{kind:"global"} or {kind:"project", project_id}}
+POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request
@@ -880,6 +949,15 @@ DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
+# Connected devices (X-Ocean-Operator)
+GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
+POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
+DELETE /v1/devices/codes                  end the code or the waiting request
+POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
+PATCH  /v1/devices/{device}               change { send?, name? }
+DELETE /v1/devices/{device}               remove a device
+
 # Projects (named directory-bound workspaces)
 GET    /v1/projects                       list registered projects
 POST   /v1/projects                       create a project bound to a directory
@@ -906,6 +984,9 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 GET    /v1/browser/boxes                  list leased browser computers and where to watch them
 POST   /v1/browser/boxes/{session_id}/takeover    operator takes a leased browser over (repeat to keep it; X-Ocean-Operator)
 DELETE /v1/browser/boxes/{session_id}/takeover    operator hands the browser back (X-Ocean-Operator)
+
+# Machines in devices.toml (DEVICE_ACTIONS.md)
+POST   /v1/devices/{device}/actions/{action}    run one reading action without a room; optional body { args, reason } (X-Ocean-Operator)
 
 # Model selection and downloads
 GET    /v1/model                          current provider/model
@@ -1003,6 +1084,75 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 ```
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
+
+### Connected devices
+
+Connected devices reach Ocean through a door of their own: port 4783 of this
+computer, over your private Tailscale network. The door is closed until you open
+it.
+
+`POST /v1/devices/access` with `{"on": true}` opens it. This needs Tailscale on
+this computer, and HTTPS certificates turned on for your network. Ocean runs
+`tailscale serve` for port 4783, leaves every other port alone, and answers with
+the address:
+
+```json
+{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "problem": null}
+```
+
+The certificate puts the computer's name in a public list. If something is in the
+way nothing changes, and `message` says what to do. The codes are
+`tailscale_missing`, `signed_out`, `https_off`, `needs_permission`, `port_in_use`
+and `tailscale_failed`.
+
+`{"on": false}` closes the door, cuts every connection and gives the port back.
+Ocean keeps the choice in `device-door.json` in its config directory, so an open
+door is open again after a restart. `GET /v1/devices` shows the same under `access`.
+A `problem` there says why the door did not open at the start, or why Tailscale
+still leads to a closed one; turn it on or off again to try again. While Ocean is
+stopped, devices get an error page from Tailscale. After you rename the computer
+or sign it in as someone else, turn access on again.
+
+All Oceans on this computer use the same port, so only one of them can have its door
+open. If you turn access off in an Ocean whose door was open before, devices no
+longer reach any of them: turn access on again in the one that you use. Turn
+access off in an Ocean you no longer use before you open the door in another one;
+otherwise either of them may get the port at the next start.
+
+Only a person with the same Tailscale sign-in as this computer gets to the door.
+If the computer is signed in by tag, everyone in the network may try a code, and
+you see who asks. The door keeps other computers out. It does not keep out the
+programs on this one, which can use port 4780 anyway.
+
+Ocean keeps a list of the devices that may come in. A device joins with a
+one-time code and a yes from the owner:
+
+1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
+   ten minutes. A new code ends the one before it.
+2. The device sends the code to `POST /v1/devices/knock` at the door and shows the
+   number from the answer. `GET /v1/devices` then has it under `waiting`, without
+   the number.
+3. The owner types the number that the device shows in
+   `POST /v1/devices/{device}/decision`. A wrong number ends the request.
+
+A connected device can read chats, rooms, projects, models, waiting approvals and
+live events, and mark a room as read. So far it can do nothing else, with or
+without `send`, and the door has no page yet that a browser could open. A device
+ends 90 days after it joined, or after 30 days without use.
+`DELETE /v1/devices/{device}` ends it at once, with everything it has open.
+
+At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
+`connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
+browser keeps the device's secret in a cookie. It sends cookies to every port of
+the same computer name, so serve only pages that you trust from that name.
+
+The list is `devices/devices.json` in Ocean's state folder
+(`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
+device's secret, not the secret. If the file is damaged
+(`device_list_unreadable`) or from a newer Ocean
+(`device_list_from_newer_ocean`), no device is connected, the routes that need
+the list answer 503 with that code, and Ocean does not write over the file.
+Repair it, or move it away to start with an empty list.
 
 ### Health/readiness metrics — GET /metrics
 
@@ -1318,6 +1468,7 @@ Events are Server-Sent Events carrying an `EventEnvelope` with IDs and optional 
 - `tool_ended`
 - `permission_request`
 - `permission_decision`
+- `device_change`
 - `turn_finished`
 - `cancelled`
 - `error`

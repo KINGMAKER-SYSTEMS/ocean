@@ -224,7 +224,7 @@ async fn the_daemon_records_turns_and_ends_the_call_that_a_crash_left_open() {
     let folder = tempfile::tempdir().unwrap();
     let (home, project) = set_up(folder.path());
     let folder = home.join(".local/state/ocean/undo");
-    let store = UndoStore::open(&folder, Some(&home), &home.join("config")).unwrap();
+    let store = UndoStore::open(&folder, &home, &[home.join("config")]).unwrap();
 
     let mut daemon = Daemon::start(&home).await;
     let (chat, turn) = daemon.turn(&project, "tui", "change a file").await;

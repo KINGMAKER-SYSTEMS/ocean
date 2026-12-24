@@ -19,6 +19,7 @@ pub const PRIVATE_FOLDERS: &[&str] = &[
     ".claude",
     ".kube",
     ".docker",
+    ".local/state/ocean",
     "Library/Keychains",
 ];
 
@@ -69,23 +70,29 @@ pub fn is_within(path: &Path, folder: &Path) -> bool {
     })
 }
 
-/// [`PRIVATE_FOLDERS`] under one home plus the daemon's config folder, both as
+/// [`PRIVATE_FOLDERS`] under one home plus the daemon's own folders, all as
 /// listed and as resolved, so a folder that is itself a symlink is covered.
 pub struct PrivateFolders {
     folders: Vec<PathBuf>,
     #[cfg(unix)]
-    config: PathBuf,
-    /// `(device, inode)` of every file in `config`, read on first need. `None`
-    /// when part of the folder could not be read.
+    own: Vec<PathBuf>,
+    /// `(device, inode)` of every file in `own`, read on first need. `None`
+    /// when part of a folder could not be read.
     #[cfg(unix)]
-    config_files: std::sync::OnceLock<Option<HashSet<(u64, u64)>>>,
+    own_files: std::sync::OnceLock<Option<HashSet<(u64, u64)>>>,
 }
 
 impl PrivateFolders {
-    pub fn under(home: Option<&str>, config: &Path) -> Self {
-        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
-        let resolved_config = resolve_lossy(&config, |_| {});
-        let mut folders = vec![config, resolved_config.clone()];
+    pub fn under(home: Option<&Path>, own: &[PathBuf]) -> Self {
+        let mut folders: Vec<_> = own
+            .iter()
+            .map(|folder| std::path::absolute(folder).unwrap_or_else(|_| folder.clone()))
+            .collect();
+        let own: Vec<_> = folders
+            .iter()
+            .map(|folder| resolve_lossy(folder, |_| {}))
+            .collect();
+        folders.extend_from_slice(&own);
         // An unusable home is for the caller to report.
         if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok()) {
             folders.extend(PRIVATE_FOLDERS.iter().flat_map(|name| {
@@ -97,17 +104,17 @@ impl PrivateFolders {
         Self {
             folders,
             #[cfg(unix)]
-            config: resolved_config,
+            own,
             #[cfg(unix)]
-            config_files: Default::default(),
+            own_files: Default::default(),
         }
     }
 
-    /// True when `path` is another name for a file in the config folder. The
-    /// folder is only walked for a file with more than one link, and such a
-    /// file is refused if the walk fails.
+    /// True when `path` is another name for a file in one of the daemon's own
+    /// folders. They are only walked for a file with more than one link, and
+    /// such a file is refused if the walk fails.
     #[cfg(unix)]
-    pub fn is_config_hard_link(&self, path: &Path) -> bool {
+    pub fn is_own_hard_link(&self, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -115,14 +122,14 @@ impl PrivateFolders {
         if !meta.is_file() || meta.nlink() < 2 {
             return false;
         }
-        self.config_files
-            .get_or_init(|| file_ids(&self.config).ok())
+        self.own_files
+            .get_or_init(|| file_ids(&self.own).ok())
             .as_ref()
             .is_none_or(|ids| ids.contains(&(meta.dev(), meta.ino())))
     }
 
     #[cfg(not(unix))]
-    pub fn is_config_hard_link(&self, _path: &Path) -> bool {
+    pub fn is_own_hard_link(&self, _path: &Path) -> bool {
         false
     }
 
@@ -155,14 +162,14 @@ impl PrivateFolders {
     }
 }
 
-/// `(device, inode)` of every non-folder under `folder`, never following a
+/// `(device, inode)` of every non-folder under `folders`, never following a
 /// symlink. A missing entry is skipped.
 #[cfg(unix)]
-fn file_ids(folder: &Path) -> std::io::Result<HashSet<(u64, u64)>> {
+fn file_ids(folders: &[PathBuf]) -> std::io::Result<HashSet<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut ids = HashSet::new();
-    let mut pending = vec![folder.to_path_buf()];
+    let mut pending = folders.to_vec();
     while let Some(dir) = pending.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,

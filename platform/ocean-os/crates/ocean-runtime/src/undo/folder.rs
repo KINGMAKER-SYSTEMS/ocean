@@ -114,16 +114,15 @@ impl UndoStore {
             return Err(UndoError::NoRepository);
         }
 
-        let home = self.program.home.as_deref();
-        if home.is_some_and(|home| home.starts_with(&root)) {
+        let home = &self.program.home;
+        if home.starts_with(&root) {
             return Err(UndoError::Home);
         }
-        let private_folders = PrivateFolders::under(home.and_then(Path::to_str), &self.config_dir);
-        if private_folders.refuses(&root) || is_within(&root, &self.root) {
+        let private_folders = PrivateFolders::under(Some(home), &self.own);
+        if private_folders.refuses(&root) {
             return Err(UndoError::Private);
         }
-        let mut private = private_folders.below(&root);
-        private.extend(Some(self.root.clone()).filter(|store| is_within(store, &root)));
+        let private = private_folders.below(&root);
         let depth = root.components().count();
         let private = private.iter().map(|folder| {
             let folder: PathBuf = folder.components().skip(depth).collect();
@@ -366,7 +365,7 @@ impl Folder {
         if meta.len() > MAX_FILE_BYTES {
             return Err(Some(Why::TooLarge));
         }
-        if self.private_folders.is_config_hard_link(&full) {
+        if self.private_folders.is_own_hard_link(&full) {
             return Err(Some(Why::Private));
         }
         if !meta.is_file() || std::fs::File::open(&full).is_err() {

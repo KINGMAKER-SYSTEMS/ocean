@@ -29,9 +29,6 @@ impl UndoStore {
         turns: &[Uuid],
         digest: &str,
     ) -> Result<UndoPlan, Refusal> {
-        if !cfg!(unix) {
-            return Err(Refusal::Unsupported);
-        }
         let mut plan = self.plan(session, turns).await?;
         if plan.shown.digest != digest {
             return Err(Refusal::Changed);

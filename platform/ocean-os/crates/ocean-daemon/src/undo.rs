@@ -26,11 +26,12 @@ const CLEAN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// the ones that are cut off.
 const SETTLE: Duration = Duration::from_secs(5);
 
-/// Opens the store. Without it turns run as usual, and nothing is recorded.
-pub(crate) fn open(config_dir: &std::path::Path) -> Option<Arc<UndoStore>> {
+/// Opens the store. Without it turns run as usual, and nothing is recorded. It
+/// needs to know the home folder, which holds the private folders.
+pub(crate) fn open() -> Option<Arc<UndoStore>> {
     let folder = crate::device_actions::state_dir()?.join("undo");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    UndoStore::open(&folder, home.as_deref(), config_dir)
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    UndoStore::open(&folder, &home, &crate::filesystem::own_folders())
         .inspect_err(|error| tracing::warn!(%error, "what turns change is not recorded"))
         .ok()
 }

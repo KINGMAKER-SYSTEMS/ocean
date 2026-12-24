@@ -165,7 +165,7 @@ mod unix {
     }
 }
 
-/// `UndoStore::undo` refuses before it needs these.
+/// `UndoStore::open` refuses, so nothing gets here.
 #[cfg(not(unix))]
 mod other {
     use std::io::{Error, ErrorKind, Result};

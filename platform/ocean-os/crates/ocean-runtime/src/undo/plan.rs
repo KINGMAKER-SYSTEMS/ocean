@@ -42,8 +42,6 @@ pub enum Refusal {
     NotWritten(String),
     #[error("this daemon keeps no undo record")]
     Off,
-    #[error("changes cannot be taken back on this system yet")]
-    Unsupported,
     #[error(transparent)]
     Store(#[from] UndoError),
 }

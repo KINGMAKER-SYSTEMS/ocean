@@ -19,7 +19,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Clone)]
 pub(super) struct Program {
     pub(super) path: OsString,
-    pub(super) home: Option<PathBuf>,
+    pub(super) home: PathBuf,
 }
 
 pub(super) struct Git {
@@ -42,10 +42,8 @@ impl Git {
                 command.env_remove(name);
             }
         }
-        if let Some(home) = &program.home {
-            command.env("HOME", home);
-        }
-        command.env("LC_ALL", "C").arg("-C").arg(folder);
+        command.env("HOME", &program.home).env("LC_ALL", "C");
+        command.arg("-C").arg(folder);
         let git = Self {
             command,
             input: Vec::new(),
