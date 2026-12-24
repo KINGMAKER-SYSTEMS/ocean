@@ -219,6 +219,8 @@ pub(super) struct ResolvedPackage {
     fallback: Option<ocean_agent::agentdir::ModelFallback>,
     pub(super) root: std::path::PathBuf,
     pub(super) subprocess_capabilities: Vec<ocean_agent::agentdir::SubprocessCapability>,
+    /// `Some(false)` keeps the turn out of skip-all permissions.
+    pub(super) yolo: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -465,7 +467,7 @@ fn resolve_captured_package(
             .config
             .subprocess_capabilities
             .iter()
-            .map(|capability| format!("subprocess:{}", capability.effective_name())),
+            .map(ocean_agent::agentdir::SubprocessCapability::capability),
     );
 
     let instructions_layer = definition.system_prompt().map(str::to_owned);
@@ -483,6 +485,7 @@ fn resolve_captured_package(
         fallback: definition.config.fallback,
         root: definition.root,
         subprocess_capabilities: definition.config.subprocess_capabilities,
+        yolo: definition.config.yolo,
     })
 }
 
@@ -496,6 +499,7 @@ fn map_package_resolve_error(error: ocean_agent::agentdir::ResolveError) -> ApiE
         }
         ocean_agent::agentdir::ResolveError::Config(_, _)
         | ocean_agent::agentdir::ResolveError::Io(_, _) => {
+            tracing::warn!(%error, "room agent folder does not load");
             ApiError::conflict("agent_package_unavailable")
         }
     }
@@ -2615,9 +2619,7 @@ pub(super) fn apply_admission_to_control(
         .package
         .subprocess_capabilities
         .iter()
-        .filter(|capability| {
-            effective.contains(format!("subprocess:{}", capability.effective_name()).as_str())
-        })
+        .filter(|capability| effective.contains(capability.capability().as_str()))
         .cloned()
         .collect::<Vec<_>>();
     // `tools = []` must disable every tool, including declared capabilities,
@@ -3071,6 +3073,7 @@ mod tests {
             fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
+            yolo: None,
         };
         let registry = DeviceRegistry::default();
         for ambient in [
@@ -3217,6 +3220,7 @@ argv = ["status", "--requester", "{requester}"]
             fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
+            yolo: None,
         };
         let device_grant = "device:studio:status";
         package

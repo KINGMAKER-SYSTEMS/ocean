@@ -26,8 +26,8 @@ Identity comes from the path — you never write a `name`/`id` field. The nested
 2. `GET /v1/agents` — the daemon discovers it (returns name, description, model,
    skill count, subagents).
 3. Run it on a turn: `POST /v1/agent/turns` with `"agent": "researcher"` — the
-   agent's `instructions.md` drives the turn. Omit `agent` for the default
-   surface profile (unchanged).
+   agent's `instructions.md` drives the turn. A wrong name is refused. Omit
+   `agent` for the default surface profile (unchanged).
 
 Set `fallback = "none"` in an agent's `agent.toml` to forbid model
 substitutions. A list of exact model IDs or `provider/model` routes limits

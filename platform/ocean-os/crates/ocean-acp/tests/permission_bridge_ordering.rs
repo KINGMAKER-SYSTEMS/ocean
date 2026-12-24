@@ -527,8 +527,8 @@ async fn synchronous_submit_failure_does_not_hang() {
     .expect("must NOT hang on a synchronous submit failure");
 
     let err = outcome.expect_err("a 400 reject must surface as a failed turn");
-    assert!(
-        err.contains("submit failed"),
-        "failure should come from the submit arm, got: {err}"
+    assert_eq!(
+        err,
+        "submit failed: daemon rejected the turn: cwd resolves outside the session workspace"
     );
 }

@@ -44,7 +44,8 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   extension owns the worker. See the
   [protocol](../docs/specs/2026-12-03-execution-kernel-protocol.md) and run
   `cargo test --locked -p ocean-agent-sdk --test execution_kernel`.
-- SDK `AgentTurnRequest::require_named_agent` is an opt-in product-turn contract:
+- A turn whose SDK `AgentTurnRequest::agent` does not resolve is refused, never
+  run without the agent. `require_named_agent` is an opt-in addition:
   daemon admission captures a resolved nonempty exact-name tool policy; Agent
   enforces that ceiling after all tool additions and across provider fallback.
   Existing callers omit false. It requires a supporting daemon (older servers

@@ -34,6 +34,7 @@ pub use fake_tool_provider::{
     FAKE_TOOL_CALL_ID, FAKE_TOOL_CONTENT, FAKE_TOOL_MODEL, FAKE_TOOL_TARGET_PATH,
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
+pub use tool_hints::closest_names;
 pub use types::{
     tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult, AllowAllPolicy, Concurrency,
     PermissionDecision, PermissionPolicy, SteerRefusal, SteeringInbox, SteeringMessage,

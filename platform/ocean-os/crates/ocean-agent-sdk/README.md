@@ -138,10 +138,11 @@ Clients should ignore unrecognised `type` values to stay forward-compatible.
 > types are real and match the daemon; treat the transport scaffolding as a
 > sketch you adapt to your HTTP/SSE stack of choice.
 
-Integrations that rely on a named agent's exact tool ceiling must use a supporting
-daemon and send `require_named_agent: true` with `agent`. Missing/invalid/empty
-policies and subprocess declarations refuse admission; zero available matches
-refuse execution. Older daemons may ignore the additive field, so sending it is
+A turn whose `agent` does not resolve is refused. Integrations that rely on a
+named agent's exact tool ceiling must also use a supporting daemon and send
+`require_named_agent: true`. A missing name, an empty tool policy and subprocess
+declarations then refuse admission; zero available matches refuse execution.
+Older daemons may ignore the additive field, so sending it is
 not capability negotiation. The flag does not authenticate a member or isolate
 operator context. Existing clients default to `false`.
 
