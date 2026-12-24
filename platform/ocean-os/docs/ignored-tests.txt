@@ -11,18 +11,30 @@
 
 crates/ocean-agent/src/lib.rs::live_catalog_models_complete_tool_free_prompt Asks every configured model on real accounts, which costs money.
 crates/ocean-agent/src/lib.rs::live_edited_history_still_completes_with_replayed_thinking Asks one Claude model twice on a real account, which costs money.
+crates/ocean-browser/tests/files_and_responses.rs::a_chat_with_no_room_left_gets_no_more_files Starts a real Chrome.
+crates/ocean-browser/tests/files_and_responses.rs::a_download_is_there_by_path_for_its_own_chat_only Starts a real Chrome.
+crates/ocean-browser/tests/files_and_responses.rs::answers_of_every_tab_are_kept_when_the_page_has_moved_on Starts a real Chrome.
+crates/ocean-browser/tests/files_and_responses.rs::what_a_page_leaves_behind_is_not_loading_for_ever Starts a real Chrome.
+crates/ocean-browser/tests/smoke.rs::a_closed_browser_forgets_what_it_captured Starts a real Chrome.
 crates/ocean-browser/tests/smoke.rs::a_key_press_never_types_its_name Starts a real Chrome.
 crates/ocean-browser/tests/smoke.rs::a_ref_clicks_its_own_element_or_nothing Starts a real Chrome.
 crates/ocean-browser/tests/smoke.rs::a_screenshot_fits_and_shows_the_scrolled_view Starts a real Chrome.
 crates/ocean-browser/tests/smoke.rs::a_small_model_gets_a_shorter_read_that_says_so Starts a real Chrome.
 crates/ocean-browser/tests/smoke.rs::navigate_and_screenshot Starts a real Chrome and opens a public web page.
 crates/ocean-browser/tests/smoke.rs::read_page_finds_link Starts a real Chrome.
+crates/ocean-browser/tests/smoke.rs::the_next_ocean_ends_the_chrome_of_a_killed_one Starts a real Chrome.
+crates/ocean-browser/tests/whole_page.rs::a_long_page_is_read_to_its_end_and_searched Starts a real Chrome.
+crates/ocean-browser/tests/whole_page.rs::clicks_reach_frames_that_are_scaled_or_turned Starts a real Chrome.
+crates/ocean-browser/tests/whole_page.rs::frames_that_were_not_read_are_named Starts a real Chrome.
+crates/ocean-browser/tests/whole_page.rs::text_and_clicks_reach_every_frame_and_shadow_root Starts a real Chrome.
+crates/ocean-browser/tests/whole_page.rs::two_tabs_are_used_side_by_side Starts a real Chrome.
 crates/ocean-daemon/tests/soak_faults.rs::long_soak Runs for 8 hours or more.
 crates/ocean-hands/tests/gate_backtracking.rs::every_deny_pattern_stays_linear_on_adversarial_repeats Times every pattern for up to ten minutes; needs a release build.
 crates/ocean-hands/tests/macos_e2e.rs::how_long_a_step_takes Prints times and checks nothing; takes over the mouse of a Mac.
 crates/ocean-longhouse/src/prepare.rs::real_skill_libraries_parse Reads the skill libraries in the home folder of whoever runs it.
 crates/ocean-lsp/tests/lsp_e2e.rs::real_rust_analyzer_smoke Needs rust-analyzer, which the pinned toolchain does not install.
 crates/ocean-protocol/tests/local_timing_probe.rs::probe_real_local_model Times a real local model server, on a computer that does nothing else.
+crates/ocean-runtime/src/tools/browser/contract_cases.rs::every_browser_answers_alike Starts real, visible Chromes.
 crates/ocean-runtime/src/tools/browser/delta.rs::actions_report_what_they_changed_in_a_real_browser Starts a real Chrome.
 crates/ocean-runtime/src/tools/browser/mod.rs::browser_tools_drive_the_leased_browser_and_release_it Starts a real Chrome.
 crates/ocean-runtime/tests/search_parity.rs::real_folder Replays a private list of searches on a folder of your choice.
