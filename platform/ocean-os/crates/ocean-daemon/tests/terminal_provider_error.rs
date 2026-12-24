@@ -57,7 +57,7 @@ async fn upstream_response(failure: Failure, call: usize, request: Value) -> Res
         }
         Failure::RateLimit => (
             StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", "0")],
+            [("Retry-After-Ms", "1")],
             Json(json!({"error": {"code": "1302", "message": "fixture rate limit"}})),
         )
             .into_response(),

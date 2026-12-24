@@ -1483,7 +1483,7 @@ fn count_real_user_messages(messages: &[Message]) -> usize {
     messages
         .iter()
         .filter(|message| match message {
-            Message::User { content, .. } => {
+            Message::User { content, .. } if !message.is_runtime_note() => {
                 let text = content
                     .iter()
                     .filter_map(|c| c.as_text())
@@ -1504,7 +1504,7 @@ fn count_real_user_messages(messages: &[Message]) -> usize {
 /// [`truncate_title`]'s whitespace-squash would otherwise erase.
 fn first_user_raw(messages: &[Message]) -> Option<String> {
     messages.iter().find_map(|message| match message {
-        Message::User { content, .. } => content
+        Message::User { content, .. } if !message.is_runtime_note() => content
             .iter()
             .find_map(|content| content.as_text().map(str::to_string)),
         _ => None,
@@ -1896,9 +1896,9 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
 
 fn sync_message_is_projectable(message: &Message) -> bool {
     let content = match message {
-        Message::User { content, .. } => content,
+        Message::User { content, .. } if !message.is_runtime_note() => content,
         Message::Assistant(assistant) => &assistant.content,
-        Message::ToolResult(_) => return false,
+        Message::User { .. } | Message::ToolResult(_) => return false,
     };
     content.iter().any(|block| match block {
         Content::Text { text } => !text.is_empty(),
@@ -2026,8 +2026,14 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
             // Persisted user bodies carry the fully composed prompt (surface flag
             // + injected steering blocks + the user's words); render only the
             // user's words (TASK-50). Applied to every user turn, not just the
-            // first — the advisory is injected per turn.
-            let composed = text_from_content(content);
+            // first — the advisory is injected per turn. A runtime note holds
+            // none of them; its entry stays, without text, because an entry's
+            // index is its message's index.
+            let composed = if message.is_runtime_note() {
+                String::new()
+            } else {
+                text_from_content(content)
+            };
             SessionTranscriptEntry {
                 role: "user".into(),
                 timestamp_ms: Some(*timestamp),
@@ -2397,6 +2403,65 @@ mod history_search_tests {
                 .is_empty(),
             "provider thinking must not enter history search"
         );
+    }
+
+    /// A runtime note stays a row of the session, so every row after it keeps
+    /// its index, but it is nobody's message.
+    #[test]
+    fn a_runtime_note_keeps_its_row_and_is_never_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(vec![
+            Message::runtime_note("3 more rounds."),
+            Message::user_text("[TUI] Sail to the harbor."),
+            assistant_text("Casting off.", 2),
+            Message::runtime_note("1 more round."),
+            assistant_text("We reached the harbor.", 3),
+        ]);
+        save(tmp.path(), &session).unwrap();
+
+        assert_eq!(session_display_title(&session), "Sail to the harbor.");
+        assert_eq!(count_real_user_messages(&session.messages), 1);
+        assert_eq!(search_history(tmp.path(), "more round", 20).unwrap(), []);
+        let mut found: Vec<_> = search_history(tmp.path(), "harbor", 20)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.hit_id)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [format!("{}:1", session.id), format!("{}:4", session.id)]
+        );
+
+        let sync = session_sync_snapshot(&session);
+        let synced: Vec<_> = sync.transcript.iter().map(|row| &*row.text).collect();
+        assert_eq!(
+            synced,
+            [
+                "Sail to the harbor.",
+                "Casting off.",
+                "We reached the harbor."
+            ]
+        );
+        assert_eq!(sync.truncated_messages, 0);
+
+        let detail = session_detail(session);
+        let rows: Vec<_> = detail
+            .transcript
+            .iter()
+            .map(|row| (&*row.role, &*row.text))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("user", ""),
+                ("user", "Sail to the harbor."),
+                ("assistant", "Casting off."),
+                ("user", ""),
+                ("assistant", "We reached the harbor."),
+            ]
+        );
+        assert_eq!(detail.messages.len(), rows.len());
     }
 
     #[test]
