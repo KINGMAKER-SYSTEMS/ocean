@@ -39,6 +39,8 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
+use crate::permission::PermissionDetail;
+
 /// SSE tail connection state for the live indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TailState {
@@ -3286,6 +3288,11 @@ pub struct RoomRunPermission {
     #[serde(default)]
     pub tool: String,
     pub tool_label: String,
+    /// Only a person who saw `details` may allow this one.
+    #[serde(default)]
+    pub person_required: bool,
+    #[serde(default)]
+    pub details: Vec<PermissionDetail>,
 }
 
 /// Mirrors the immutable draft version in `ocean_core::RoomMailDraftCard`.
@@ -3348,7 +3355,8 @@ const UNREACHABLE: &str = "Ocean could not reach the room service.";
 
 /// The decision body for one pending permission. It names the exact request
 /// the owner saw (`permission_id` + `tool`), so the daemon refuses it with 409
-/// once that request is stale instead of applying it to a later one.
+/// once that request is stale instead of applying it to a later one. An allow of
+/// a call that needs a person says `by_person`: the card showed its details.
 pub fn run_permission_body(permission: &RoomRunPermission, allow: bool) -> String {
     let mut body = serde_json::json!({
         "permission_id": permission.permission_id,
@@ -3356,6 +3364,9 @@ pub fn run_permission_body(permission: &RoomRunPermission, allow: bool) -> Strin
     });
     if !permission.tool.is_empty() {
         body["tool"] = serde_json::Value::String(permission.tool.clone());
+    }
+    if allow && permission.person_required {
+        body["by_person"] = true.into();
     }
     body.to_string()
 }
@@ -5481,6 +5492,8 @@ mod tests {
             permission_id: "7c1d2f9e-1111-4222-8333-944445555666".into(),
             tool: "bash".into(),
             tool_label: "bash cargo test".into(),
+            person_required: false,
+            details: vec![],
         };
         let allow: serde_json::Value =
             serde_json::from_str(&run_permission_body(&permission, true)).unwrap();
@@ -5496,6 +5509,15 @@ mod tests {
             serde_json::from_str(&run_permission_body(&permission, false)).unwrap();
         assert_eq!(deny["decision"], "deny");
         assert_eq!(deny["permission_id"], permission.permission_id.as_str());
+        let marked = RoomRunPermission {
+            person_required: true,
+            ..permission
+        };
+        for allow in [true, false] {
+            let body: serde_json::Value =
+                serde_json::from_str(&run_permission_body(&marked, allow)).unwrap();
+            assert_eq!(body["by_person"] == true, allow);
+        }
         // A card from an older daemon carries no tool name; the id still binds.
         let legacy: RoomRunPermission = serde_json::from_value(serde_json::json!({
             "permission_id": "p1",

@@ -1,6 +1,11 @@
 //! Real HTTP body failures must remain transport errors, not malformed content,
-//! and an error sent inside a stream has the type of a refused request.
+//! an error sent inside a stream has the type of a refused request, and a
+//! refused request is sent again after the wait its server states.
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use futures::StreamExt;
+use ocean_protocol::retry::{RetryConfig, RetryObserver};
 use ocean_protocol::{
     stream_simple, AssistantMessageEvent, Context, Error, FailureClass, Model, StreamOptions,
 };
@@ -10,6 +15,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Answer one request with an SSE `body`, declared `missing` bytes longer than
 /// it is.
 async fn answer(listener: tokio::net::TcpListener, body: &[u8], missing: usize) {
+    let head = "200 OK\r\nContent-Type: text/event-stream";
+    respond(&listener, head, body, missing).await;
+}
+
+/// Answer one request with a status and headers, and a `body` declared
+/// `missing` bytes longer than it is.
+async fn respond(listener: &tokio::net::TcpListener, head: &str, body: &[u8], missing: usize) {
     let (mut socket, _) = listener.accept().await.unwrap();
     // Consume the full request before closing, avoiding a reset caused
     // by unread request data rather than the intended truncated body.
@@ -35,9 +47,13 @@ async fn answer(listener: tokio::net::TcpListener, body: &[u8], missing: usize) 
         }
     }
     let length = body.len() + missing;
-    socket.write_all(format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-    ).as_bytes()).await.unwrap();
+    socket
+        .write_all(
+            format!("HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
     socket.write_all(body).await.unwrap();
     socket.shutdown().await.unwrap();
 }
@@ -87,12 +103,53 @@ async fn sse_transport_and_utf8_errors_keep_their_class_for_every_provider() {
                 }
                 assert!(stream.next().await.is_none());
             };
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(server, probe);
             })
             .await
             .expect("local SSE fixture timed out");
         }
+    }
+}
+
+#[tokio::test]
+async fn every_provider_waits_as_long_as_a_refusal_states() {
+    for model in [
+        Model::anthropic_claude_sonnet_4_6(),
+        Model::openai_gpt_4o_mini(),
+        Model::codex("fixture", 8192, 1024),
+        Model::gemini_2_0_flash(),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&delays);
+        let options = StreamOptions {
+            api_key: Some("synthetic-key".into()),
+            base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            // The back-off alone outlasts the test.
+            retry_config: Some(RetryConfig {
+                max_attempts: 2,
+                base_delay: Duration::from_secs(60),
+                max_delay: Duration::from_secs(60),
+            }),
+            retry_observer: Some(RetryObserver::new(move |notice| {
+                seen.lock().unwrap().push(notice.delay_ms);
+            })),
+            ..Default::default()
+        };
+        let server = async {
+            let refusal = "429 Too Many Requests\r\nRetry-After-Ms: 5";
+            respond(&listener, refusal, b"slow down", 0).await;
+            respond(&listener, "200 OK", b"", 0).await;
+        };
+        let probe = async { stream_simple(&model, &Context::default(), &options).await };
+        let opened = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server, probe).1.map(drop)
+        })
+        .await
+        .expect("the stated wait is short");
+        opened.unwrap_or_else(|error| panic!("{}: {error:?}", model.api));
+        assert_eq!(*delays.lock().unwrap(), [5], "{}", model.api);
     }
 }
 
@@ -115,7 +172,7 @@ async fn collect(model: &Model, frames: &[Value]) -> Vec<Result<AssistantMessage
             .collect()
             .await
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(answer(listener, body.as_bytes(), 0), probe).1
     })
     .await

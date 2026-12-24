@@ -31,6 +31,9 @@ tokio.workspace = true
 toml.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 ocean-runtime.workspace = true
 tempfile = "3"

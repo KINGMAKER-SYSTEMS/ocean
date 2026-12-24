@@ -40,6 +40,10 @@ and [`run-tauri.sh`](../run-tauri.sh).
 - [`native-events.test.mjs`](native-events.test.mjs) —
   `node --test scripts/native-events.test.mjs` tests native event registration,
   readiness and replay ordering, and cleanup using mocked Tauri APIs.
+- [`social-cards.test.mjs`](social-cards.test.mjs) —
+  `node scripts/social-cards.test.mjs` runs the page script from `index.html`
+  against a small fake page and checks the elements of the agent's TikTok,
+  Instagram and map cards.
 - [`sw-wasm-magic.test.mjs`](sw-wasm-magic.test.mjs) —
   `node scripts/sw-wasm-magic.test.mjs` tests service-worker WASM integrity checks.
 - [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —

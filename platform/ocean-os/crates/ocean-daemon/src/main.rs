@@ -28,13 +28,13 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    classify_session, is_interactive_session, CompactResponse, EventEnvelope, HealthResponse,
-    OceanEvent, PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
-    PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
-    ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
-    RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
-    SessionDetail, SessionId, SessionKind, SessionResponse, SessionRunState, SteeringOutcome,
-    SteeringOutcomeStatus,
+    classify_session, clients, is_interactive_session, CompactResponse, EventEnvelope,
+    HealthResponse, OceanEvent, PermissionControlResponse,
+    PermissionDecision as PermissionDecisionBody, PermissionDecisionRequest, PermissionId,
+    PermissionMode, PermissionStatus, PermissionsResponse, ProjectRef, PromptRequest,
+    RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
+    RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
+    SessionKind, SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -785,7 +785,10 @@ struct DaemonPermissionPolicy {
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
-type PermissionWaitHook = Arc<dyn Fn(Option<(PermissionId, &str, &Value)>) + Send + Sync>;
+type PermissionWaitHook = Arc<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
+
+/// How long a call that needs a person waits for one before it is denied.
+const PERSON_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Parse a `Last-Event-ID` SSE reconnect header (RFC: EventSource sets it to the
 /// last `id:` it saw) into a `Uuid`. Returns `None` when absent or unparseable.
@@ -2489,6 +2492,8 @@ struct HealthEnvelope {
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Level of client names this daemon knows (`ocean_core::clients`).
+    clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
     /// `HealthResponse` clients keep parsing. Lets a voice client show
     /// "voice unavailable: <reason>" before the user speaks instead of
@@ -2581,6 +2586,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
         release: release_version().map(str::to_owned),
@@ -3303,6 +3309,7 @@ async fn permission_decision(
                 ok: false,
                 permission_id,
                 message: "permission id mismatch between path and body".into(),
+                error: None,
             }),
         );
     }
@@ -3311,19 +3318,23 @@ async fn permission_decision(
         permission_id,
         decision.decision,
         decision.decision_token.as_deref(),
+        decision.by_person,
     )
     .await;
     (status, Json(body))
 }
 
 /// Verify `decision_token` against the pending waiter, release it with
-/// `decision`, and record the result. Shared by the generic decision route and
-/// the room run route (team-platform P4), so both keep one authority.
+/// `decision`, and record the result. A call that needs a person keeps waiting
+/// unless `by_person` says one allowed it, and is allowed one time only. Shared
+/// by the generic decision route and the room run route (team-platform P4), so
+/// both keep one authority.
 pub(crate) async fn resolve_permission_waiter(
     state: &AppState,
     permission_id: PermissionId,
     decision: PermissionDecisionBody,
     decision_token: Option<&str>,
+    by_person: bool,
 ) -> (StatusCode, PermissionControlResponse) {
     // OCEAN-185 (P0): verify the per-turn secret BEFORE consuming the waiter, so
     // an attacker who sniffed the broadcast `permission_id` off /v1/events but
@@ -3344,6 +3355,7 @@ pub(crate) async fn resolve_permission_waiter(
                         ok: false,
                         permission_id,
                         message: "permission request not found or already handled".into(),
+                        error: None,
                     },
                 );
             }
@@ -3363,31 +3375,34 @@ pub(crate) async fn resolve_permission_waiter(
                                 message: "forbidden: missing or invalid decision token; this \
                                     decision was not authorized by the turn's submitter"
                                     .into(),
+                                error: None,
                             },
                         );
                     }
                 }
+                // Nobody saw what this would allow, or it would also allow
+                // later calls that nobody has seen yet.
+                let unseen = match decision {
+                    PermissionDecisionBody::Allow => !by_person,
+                    PermissionDecisionBody::AllowSession => true,
+                    PermissionDecisionBody::Deny { .. } => false,
+                };
+                if waiter.status.person_required && unseen {
+                    return (
+                        StatusCode::CONFLICT,
+                        PermissionControlResponse {
+                            ok: false,
+                            permission_id,
+                            message: "A person has to answer this. Update or reload Ocean on \
+                                this screen, then answer it there."
+                                .into(),
+                            error: Some("needs_person".into()),
+                        },
+                    );
+                }
             }
         }
     }
-
-    let waiter = {
-        let mut permissions = state.permissions.write().await;
-        permissions.remove(&permission_id)
-    };
-
-    let Some(mut waiter) = waiter else {
-        // Lost a race: the waiter was resolved/cancelled between our verify and
-        // our remove. Treat as already-handled.
-        return (
-            StatusCode::NOT_FOUND,
-            PermissionControlResponse {
-                ok: false,
-                permission_id,
-                message: "permission request not found or already handled".into(),
-            },
-        );
-    };
 
     let agent_decision = match decision {
         PermissionDecisionBody::Allow => AgentPermissionDecision::Allow,
@@ -3402,12 +3417,58 @@ pub(crate) async fn resolve_permission_waiter(
         },
     };
 
+    if !release_permission_waiter(
+        &state.events,
+        &state.permissions,
+        &state.requests,
+        permission_id,
+        agent_decision,
+    )
+    .await
+    {
+        // Lost a race: the waiter was resolved/cancelled between our verify and
+        // our remove. Treat as already-handled.
+        return (
+            StatusCode::NOT_FOUND,
+            PermissionControlResponse {
+                ok: false,
+                permission_id,
+                message: "permission request not found or already handled".into(),
+                error: None,
+            },
+        );
+    }
+
+    (
+        StatusCode::OK,
+        PermissionControlResponse {
+            ok: true,
+            permission_id,
+            message: "permission decision recorded and waiter released".into(),
+            error: None,
+        },
+    )
+}
+
+/// Give a waiting call its decision, record it, and tell every screen. False
+/// when something else already settled the call.
+async fn release_permission_waiter(
+    events: &EventBus,
+    permissions: &PermissionRegistry,
+    requests: &RequestRegistry,
+    permission_id: PermissionId,
+    agent_decision: AgentPermissionDecision,
+) -> bool {
+    let Some(mut waiter) = permissions.write().await.remove(&permission_id) else {
+        return false;
+    };
+
     if let Some(sender) = waiter.sender.take() {
         let _ = sender.send(agent_decision.clone());
     }
 
     update_request_permission_result(
-        &state.requests,
+        requests,
         waiter.status.request_id,
         permission_id,
         agent_decision.clone(),
@@ -3415,7 +3476,7 @@ pub(crate) async fn resolve_permission_waiter(
     .await;
 
     emit(
-        &state.events,
+        events,
         waiter.status.session_id,
         Some(waiter.status.request_id),
         Some(permission_id),
@@ -3434,15 +3495,7 @@ pub(crate) async fn resolve_permission_waiter(
             },
         },
     );
-
-    (
-        StatusCode::OK,
-        PermissionControlResponse {
-            ok: true,
-            permission_id,
-            message: "permission decision recorded and waiter released".into(),
-        },
-    )
+    true
 }
 
 fn build_prompt_control(
@@ -3557,7 +3610,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
 
-        self.request_permission(tool_name, args).await
+        self.request_permission(tool_name, args, false).await
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
@@ -3566,19 +3619,28 @@ impl PermissionPolicy for DaemonPermissionPolicy {
                 reason: "explicit approval requires a submitter decision token".into(),
             };
         }
-        self.request_permission(tool_name, preview).await
+        self.request_permission(tool_name, preview, true).await
     }
 }
 
 impl DaemonPermissionPolicy {
-    async fn request_permission(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
+    async fn request_permission(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        person_required: bool,
+    ) -> AgentPermissionDecision {
         // OCEAN-21: within one turn, an identical tool+args combination must map
         // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
         // agent retrying after a failure) otherwise mints a fresh id and shows a
         // duplicate approval in the UI. Reuse the original id for identical
-        // tool+args; only the first occurrence allocates a new one.
+        // tool+args; only the first occurrence allocates a new one. A call that
+        // needs a person always gets a new id, so an Allow for an earlier
+        // question cannot meet a later one.
         let dedupe_key = (tool_name.to_string(), permission_args_hash(args));
-        let permission_id = {
+        let permission_id = if person_required {
+            PermissionId::new_v4()
+        } else {
             let mut seen = self
                 .seen_permissions
                 .lock()
@@ -3594,6 +3656,7 @@ impl DaemonPermissionPolicy {
             reason: reason.clone(),
             args: args.clone(),
             created_at: Utc::now(),
+            person_required,
         };
         let (tx, rx) = oneshot::channel();
 
@@ -3655,10 +3718,11 @@ impl DaemonPermissionPolicy {
                 tool: status.tool.clone(),
                 reason,
                 args: status.args.clone(),
+                person_required,
             },
         );
         if let Some(hook) = &self.wait_hook {
-            hook(Some((permission_id, tool_name, args)));
+            hook(Some(&status));
         }
 
         let cancelled = || {
@@ -3672,7 +3736,7 @@ impl DaemonPermissionPolicy {
         let (decision, lifecycle_resolution) = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => cancelled(),
-            decision = rx => {
+            decision = self.answer(permission_id, rx, person_required) => {
                 // cancel_request sets the token before releasing the synthetic
                 // deny waiter. Even if both become ready in one scheduler turn,
                 // cancellation is the deterministic lifecycle authority.
@@ -3750,6 +3814,34 @@ impl DaemonPermissionPolicy {
         } else {
             decision
         }
+    }
+
+    /// The answer to a waiting call. One that needs a person is denied when
+    /// nobody answers it within [`PERSON_ANSWER_LIMIT`].
+    async fn answer(
+        &self,
+        permission_id: PermissionId,
+        mut rx: oneshot::Receiver<AgentPermissionDecision>,
+        person_required: bool,
+    ) -> Result<AgentPermissionDecision, oneshot::error::RecvError> {
+        if person_required {
+            if let Ok(answer) = tokio::time::timeout(PERSON_ANSWER_LIMIT, &mut rx).await {
+                return answer;
+            }
+            release_permission_waiter(
+                &self.events,
+                &self.permissions,
+                &self.requests,
+                permission_id,
+                AgentPermissionDecision::Deny {
+                    reason: "nobody answered in ten minutes".into(),
+                },
+            )
+            .await;
+        }
+        // Whoever released the waiter first filled the channel, so an answer
+        // that came just before the limit still stands.
+        rx.await
     }
 }
 
@@ -7127,21 +7219,6 @@ pub(crate) async fn agent_turn_admission(
         session_id = %session_id
     );
 
-    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
-    // the turn. Memory is registered globally; stream rules and rich context
-    // remain unwired and therefore are not claimed by this effective bundle.
-    let harness_profile = harness_profile::HarnessProfile::from_client_type(client_type.as_deref());
-    let harness_caps = harness_profile.effective_capabilities();
-    tracing::debug!(
-        client_type = client_type.as_deref().unwrap_or("<none>"),
-        ?harness_profile,
-        hashline_edits = harness_caps.hashline_edits,
-        artifact_spill = harness_caps.artifact_spill,
-        code_intelligence = harness_caps.code_intelligence,
-        command_output_minimization = harness_caps.command_output_minimization,
-        "agent_turn: resolved effective harness profile"
-    );
-
     // Session↔workspace binding (OCEAN-52) + resume cwd selection (OCEAN-55).
     //
     // A NEW session (`is_new_session`) legitimately sets its own cwd: the
@@ -7189,26 +7266,48 @@ pub(crate) async fn agent_turn_admission(
     // selection and truthful `TurnStarted` announcement happen after the named
     // agent has resolved, when every precedence input is available.
     let (global_provider, global_model) = state.runtime.current_model();
-    // Session-config RPC v1: a positive config revision proves an explicit pin,
-    // so a pin remains authoritative even when it equals the global model.
-    // Revision-zero records preserve the prior model-difference fallback.
-    let session_model: Option<String> = if is_new_session {
+    let session_config = if is_new_session {
         None
     } else {
         let runtime = state.runtime.clone();
-        let global_model = global_model.clone();
         tokio::task::spawn_blocking(move || {
             runtime
                 .session_model_config_optional(core_sid(session_id))
                 .ok()
                 .flatten()
-                .filter(|config| config.is_session_pinned(&global_model))
-                .map(|config| config.model_spec())
         })
         .await
         .ok()
         .flatten()
     };
+    // Session-config RPC v1: a positive config revision proves an explicit pin,
+    // so a pin remains authoritative even when it equals the global model.
+    // Revision-zero records preserve the prior model-difference fallback.
+    let session_model = session_config
+        .as_ref()
+        .filter(|config| config.is_session_pinned(&global_model))
+        .map(|config| config.model_spec());
+
+    // The client this turn runs as. The runtime settles the chat's name and text
+    // by the same rule, so `client_type` stays the sender.
+    let runs_as = match &session_config {
+        Some(config) => clients::turn_client(config.client_type.as_deref(), client_type.as_deref()),
+        None => client_type.as_deref(),
+    };
+    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
+    // the turn. Memory is registered globally; stream rules and rich context
+    // remain unwired and therefore are not claimed by this effective bundle.
+    let harness_profile = clients::client(runs_as).harness;
+    let harness_caps = harness_profile::effective_capabilities(harness_profile);
+    tracing::debug!(
+        client_type = client_type.as_deref().unwrap_or("<none>"),
+        ?harness_profile,
+        hashline_edits = harness_caps.hashline_edits,
+        artifact_spill = harness_caps.artifact_spill,
+        code_intelligence = harness_caps.code_intelligence,
+        command_output_minimization = harness_caps.command_output_minimization,
+        "agent_turn: resolved effective harness profile"
+    );
 
     let guided_prompt = apply_turn_guidance(guidance.as_deref(), &prompt);
 
@@ -7272,7 +7371,7 @@ pub(crate) async fn agent_turn_admission(
     // travels as an agent model, so one that can't run falls back to the global
     // model instead of leaving the speaker with an error.
     let agent_model = agent_model.or_else(|| {
-        voice_default_model(client_type.as_deref(), &state.roles)
+        voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
             .map(str::to_string)
     });
@@ -8040,7 +8139,8 @@ pub(crate) async fn agent_turn_admission(
         }
     });
 
-    let structural_edits = harness_profile.structural_edits(
+    let structural_edits = harness_profile::structural_edits(
+        harness_profile,
         client_context
             .as_ref()
             .is_some_and(|ctx| ctx.structural_edit_previews),
@@ -10859,12 +10959,18 @@ fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
     }
 }
 
+/// Whether a transcript entry begins a turn. A `user`-role entry with neither
+/// text nor an image is a note the runtime wrote into a running turn.
+fn begins_turn(entry: &ocean_core::SessionTranscriptEntry) -> bool {
+    entry.role == "user" && !(entry.text.is_empty() && entry.images.is_empty())
+}
+
 /// Derive the SDK `AgentTurn` list from a persisted session transcript.
 ///
 /// A "turn" is one operator instruction plus its execution. The transcript
-/// records messages by role; each `user`-role entry begins a turn whose prompt
-/// is that entry's text. The turn is considered completed once the session is
-/// no longer running. Returned newest-first to match the documented contract.
+/// records messages by role; each entry that [`begins_turn`] gives a turn whose
+/// prompt is that entry's text. The turn is considered completed once the session
+/// is no longer running. Returned newest-first to match the documented contract.
 fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec<AgentTurn> {
     let sid = sdk_sid(session.id);
     let session_running = matches!(
@@ -10876,7 +10982,7 @@ fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec
     let user_entries: Vec<&ocean_core::SessionTranscriptEntry> = session
         .transcript
         .iter()
-        .filter(|e| e.role == "user")
+        .filter(|entry| begins_turn(entry))
         .collect();
     let last_idx = user_entries.len().saturating_sub(1);
     let mut turns: Vec<AgentTurn> = user_entries
@@ -10940,10 +11046,10 @@ fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec
         // or a text match (prompts may repeat). Never relabel another turn.
         let accepted_index = marker.accepted_user_boundary.and_then(|boundary| {
             let index = boundary.checked_sub(1)?;
-            (session.transcript.get(index)?.role == "user").then(|| {
+            begins_turn(session.transcript.get(index)?).then(|| {
                 session.transcript[..index]
                     .iter()
-                    .filter(|entry| entry.role == "user")
+                    .filter(|entry| begins_turn(entry))
                     .count()
             })
         });
@@ -12239,6 +12345,7 @@ mod tests {
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
                 created_at,
+                person_required: false,
             },
             sender: None,
             decision_token: None,
@@ -12254,6 +12361,7 @@ mod tests {
             reason: "permission required for write".into(),
             args: json!({"path": "src/lib.rs"}),
             created_at: Utc::now(),
+            person_required: false,
         }
     }
 
@@ -14648,6 +14756,7 @@ mod tests {
                 tool: "write".into(),
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
+                person_required: false,
             },
         );
         emit(
@@ -14933,6 +15042,7 @@ mod tests {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             owning_project: None,
         }
     }
@@ -15022,6 +15132,45 @@ mod tests {
             serde_json::to_value(&again[1]).unwrap(),
             serde_json::to_value(turn).unwrap()
         );
+    }
+
+    #[test]
+    fn turns_from_detail_gives_a_runtime_note_no_turn_of_its_own() {
+        // A note in the first turn shifts the second turn's saved row by one.
+        let mut detail = interrupted_detail_fixture();
+        detail
+            .transcript
+            .insert(1, transcript_entry("user", "", 1_500));
+        detail.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(4);
+        let marker = detail.durable_turn.clone().unwrap();
+        let turns = turns_from_detail(&detail, &[]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, AgentTurnId(marker.request_id));
+        assert_eq!(turns[0].prompt, marker.prompt);
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[1].prompt, "first ask");
+        assert_eq!(turns[1].status, AgentTurnStatus::Completed);
+
+        // A marker that points at the note replaces no turn.
+        detail.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(2);
+        let turns = turns_from_detail(&detail, &[]);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].id, AgentTurnId(marker.request_id));
+        assert_eq!(turns[1].prompt, "second ask");
+
+        // A note as the newest row leaves the running turn the real one.
+        let mut running = detail_fixture(SessionRunState::Running);
+        running.transcript.push(transcript_entry("user", "", 4_500));
+        let turns = turns_from_detail(&running, &[]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].prompt, "second ask");
+        assert_eq!(turns[0].status, AgentTurnStatus::Running);
+
+        // An image sent without words is still a turn.
+        running.transcript[4].images = vec![ocean_core::ImageMeta {
+            mime_type: "image/png".into(),
+        }];
+        assert_eq!(turns_from_detail(&running, &[]).len(), 3);
     }
 
     #[test]
@@ -20611,7 +20760,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let mut state = isolated_room_fixture_state(&tmp);
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
-        std::env::set_var("OCEAN_YOLO", "0");
+        let _approvals_on = yolo_settings::YoloEnvHere::set("0");
         let file = tmp.path().join("written.txt");
         Arc::get_mut(&mut state.runtime)
             .expect("runtime not yet shared")
@@ -21342,6 +21491,7 @@ esac
                     reason: "permission required for write".into(),
                     args: json!({"path": "src/lib.rs"}),
                     created_at: Utc::now(),
+                    person_required: false,
                 },
                 sender: Some(tx),
                 decision_token: token,
@@ -21364,6 +21514,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21399,6 +21550,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(ocean_core::mint_decision_token()), // different secret
+            by_person: false,
         };
         let (status, _resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21425,6 +21577,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token),
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21503,6 +21656,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21513,6 +21667,167 @@ esac
             rx.await.expect("decision delivered"),
             AgentPermissionDecision::Allow
         ));
+    }
+
+    /// A skip-all policy for a turn that holds `token` and asks in `state`.
+    fn asking_policy(state: &AppState, token: &str) -> DaemonPermissionPolicy {
+        DaemonPermissionPolicy {
+            events: state.events.clone(),
+            permissions: state.permissions.clone(),
+            requests: state.requests.clone(),
+            ..gating_policy_with_token(true, Some(token.into()))
+        }
+    }
+
+    /// The question the turn is waiting on, once it has been asked.
+    async fn asked(state: &AppState) -> PermissionStatus {
+        loop {
+            if let Some(waiter) = state.permissions.read().await.values().next() {
+                return waiter.status.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// An always-ask call waits on, whatever software answers, until a person
+    /// allows it. That Allow is for one call: the same call asks again under a
+    /// new id. A deny needs no person.
+    #[tokio::test]
+    async fn an_always_ask_call_is_allowed_only_by_a_person_and_only_once() {
+        let state = permission_test_state();
+        let policy = Arc::new(asking_policy(&state, "token"));
+        let ask = || {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await })
+        };
+        let decide = |permission_id, decision, by_person| {
+            permission_decision(
+                State(state.clone()),
+                Path(permission_id),
+                Json(PermissionDecisionRequest {
+                    permission_id,
+                    decision,
+                    decision_token: Some("token".into()),
+                    by_person,
+                }),
+            )
+        };
+
+        let check = ask();
+        let first = asked(&state).await;
+        assert!(first.person_required);
+        for (decision, by_person) in [
+            (PermissionDecisionBody::Allow, false),
+            (PermissionDecisionBody::AllowSession, false),
+            (PermissionDecisionBody::AllowSession, true),
+        ] {
+            let (status, Json(answer)) = decide(first.permission_id, decision, by_person).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(answer.error.as_deref(), Some("needs_person"));
+            assert!(answer.message.starts_with("A person has to answer this."));
+            assert_eq!(asked(&state).await.permission_id, first.permission_id);
+            assert!(!check.is_finished());
+        }
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(check.await.unwrap(), AgentPermissionDecision::Allow);
+
+        let check = ask();
+        let second = asked(&state).await;
+        assert_ne!(second.permission_id, first.permission_id);
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!check.is_finished());
+        let deny = PermissionDecisionBody::Deny { reason: None };
+        let (status, _) = decide(second.permission_id, deny, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny { .. }
+        ));
+    }
+
+    /// Nobody is there: the call is denied after ten minutes, and the same
+    /// event as for an ordinary answer closes the cards that show it.
+    #[tokio::test(start_paused = true)]
+    async fn an_always_ask_call_nobody_answers_is_denied_after_ten_minutes() {
+        let state = permission_test_state();
+        let room = RoomKey::new("nobody-home");
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Nobody home", None, Utc::now())
+        })
+        .unwrap();
+        let run = room_agent_runs::RunTracker::start(
+            state.clone(),
+            room,
+            "helper",
+            AgentSessionId::new_v4(),
+            Uuid::new_v4(),
+            Some(1),
+            Some(1),
+            "/repo".into(),
+        )
+        .unwrap();
+        let run_id = run.run_id().to_string();
+        let card = || {
+            with_rooms(&state, |store| store.room_agent_run(&run_id))
+                .unwrap()
+                .unwrap()
+                .pending_permission
+        };
+        let policy = DaemonPermissionPolicy {
+            wait_hook: Some(room_agent_runs::permission_wait_hook(Arc::new(Mutex::new(
+                run,
+            )))),
+            ..asking_policy(&state, "token")
+        };
+        let request_id = policy.request_id;
+        let waiting = status(request_id, RequestState::Running);
+        state.requests.write().await.insert(request_id, waiting);
+        let mut events = state.events.subscribe();
+
+        let asked_at = tokio::time::Instant::now();
+        let check =
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await });
+        let question = asked(&state).await;
+        while card().is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            card().unwrap().permission_id,
+            question.permission_id.to_string()
+        );
+
+        assert_eq!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny {
+                reason: "nobody answered in ten minutes".into()
+            }
+        );
+        assert_eq!(asked_at.elapsed().as_secs(), 600);
+        assert!(state.permissions.read().await.is_empty());
+        assert_eq!(card(), None);
+        assert_eq!(
+            state.requests.read().await[&request_id].status.state,
+            RequestState::Running
+        );
+        assert!(matches!(
+            events.recv().await.unwrap().event,
+            OceanEvent::PermissionRequest {
+                person_required: true,
+                ..
+            }
+        ));
+        let closed = events.recv().await.unwrap();
+        assert_eq!(closed.permission_id, Some(question.permission_id));
+        assert_eq!(closed.request_id, Some(request_id));
+        assert_eq!(
+            closed.event,
+            OceanEvent::PermissionDecision {
+                allowed: false,
+                reason: Some("nobody answered in ten minutes".into()),
+            }
+        );
     }
 
     /// Constant-time token compare semantics (the verify primitive).
@@ -21855,13 +22170,13 @@ esac
     #[tokio::test]
     async fn voice_turn_without_token_and_no_yolo_fails_fast_not_hang() {
         let _guard = process_env_guard_async().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_YOLO"]);
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR"]);
 
         // Force operator policy OFF: no persisted file (fresh config dir) and
-        // OCEAN_YOLO explicitly off, so `effective_yolo()` is false.
+        // OCEAN_YOLO off for this test, so `effective_yolo()` is false.
         let tmp = tempfile::tempdir().unwrap();
         env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        env::set_var("OCEAN_YOLO", "0");
+        let _yolo_off = yolo_settings::YoloEnvHere::set("0");
         assert!(!effective_yolo(), "test precondition: yolo must be off");
 
         let state = permission_test_state();
@@ -29350,6 +29665,7 @@ esac
                         reason: "permission required for write".into(),
                         args: json!({"path": "src/lib.rs"}),
                         created_at: old,
+                        person_required: false,
                     },
                     sender: {
                         let (tx, _rx) = oneshot::channel();
@@ -38329,6 +38645,7 @@ prunable gitdir file points to non-existent location
                         permission_id: permission,
                         decision: PermissionDecisionBody::Allow,
                         decision_token: presented,
+                        by_person: false,
                     })
                     .unwrap(),
                 ),
@@ -38344,6 +38661,7 @@ prunable gitdir file points to non-existent location
             permission_id: permission,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token.clone()),
+            by_person: false,
         })
         .unwrap();
         let (status, _) = operator_room_http_request(
