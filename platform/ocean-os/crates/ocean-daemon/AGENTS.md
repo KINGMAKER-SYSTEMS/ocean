@@ -1609,7 +1609,9 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `tests/voice_speech/stt_fallback.rs` — `POST /v1/voice/stt` handler-level
   fallback order fixtures (xAI first, OpenAI fallback on missing xAI key / 5xx /
   transport error, no fallback on 4xx, 503 naming both missing credentials,
-  provider logging) → `src/main.rs`.
+  provider logging) → `src/main.rs`. For a refused connection, keep a bound
+  `TcpSocket` that does not listen: another test can get the port of a dropped
+  listener.
 
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
