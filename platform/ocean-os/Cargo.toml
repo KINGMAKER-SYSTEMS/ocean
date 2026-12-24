@@ -34,11 +34,11 @@ members = [
   "crates/ocean-hands",
   "xtask",
 ]
-# ocean-ast is built through ocean-runtime and has an opt-in direct test suite.
-# ocean-minimizer, ocean-walker, ocean-search, and ocean-hands are standalone,
-# unwired libraries; xtask is a dev-only task runner (the cargo-xtask pattern). They compile under
-# workspace commands, but bare `cargo build` / `cargo test` skips them via
-# default-members.
+# ocean-ast, ocean-minimizer, ocean-search and, through it, ocean-walker are
+# built through ocean-runtime and have opt-in direct test suites. ocean-hands is
+# a standalone, unwired library; xtask is a dev-only task runner (the cargo-xtask
+# pattern). They compile under workspace commands, but bare `cargo build` /
+# `cargo test` skips them via default-members.
 # Invoke xtask explicitly:
 #   cargo xtask <cmd>        (alias in /.cargo/config.toml)
 #   cargo run -p xtask -- <cmd>

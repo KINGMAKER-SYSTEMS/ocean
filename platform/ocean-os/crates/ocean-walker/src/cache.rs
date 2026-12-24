@@ -5,12 +5,15 @@ use std::{
     collections::HashMap,
     fmt,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
-use rayon::{prelude::*, ThreadPool};
+use rayon::ThreadPool;
 
 use crate::{CollectedEntries, CollectedEntry, FileType, WalkBackend, WalkError, WalkOptions};
 
@@ -40,11 +43,6 @@ struct ScanGeneration {
     scan: u64,
 }
 
-struct WalkPool {
-    pool: Option<ThreadPool>,
-    effective_workers: usize,
-}
-
 static CACHE_TTL_MS: LazyLock<u64> =
     LazyLock::new(|| env_uint("FS_SCAN_CACHE_TTL_MS", 1_000, 0, u64::MAX));
 static EMPTY_RECHECK_MS: LazyLock<u64> =
@@ -54,20 +52,13 @@ static MAX_CACHE_ENTRIES: LazyLock<usize> =
 const DEFAULT_WALK_WORKERS: usize = 4;
 const MAX_WALK_WORKERS: usize = 32;
 
-static WALK_POOL: LazyLock<WalkPool> = LazyLock::new(|| {
-    let configured = env_uint(
+static WALK_WORKERS: LazyLock<usize> = LazyLock::new(|| {
+    normalize_worker_count(env_uint(
         "OCEAN_WALK_WORKERS",
         DEFAULT_WALK_WORKERS,
         0,
         MAX_WALK_WORKERS,
-    );
-    let workers = normalize_worker_count(configured);
-    build_walk_pool_with(workers, |workers| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("ocean-walker-{index}"))
-            .build()
-    })
+    ))
 });
 static SCAN_CACHE: LazyLock<Mutex<CacheState>> =
     LazyLock::new(|| Mutex::new(CacheState::default()));
@@ -99,28 +90,6 @@ fn normalize_worker_count(configured: usize) -> usize {
     normalize_worker_count_with_available(configured, available_worker_count())
 }
 
-fn build_walk_pool_with<E>(
-    workers: usize,
-    build: impl FnOnce(usize) -> Result<ThreadPool, E>,
-) -> WalkPool {
-    if workers <= 1 {
-        return WalkPool {
-            pool: None,
-            effective_workers: 1,
-        };
-    }
-    match build(workers) {
-        Ok(pool) => WalkPool {
-            pool: Some(pool),
-            effective_workers: workers,
-        },
-        Err(_) => WalkPool {
-            pool: None,
-            effective_workers: 1,
-        },
-    }
-}
-
 /// Configured cache TTL in milliseconds.
 pub fn cache_ttl_ms() -> u64 {
     *CACHE_TTL_MS
@@ -136,29 +105,21 @@ pub fn max_cache_entries() -> usize {
     *MAX_CACHE_ENTRIES
 }
 
-/// Effective worker count for filesystem traversal and related parallel work.
+/// Most threads that one walk or one [`parallel_for_each`] call works with.
 ///
 /// `OCEAN_WALK_WORKERS=0` means auto-detect, values are capped at 32, and `1`
-/// forces serial work. If the dedicated pool cannot be constructed, this
-/// reports `1` and all walker work uses the explicit serial path.
+/// forces serial work.
 pub fn walk_workers() -> usize {
-    WALK_POOL.effective_workers
+    *WALK_WORKERS
 }
 
-/// Run work on the dedicated walker pool.
-///
-/// Callers only reach this helper after checking [`walk_workers`], so the
-/// fallback executes ordinary serial code rather than entering Rayon's global
-/// pool.
-pub(crate) fn with_walk_pool<R>(operation: impl FnOnce() -> R + Send) -> R
-where
-    R: Send,
-{
-    if let Some(pool) = WALK_POOL.pool.as_ref() {
-        pool.install(operation)
-    } else {
-        operation()
-    }
+/// Threads for one parallel walk, or `None` when they cannot be started.
+pub(crate) fn walk_pool() -> Option<ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(walk_workers())
+        .thread_name(|index| format!("ocean-walker-{index}"))
+        .build()
+        .ok()
 }
 
 const PARALLEL_MIN_FILES: usize = 256;
@@ -168,7 +129,11 @@ pub fn should_parallelize(item_count: usize) -> bool {
     walk_workers() > 1 && item_count >= PARALLEL_MIN_FILES
 }
 
-/// Run traversal-adjacent work serially or on the centralized walker pool.
+/// Run traversal-adjacent work for every item, with several threads when
+/// [`should_parallelize`] says so. The first error ends it.
+///
+/// Every call starts its own threads, so one that is stuck in the file system
+/// holds up no other.
 pub fn parallel_for_each<T, E>(
     items: &[T],
     operation: impl Fn(&T) -> std::result::Result<(), E> + Send + Sync,
@@ -177,14 +142,10 @@ where
     T: Sync,
     E: Send,
 {
-    if !should_parallelize(items.len()) {
-        return items.iter().try_for_each(operation);
-    }
-    with_walk_pool(|| items.par_iter().try_for_each(operation))
+    parallel_for_each_init(items, || (), |(), item| operation(item))
 }
 
-/// Run traversal-adjacent work with per-worker state on the centralized walker
-/// pool.
+/// Like [`parallel_for_each`], with a state for each thread.
 pub fn parallel_for_each_init<T, S, E>(
     items: &[T],
     init: impl Fn() -> S + Send + Sync,
@@ -192,16 +153,34 @@ pub fn parallel_for_each_init<T, S, E>(
 ) -> std::result::Result<(), E>
 where
     T: Sync,
-    S: Send,
     E: Send,
 {
-    if !should_parallelize(items.len()) {
+    let next = AtomicUsize::new(0);
+    let failure = Mutex::new(None);
+    let work = || {
         let mut state = init();
-        return items
-            .iter()
-            .try_for_each(|item| operation(&mut state, item));
-    }
-    with_walk_pool(|| items.par_iter().try_for_each_init(init, operation))
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Err(error) = operation(&mut state, item) {
+                next.store(items.len(), Ordering::Relaxed);
+                failure.lock().get_or_insert(error);
+            }
+        }
+    };
+    let helpers = if should_parallelize(items.len()) {
+        walk_workers() - 1
+    } else {
+        0
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            // The other threads do the share of one that cannot be started.
+            let _ = std::thread::Builder::new()
+                .name("ocean-walker".into())
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 fn evict_to_make_room(state: &mut CacheState, max_entries: usize) {
@@ -607,13 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn pool_build_failure_reports_explicit_serial_fallback() {
-        let pool = super::build_walk_pool_with(8, |_| Err::<rayon::ThreadPool, _>(()));
-        assert_eq!(pool.effective_workers, 1);
-        assert!(pool.pool.is_none());
-    }
-
-    #[test]
     fn should_parallelize_requires_threshold_and_multiple_workers() {
         assert!(!super::should_parallelize(0));
         assert!(!super::should_parallelize(super::PARALLEL_MIN_FILES - 1));
@@ -723,9 +695,8 @@ mod tests {
 
     #[test]
     fn parallel_for_each_init_visits_every_item_exactly_once() {
-        // At and above the threshold the walk runs on the pool when
-        // `walk_workers() > 1` and serially otherwise; every item is visited
-        // exactly once either way.
+        // At and above the threshold several threads share the items when
+        // `walk_workers() > 1`; every item is visited exactly once either way.
         for len in [super::PARALLEL_MIN_FILES, super::PARALLEL_MIN_FILES + 7] {
             let items: Vec<usize> = (0..len).collect();
             let visits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
@@ -1227,8 +1198,8 @@ mod tests {
     fn should_parallelize_requires_threshold_item_count() {
         assert!(!super::should_parallelize(0));
         assert!(!super::should_parallelize(super::PARALLEL_MIN_FILES - 1));
-        // At and above the threshold the answer depends only on whether the
-        // shared pool has more than one worker.
+        // At and above the threshold the answer depends only on whether there
+        // may be more than one worker.
         let multi_worker = super::walk_workers() > 1;
         assert_eq!(
             super::should_parallelize(super::PARALLEL_MIN_FILES),
@@ -1239,39 +1210,5 @@ mod tests {
             multi_worker
         );
         assert_eq!(super::should_parallelize(usize::MAX), multi_worker);
-    }
-
-    #[test]
-    fn with_walk_pool_returns_operation_value() {
-        assert_eq!(super::with_walk_pool(|| 41 + 1), 42);
-
-        let text = super::with_walk_pool(|| String::from("walker"));
-        assert_eq!(text, "walker");
-
-        let values = super::with_walk_pool(|| vec![1_u32, 2, 3]);
-        assert_eq!(values, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn with_walk_pool_runs_on_walker_pool_or_calling_thread() {
-        let caller = std::thread::current().id();
-        let workers = super::walk_workers();
-        let (thread_id, pool_index, pool_threads) = super::with_walk_pool(|| {
-            (
-                std::thread::current().id(),
-                rayon::current_thread_index(),
-                rayon::current_num_threads(),
-            )
-        });
-
-        if workers > 1 {
-            // Ran inside the dedicated walker pool, not the global Rayon pool.
-            assert_ne!(thread_id, caller);
-            assert!(pool_index.is_some());
-            assert_eq!(pool_threads, workers);
-        } else {
-            // Serial fallback executes on the calling thread.
-            assert_eq!(thread_id, caller);
-        }
     }
 }
