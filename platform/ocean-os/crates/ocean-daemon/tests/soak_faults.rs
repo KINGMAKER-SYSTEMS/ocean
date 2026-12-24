@@ -1,9 +1,9 @@
 //! Soak harness core tests (#2218): real `ocean-daemon` + loopback model stub,
 //! one injected fault at a time, silent-stall detection.
 //!
-//! Short defaults (120s, a fault every 30s) take about two minutes; the
-//! `#[ignore]`d `long_soak` reuses the same schedule for 8h or more
-//! (`OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS`). See
+//! The default soak injects every kind of fault once and never waits between
+//! them; the `#[ignore]`d `long_soak` spreads the same kind of schedule over 8h
+//! or more of real time (`OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS`). See
 //! `platform/ocean-os/docs/RELIABILITY_SOAK.md`.
 
 mod soak;
@@ -92,10 +92,10 @@ fn soak_fault(kind: FaultKind) -> Box<dyn Fault> {
 
 /// Run `schedule` against the real daemon with all four faults and assert that
 /// every fault resumed (or escalated, for a cut link) and none went silent.
-async fn run_soak(schedule: &Schedule) {
+async fn run_soak(schedule: &Schedule, pacing: Pacing) {
     let mut harness = Harness::start().await;
     let report = harness
-        .run(schedule, Pacing::Real, DEFAULT_DEADLINE, &soak_fault)
+        .run(schedule, pacing, DEFAULT_DEADLINE, &soak_fault)
         .await;
     let path = harness.write_report(&report);
     let written: serde_json::Value =
@@ -115,15 +115,15 @@ async fn run_soak(schedule: &Schedule) {
     report.assert_no_silent_stall();
 }
 
-/// Short mode: the default schedule (120s, a fault every 30s) unless
+/// Short mode: the default schedule, one fault of every kind, unless
 /// `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS` override it.
 #[tokio::test]
 async fn soak_default_schedule_has_zero_silent_stalls() {
-    run_soak(&Schedule::from_env()).await;
+    run_soak(&Schedule::from_env(), Pacing::Instant).await;
 }
 
 /// Long mode (8h or more), run by hand; see platform/ocean-os/docs/RELIABILITY_SOAK.md.
-/// Same schedule and faults as short mode; `OCEAN_SOAK_SECS` defaults to 8 hours here.
+/// Same faults as short mode, in real time; `OCEAN_SOAK_SECS` defaults to 8 hours here.
 #[tokio::test]
 #[ignore = "long soak: run with OCEAN_SOAK_SECS=28800 and --ignored long_soak"]
 async fn long_soak() {
@@ -136,7 +136,7 @@ async fn long_soak() {
         "long_soak needs OCEAN_SOAK_SECS of at least {LONG_SOAK_SECS} (8h), got {}",
         schedule.duration_secs
     );
-    run_soak(&schedule).await;
+    run_soak(&schedule, Pacing::Real).await;
 }
 
 #[tokio::test]
@@ -183,6 +183,17 @@ fn schedule_is_seeded_and_injects_one_fault_per_distinct_offset() {
         Schedule::new(2, 4000, 10).plan()
     );
     assert!(Schedule::new(1, 10, 30).plan().is_empty());
+}
+
+#[test]
+fn the_default_schedule_injects_every_kind_of_fault() {
+    for seed in 0..50 {
+        let plan = Schedule::new(seed, DEFAULT_SOAK_SECS, DEFAULT_SOAK_INTERVAL_SECS).plan();
+        assert_eq!(plan.len(), FaultKind::ALL.len(), "{plan:?}");
+        for kind in FaultKind::ALL {
+            assert!(plan.iter().any(|fault| fault.kind == kind), "{plan:?}");
+        }
+    }
 }
 
 #[test]

@@ -108,7 +108,7 @@ cargo xtask docs-check
 git diff --check
 ```
 
-`docs-check` validates active repository-local Markdown targets, archive boundaries, workspace/index parity, and non-default-member rationale. It does not validate heading fragments or prove behavior. Run the owning crate's checks when documentation changes with implementation. Route and CORS claims additionally require the focused daemon contract tests named by `crates/ocean-daemon/AGENTS.md`.
+`docs-check` validates active repository-local Markdown targets, archive boundaries, workspace/index parity, non-default-member rationale, and `ignored-tests.txt` against the `ignore` attributes in the code. It does not validate heading fragments or prove behavior. Run the owning crate's checks when documentation changes with implementation. Route and CORS claims additionally require the focused daemon contract tests named by `crates/ocean-daemon/AGENTS.md`.
 
 ## Child devlog Index
 

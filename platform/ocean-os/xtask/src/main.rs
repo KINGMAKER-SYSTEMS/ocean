@@ -16,6 +16,7 @@ use std::process::ExitCode;
 mod check_webrtc_cache;
 mod ci;
 mod docs_check;
+mod ignored_tests;
 mod paths;
 mod webrtc_cache;
 
@@ -56,8 +57,9 @@ COMMANDS:
         Validate active repository-local Markdown file targets (inline and
         reference-style; not heading fragments), prohibit active links into
         the opt-in docs archive, compare the canonical crates/AGENTS.md
-        package index with Cargo.toml, and require rationale for non-default
-        workspace members.
+        package index with Cargo.toml, require rationale for non-default
+        workspace members, and compare docs/ignored-tests.txt with the tests
+        that carry an ignore attribute.
 
     ci [--compatibility | --msrv] [--dry-run] [--skip-deny]
         Run one dependency-free Rust quality-gate manifest. With no lane flag,

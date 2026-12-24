@@ -1471,6 +1471,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Child devlog Index
 
+- `tests/loopback/mod.rs` — `free_address()`, the address for every real daemon
+  that a test starts. A test never binds a port to reserve it for its daemon.
 - `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
   and structured failure classification fixtures, including credential redaction,
   deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.
@@ -1591,13 +1593,15 @@ unknown-anchor gap delivery, and that the Surface product feed never uses
 Issue #2218 (part of #2199) adds the soak fault-injection harness core:
 `tests/soak/mod.rs` plus the `tests/soak_faults.rs` target. It spawns the real
 daemon binary against a loopback Chat Completions stub, injects one `Fault`
-(Restart, SleepWake, ModelReload, NetworkLoss; no-op placeholders today) at a
-time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
+(Restart, SleepWake, ModelReload, NetworkLoss) at a
+time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 150;
 `OCEAN_SOAK_INTERVAL_SECS`, default 30; `OCEAN_SOAK_REPORT_DIR` keeps the JSON
 report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
 replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
-`SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
-The `#[ignore]`d `long_soak` test reuses the same schedule and all four faults for 8h or more; see `docs/RELIABILITY_SOAK.md`.
+`SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`: the
+default schedule has every kind of fault once and never sleeps between them.
+Only the `#[ignore]`d `long_soak` test paces its schedule in real time, for 8h or
+more; see `docs/RELIABILITY_SOAK.md`.
 
 Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
 (`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable

@@ -1,4 +1,6 @@
 //! Exercise the shipped HTTP routes and provider retry/timeout path in an isolated daemon.
+mod loopback;
+
 use axum::{
     body::Body,
     http::StatusCode,
@@ -149,9 +151,7 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         } else {
             "glm/glm-5.4"
         };
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
+        let address = loopback::free_address();
         let member = format!("fixture-{}", uuid::Uuid::new_v4());
         let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
         command.env_clear();

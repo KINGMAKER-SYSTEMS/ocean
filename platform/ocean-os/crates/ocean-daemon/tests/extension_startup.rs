@@ -2,6 +2,8 @@
 //! and leaves no extension files where no extension was ever installed.
 #![cfg(unix)]
 
+mod loopback;
+
 use std::{
     fs::File,
     path::Path,
@@ -25,9 +27,7 @@ impl Drop for Daemon {
 /// Start a daemon on `root`, run one turn of the fake provider through it, stop
 /// it and return what it logged.
 async fn serve_one_turn(root: &Path) -> String {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = loopback::free_address();
     let log = root.join("daemon.log");
     let output = File::create(&log).unwrap();
     let member = format!("fixture-{}", uuid::Uuid::new_v4());
@@ -74,10 +74,10 @@ async fn serve_one_turn(root: &Path) -> String {
     };
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            assert!(
-                daemon.0.try_wait().unwrap().is_none(),
-                "fixture daemon exited"
-            );
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                let log = std::fs::read_to_string(&log).unwrap();
+                panic!("the fixture daemon ended with {status}: {log}");
+            }
             if let Some(identity) = get("/v1/identity").await {
                 assert_eq!(identity["member_id"], member, "not the fixture daemon");
                 break;

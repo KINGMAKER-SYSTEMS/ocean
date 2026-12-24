@@ -16,7 +16,7 @@ use futures_util::{Stream, StreamExt};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{ready, Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -82,21 +82,6 @@ async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
     String::from_utf8(bytes).context("MCP HTTP response body was not valid UTF-8")
 }
 
-/// End of the first line in `bytes` (the position just past its LF, CR or
-/// CRLF). None when `bytes` holds no complete line. A CR in the last position
-/// is not a line end: the LF that would turn it into a CRLF may be the first
-/// byte of the next chunk.
-fn first_line_end(bytes: &[u8]) -> Option<usize> {
-    match bytes.iter().position(|&b| b == b'\n' || b == b'\r')? {
-        at if bytes[at] == b'\n' => Some(at + 1),
-        // CR LF is one line end; a CR followed by anything else ends the line
-        // by itself, at the CR.
-        at if bytes.get(at + 1) == Some(&b'\n') => Some(at + 2),
-        at if at + 1 == bytes.len() => None,
-        at => Some(at + 1),
-    }
-}
-
 /// Forwards only complete SSE lines, holding an unfinished line until its end
 /// of line arrives. `eventsource-stream` reparses its whole retained buffer on
 /// every chunk and keeps an unterminated line forever, so a long `data:` line
@@ -104,25 +89,19 @@ fn first_line_end(bytes: &[u8]) -> Option<usize> {
 /// the line length, on the runtime's worker thread). Each line reaches that
 /// parser once, complete, so its buffer never holds a partial line.
 ///
-/// Line ends follow the SSE grammar: LF, CR or CRLF, whichever comes first. A CR
-/// in the last position of a chunk is not a line end yet — the LF that would
-/// make it a CRLF may be the first byte of the next chunk — so it is held with
-/// the line until the next chunk's first byte settles it. At end of stream that
-/// CR is a line end on its own.
+/// Every line end of the SSE grammar (LF, CR or CRLF) is forwarded at once, as
+/// one LF. The parser waits for the byte after a CR, which would hold back an
+/// event that ends in CR CR for as long as the server stays quiet.
 ///
-/// Each item carries the lines one upstream chunk settles; concatenated, the
-/// items are every byte through the last line end, and nothing after it. An
-/// unfinished line at end of stream is dropped, as the SSE parser would drop it.
+/// Each item carries the lines one upstream chunk completes. An unfinished line
+/// at end of stream is dropped, as the SSE parser would drop it.
 struct CompleteLines<S> {
     stream: S,
     /// Start of the unfinished line still in progress, none of it parsed yet.
     partial: Vec<u8>,
-    /// `partial` ends in a CR that may be the first byte of a CRLF. A CR alone
-    /// ends a line, but CR LF is a single line end, so the CR is held until the
-    /// next chunk's first byte settles which it is.
-    pending_cr: bool,
-    /// The upstream stream ended and the held line was released or dropped.
-    done: bool,
+    /// The last byte was a CR. It has ended its line already; an LF right after
+    /// it belongs to that same line end.
+    after_cr: bool,
 }
 
 impl<S> CompleteLines<S> {
@@ -130,56 +109,30 @@ impl<S> CompleteLines<S> {
         Self {
             stream,
             partial: Vec::new(),
-            pending_cr: false,
-            done: false,
+            after_cr: false,
         }
     }
 
-    /// Settle the lines in `bytes`. The complete prefix, with the line held
-    /// before it, goes to `ready`; the unfinished tail is kept as the line in
-    /// progress. Nothing is ready when no line ends.
-    fn split_complete(&mut self, bytes: &[u8], ready: &mut Vec<u8>) -> bool {
-        let mut finished = 0;
-        let mut line_ended = false;
-        // The held CR ends its line either way; only a following LF joins it.
-        if self.pending_cr {
-            if let Some(first) = bytes.first() {
-                self.pending_cr = false;
-                line_ended = true;
-                if *first == b'\n' {
-                    finished = 1;
+    /// The lines that `bytes` completes, if any. The unfinished tail is kept as
+    /// the line in progress.
+    fn split_complete(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut complete = 0;
+        for &byte in bytes {
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            match byte {
+                b'\n' if after_cr => {}
+                b'\n' | b'\r' => {
+                    self.partial.push(b'\n');
+                    complete = self.partial.len();
                 }
+                _ => self.partial.push(byte),
             }
         }
-        while let Some(end) = first_line_end(&bytes[finished..]) {
-            finished += end;
-            line_ended = true;
+        if complete == 0 {
+            return None;
         }
-        // A trailing CR is never consumed above: hold it for the next chunk.
-        if bytes.last() == Some(&b'\r') {
-            self.pending_cr = true;
-        }
-        if !line_ended {
-            self.partial.extend_from_slice(bytes);
-            return false;
-        }
-        ready.extend_from_slice(&self.partial);
-        self.partial.clear();
-        ready.extend_from_slice(&bytes[..finished]);
-        self.partial.extend_from_slice(&bytes[finished..]);
-        true
-    }
-    /// End of stream. A held CR ends its line, which is complete and released;
-    /// any other unfinished line is dropped, as the SSE parser would drop it.
-    fn finish(&mut self, ready: &mut Vec<u8>) -> bool {
-        let complete = std::mem::take(&mut self.pending_cr);
-        if !complete {
-            self.partial.clear();
-            return false;
-        }
-        ready.extend_from_slice(&self.partial);
-        self.partial.clear();
-        true
+        let tail = self.partial.split_off(complete);
+        Some(std::mem::replace(&mut self.partial, tail))
     }
 }
 
@@ -191,29 +144,15 @@ where
     type Item = Result<Vec<u8>, E>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            return Poll::Ready(None);
-        }
-        let mut ready = Vec::new();
         loop {
-            match Pin::new(&mut this.stream).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if this.split_complete(chunk.as_ref(), &mut ready) {
-                        return Poll::Ready(Some(Ok(ready)));
+            match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
+                Some(Ok(chunk)) => {
+                    if let Some(lines) = self.split_complete(chunk.as_ref()) {
+                        return Poll::Ready(Some(Ok(lines)));
                     }
                 }
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
-                Poll::Ready(None) => {
-                    // A line the final CR completed is released once; an
-                    // unfinished line is dropped, as the SSE parser would.
-                    this.done = true;
-                    if !this.finish(&mut ready) {
-                        return Poll::Ready(None);
-                    }
-                    return Poll::Ready(Some(Ok(ready)));
-                }
-                Poll::Pending => return Poll::Pending,
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+                None => return Poll::Ready(None),
             }
         }
     }
@@ -1528,72 +1467,43 @@ mod tests {
     }
 
     #[test]
-    fn first_line_end_finds_each_line_end_shape() {
-        // No bytes and no terminator are both "no complete line yet".
-        assert_eq!(first_line_end(b""), None);
-        assert_eq!(first_line_end(b"abc"), None);
-        // LF, CRLF and a lone CR each end the first line just past their bytes.
-        assert_eq!(first_line_end(b"ab\ncd"), Some(3));
-        assert_eq!(first_line_end(b"ab\r\ncd"), Some(4));
-        assert_eq!(first_line_end(b"ab\rcd"), Some(3));
-        // A line end at the very start.
-        assert_eq!(first_line_end(b"\n"), Some(1));
-        assert_eq!(first_line_end(b"\r\n"), Some(2));
-        // The first end wins; later ends belong to the next line.
-        assert_eq!(first_line_end(b"a\n\r\n"), Some(2));
-    }
-
-    #[test]
-    fn first_line_end_holds_a_trailing_cr_for_its_possible_lf() {
-        // A CR in the last byte of a chunk is not a line end yet: the LF that
-        // would turn it into a CRLF may be the first byte of the next chunk.
-        assert_eq!(first_line_end(b"ab\r"), None);
-        // Once that LF arrives, the same line ends just past the CRLF.
-        assert_eq!(first_line_end(b"ab\r\n"), Some(4));
-    }
-
-    #[test]
     fn split_complete_holds_an_unfinished_line_until_its_end_arrives() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"da", &mut ready));
-        assert!(ready.is_empty());
+        assert_eq!(lines.split_complete(b""), None);
+        assert_eq!(lines.split_complete(b"da"), None);
         assert_eq!(lines.partial, b"da");
-        assert!(lines.split_complete(b"ta\n", &mut ready));
-        assert_eq!(ready, b"data\n");
+        assert_eq!(lines.split_complete(b"ta\n").unwrap(), b"data\n");
         assert!(lines.partial.is_empty());
     }
 
     #[test]
     fn split_complete_counts_a_crlf_split_across_chunks_once() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"a\r", &mut ready));
-        assert!(ready.is_empty());
-        assert!(lines.pending_cr);
-        assert!(lines.split_complete(b"\nb", &mut ready));
-        assert_eq!(ready, b"a\r\n");
+        // The CR ends the line; the LF that follows it later ends no other.
+        assert_eq!(lines.split_complete(b"a\r").unwrap(), b"a\n");
+        assert_eq!(lines.split_complete(b""), None);
+        assert_eq!(lines.split_complete(b"\nb"), None);
         assert_eq!(lines.partial, b"b");
-        assert!(!lines.pending_cr);
+        // Only one LF belongs to the CR: the next one ends a line of its own.
+        assert_eq!(lines.split_complete(b"\r").unwrap(), b"b\n");
+        assert_eq!(lines.split_complete(b"\n\n").unwrap(), b"\n");
     }
 
     #[test]
     fn split_complete_treats_a_lone_cr_at_a_chunk_boundary_as_a_line_end() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"a\r", &mut ready));
-        assert!(lines.split_complete(b"b\n", &mut ready));
-        assert_eq!(ready, b"a\rb\n");
+        assert_eq!(lines.split_complete(b"a\r").unwrap(), b"a\n");
+        assert_eq!(lines.split_complete(b"b\n").unwrap(), b"b\n");
         assert!(lines.partial.is_empty());
-        assert!(!lines.pending_cr);
     }
 
     #[test]
     fn split_complete_releases_every_line_in_a_chunk_and_keeps_the_tail() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(lines.split_complete(b"one\ntwo\r\nthree\rtail", &mut ready));
-        assert_eq!(ready, b"one\ntwo\r\nthree\r");
+        assert_eq!(
+            lines.split_complete(b"one\ntwo\r\nthree\r\rtail").unwrap(),
+            b"one\ntwo\nthree\n\n"
+        );
         assert_eq!(lines.partial, b"tail");
     }
 
@@ -1612,33 +1522,24 @@ mod tests {
                 vec!["data: {\"a\"", ":1}\n", "\ndata: 2\n\n"],
                 vec!["data: {\"a\":1}\n", "\ndata: 2\n\n"],
             ),
-            // CRLF split across chunks: the lone trailing CR is held back
-            // until the LF arrives, so it never becomes a line end of its own.
-            // Each item is what one chunk settles, so the held line and the
-            // CR LF that ends it travel together.
+            // CRLF split across chunks: the CR ends the line at once, and the
+            // LF that opens the next chunk adds no blank line.
             (
                 vec!["data: 1\r", "\n\r", "\ndata: 2\r\n"],
-                vec!["data: 1\r\n", "\r\ndata: 2\r\n"],
+                vec!["data: 1\n", "\n", "data: 2\n"],
             ),
-            // CR-delimited lines: a CR followed by a non-LF byte ends its line
-            // at the CR. One chunk settles all three lines, so one item.
             (
                 vec!["data: 1\rdata: 2\r", "\ndata: 3\r\r"],
-                vec!["data: 1\rdata: 2\r\ndata: 3\r\r"],
+                vec!["data: 1\ndata: 2\n", "data: 3\n\n"],
             ),
-            // A CR-delimited event split across chunks: the trailing CR is
-            // held, and the next chunk's lone CR ends the blank line. The
-            // complete event is delivered while the stream is still open.
-            (vec!["data: 1\r", "\r"], vec!["data: 1\r\r"]),
-            // The held CR resolved as a line end of its own by the next line.
+            // CR-delimited lines: a CR no LF follows is a line end too.
+            (vec!["data: 1\r", "\r"], vec!["data: 1\n", "\n"]),
             (
                 vec!["data: 1\r", "data: 2\r"],
-                vec!["data: 1\r", "data: 2\r"],
+                vec!["data: 1\n", "data: 2\n"],
             ),
             // EOF with an unfinished line: the stream simply ends.
             (vec!["data: 1\ndata"], vec!["data: 1\n"]),
-            // EOF settles a held CR: the line it ends was complete.
-            (vec!["data: 1\r"], vec!["data: 1\r"]),
         ] {
             let lines: Vec<String> = CompleteLines::new(stream::iter(
                 chunks
@@ -1655,16 +1556,17 @@ mod tests {
     #[tokio::test]
     async fn complete_lines_delivers_cr_delimited_event_before_stream_closes() {
         use futures_util::stream;
-        // The regression: a CR ending the `data:` line in one chunk and the
-        // CR ending the blank line in the next. Neither chunk holds a line end
-        // on its own, so the complete event used to stay withheld until EOF.
+        // The server ends an event with CR CR and then stays quiet: neither the
+        // end of the stream nor another byte ever comes.
         let chunks = ["data: 1\r", "\r"];
-        let events = CompleteLines::new(stream::iter(
-            chunks
-                .into_iter()
-                .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
-        ))
-        .chain(stream::pending())
+        let events = CompleteLines::new(
+            stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
+            )
+            .chain(stream::pending()),
+        )
         .eventsource();
         tokio::pin!(events);
         let event = tokio::time::timeout(Duration::from_secs(1), events.next())
@@ -1838,8 +1740,7 @@ mod tests {
         .await;
         let err = transport.poster.post_line("{}").await.unwrap_err();
         assert!(
-            err.to_string()
-                .contains("500 Internal Server Error: diagnostic"),
+            format!("{err:#}").contains("500 Internal Server Error: diagnostic"),
             "{err:#}"
         );
     }
