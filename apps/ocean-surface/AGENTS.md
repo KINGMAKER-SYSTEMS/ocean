@@ -229,7 +229,10 @@ Native surface direction:
   retains its independent epoch and cannot retire a transcript read. Live output
   of a running call (`tool_call_chunk`, `live_output.rs`) does not advance the
   activity fence: it comes several times a second, is not in a snapshot, and the
-  result replaces it. Every admitted
+  result replaces it. Its frames have no SSE id, and the browser reports an older
+  one for them, so `is_repeated_event` must leave them out. A snapshot has no
+  running call: a commit keeps those of an open stream, and a new stream starts
+  with them. Every admitted
   session metadata, transcript, tool or pinned-component mutation advances the
   activity fence before changing snapshot-owned state; wrong-session
   frames do not. Admitted steering deliveries bypass the ordinary reducer and must

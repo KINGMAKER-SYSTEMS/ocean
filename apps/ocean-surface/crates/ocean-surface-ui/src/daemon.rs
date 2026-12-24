@@ -3425,7 +3425,7 @@ impl Daemon {
                 // parameter — the same raw-interpolation class as the path
                 // sites, with a different delimiter.
                 let events_url = format!(
-                    "{}/v1/agent/events?session_id={}",
+                    "{}/v1/agent/events?session_id={}&live_output=1",
                     url.trim_end_matches('/'),
                     encode_path_segment(active_session_id.as_str())
                 );
@@ -3526,7 +3526,7 @@ impl Daemon {
                         break;
                     }
 
-                    let msg = match item {
+                    let (event_name, msg) = match item {
                         AgentStreamItem::Reset(Ok((_, frame))) => {
                             match decide_agent_stream_error(reset_frame_data(&frame).as_deref()) {
                                 // A plain transport `Event` also reaches this
@@ -3546,17 +3546,15 @@ impl Daemon {
                             }
                         }
                         AgentStreamItem::Reset(Err(_)) | AgentStreamItem::Event(Err(_)) => break,
-                        AgentStreamItem::Event(Ok((_event_name, msg))) => msg,
+                        AgentStreamItem::Event(Ok(named)) => named,
                     };
 
                     // Tunnels/proxies can reconnect or replay a frame around
-                    // connection churn. The daemon includes a stable SSE `id:`
-                    // for each AgentTurnEvent, so apply each id only once per
+                    // connection churn, so apply each SSE id only once per
                     // connection generation. Without this guard a replayed
                     // assistant_text_delta appends the same chunk again, which
                     // shows up as doubled words in the transcript.
-                    let event_id = msg.last_event_id();
-                    if !event_id.is_empty() && seen_recent_sse_id(seen_sse_ids, &event_id) {
+                    if is_repeated_event(seen_sse_ids, &event_name, msg.last_event_id()) {
                         continue;
                     }
 
@@ -5658,6 +5656,7 @@ impl Daemon {
         SessionCommitSignals {
             session_id: self.session_id,
             sse_generation: self.sse_generation,
+            agent_stream_ready: self.agent_stream_ready,
             activity_revision: self.activity_revision,
             streaming: self.streaming,
             active_turn_id: self.active_turn_id,
@@ -6909,6 +6908,7 @@ fn publish_permission_view(
 struct SessionCommitSignals {
     session_id: RwSignal<Option<String>>,
     sse_generation: RwSignal<u64>,
+    agent_stream_ready: RwSignal<Option<(String, u64)>>,
     activity_revision: RwSignal<u64>,
     streaming: RwSignal<bool>,
     active_turn_id: RwSignal<Option<String>>,
@@ -7130,8 +7130,15 @@ fn apply_session_projection(
         local_turn_finished_in_snapshot,
     );
 
-    let (rebuilt_turns, rebuilt_pinned) =
+    let (mut rebuilt_turns, rebuilt_pinned) =
         turns_from_session_transcript(transcript, &tool_context, &components);
+    // The transcript has a call only when it has ended, so the running ones come from
+    // the stream. Without one, a call may have ended unseen: the next stream starts
+    // with those that still run.
+    let stream = sig.agent_stream_ready.get_untracked();
+    if stream.is_some_and(|(session, open)| session == id && open == generation) {
+        rebuilt_turns.extend(sig.turns.with_untracked(|turns| running_calls(turns)));
+    }
     let authority = sig.decision_authority.get_untracked();
     // Publish the two-state permission view through the shared signal seam: reads
     // prior view + tombstones from their signals, folds `detail_ids − tombstones`,
@@ -7363,6 +7370,10 @@ fn apply_event(
                 browser_last_action.set(Some(call.name.clone()));
             }
             turns.update(|t| {
+                // A new connection starts with the calls that are running.
+                if tool_calls(t).any(|(id, _)| *id == call.id) {
+                    return;
+                }
                 let turn = ensure_assistant_turn(t, turn_id);
                 let preview = tool_args_preview(&call.name, &call.args_json);
                 turn.blocks.push(Block::ToolCall {
@@ -7383,14 +7394,8 @@ fn apply_event(
             ..
         } => {
             turns.maybe_update(|t| {
-                let blocks = t.iter_mut().rev().flat_map(|turn| &mut turn.blocks);
-                let mut running = blocks.filter_map(|block| match block {
-                    Block::ToolCall {
-                        call_id: id, live, ..
-                    } if id == call_id => live.as_mut(),
-                    _ => None,
-                });
-                match running.next() {
+                let call = tool_calls(t).find(|(id, _)| *id == call_id);
+                match call.and_then(|(_, live)| live.as_mut()) {
                     Some(live) => live.add(*offset, chunk),
                     None => return false,
                 }
@@ -8645,6 +8650,27 @@ fn upsert_pinned(pinned: &mut Vec<PinnedWidget>, widget: PinnedWidget) {
     }
 }
 
+/// The tool calls in `turns`, newest turn first: the id of each and, while it runs,
+/// what it shows.
+fn tool_calls(turns: &mut [Turn]) -> impl Iterator<Item = (&String, &mut Option<LiveCall>)> {
+    let blocks = turns.iter_mut().rev().flat_map(|turn| &mut turn.blocks);
+    blocks.filter_map(|block| match block {
+        Block::ToolCall { call_id, live, .. } => Some((&*call_id, live)),
+        _ => None,
+    })
+}
+
+/// The calls in `turns` that are running, each in its turn.
+fn running_calls(turns: &[Turn]) -> Vec<Turn> {
+    let running = |block: &&Block| matches!(block, Block::ToolCall { live: Some(_), .. });
+    let turns = turns.iter().map(|turn| Turn {
+        turn_id: turn.turn_id.clone(),
+        role: turn.role,
+        blocks: turn.blocks.iter().filter(running).cloned().collect(),
+    });
+    turns.filter(|turn| !turn.blocks.is_empty()).collect()
+}
+
 fn ensure_assistant_turn<'a>(turns: &'a mut Vec<Turn>, turn_id: &str) -> &'a mut Turn {
     let matches_last = turns
         .last()
@@ -8671,23 +8697,35 @@ fn ensure_component_turn(turns: &mut Vec<Turn>) -> &mut Turn {
     turns.last_mut().unwrap()
 }
 
-/// Returns true if `event_id` has already been applied, otherwise records it.
+/// Returns true if an event with this `last_event_id` has already been applied,
+/// otherwise records it.
 ///
-/// The daemon sends stable SSE `id:` values for `AgentTurnEvent`s. Browser
+/// The daemon sends stable SSE `id:` values for the events that it keeps. Browser
 /// EventSource/proxy reconnects may replay recent frames, and the streaming
 /// accumulator is intentionally append-only for delta events, so replaying a
 /// frame blindly duplicates visible text/tool output. Keep a bounded LRU-style
 /// window so a re-delivered id is applied at most once without growing forever
 /// during a long daemon session.
-fn seen_recent_sse_id(seen: RwSignal<VecDeque<String>>, event_id: &str) -> bool {
+///
+/// Live output has no id. For such a frame the browser reports the id of an earlier
+/// one, which says nothing about this frame, so it is neither compared nor recorded.
+/// The offset of a piece makes a repeat harmless ([`LiveCall::add`]).
+fn is_repeated_event(
+    seen: RwSignal<VecDeque<String>>,
+    event_name: &str,
+    last_event_id: String,
+) -> bool {
     const MAX_SEEN_SSE_IDS: usize = 2048;
 
-    if seen.with_untracked(|ids| ids.iter().any(|id| id == event_id)) {
+    if event_name == "tool_call_chunk" || last_event_id.is_empty() {
+        return false;
+    }
+    if seen.with_untracked(|ids| ids.contains(&last_event_id)) {
         return true;
     }
 
     seen.update(|ids| {
-        ids.push_back(event_id.to_string());
+        ids.push_back(last_event_id);
         while ids.len() > MAX_SEEN_SSE_IDS {
             ids.pop_front();
         }
@@ -10192,6 +10230,83 @@ mod tests {
             apply_test_event(&daemon, piece("c1", 62, "late\n"));
             assert_eq!(shown("c1"), Some((output.into(), None)));
         }
+    }
+
+    /// A browser gives a frame without an id the id of the last one that had one.
+    #[test]
+    fn live_output_is_never_a_repeated_event() {
+        let seen = RwSignal::new(VecDeque::new());
+        let frames = [
+            ("tool_call_chunk", "", false),
+            ("tool_call_started", "a", false),
+            ("tool_call_chunk", "a", false),
+            ("tool_call_chunk", "a", false),
+            ("tool_call_started", "a", true),
+            // Each name has a queue, so a piece may come before the event whose id
+            // it reports.
+            ("tool_call_chunk", "b", false),
+            ("tool_call_finished", "b", false),
+            ("tool_call_finished", "b", true),
+        ];
+        for (name, id, repeated) in frames {
+            let found = is_repeated_event(seen, name, id.into());
+            assert_eq!(found, repeated, "{name} {id}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_calls_that_an_open_stream_says_are_running() {
+        let daemon = wrapper_daemon();
+        let call = |turn: &str, call: &str| AgentEvent::ToolCallStarted {
+            session_id: "s1".into(),
+            turn_id: turn.into(),
+            call: ToolCallSummary {
+                id: call.into(),
+                name: "bash".into(),
+                args_json: serde_json::json!({}),
+            },
+            started_at_ms: Some(1_000),
+        };
+        let text = |text: &str| AgentEvent::AssistantTextDelta {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            delta: text.into(),
+        };
+        let read = || {
+            daemon.activity_revision.set(0);
+            let detail = wrapper_detail(vec![], vec![user_entry("build it")]);
+            run_wrapper(&daemon, detail, SnapshotSettle::Fresh(Vec::new()));
+            daemon.turns.get_untracked()
+        };
+        daemon.agent_stream_ready.set(Some(open_marker("s1", 5)));
+        apply_test_event(&daemon, text("in the transcript already"));
+        apply_test_event(&daemon, call("t1", "c1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::ToolCallChunk {
+                session_id: "s1".into(),
+                call_id: "c1".into(),
+                offset: Some(0),
+                chunk: "Compiling\n".into(),
+            },
+        );
+        // Another connection names the call again.
+        apply_test_event(&daemon, call("t1", "c1"));
+
+        let turns = read();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].turn_id.as_deref(), Some("t1"));
+        let [Block::ToolCall {
+            live: Some(live), ..
+        }] = &turns[1].blocks[..]
+        else {
+            panic!("{:?}", turns[1].blocks);
+        };
+        assert_eq!(live.shown(), "Compiling");
+
+        // While there is no stream, the call may have ended unseen.
+        daemon.agent_stream_ready.set(None);
+        assert_eq!(read().len(), 1);
     }
 
     #[test]
