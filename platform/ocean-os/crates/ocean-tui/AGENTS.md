@@ -55,6 +55,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   Decisions made before the submit token is bound wait for the matching
   request ID from the acknowledgement or scoped turn start. Reconciliation
   and terminal events discard decisions for permissions that have settled.
+  `device_change` belongs to no session: every open chat shows it as one notice.
 - Model and advisor pickers prefer additive `/v1/models.routes` plus `current.route`; legacy catalogs remain compatible and explicit disconnected entries stay unselectable. Qualified selection ids retain auth identity in session creation, PATCH, config GET, revisioned events and fenced snapshots. Bare catalog aliases normalize to their qualified default route when the daemon advertises qualified choices; legacy catalogs keep bare request ids. Alias-aware authority comparisons retain older acknowledgements without equating different auth routes. Footer presentation uses daemon catalog labels; unknown custom ids remain unchanged. Do not compare a qualified pending pin against a provider-less wire id or discard provider authority during config decoding.
 - `/models` starts with ready featured and standard picker entries. Missing
   or unknown tiers count as standard. Known local load state takes precedence
@@ -457,7 +458,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   panes fall back to the interrupt shortcuts alone, never clipping a label;
   the hint is hidden while an overlay or dictation owns the keys);
   idle and scrolled-idle footers stay blank and the bottom status bar is
-  untouched. Verify: `cargo test --locked -p ocean-tui shell::app`.
+  untouched. Before any of these the footer says when a waiting approval is not
+  wholly on screen (`approval: 12 more lines above`).
+  Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
@@ -532,7 +535,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the daemon confirms effective skip-all, authorize only the request ids already
   pending at that moment and release their pending/later same-turn prompts
   through the normal token-bound decision POST. Clear that authorization at
-  request completion; a stale global display must never approve a new turn.
+  request completion; a stale global display must never approve a new turn, and
+  no mode releases a call that needs a person (`person_required`).
+- Approval cards (`shell/components/approval.rs`) show every field of the call,
+  cut to the panel's width so that each row keeps its bar. `Ctrl+Y`/`Ctrl+N` act
+  only on a card that the last frame showed: the first one on screen, marked `❯`
+  when several wait. With none in view the press scrolls to one. A frame that
+  hides or covers the transcript forgets the cards. A call that needs a person is
+  allowed only one second after all of its rows have been on screen: `Ctrl+Y`
+  brings unread rows into view, and a press inside that second starts it again,
+  because terminals send a held key as a run of presses. `press_approval` is the
+  only code that sends `by_person`.
+  Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).
 - Keep the launch cwd as the active surface root; resuming a session must not overwrite it with a stored session root.

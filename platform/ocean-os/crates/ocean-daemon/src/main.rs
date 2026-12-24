@@ -49,7 +49,7 @@ use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
     Stream, StreamExt,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -112,11 +112,14 @@ mod debug_adapter;
 /// Daemon-owned registry and guarded Room device-action execution.
 #[path = "device_actions/mod.rs"]
 mod device_actions;
+/// The owner's connected devices: the saved list, joining it with a one-time
+/// code, the door they come through, and the owner's routes for all of it.
+mod devices;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
 mod extension_lifecycle;
-/// Sole coherent read-only install/trust/enable/service-grant registry authority.
+/// The extension registry: its reader, its writer and the routes over both.
 mod extension_registry;
 /// Stage A native-service transport, replay/health policy, and group supervisor.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -373,6 +376,9 @@ struct AppState {
     /// from both client buses and every publication call is synchronous.
     extension_lifecycle: Arc<LifecycleDispatcher>,
     extension_supervisor: Option<Arc<extension_service::ExtensionSupervisor>>,
+    /// Extension changes in progress. A client that hangs up does not end one,
+    /// and shutdown waits for them.
+    extension_changes: TaskTracker,
     agent_events: AgentEventBus,
     requests: RequestRegistry,
     permissions: PermissionRegistry,
@@ -397,6 +403,10 @@ struct AppState {
     /// `/v1/auth/providers*` routes; see [`provider_auth`].
     provider_logins: Arc<provider_auth::ProviderLogins>,
     debug_adapters: Arc<debug_adapter::Adapters>,
+    /// The owner's connected devices, and the one that is joining.
+    devices: Arc<devices::Devices>,
+    /// Where connected devices come in, once the owner has opened it.
+    door: Arc<devices::Door>,
     /// Attachment BYTES live beside `rooms.db` so a moved OCEAN_DB_PATH
     /// carries a room's files with its metadata. Per-room subdirectories are
     /// created lazily on first upload.
@@ -773,7 +783,10 @@ struct DaemonPermissionPolicy {
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
-type PermissionWaitHook = Arc<dyn Fn(Option<(PermissionId, &str, &Value)>) + Send + Sync>;
+type PermissionWaitHook = Arc<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
+
+/// How long a call that needs a person waits for one before it is denied.
+const PERSON_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Parse a `Last-Event-ID` SSE reconnect header (RFC: EventSource sets it to the
 /// last `id:` it saw) into a `Uuid`. Returns `None` when absent or unparseable.
@@ -805,15 +818,32 @@ fn parse_agent_replay_anchor(headers: &HeaderMap) -> (Option<String>, Option<Res
 /// browser write guard, CORS, Host allowlist, tracing.
 /// Host checks run before preflight responses; write refusals retain CORS headers.
 /// CORS and the write guard share the same browser-origin trust set.
-/// `longhouse_enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue
-/// #313): `false` leaves the whole `longhouse_routes()` group unmounted, so a
-/// daemon booted `disabled` serves neither the routes nor (via the capability
-/// registry) the `longhouse__*` tools.
 fn app_router(
     origins: BrowserOrigins,
     hosts: AllowedHosts,
     longhouse_enabled: bool,
 ) -> Router<AppState> {
+    daemon_routes(longhouse_enabled)
+        .layer(axum::middleware::from_fn_with_state(
+            origins.clone(),
+            cross_site_write::refuse_cross_site_writes,
+        ))
+        .layer(cors_layer(origins))
+        .layer(axum::middleware::from_fn_with_state(
+            hosts,
+            host_guard::refuse_foreign_hosts,
+        ))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Every route of the daemon, without a check around them: [`app_router`] adds
+/// those of the owner's port, and [`devices::Door`] its own.
+///
+/// `longhouse_enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue
+/// #313): `false` leaves the whole `longhouse_routes()` group unmounted, so a
+/// daemon booted `disabled` serves neither the routes nor (via the capability
+/// registry) the `longhouse__*` tools.
+fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
     Router::new()
         .route("/", get(root).layer(Extension(longhouse_enabled)))
         .route("/health", get(health))
@@ -835,6 +865,10 @@ fn app_router(
         .route("/v1/observatory/replay", get(observatory::replay))
         .route("/v1/extensions", get(extension_registry::list))
         .route(
+            "/v1/extensions/install",
+            post(extension_registry::mutation::install),
+        )
+        .route(
             "/v1/extensions/{id}/inspect",
             get(extension_registry::inspect),
         )
@@ -845,6 +879,18 @@ fn app_router(
         .route(
             "/v1/extensions/{id}/status",
             get(extension_registry::status),
+        )
+        .route(
+            "/v1/extensions/{id}/trust",
+            post(extension_registry::mutation::trust),
+        )
+        .route(
+            "/v1/extensions/{id}/enable",
+            post(extension_registry::mutation::enable),
+        )
+        .route(
+            "/v1/extensions/{id}/disable",
+            post(extension_registry::mutation::disable),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -939,6 +985,12 @@ fn app_router(
             "/v1/browser/boxes/{session_id}/takeover",
             post(browser_boxes::takeover).delete(browser_boxes::release),
         )
+        // The owner tries a reading action of a machine without a room.
+        // Operator-gated inside the handler.
+        .route(
+            "/v1/devices/{device}/actions/{action}",
+            post(device_actions::owner_action),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -970,6 +1022,20 @@ fn app_router(
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
+        .route("/v1/devices", get(devices::routes::list))
+        .route("/v1/devices/access", post(devices::routes::access))
+        .route(
+            "/v1/devices/codes",
+            post(devices::routes::make_code).delete(devices::routes::cancel_code),
+        )
+        .route(
+            "/v1/devices/{device}/decision",
+            post(devices::routes::decide),
+        )
+        .route(
+            "/v1/devices/{device}",
+            axum::routing::patch(devices::routes::update).delete(devices::routes::remove),
+        )
         .route(
             "/v1/settings/yolo",
             get(yolo_setting_get).post(yolo_setting_set),
@@ -988,16 +1054,6 @@ fn app_router(
         .route("/v1/calls/demo", post(call_demo))
         .route("/v1/calls/place", post(call_place))
         .route("/v1/calls/webhook", post(call_webhook))
-        .layer(axum::middleware::from_fn_with_state(
-            origins.clone(),
-            cross_site_write::refuse_cross_site_writes,
-        ))
-        .layer(cors_layer(origins))
-        .layer(axum::middleware::from_fn_with_state(
-            hosts,
-            host_guard::refuse_foreign_hosts,
-        ))
-        .layer(TraceLayer::new_for_http())
 }
 
 #[tokio::main]
@@ -1269,10 +1325,6 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing. The extension read routes
-    // serve this same cache; no route changes the registry.
-    let extension_status_cache = extension_supervisor.status_cache();
-    let _ = extension_status_cache.snapshot();
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
@@ -1379,14 +1431,22 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     );
 
+    let events = EventBus::new(1024);
+    let door = Arc::new(devices::Door::new(
+        &config_dir,
+        Arc::new(devices::Tailscale),
+    ));
+    let state_dir = device_actions::state_dir().unwrap_or(config_dir);
+
     let state = AppState {
         runtime,
         roles: Arc::new(roles),
         voice_tts: Arc::new(voice_tts),
-        events: EventBus::new(1024),
+        events: events.clone(),
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
+        extension_changes: TaskTracker::new(),
         agent_events: agent_event_bus.clone(),
         requests: Arc::new(RwLock::new(HashMap::new())),
         permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -1404,6 +1464,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             debug_adapter::Adapters::default()
         }),
+        devices: Arc::new(devices::Devices::new(&state_dir, events)),
+        door,
         room_wakes,
         room_access_wakes,
         room_read_cursor_wakes,
@@ -1577,6 +1639,7 @@ async fn main() -> anyhow::Result<()> {
     // Clone the registry handle BEFORE `state` is consumed by `with_state`.
     let drain_requests = state.requests.clone();
     let debug_adapters = state.debug_adapters.clone();
+    let extension_changes = state.extension_changes.clone();
     // OCEAN-300: clone the daemon-wide shutdown token too, BEFORE `state` is
     // consumed, so the graceful-shutdown future can fire it. Firing it is what
     // terminates the live SSE streams (`/v1/events`, `/v1/agent/events`) and lets
@@ -1584,11 +1647,14 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
     let plugin_shutdown = state.runtime.clone();
+    state.door.reopen(&state).await;
     let app = app
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
-        .layer(axum::Extension(github_service));
+        .layer(axum::Extension(github_service))
+        // The extension change routes check the caller's address.
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(%addr, "ocean-daemon listening");
 
@@ -1666,7 +1732,7 @@ async fn main() -> anyhow::Result<()> {
     extension_lifecycle.stop_publication();
     // Native extension groups are drained before other daemon task trees and
     // before the Tokio runtime can drop their direct-child handles.
-    extension_supervisor.shutdown().await;
+    stop_extension_host(&extension_supervisor, &extension_changes).await;
 
     // A disconnected HTTP caller can leave its debug session in teardown.
     debug_adapters.drain_for_shutdown().await;
@@ -1982,6 +2048,28 @@ async fn start_extension_host(
     supervisor
 }
 
+/// How long shutdown waits for extension changes that are past their commit
+/// point. The others stop by themselves, and the next start finishes any that
+/// this cuts off.
+const EXTENSION_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Stop the extension processes while changes in progress finish. Neither waits
+/// for the other.
+async fn stop_extension_host(
+    supervisor: &extension_service::ExtensionSupervisor,
+    changes: &TaskTracker,
+) {
+    changes.close();
+    let finished = tokio::time::timeout(EXTENSION_CHANGE_GRACE, changes.wait());
+    let ((), finished) = tokio::join!(supervisor.shutdown(), finished);
+    if finished.is_err() {
+        tracing::warn!(
+            reason = "extension_change_unfinished",
+            "extension changes still running at shutdown"
+        );
+    }
+}
+
 /// The canonical route discovery list served by `GET /`.
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
@@ -2008,6 +2096,10 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/extensions/{id}/inspect",
         "GET /v1/extensions/{id}/doctor",
         "GET /v1/extensions/{id}/status",
+        "POST /v1/extensions/install",
+        "POST /v1/extensions/{id}/trust",
+        "POST /v1/extensions/{id}/enable",
+        "POST /v1/extensions/{id}/disable",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2122,6 +2214,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/browser/boxes",
         "POST /v1/browser/boxes/{session_id}/takeover",
         "DELETE /v1/browser/boxes/{session_id}/takeover",
+        "POST /v1/devices/{device}/actions/{action}",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2131,6 +2224,13 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/memory",
         "GET /v1/lsp",
         "POST /v1/debug/{operation}",
+        "GET /v1/devices",
+        "POST /v1/devices/access",
+        "POST /v1/devices/codes",
+        "DELETE /v1/devices/codes",
+        "POST /v1/devices/{device}/decision",
+        "PATCH /v1/devices/{device}",
+        "DELETE /v1/devices/{device}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
         "GET /v1/settings/permissions",
@@ -2188,6 +2288,10 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/extensions/{id}/inspect",
             "GET /v1/extensions/{id}/doctor",
             "GET /v1/extensions/{id}/status",
+            "POST /v1/extensions/install",
+            "POST /v1/extensions/{id}/trust",
+            "POST /v1/extensions/{id}/enable",
+            "POST /v1/extensions/{id}/disable",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -2302,6 +2406,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/browser/boxes",
             "POST /v1/browser/boxes/{session_id}/takeover",
             "DELETE /v1/browser/boxes/{session_id}/takeover",
+            "POST /v1/devices/{device}/actions/{action}",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -2311,6 +2416,13 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/memory",
             "GET /v1/lsp",
             "POST /v1/debug/{operation}",
+            "GET /v1/devices",
+            "POST /v1/devices/access",
+            "POST /v1/devices/codes",
+            "DELETE /v1/devices/codes",
+            "POST /v1/devices/{device}/decision",
+            "PATCH /v1/devices/{device}",
+            "DELETE /v1/devices/{device}",
             "GET /v1/settings/yolo",
             "POST /v1/settings/yolo",
             "GET /v1/settings/permissions",
@@ -2597,11 +2709,11 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(body)
 }
 
-/// A [`Stream`] adapter that ends as soon as the daemon-wide shutdown token
-/// fires (OCEAN-300). It wraps an inner item-stream and the token's owned
-/// "cancelled" future, polling the cancel future FIRST on every `poll_next`:
-/// once shutdown has begun the stream reports `Poll::Ready(None)` (completed)
-/// and stops yielding, regardless of the inner stream still being live.
+/// A [`Stream`] adapter that ends as soon as `over` completes. It polls `over`
+/// FIRST on every `poll_next`: from then on the stream reports
+/// `Poll::Ready(None)` (completed) and stops yielding, regardless of the inner
+/// stream still being live. `over` is the daemon-wide shutdown (OCEAN-300), and
+/// for a connected device also its removal.
 ///
 /// Why this exists: live SSE rails (events, room events, Observatory, and
 /// browser screencast) do not complete on their own, so their HTTP
@@ -2616,41 +2728,53 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// Both fields are `Box::pin`-ned so the adapter is itself `Unpin` and needs no
 /// `unsafe`/`pin_project`; this stream is constructed once per SSE connection,
 /// so the single boxing cost is irrelevant next to a long-lived HTTP stream.
-struct ShutdownStream<S> {
+struct StreamUntil<S, F> {
     inner: std::pin::Pin<Box<S>>,
-    cancelled: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    over: std::pin::Pin<Box<F>>,
 }
 
-impl<S> Stream for ShutdownStream<S>
+impl<S, F> Stream for StreamUntil<S, F>
 where
-    S: Stream<Item = Result<Event, Infallible>>,
+    S: Stream,
+    F: std::future::Future<Output = ()>,
 {
-    type Item = Result<Event, Infallible>;
+    type Item = S::Item;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        use std::{future::Future, task::Poll};
-        // Shutdown wins: the moment the token is cancelled, end the stream so the
+        // The end wins: the moment `over` completes, end the stream so the
         // connection can close and graceful shutdown can complete (OCEAN-300).
-        if self.cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        if self.over.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
         }
         self.inner.as_mut().poll_next(cx)
     }
 }
 
+/// End `stream` as soon as `over` completes. See [`StreamUntil`].
+fn stream_until<S, F>(stream: S, over: F) -> StreamUntil<S, F>
+where
+    S: Stream,
+    F: std::future::Future<Output = ()>,
+{
+    StreamUntil {
+        inner: Box::pin(stream),
+        over: Box::pin(over),
+    }
+}
+
 /// Wrap an infinite SSE item-stream so it terminates when `shutdown` fires.
-/// See [`ShutdownStream`] for the why (OCEAN-300).
-fn sse_until_shutdown<S>(stream: S, shutdown: CancellationToken) -> ShutdownStream<S>
+/// See [`StreamUntil`] for the why (OCEAN-300).
+fn sse_until_shutdown<S>(
+    stream: S,
+    shutdown: CancellationToken,
+) -> impl Stream<Item = Result<Event, Infallible>>
 where
     S: Stream<Item = Result<Event, Infallible>>,
 {
-    ShutdownStream {
-        inner: Box::pin(stream),
-        cancelled: Box::pin(shutdown.cancelled_owned()),
-    }
+    stream_until(stream, shutdown.cancelled_owned())
 }
 
 fn legacy_event_to_sse(envelope: &EventEnvelope) -> Event {
@@ -3195,6 +3319,7 @@ async fn permission_decision(
                 ok: false,
                 permission_id,
                 message: "permission id mismatch between path and body".into(),
+                error: None,
             }),
         );
     }
@@ -3203,19 +3328,23 @@ async fn permission_decision(
         permission_id,
         decision.decision,
         decision.decision_token.as_deref(),
+        decision.by_person,
     )
     .await;
     (status, Json(body))
 }
 
 /// Verify `decision_token` against the pending waiter, release it with
-/// `decision`, and record the result. Shared by the generic decision route and
-/// the room run route (team-platform P4), so both keep one authority.
+/// `decision`, and record the result. A call that needs a person keeps waiting
+/// unless `by_person` says one allowed it, and is allowed one time only. Shared
+/// by the generic decision route and the room run route (team-platform P4), so
+/// both keep one authority.
 pub(crate) async fn resolve_permission_waiter(
     state: &AppState,
     permission_id: PermissionId,
     decision: PermissionDecisionBody,
     decision_token: Option<&str>,
+    by_person: bool,
 ) -> (StatusCode, PermissionControlResponse) {
     // OCEAN-185 (P0): verify the per-turn secret BEFORE consuming the waiter, so
     // an attacker who sniffed the broadcast `permission_id` off /v1/events but
@@ -3236,6 +3365,7 @@ pub(crate) async fn resolve_permission_waiter(
                         ok: false,
                         permission_id,
                         message: "permission request not found or already handled".into(),
+                        error: None,
                     },
                 );
             }
@@ -3255,31 +3385,34 @@ pub(crate) async fn resolve_permission_waiter(
                                 message: "forbidden: missing or invalid decision token; this \
                                     decision was not authorized by the turn's submitter"
                                     .into(),
+                                error: None,
                             },
                         );
                     }
                 }
+                // Nobody saw what this would allow, or it would also allow
+                // later calls that nobody has seen yet.
+                let unseen = match decision {
+                    PermissionDecisionBody::Allow => !by_person,
+                    PermissionDecisionBody::AllowSession => true,
+                    PermissionDecisionBody::Deny { .. } => false,
+                };
+                if waiter.status.person_required && unseen {
+                    return (
+                        StatusCode::CONFLICT,
+                        PermissionControlResponse {
+                            ok: false,
+                            permission_id,
+                            message: "A person has to answer this. Update or reload Ocean on \
+                                this screen, then answer it there."
+                                .into(),
+                            error: Some("needs_person".into()),
+                        },
+                    );
+                }
             }
         }
     }
-
-    let waiter = {
-        let mut permissions = state.permissions.write().await;
-        permissions.remove(&permission_id)
-    };
-
-    let Some(mut waiter) = waiter else {
-        // Lost a race: the waiter was resolved/cancelled between our verify and
-        // our remove. Treat as already-handled.
-        return (
-            StatusCode::NOT_FOUND,
-            PermissionControlResponse {
-                ok: false,
-                permission_id,
-                message: "permission request not found or already handled".into(),
-            },
-        );
-    };
 
     let agent_decision = match decision {
         PermissionDecisionBody::Allow => AgentPermissionDecision::Allow,
@@ -3294,12 +3427,58 @@ pub(crate) async fn resolve_permission_waiter(
         },
     };
 
+    if !release_permission_waiter(
+        &state.events,
+        &state.permissions,
+        &state.requests,
+        permission_id,
+        agent_decision,
+    )
+    .await
+    {
+        // Lost a race: the waiter was resolved/cancelled between our verify and
+        // our remove. Treat as already-handled.
+        return (
+            StatusCode::NOT_FOUND,
+            PermissionControlResponse {
+                ok: false,
+                permission_id,
+                message: "permission request not found or already handled".into(),
+                error: None,
+            },
+        );
+    }
+
+    (
+        StatusCode::OK,
+        PermissionControlResponse {
+            ok: true,
+            permission_id,
+            message: "permission decision recorded and waiter released".into(),
+            error: None,
+        },
+    )
+}
+
+/// Give a waiting call its decision, record it, and tell every screen. False
+/// when something else already settled the call.
+async fn release_permission_waiter(
+    events: &EventBus,
+    permissions: &PermissionRegistry,
+    requests: &RequestRegistry,
+    permission_id: PermissionId,
+    agent_decision: AgentPermissionDecision,
+) -> bool {
+    let Some(mut waiter) = permissions.write().await.remove(&permission_id) else {
+        return false;
+    };
+
     if let Some(sender) = waiter.sender.take() {
         let _ = sender.send(agent_decision.clone());
     }
 
     update_request_permission_result(
-        &state.requests,
+        requests,
         waiter.status.request_id,
         permission_id,
         agent_decision.clone(),
@@ -3307,7 +3486,7 @@ pub(crate) async fn resolve_permission_waiter(
     .await;
 
     emit(
-        &state.events,
+        events,
         waiter.status.session_id,
         Some(waiter.status.request_id),
         Some(permission_id),
@@ -3326,15 +3505,7 @@ pub(crate) async fn resolve_permission_waiter(
             },
         },
     );
-
-    (
-        StatusCode::OK,
-        PermissionControlResponse {
-            ok: true,
-            permission_id,
-            message: "permission decision recorded and waiter released".into(),
-        },
-    )
+    true
 }
 
 fn build_prompt_control(
@@ -3449,7 +3620,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
 
-        self.request_permission(tool_name, args).await
+        self.request_permission(tool_name, args, false).await
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
@@ -3458,19 +3629,28 @@ impl PermissionPolicy for DaemonPermissionPolicy {
                 reason: "explicit approval requires a submitter decision token".into(),
             };
         }
-        self.request_permission(tool_name, preview).await
+        self.request_permission(tool_name, preview, true).await
     }
 }
 
 impl DaemonPermissionPolicy {
-    async fn request_permission(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
+    async fn request_permission(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        person_required: bool,
+    ) -> AgentPermissionDecision {
         // OCEAN-21: within one turn, an identical tool+args combination must map
         // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
         // agent retrying after a failure) otherwise mints a fresh id and shows a
         // duplicate approval in the UI. Reuse the original id for identical
-        // tool+args; only the first occurrence allocates a new one.
+        // tool+args; only the first occurrence allocates a new one. A call that
+        // needs a person always gets a new id, so an Allow for an earlier
+        // question cannot meet a later one.
         let dedupe_key = (tool_name.to_string(), permission_args_hash(args));
-        let permission_id = {
+        let permission_id = if person_required {
+            PermissionId::new_v4()
+        } else {
             let mut seen = self
                 .seen_permissions
                 .lock()
@@ -3486,6 +3666,7 @@ impl DaemonPermissionPolicy {
             reason: reason.clone(),
             args: args.clone(),
             created_at: Utc::now(),
+            person_required,
         };
         let (tx, rx) = oneshot::channel();
 
@@ -3547,10 +3728,11 @@ impl DaemonPermissionPolicy {
                 tool: status.tool.clone(),
                 reason,
                 args: status.args.clone(),
+                person_required,
             },
         );
         if let Some(hook) = &self.wait_hook {
-            hook(Some((permission_id, tool_name, args)));
+            hook(Some(&status));
         }
 
         let cancelled = || {
@@ -3564,7 +3746,7 @@ impl DaemonPermissionPolicy {
         let (decision, lifecycle_resolution) = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => cancelled(),
-            decision = rx => {
+            decision = self.answer(permission_id, rx, person_required) => {
                 // cancel_request sets the token before releasing the synthetic
                 // deny waiter. Even if both become ready in one scheduler turn,
                 // cancellation is the deterministic lifecycle authority.
@@ -3642,6 +3824,34 @@ impl DaemonPermissionPolicy {
         } else {
             decision
         }
+    }
+
+    /// The answer to a waiting call. One that needs a person is denied when
+    /// nobody answers it within [`PERSON_ANSWER_LIMIT`].
+    async fn answer(
+        &self,
+        permission_id: PermissionId,
+        mut rx: oneshot::Receiver<AgentPermissionDecision>,
+        person_required: bool,
+    ) -> Result<AgentPermissionDecision, oneshot::error::RecvError> {
+        if person_required {
+            if let Ok(answer) = tokio::time::timeout(PERSON_ANSWER_LIMIT, &mut rx).await {
+                return answer;
+            }
+            release_permission_waiter(
+                &self.events,
+                &self.permissions,
+                &self.requests,
+                permission_id,
+                AgentPermissionDecision::Deny {
+                    reason: "nobody answered in ten minutes".into(),
+                },
+            )
+            .await;
+        }
+        // Whoever released the waiter first filled the channel, so an answer
+        // that came just before the limit still stands.
+        rx.await
     }
 }
 
@@ -3948,7 +4158,8 @@ async fn agents_list() -> Json<serde_json::Value> {
     // Resolve each discovered agent into a compact summary so a surface can
     // render an agent picker without an N+1 fetch per agent. A folder that fails
     // to resolve (e.g. malformed agent.toml) is surfaced WITH its error rather
-    // than silently dropped, so the operator sees the broken one.
+    // than silently dropped, so the operator sees the broken one. The error names
+    // the line and what was expected there, never the value in the file.
     let agents: Vec<serde_json::Value> = ocean_agent::agentdir::discover(&root)
         .into_iter()
         .map(|name| match ocean_agent::agentdir::resolve(&root, &name) {
@@ -11014,6 +11225,7 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
         OceanEvent::CallWakeTriggered { .. } => "call_wake_triggered",
         OceanEvent::CallAgentSpoke { .. } => "call_agent_spoke",
         OceanEvent::CallEnded { .. } => "call_ended",
+        OceanEvent::DeviceChange { .. } => "device_change",
     }
 }
 
@@ -12142,6 +12354,7 @@ mod tests {
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
                 created_at,
+                person_required: false,
             },
             sender: None,
             decision_token: None,
@@ -12157,6 +12370,7 @@ mod tests {
             reason: "permission required for write".into(),
             args: json!({"path": "src/lib.rs"}),
             created_at: Utc::now(),
+            person_required: false,
         }
     }
 
@@ -14551,6 +14765,7 @@ mod tests {
                 tool: "write".into(),
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
+                person_required: false,
             },
         );
         emit(
@@ -18122,14 +18337,16 @@ mod tests {
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -18142,6 +18359,8 @@ mod tests {
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -21270,6 +21489,7 @@ esac
                     reason: "permission required for write".into(),
                     args: json!({"path": "src/lib.rs"}),
                     created_at: Utc::now(),
+                    person_required: false,
                 },
                 sender: Some(tx),
                 decision_token: token,
@@ -21292,6 +21512,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21327,6 +21548,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(ocean_core::mint_decision_token()), // different secret
+            by_person: false,
         };
         let (status, _resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21353,6 +21575,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token),
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21431,6 +21654,7 @@ esac
             permission_id,
             decision: PermissionDecisionBody::Allow,
             decision_token: None,
+            by_person: false,
         };
         let (status, resp) =
             permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
@@ -21441,6 +21665,167 @@ esac
             rx.await.expect("decision delivered"),
             AgentPermissionDecision::Allow
         ));
+    }
+
+    /// A skip-all policy for a turn that holds `token` and asks in `state`.
+    fn asking_policy(state: &AppState, token: &str) -> DaemonPermissionPolicy {
+        DaemonPermissionPolicy {
+            events: state.events.clone(),
+            permissions: state.permissions.clone(),
+            requests: state.requests.clone(),
+            ..gating_policy_with_token(true, Some(token.into()))
+        }
+    }
+
+    /// The question the turn is waiting on, once it has been asked.
+    async fn asked(state: &AppState) -> PermissionStatus {
+        loop {
+            if let Some(waiter) = state.permissions.read().await.values().next() {
+                return waiter.status.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// An always-ask call waits on, whatever software answers, until a person
+    /// allows it. That Allow is for one call: the same call asks again under a
+    /// new id. A deny needs no person.
+    #[tokio::test]
+    async fn an_always_ask_call_is_allowed_only_by_a_person_and_only_once() {
+        let state = permission_test_state();
+        let policy = Arc::new(asking_policy(&state, "token"));
+        let ask = || {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await })
+        };
+        let decide = |permission_id, decision, by_person| {
+            permission_decision(
+                State(state.clone()),
+                Path(permission_id),
+                Json(PermissionDecisionRequest {
+                    permission_id,
+                    decision,
+                    decision_token: Some("token".into()),
+                    by_person,
+                }),
+            )
+        };
+
+        let check = ask();
+        let first = asked(&state).await;
+        assert!(first.person_required);
+        for (decision, by_person) in [
+            (PermissionDecisionBody::Allow, false),
+            (PermissionDecisionBody::AllowSession, false),
+            (PermissionDecisionBody::AllowSession, true),
+        ] {
+            let (status, Json(answer)) = decide(first.permission_id, decision, by_person).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(answer.error.as_deref(), Some("needs_person"));
+            assert!(answer.message.starts_with("A person has to answer this."));
+            assert_eq!(asked(&state).await.permission_id, first.permission_id);
+            assert!(!check.is_finished());
+        }
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(check.await.unwrap(), AgentPermissionDecision::Allow);
+
+        let check = ask();
+        let second = asked(&state).await;
+        assert_ne!(second.permission_id, first.permission_id);
+        let (status, _) = decide(first.permission_id, PermissionDecisionBody::Allow, true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!check.is_finished());
+        let deny = PermissionDecisionBody::Deny { reason: None };
+        let (status, _) = decide(second.permission_id, deny, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny { .. }
+        ));
+    }
+
+    /// Nobody is there: the call is denied after ten minutes, and the same
+    /// event as for an ordinary answer closes the cards that show it.
+    #[tokio::test(start_paused = true)]
+    async fn an_always_ask_call_nobody_answers_is_denied_after_ten_minutes() {
+        let state = permission_test_state();
+        let room = RoomKey::new("nobody-home");
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Nobody home", None, Utc::now())
+        })
+        .unwrap();
+        let run = room_agent_runs::RunTracker::start(
+            state.clone(),
+            room,
+            "helper",
+            AgentSessionId::new_v4(),
+            Uuid::new_v4(),
+            Some(1),
+            Some(1),
+            "/repo".into(),
+        )
+        .unwrap();
+        let run_id = run.run_id().to_string();
+        let card = || {
+            with_rooms(&state, |store| store.room_agent_run(&run_id))
+                .unwrap()
+                .unwrap()
+                .pending_permission
+        };
+        let policy = DaemonPermissionPolicy {
+            wait_hook: Some(room_agent_runs::permission_wait_hook(Arc::new(Mutex::new(
+                run,
+            )))),
+            ..asking_policy(&state, "token")
+        };
+        let request_id = policy.request_id;
+        let waiting = status(request_id, RequestState::Running);
+        state.requests.write().await.insert(request_id, waiting);
+        let mut events = state.events.subscribe();
+
+        let asked_at = tokio::time::Instant::now();
+        let check =
+            tokio::spawn(async move { policy.check_explicit("land_pr", &json!({"n": 7})).await });
+        let question = asked(&state).await;
+        while card().is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            card().unwrap().permission_id,
+            question.permission_id.to_string()
+        );
+
+        assert_eq!(
+            check.await.unwrap(),
+            AgentPermissionDecision::Deny {
+                reason: "nobody answered in ten minutes".into()
+            }
+        );
+        assert_eq!(asked_at.elapsed().as_secs(), 600);
+        assert!(state.permissions.read().await.is_empty());
+        assert_eq!(card(), None);
+        assert_eq!(
+            state.requests.read().await[&request_id].status.state,
+            RequestState::Running
+        );
+        assert!(matches!(
+            events.recv().await.unwrap().event,
+            OceanEvent::PermissionRequest {
+                person_required: true,
+                ..
+            }
+        ));
+        let closed = events.recv().await.unwrap();
+        assert_eq!(closed.permission_id, Some(question.permission_id));
+        assert_eq!(closed.request_id, Some(request_id));
+        assert_eq!(
+            closed.event,
+            OceanEvent::PermissionDecision {
+                allowed: false,
+                reason: Some("nobody answered in ten minutes".into()),
+            }
+        );
     }
 
     /// Constant-time token compare semantics (the verify primitive).
@@ -22276,14 +22661,16 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -22296,6 +22683,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -23569,14 +23958,16 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         let state = AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -23589,6 +23980,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -25843,14 +26236,16 @@ esac
         );
         let titles = ocean_longhouse::SqliteTitleRegistry::open(dir.join("titles.db"))
             .expect("on-disk titles");
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -25863,6 +26258,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(dir, events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -29266,6 +29663,7 @@ esac
                         reason: "permission required for write".into(),
                         args: json!({"path": "src/lib.rs"}),
                         created_at: old,
+                        person_required: false,
                     },
                     sender: {
                         let (tx, _rx) = oneshot::channel();
@@ -31430,6 +31828,28 @@ esac
         // bad name -> ok:false, not a panic/500
         let bad = agent_def(Path("../escape".to_string())).await;
         assert_eq!(bad.0["ok"], json!(false));
+
+        // A folder that does not parse is listed with the place of the mistake
+        // and without what the file says there.
+        let broken = tmp.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        for file in [
+            "\ndescription = \"private\n",
+            "[[subprocess_capability]]\nenv = \"TOKEN=private\"\ncommand = \"./serve\"\n",
+        ] {
+            std::fs::write(broken.join("agent.toml"), file).unwrap();
+            let list = agents_list().await;
+            let error = list.0["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|agent| agent["error"].as_str())
+                .unwrap();
+            assert!(
+                error.contains("broken") && error.contains("line 2") && !error.contains("private"),
+                "{error}"
+            );
+        }
     }
 
     // ---- OCEAN-245: opt-in Longhouse pre-turn consult turn-hook ----------------
@@ -34397,13 +34817,15 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 176 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, installing, trusting, enabling and disabling one, the
+        // owner's device action, and the seven owner routes for connected
+        // devices.
         assert_eq!(
             banner.len(),
-            164,
+            176,
             "route baseline changed; review the manifest"
         );
 
@@ -38221,6 +38643,7 @@ prunable gitdir file points to non-existent location
                         permission_id: permission,
                         decision: PermissionDecisionBody::Allow,
                         decision_token: presented,
+                        by_person: false,
                     })
                     .unwrap(),
                 ),
@@ -38236,6 +38659,7 @@ prunable gitdir file points to non-existent location
             permission_id: permission,
             decision: PermissionDecisionBody::Allow,
             decision_token: Some(token.clone()),
+            by_person: false,
         })
         .unwrap();
         let (status, _) = operator_room_http_request(
@@ -38974,7 +39398,7 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let agents_root = tmp.path().join("agents");
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         write_agent_fixture(
             &agents_root,
             "builder",
@@ -38984,17 +39408,7 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let state = isolated_room_fixture_state(&tmp);
         let registry_path = state.runtime.config_dir().join("devices.toml");
-        std::fs::write(
-            &registry_path,
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
-        )
-        .unwrap();
+        std::fs::write(&registry_path, device_actions::test_devices()).unwrap();
         let key = RoomKey::new("bootstrap-route");
         // The literal `persistent_rooms.rs` and `room_summary.rs` use as their
         // poison, so both halves of the audit link-forgery vector answer for one

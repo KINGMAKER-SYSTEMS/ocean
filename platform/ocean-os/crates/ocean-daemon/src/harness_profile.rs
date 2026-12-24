@@ -56,7 +56,7 @@ fn command_minimization_disabled(value: Option<&str>) -> bool {
 }
 
 /// The shared Surface UI renders the exact permission preview and requires
-/// a click. Other clients have automatic approvals or omit preview details.
+/// a click. No other client offers to show one.
 pub fn structural_edits(
     profile: HarnessProfile,
     can_preview: bool,

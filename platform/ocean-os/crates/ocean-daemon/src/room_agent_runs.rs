@@ -18,14 +18,17 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::Utc;
 use ocean_agent_sdk::AgentSessionId;
-use ocean_core::{RoomAgentRun, RoomAgentRunState, RoomKey, RoomRunPermission};
+use ocean_core::{
+    permission_details, PermissionStatus, RoomAgentRun, RoomAgentRunState, RoomKey,
+    RoomRunPermission,
+};
 use ocean_runtime::AgentEvent;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::persistent_rooms::{publish_room_access_wake, with_rooms};
-use crate::AppState;
+use crate::{AppState, PermissionWaitHook};
 
 /// Most recent runs a room tail or `GET .../runs` projects.
 pub(crate) const ROOM_RUNS_LIMIT: usize = 50;
@@ -199,15 +202,21 @@ impl RunTracker {
         token
     }
 
-    /// The turn is blocked on `permission_id` for `tool`.
-    pub(crate) fn awaiting_permission(&mut self, permission_id: String, tool: &str, args: &Value) {
+    /// The turn is blocked on `request`.
+    pub(crate) fn awaiting_permission(&mut self, request: &PermissionStatus) {
         if self.run.state.is_terminal() {
             return;
         }
         self.run.pending_permission = Some(RoomRunPermission {
-            permission_id,
-            tool: tool.to_string(),
-            tool_label: tool_label(tool, args, &self.cwd),
+            permission_id: request.permission_id.to_string(),
+            tool: request.tool.clone(),
+            tool_label: tool_label(&request.tool, &request.args, &self.cwd),
+            person_required: request.person_required,
+            details: if request.person_required {
+                permission_details(&request.args)
+            } else {
+                Vec::new()
+            },
         });
         self.run.state = RoomAgentRunState::AwaitingPermission;
         self.save();
@@ -379,6 +388,20 @@ pub(crate) async fn watch_runtime_events(
         };
         apply_runtime_event(&mut tracker, &event);
     }
+}
+
+/// Show each permission wait of the turn on its card until it is over.
+pub(crate) fn permission_wait_hook(tracker: Arc<Mutex<RunTracker>>) -> PermissionWaitHook {
+    Arc::new(move |request: Option<&PermissionStatus>| {
+        let mut tracker = match tracker.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match request {
+            Some(request) => tracker.awaiting_permission(request),
+            None => tracker.permission_resolved(),
+        }
+    })
 }
 
 fn apply_runtime_event(tracker: &mut RunTracker, event: &AgentEvent) {
@@ -604,13 +627,62 @@ mod tests {
         assert_eq!(stored_state(&state, &tracker), RoomAgentRunState::Thinking);
     }
 
+    fn request(person_required: bool) -> PermissionStatus {
+        PermissionStatus {
+            permission_id: Uuid::new_v4(),
+            request_id: Uuid::new_v4(),
+            session_id: None,
+            tool: "stop_job".into(),
+            reason: "permission required for stop_job".into(),
+            args: json!({"reason": "stuck", "ref": "job-7"}),
+            created_at: Utc::now(),
+            person_required,
+        }
+    }
+
+    /// A run is stored and sent to every room screen, so it holds arguments
+    /// only while somebody has to see them, and never those of an ordinary call.
+    #[tokio::test]
+    async fn only_a_call_that_needs_a_person_puts_its_details_on_the_card() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, mut tracker) = start_tracker(&tmp);
+        let run_id = tracker.run_id().to_string();
+        let stored = || {
+            with_rooms(&state, |store| store.room_agent_run(&run_id))
+                .unwrap()
+                .expect("stored run")
+                .pending_permission
+        };
+
+        tracker.awaiting_permission(&request(false));
+        let ordinary = stored().unwrap();
+        assert!(!ordinary.person_required && ordinary.details.is_empty());
+
+        tracker.awaiting_permission(&request(true));
+        let marked = stored().unwrap();
+        assert!(marked.person_required);
+        assert_eq!(
+            marked
+                .details
+                .iter()
+                .flat_map(|detail| detail.lines())
+                .collect::<Vec<_>>(),
+            ["ref: job-7", "The agent says: stuck"]
+        );
+
+        tracker.permission_resolved();
+        assert_eq!(stored(), None);
+    }
+
     #[tokio::test]
     async fn set_state_keeps_awaiting_permission_while_a_permission_is_pending() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
         let tmp = tempfile::tempdir().unwrap();
         let (state, mut tracker) = start_tracker(&tmp);
-        tracker.awaiting_permission("perm-1".into(), "bash", &json!({"command": "ls"}));
+        tracker.awaiting_permission(&request(false));
 
         // A delta queued before the wait lands late and must not hide the card.
         tracker.set_state(RoomAgentRunState::Thinking);

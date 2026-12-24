@@ -11,6 +11,7 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 use crate::daemon::{Daemon, PinnedWidget};
+use crate::host::{classify_link_target, LinkTarget};
 
 mod interactive_plot;
 use interactive_plot::InteractivePlotView;
@@ -1540,7 +1541,7 @@ fn sanitize_id(s: &str) -> String {
 // `url` may be a TikTok / Instagram Reel / YouTube / Vimeo link, or a direct
 // .mp4/.webm/.m3u8 file. The right embed is chosen from the URL.
 // ---------------------------------------------------------------------------
-#[derive(Clone)]
+#[derive(Debug, PartialEq)]
 enum VideoKind {
     /// Plain iframe embed (YouTube, Vimeo) at this src.
     Iframe(String),
@@ -1549,82 +1550,100 @@ enum VideoKind {
     /// Social embed (TikTok / Instagram) needing the platform embed script.
     /// Carries (platform, canonical_url).
     Social(&'static str, String),
-    /// Couldn't classify — show the raw link.
-    Unknown(String),
+    /// No player for this address — show a link to it.
+    Link(String),
+    /// No player, and nothing a link should open — show the address as text.
+    Text(String),
 }
 
 fn classify_video(url: &str, start: i64) -> VideoKind {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
+    let target = classify_link_target(u);
 
-    // Direct media files.
-    if lower.ends_with(".mp4")
-        || lower.ends_with(".webm")
-        || lower.ends_with(".mov")
-        || lower.ends_with(".m3u8")
-        || lower.ends_with(".ogg")
-    {
+    // Direct media files, from the web or from Ocean's own address.
+    let fetchable = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || target == LinkTarget::Internal;
+    let media = [".mp4", ".webm", ".mov", ".m3u8", ".ogg"];
+    if fetchable && media.iter().any(|ext| lower.ends_with(ext)) {
         return VideoKind::File(u.to_string());
     }
 
-    // YouTube → privacy-friendly nocookie embed.
-    if let Some(id) = youtube_id(&lower, u) {
-        let mut src = format!("https://www.youtube-nocookie.com/embed/{id}");
-        if start > 0 {
-            src.push_str(&format!("?start={start}"));
+    if let Some((host, rest)) = split_https(u) {
+        // The platform's own site, or a subdomain of it.
+        let on = |site: &str| {
+            host.strip_suffix(site)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        };
+
+        // YouTube → privacy-friendly nocookie embed.
+        let youtube = if on("youtu.be") {
+            youtube_id(rest, &["/"])
+        } else if on("youtube.com") {
+            youtube_id(rest, &["?v=", "&v=", "/embed/", "/shorts/"])
+        } else {
+            None
+        };
+        if let Some(id) = youtube {
+            let mut src = format!("https://www.youtube-nocookie.com/embed/{id}");
+            if start > 0 {
+                src.push_str(&format!("?start={start}"));
+            }
+            return VideoKind::Iframe(src);
         }
-        return VideoKind::Iframe(src);
-    }
 
-    // Vimeo → player.vimeo.com/video/<id>.
-    if lower.contains("vimeo.com") {
-        if let Some(id) = u
-            .rsplit('/')
-            .find(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty())
-        {
-            return VideoKind::Iframe(format!("https://player.vimeo.com/video/{id}"));
+        // Vimeo → player.vimeo.com/video/<id>.
+        if on("vimeo.com") {
+            let path = rest.split(['?', '#']).next().unwrap_or("");
+            if let Some(id) = path
+                .rsplit('/')
+                .find(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return VideoKind::Iframe(format!("https://player.vimeo.com/video/{id}"));
+            }
+        }
+
+        // TikTok / Instagram → social embed via their script.
+        if on("tiktok.com") {
+            return VideoKind::Social("tiktok", u.to_string());
+        }
+        if on("instagram.com") {
+            return VideoKind::Social("instagram", u.to_string());
         }
     }
 
-    // TikTok / Instagram → social embed via their script.
-    if lower.contains("tiktok.com") {
-        return VideoKind::Social("tiktok", u.to_string());
+    match target {
+        LinkTarget::External => VideoKind::Link(u.to_string()),
+        LinkTarget::Internal | LinkTarget::Blocked => VideoKind::Text(u.to_string()),
     }
-    if lower.contains("instagram.com") {
-        return VideoKind::Social("instagram", u.to_string());
-    }
-
-    VideoKind::Unknown(u.to_string())
 }
 
-/// Pull a YouTube video id from common URL shapes.
-fn youtube_id(lower: &str, raw: &str) -> Option<String> {
-    if lower.contains("youtu.be/") {
-        return raw
-            .split("youtu.be/")
-            .nth(1)
-            .map(|s| s.split(['?', '&', '/']).next().unwrap_or("").to_string())
-            .filter(|s| !s.is_empty());
-    }
-    if lower.contains("youtube.com") {
-        // watch?v=ID
-        if let Some(rest) = raw.split("v=").nth(1) {
-            let id = rest.split('&').next().unwrap_or("").to_string();
-            if !id.is_empty() {
-                return Some(id);
-            }
-        }
-        // /embed/ID or /shorts/ID
-        for marker in ["/embed/", "/shorts/"] {
-            if let Some(rest) = raw.split(marker).nth(1) {
-                let id = rest.split(['?', '&', '/']).next().unwrap_or("").to_string();
-                if !id.is_empty() {
-                    return Some(id);
-                }
-            }
-        }
-    }
-    None
+/// Split an `https://` address into its host, in lower case, and what follows.
+/// `None` for any other scheme, and for a host with a login, a port or any
+/// character outside `a-z 0-9 . -`. A backslash ends the host, as in a browser.
+fn split_https(url: &str) -> Option<(String, &str)> {
+    let (scheme, address) = url.split_at_checked("https://".len())?;
+    let end = address.find(['/', '?', '#', '\\']).unwrap_or(address.len());
+    let (host, rest) = address.split_at(end);
+    let host = host.to_ascii_lowercase();
+    let plain = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-');
+    (scheme.eq_ignore_ascii_case("https://") && !host.is_empty() && host.bytes().all(plain))
+        .then_some((host, rest))
+}
+
+/// The YouTube video id that follows one of `markers` in an address.
+fn youtube_id<'a>(rest: &'a str, markers: &[&str]) -> Option<&'a str> {
+    markers
+        .iter()
+        .filter_map(|marker| rest.split_once(marker))
+        .filter_map(|(_, tail)| tail.split(['?', '&', '/', '#']).next())
+        .find(|id| {
+            (6..=20).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 #[component]
@@ -1652,45 +1671,17 @@ fn VideoView(component_id: String, kind_props: Value) -> impl IntoView {
         return view! { <div class="block block--video"><div class="video-empty">"(no video url)"</div></div> }.into_any();
     }
 
-    let kind = classify_video(&url, start);
-
-    // Social embeds (TikTok/IG) are injected + processed by their script via JS glue.
-    if let VideoKind::Social(platform, canon) = &kind {
-        let dom_id = format!("ocean-video-{}", sanitize_id(&component_id));
-        let platform = *platform;
-        let canon = canon.clone();
-        let dom_id_eff = dom_id.clone();
-        Effect::new(move |_| {
-            let id = dom_id_eff.clone();
-            let p = platform.to_string();
-            let c = canon.clone();
-            request_animation_frame(move || {
-                ocean_render_social_video(&id, &p, &c);
-            });
-        });
-        return view! {
-            <div class="block block--video">
-                {(!title.is_empty()).then(|| view!{ <div class="video__title">{title.clone()}</div> })}
-                <div id=dom_id class="video-embed video-embed--social">
-                    <div class="video-embed__loading">"loading video…"</div>
-                </div>
+    let body = match classify_video(&url, start) {
+        VideoKind::Iframe(src) => view! {
+            <div class="video-embed video-embed--16x9">
+                <iframe
+                    src=src
+                    allowfullscreen=true
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                ></iframe>
             </div>
-        }.into_any();
-    }
-
-    let body = match kind {
-        VideoKind::Iframe(src) => {
-            // Build the iframe as raw HTML to sidestep macro attr limitations
-            // (frameborder/allowfullscreen/allow). src is provider-derived, not
-            // user free-text, but escape quotes defensively.
-            let safe = src.replace('"', "%22");
-            let html = format!(
-                "<iframe src=\"{safe}\" frameborder=\"0\" allowfullscreen \
-                 allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; \
-                 gyroscope; picture-in-picture; web-share\"></iframe>"
-            );
-            view! { <div class="video-embed video-embed--16x9" inner_html=html></div> }.into_any()
         }
+        .into_any(),
         VideoKind::File(src) => view! {
             <div class="video-embed">
                 <video
@@ -1703,7 +1694,25 @@ fn VideoView(component_id: String, kind_props: Value) -> impl IntoView {
             </div>
         }
         .into_any(),
-        VideoKind::Unknown(u) => {
+        // index.html builds this one and runs the platform's script on it.
+        VideoKind::Social(platform, canon) => {
+            let dom_id = format!("ocean-video-{}", sanitize_id(&component_id));
+            let dom_id_eff = dom_id.clone();
+            Effect::new(move |_| {
+                let id = dom_id_eff.clone();
+                let c = canon.clone();
+                request_animation_frame(move || {
+                    ocean_render_social_video(&id, platform, &c);
+                });
+            });
+            view! {
+                <div id=dom_id class="video-embed video-embed--social">
+                    <div class="video-embed__loading">"loading video…"</div>
+                </div>
+            }
+            .into_any()
+        }
+        VideoKind::Link(u) => {
             let href = u.clone();
             view! {
                 <div class="video-embed video-embed--unknown">
@@ -1717,8 +1726,8 @@ fn VideoView(component_id: String, kind_props: Value) -> impl IntoView {
             }
             .into_any()
         }
-        VideoKind::Social(_, _) => {
-            unreachable!("Social embeds are handled by the early return above")
+        VideoKind::Text(u) => {
+            view! { <div class="video-embed video-embed--unknown">{u}</div> }.into_any()
         }
     };
 
@@ -1729,6 +1738,38 @@ fn VideoView(component_id: String, kind_props: Value) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+/// The call an approval is about, one block per line of text. A row that a long
+/// line wraps to is indented like a value's own lines, so it cannot pass for
+/// another field.
+pub fn call_details(lines: Vec<String>) -> impl IntoView {
+    lines
+        .into_iter()
+        .map(|line| view! { <div class="call-line">{line}</div> })
+        .collect_view()
+}
+
+/// One line about the connected devices: one asks to connect, was let in or was
+/// removed. It stays until it is dismissed, so it is still there for an owner
+/// who was not looking.
+#[component]
+pub fn DeviceNotice(notice: RwSignal<Option<String>>) -> impl IntoView {
+    view! {
+        <Show when=move || notice.with(Option::is_some)>
+            <div class="ocean-device-notice" role="status">
+                <span>{move || notice.get()}</span>
+                <button
+                    type="button"
+                    class="ocean-device-notice__close"
+                    aria-label="Dismiss"
+                    on:click=move |_| notice.set(None)
+                >
+                    <crate::icons::Close />
+                </button>
+            </div>
+        </Show>
+    }
 }
 
 /// Permission-approval overlay (OCEAN-64).
@@ -1793,23 +1834,20 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                         // requires, so the buttons disable and `decide_permission`
                         // refuses regardless (TASK-44, finding 4).
                         let actionable = p.actionable;
-                        let has_args = !p.args_summary.trim().is_empty();
-                        let tool = p.tool.clone();
-                        let reason = p.reason.clone();
-                        let args_summary = p.args_summary.clone();
                         view! {
                             <div
                                 class="ocean-perm"
                                 class:is-deciding=move || deciding
                                 class:is-readonly=move || !actionable
+                                class:needs-person=p.person_required
                             >
                                 <div class="ocean-perm__head">
                                     <span class="ocean-perm__badge">"permission"</span>
-                                    <span class="ocean-perm__tool">{tool}</span>
+                                    <span class="ocean-perm__tool">{p.tool}</span>
                                 </div>
-                                <div class="ocean-perm__reason">{reason}</div>
-                                {has_args.then(|| view! {
-                                    <pre class="ocean-perm__args">{args_summary.clone()}</pre>
+                                <div class="ocean-perm__reason">{p.reason}</div>
+                                {(!p.details.is_empty()).then(|| view! {
+                                    <div class="ocean-perm__args">{call_details(p.details)}</div>
                                 })}
                                 {(!actionable).then(|| view! {
                                     <p class="ocean-perm__note">
@@ -1825,7 +1863,7 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                                             on:click={
                                                 let deny_id = deny_id.clone();
                                                 move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(deny_id.clone(), false)
+                                                    d.decide_permission(deny_id.clone(), false, false)
                                                 })
                                             }
                                         >
@@ -1838,7 +1876,7 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                                             on:click={
                                                 let allow_id = allow_id.clone();
                                                 move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(allow_id.clone(), true)
+                                                    d.decide_permission(allow_id.clone(), true, true)
                                                 })
                                             }
                                         >
@@ -1919,10 +1957,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn extracted_youtube_id(raw: &str) -> Option<String> {
-        youtube_id(&raw.to_ascii_lowercase(), raw)
-    }
-
     #[test]
     fn cell_text_renders_json_scalars_and_current_compound_values() {
         assert_eq!(cell_text(&json!("ocean")), "ocean");
@@ -1932,6 +1966,13 @@ mod tests {
         assert_eq!(cell_text(&Value::Null), "");
         assert_eq!(cell_text(&json!({"a": 1})), r#"{"a":1}"#);
         assert_eq!(cell_text(&json!([1, "two"])), r#"[1,"two"]"#);
+    }
+
+    #[test]
+    fn both_layouts_show_the_device_notice() {
+        for layout in [include_str!("app.rs"), include_str!("widget.rs")] {
+            assert!(layout.contains("<DeviceNotice notice=device_notice />"));
+        }
     }
 
     /// Table rows emit `row_clicked` to the agent, so a row must be operable
@@ -1978,6 +2019,28 @@ mod tests {
             2,
             "click and keydown both call the row_clicked dispatcher"
         );
+    }
+
+    /// The buttons follow the last line, so no part of a call that needs a person
+    /// is out of sight without a sign, and they come after its text.
+    #[test]
+    fn a_call_that_needs_a_person_is_shown_whole_above_its_buttons() {
+        let source = include_str!("components.rs");
+        let (_, card) = source
+            .split_once("class:needs-person=p.person_required")
+            .unwrap();
+        let (call, buttons) = card.split_once(r#"class="ocean-perm__actions""#).unwrap();
+        assert!(call.contains("{call_details(p.details)}"));
+        assert!(buttons.contains("d.decide_permission(allow_id.clone(), true, true)"));
+
+        let css = include_str!("../../../styles/transcript.css");
+        for (selector, style) in [
+            (".needs-person .ocean-perm__args {", "max-height: none;"),
+            (".needs-person button {", "needs-person-buttons 1s step-end"),
+        ] {
+            let (_, rule) = css.split_once(selector).unwrap();
+            assert!(rule.split_once('}').unwrap().0.contains(style));
+        }
     }
 
     #[test]
@@ -2061,37 +2124,117 @@ mod tests {
     }
 
     #[test]
-    fn classify_video_returns_unknown_for_non_video_url() {
-        match classify_video(" https://example.com/post ", 0) {
-            VideoKind::Unknown(url) => {
-                assert_eq!(url, "https://example.com/post");
-            }
-            _ => panic!("expected unknown video kind"),
+    fn classify_video_returns_a_link_for_non_video_url() {
+        assert_eq!(
+            classify_video(" https://example.com/post ", 0),
+            VideoKind::Link("https://example.com/post".into())
+        );
+    }
+
+    #[test]
+    fn classify_video_extracts_the_youtube_id_from_common_url_shapes() {
+        for (url, id) in [
+            ("https://youtu.be/ShortId_1-2?t=10", "ShortId_1-2"),
+            ("https://YouTu.be/ShortId_1-2", "ShortId_1-2"),
+            ("https://www.youtube.com/watch?v=WatchId", "WatchId"),
+            (
+                "https://m.youtube.com/watch?app=m&v=Watch-Id#t=9",
+                "Watch-Id",
+            ),
+            ("https://www.youtube.com/embed/Embed_123-xy", "Embed_123-xy"),
+            ("https://youtube.com/shorts/Shorts_123?si=x", "Shorts_123"),
+        ] {
+            assert_eq!(
+                classify_video(url, 0),
+                VideoKind::Iframe(format!("https://www.youtube-nocookie.com/embed/{id}")),
+                "{url}"
+            );
         }
     }
 
     #[test]
-    fn youtube_id_extracts_common_url_shapes() {
-        let cases = [
-            ("https://youtu.be/ShortId_1-2?si=share", Some("ShortId_1-2")),
-            ("https://www.youtube.com/watch?v=WatchId", Some("WatchId")),
-            (
-                "https://www.youtube.com/watch?v=Watch-Id_42&feature=share",
-                Some("Watch-Id_42"),
-            ),
-            (
-                "https://www.youtube.com/embed/Embed_123-xy",
-                Some("Embed_123-xy"),
-            ),
-            (
-                "https://www.youtube.com/shorts/Shorts_123-xy?feature=share",
-                Some("Shorts_123-xy"),
-            ),
-            ("https://example.com/watch?v=not-youtube", None),
-        ];
+    fn classify_video_extracts_the_vimeo_id_from_the_path() {
+        for url in [
+            "https://vimeo.com/123",
+            "https://vimeo.com/123?share=copy",
+            "https://player.vimeo.com/video/123?t=/456",
+        ] {
+            assert_eq!(
+                classify_video(url, 0),
+                VideoKind::Iframe("https://player.vimeo.com/video/123".into()),
+                "{url}"
+            );
+        }
+    }
 
-        for (raw, expected) in cases {
-            assert_eq!(extracted_youtube_id(raw).as_deref(), expected, "{raw}");
+    #[test]
+    fn classify_video_plays_social_share_links_in_any_letter_case() {
+        for (platform, url) in [
+            ("tiktok", "https://www.tiktok.com/@name/video/123"),
+            ("tiktok", "https://vm.tiktok.com/abc/"),
+            ("tiktok", "HTTPS://TikTok.com/@name/video/123"),
+            ("instagram", "https://www.instagram.com/reel/abc/"),
+        ] {
+            assert_eq!(
+                classify_video(url, 0),
+                VideoKind::Social(platform, url.into())
+            );
+        }
+    }
+
+    /// Only the host makes an address a platform's, never the same text
+    /// somewhere else in it, and only over `https://`.
+    #[test]
+    fn classify_video_goes_by_the_host() {
+        for url in [
+            "https://example.com/tiktok.com",
+            "https://example.com/www.youtube.com/embed/AbC-123_xyz",
+            "https://example.com/vimeo.com/123",
+            "https://tiktok.com.example.com/x",
+            "https://nottiktok.com/x",
+            "https://example.com\\@tiktok.com/x",
+            "https://tiktok.com@example.com/x",
+            "https://www.tiktok.com:8443/x",
+            "http://www.tiktok.com/@name/video/123",
+            "http://www.instagram.com/reel/abc/",
+        ] {
+            assert_eq!(classify_video(url, 0), VideoKind::Link(url.into()));
+        }
+    }
+
+    #[test]
+    fn classify_video_links_to_a_platform_page_without_a_usable_id() {
+        for url in [
+            "https://www.youtube.com/@name",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/watch?v=AbC 123_xyz",
+            "https://youtu.be/longer-than-any-video-id",
+            "https://vimeo.com/name",
+        ] {
+            assert_eq!(classify_video(url, 0), VideoKind::Link(url.into()));
+        }
+    }
+
+    #[test]
+    fn classify_video_plays_files_from_the_web_and_from_ocean() {
+        for url in [
+            "https://cdn.example.com/a.mp4",
+            "http://cdn.example.com/a.webm",
+            "/files/a.mov",
+        ] {
+            assert_eq!(classify_video(url, 0), VideoKind::File(url.into()));
+        }
+    }
+
+    #[test]
+    fn classify_video_shows_other_schemes_as_text() {
+        for url in [
+            "javascript:void(0)//vimeo.com/123",
+            "data:video/mp4,a.mp4",
+            "file:///a.mp4",
+            "//www.tiktok.com/@name/video/123",
+        ] {
+            assert_eq!(classify_video(url, 0), VideoKind::Text(url.into()));
         }
     }
 

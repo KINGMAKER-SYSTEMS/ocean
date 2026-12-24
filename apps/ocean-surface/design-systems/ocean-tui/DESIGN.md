@@ -314,7 +314,7 @@ Diff rows use red deletion gutters, green addition gutters, muted context, and c
 
 ### Permissions and confirmations
 
-The current pending permission surface is a compact two-line warning card: tool name, then plain-language reason. Approval and denial are handled by **Ctrl-Y** and **Ctrl-N**; the card does not currently render args or key instructions. Waiting uses warning color; allow resolves green; deny/failure resolves red. The decision must remain keyboard reachable and must not leak typed Y/N into the composer. A future richer card may add args or visible key hints only when the implementation does so truthfully.
+The pending permission surface is a warning card: tool name, plain-language reason, then every field of the call. Nothing is cut. Approval and denial are handled by **Ctrl-Y** and **Ctrl-N**, which act only on a card that is on screen; a call that needs a person is allowed only after all of it was shown. Waiting uses warning color; allow resolves green; deny/failure resolves red. The decision must remain keyboard reachable and must not leak typed Y/N into the composer.
 
 ### Composer and palettes
 

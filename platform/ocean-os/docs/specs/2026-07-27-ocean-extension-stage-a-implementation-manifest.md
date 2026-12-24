@@ -415,6 +415,12 @@ finish cleanup but cannot publish a newer status. A service is restarted when
 its digest, args, granted environment/secret binding, or activation identity
 changes.
 
+A confirmed trust commit is reconciled like any other: under scopes that are
+already enabled it may start, restart or stop services, and it never creates or
+widens enablement ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout)).
+A refused mutation can first have finished what an earlier one left behind. That
+recovered revision is reconciled on its own, and the refusal does not claim it.
+
 ### 10.2 Runtime states and status
 
 Closed supervisor states:
@@ -882,14 +888,38 @@ rejected as declaration policy under R4 rather than represented as containment.
 Narrowing and revocation also require confirmation because they mint a new
 activation epoch and may restart/stop a service.
 
+The preview is read-only and runs nothing. After a confirmed apply is committed,
+the supervisor may start newly granted services, restart changed ones and stop
+revoked ones within scopes that are already enabled. A package without an enabled
+scope stays inert until a separate enable ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout)).
+
 ## 15. Exact HTTP and CLI contract
 
 All JSON request types deny unknown fields. Mutations include
 `expected_state_revision`; the CLI obtains it from list/inspect and never
-silently retries a conflict. Pre-commit errors use
+silently retries a conflict. Errors use
 `{"ok":false,"mutation":{"operation_id":"<uuid>","committed":false,"state_revision":N},"error":{"code":"<closed-code>","message":"<fixed-safe-text>"}}`
-and never include secret values or raw Git/stderr output. Reads retain their
+and never include secret values or raw Git/stderr output. `"retryable":true` in
+`error` marks a refusal that only needs a later attempt. Reads retain their
 accepted Phase 1 response/error shapes.
+
+`committed` is `boolean | null` and `state_revision` is
+`nonnegative integer | null` ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout)).
+`null` means that this one fact is unproven, never false or zero, and a proven
+revision of zero is reported as `0`. `operation_id` is `null` when the operation
+was lost with its task. A proven pre-commit refusal keeps its own status and code
+even when its revision is unproven. An unproven commit, or a proven one at an
+unproven revision, is HTTP `503`: it keeps a closed code that was proven, and is
+otherwise `registry_outcome_unknown` with the text `extension registry outcome is
+unproven`. The CLI prints `unknown` for each unproven fact and exits 5, as it does
+for a lost or invalid answer; it never retries.
+
+Every mutation route, the trust preview included, needs the operator key in
+`X-Ocean-Operator` and has to arrive from a loopback address, under a loopback
+`Host`, and without a `Forwarded`, `Via` or `X-Forwarded-*` header. This is checked
+before the path and the body are read. Reads need none of it. A front on the
+daemon's machine that forwards plain TCP, or that sends a loopback `Host` and none
+of these headers, looks like a local terminal; behind one only the key decides.
 
 | Operation | Daemon HTTP | `ocean-rs` CLI |
 | --- | --- | --- |
@@ -949,13 +979,15 @@ script, health probe, shell, language package manager, or provider call:
 
 - list, inspect, doctor, status;
 - local/Git install acquisition and validation;
-- trust preview/apply;
+- trust preview, and the registry commit of a confirmed trust;
 - update staging/publication;
 - disabled discovery and registry recovery.
 
 Git acquisition may execute the assigned, stripped-environment host `git` command described in §13.2,
 but never package content. The first possible package execution is supervisor
-reconciliation after a separately committed trust grant and enablement. Tests
+reconciliation after a separately committed trust grant and enablement. A trust
+commit is the later of the two when the package is already enabled: the
+supervisor then acts on it ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout)). Tests
 use executable canaries in every resource path and prove their markers remain
 absent through all operations above.
 
@@ -963,9 +995,12 @@ absent through all operations above.
 
 - Disable removes delivery eligibility and mints the new activation epoch before
   shutdown begins. HTTP 200 is returned only after reap; a bounded cleanup
-  failure uses the explicit committed-202 contract in §15. A project disable
-  that leaves another effective scope does not stop the shared service but
-  immediately removes that project's events and resets its replay epoch.
+  failure uses the explicit committed-202 contract in §15. A disable that leaves
+  another effective scope immediately removes the disabled scope's events and
+  mints a new activation epoch. The supervisor does this by restarting the shared
+  service, as for every change of scope: its shutdown reason is `reconfigure`, and
+  its restart history stays, so an open circuit stays open. Changing the scope of
+  a running process, which would spare the other scope that restart, is open.
 - Update/remove never operate on an active service. They do not detach or leave
   an invisible orphan.
 - Failed service startup does not roll back install/trust/enable state; status is
@@ -1060,10 +1095,13 @@ Each named sub-slice is a separate commit/PR and receives fresh independent
 review with its owning security tests before the next begins; A5 does not defer
 those tests. A later slice may not be smuggled into an earlier review boundary.
 
-**Canonical monorepo status (2026-10-06):** A1–A2b are accepted here. A3a
+**Canonical monorepo status (2026-12-23):** A1–A2b are accepted here. A3a
 implementation is present in public source, but its slice remains unaccepted;
-A3a is the next acceptance gate. A3b–A5 remain unaccepted and require their
-own public implementation, review, checks, and operator acceptance.
+A3a is the next acceptance gate. Of A3b, startup recovery, the list and status
+reads, revision-serialized reconciliation, and the install, trust, enable and
+disable routes are present; the update and remove routes and the CLI mutations
+are not. A3b–A5 remain unaccepted and require their own public implementation,
+review, checks, and operator acceptance.
 
 ## 19. Acceptance matrix and precise test gates
 
@@ -1147,11 +1185,14 @@ own public implementation, review, checks, and operator acceptance.
 - Enable rejects untrusted/incompatible/unsupported/network-or-filesystem
   service packages.
 - Pre-commit versus committed-unreconciled HTTP/CLI responses are unambiguous;
-  committed retries/reinspection use the returned revision.
+  committed retries/reinspection use the returned revision. Unproven facts are
+  `null` and never false or zero.
 - Active update/remove refuses; disable removes scope and reaps; every cell of
   §12.4 passes update/rollback/remove/reinstall retention fixtures.
-- Local install is offline. Every inspect/install/trust/update code-execution
-  canary remains untouched.
+- Local install is offline. Every inspect/install/trust-preview/update
+  code-execution canary remains untouched, also while a confirmed trust commits.
+  What the supervisor then runs under a retained enabled scope is observed
+  separately ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout)).
 - Git rejects branch/tag/short/uppercase revision, redirect, credentials,
   userinfo, any non-public DNS answer, SSH, helper/proxy/config inheritance,
   submodule, LFS/filter, special file, timeout, object/extract limits, commit
@@ -1250,8 +1291,10 @@ Stop and request a design amendment if implementation would:
   process killing;
 - let CLI/TUI write registry files, publish a mixed revision, or recover without
   journal proof;
-- execute package code during acquisition, install, inspect, doctor, trust, or
-  update;
+- execute package code during acquisition, install, inspect, doctor, trust
+  preview, or update, or before a confirmed trust is committed. Supervisor work
+  after that commit, under retained enablement, is authorized
+  ([operator ruling of 2026-12-15](2026-10-03-ocean-extension-a3b-contract-amendment.md#5-ratification-and-closeout));
 - update/remove an active service, auto-trust a changed digest, accept an
   unpinned/private/credentialed Git source, or enable a project to grant trust;
 - add Telegram/provider/integration special cases, UI artifacts, Stage B–D

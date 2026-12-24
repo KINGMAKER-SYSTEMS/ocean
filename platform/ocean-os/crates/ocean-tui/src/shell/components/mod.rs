@@ -1,3 +1,4 @@
+mod approval;
 pub mod board;
 pub mod chat;
 pub mod editor;

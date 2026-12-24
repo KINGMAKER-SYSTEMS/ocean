@@ -43,7 +43,7 @@ Then in Cursor/VS Code:
 | `ocean.acp.path` | auto-detect | Path to `ocean-acp` binary. Auto-detect checks this monorepo’s `platform/ocean-os/target/release` then `target/debug`, then `PATH`, then `~/.cargo/bin`. Retired standalone checkouts are not searched. |
 | `ocean.daemon.url` | `http://127.0.0.1:4780` | Daemon URL passed to the bridge |
 | `ocean.injectEditorContext` | `true` | Prepend IDE context to prompts |
-| `ocean.autoApprovePermissions` | `ask` | `ask` or `allowAll` |
+| `ocean.autoApprovePermissions` | `ask` | `ask` or `allowAll`. `allowAll` still asks about a call that needs a person |
 | `ocean.logTraffic` | `false` | Log ACP JSON-RPC to Output → Ocean |
 | `ocean.thinkingLevel` | daemon default | Per-turn thinking-level override passed through ACP metadata |
 

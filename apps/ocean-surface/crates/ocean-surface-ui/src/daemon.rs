@@ -39,6 +39,7 @@ use crate::agent_events_reset::{
 };
 use crate::canvas::CanvasContext;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
+use crate::permission::{permission_details, PermissionDetail};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -1186,8 +1187,10 @@ pub struct PendingPermission {
     pub session_id: String,
     pub tool: String,
     pub reason: String,
-    /// Pretty-printed args summary for display.
-    pub args_summary: String,
+    /// Every field of the call, one entry per line of text.
+    pub details: Vec<String>,
+    /// Only a person who saw the details may allow this one.
+    pub person_required: bool,
     /// True once a decision POST is in flight, so the buttons can disable.
     pub deciding: bool,
     /// The daemon request id that raised this gate. The daemon mints
@@ -1411,8 +1414,8 @@ impl PermissionView {
 /// The control-plane event envelope on `/v1/events`. Unlike `/v1/agent/events`
 /// (which streams `AgentTurnEvent` and serializes only the inner event), this
 /// stream serializes the FULL `EventEnvelope`, so `permission_id` / `session_id`
-/// ride alongside the flattened `OceanEvent`. We only model the two permission
-/// frames; every other `type` falls into `Other` and is ignored.
+/// ride alongside the flattened `OceanEvent`. We only model the frames in
+/// [`CONTROL_EVENT_NAMES`]; every other `type` falls into `Other` and is ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlEvent {
@@ -1431,6 +1434,8 @@ enum ControlEvent {
         reason: String,
         #[serde(default)]
         args: Value,
+        #[serde(default)]
+        person_required: bool,
     },
     PermissionDecision {
         #[serde(default)]
@@ -1438,8 +1443,35 @@ enum ControlEvent {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// Not about one session, so every open page shows it.
+    DeviceChange {
+        what: DeviceChangeKind,
+        name: String,
+        sign_in: String,
+    },
     #[serde(other)]
     Other,
+}
+
+/// The SSE names of the frames [`ControlEvent`] models.
+const CONTROL_EVENT_NAMES: [&str; 3] =
+    ["permission_request", "permission_decision", "device_change"];
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceChangeKind {
+    Waiting,
+    Connected,
+    Removed,
+}
+
+fn device_change_line(what: DeviceChangeKind, name: &str, sign_in: &str) -> String {
+    let happened = match what {
+        DeviceChangeKind::Waiting => "A device asks to connect",
+        DeviceChangeKind::Connected => "Device connected",
+        DeviceChangeKind::Removed => "Device removed",
+    };
+    format!("{happened}: {name}, signed in as {sign_in}")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2259,6 +2291,8 @@ pub struct Daemon {
     /// carry the same detail inline (design doc §3 Failure surfaces). The view
     /// shows the tooltip only while `status` equals the stored concise string.
     pub status_detail: RwSignal<Option<(String, String)>>,
+    /// The last thing that happened to a connected device, until dismissed.
+    pub device_notice: RwSignal<Option<String>>,
     pub cwd: RwSignal<String>,
     /// Whether the proxy reports a usable xAI key (voice STT/TTS available).
     /// Rendered independently of the SSE `status` string so it isn't clobbered
@@ -2834,6 +2868,27 @@ struct PermissionStatusWire {
     reason: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    person_required: bool,
+}
+
+impl PermissionStatusWire {
+    fn into_card(self, session_id: &str) -> PendingPermission {
+        PendingPermission {
+            permission_id: self.permission_id,
+            session_id: session_id.to_string(),
+            tool: self.tool,
+            reason: self.reason,
+            details: detail_lines(&self.args),
+            person_required: self.person_required,
+            deciding: false,
+            // Carry the originating request id so decision authority can
+            // be resolved per card; `actionable` is stamped on apply from
+            // the local authority map (TASK-44, finding 4).
+            request_id: self.request_id,
+            actionable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2909,6 +2964,7 @@ impl Daemon {
             session_id: RwSignal::new(None),
             status: RwSignal::new("disconnected".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -3013,6 +3069,7 @@ impl Daemon {
             session_id: RwSignal::new(None),
             status: RwSignal::new("dummy".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -3638,12 +3695,13 @@ impl Daemon {
     }
 
     /// Subscribe to the daemon's control stream `/v1/events` for permission
-    /// frames, scoped to `active_session_id` and the current SSE `generation`.
+    /// frames, scoped to `active_session_id` and the current SSE `generation`,
+    /// and for changes to the connected devices.
     ///
     /// `EventSource` delivers frames by their `event:` name, so we subscribe to
-    /// `permission_request` and `permission_decision` by name (the same per-name
-    /// pattern the agent stream uses). The control stream is NOT session-scoped
-    /// server-side, so we drop any frame whose envelope `session_id` isn't ours.
+    /// each of [`CONTROL_EVENT_NAMES`] (the same per-name pattern the agent
+    /// stream uses). The control stream is NOT session-scoped server-side, so we
+    /// drop any permission frame whose envelope `session_id` isn't ours.
     /// When gating is off the daemon never emits these, so this stream just sits
     /// idle — no behavior change for the ungated path.
     fn connect_permission_stream(&self, active_session_id: String, generation: u64) {
@@ -3655,6 +3713,7 @@ impl Daemon {
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
         let decision_authority = self.decision_authority;
+        let device_notice = self.device_notice;
         // Handle for the post-reconnect reconciliation: a reopened control
         // stream has a gap, so a permission_request/decision emitted while it was
         // down is gone. Reconcile the durable /v1/permissions registry after each
@@ -3693,7 +3752,7 @@ impl Daemon {
 
                 let mut subs = Vec::new();
                 let mut sub_err = false;
-                for name in ["permission_request", "permission_decision"] {
+                for name in CONTROL_EVENT_NAMES {
                     match es.subscribe(name) {
                         Ok(s) => subs.push(s),
                         Err(_) => {
@@ -3772,6 +3831,15 @@ impl Daemon {
                     let Ok(evt) = serde_json::from_str::<ControlEvent>(&data) else {
                         continue;
                     };
+                    if let ControlEvent::DeviceChange {
+                        what,
+                        name,
+                        sign_in,
+                    } = &evt
+                    {
+                        device_notice.set(Some(device_change_line(*what, name, sign_in)));
+                        continue;
+                    }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
                     let authority = decision_authority.get_untracked();
                     apply_control_event(&evt, &active_session_id, pending, tombstones, &authority);
@@ -3803,7 +3871,10 @@ impl Daemon {
     /// verify the decision comes from this surface and not a sniffed replay.
     /// On success the entry is removed; the daemon also broadcasts a
     /// `permission_decision` frame which removes it too (whichever lands first).
-    pub fn decide_permission(&self, permission_id: String, allow: bool) {
+    ///
+    /// `by_person` belongs only to a click on the card that shows the whole call:
+    /// the daemon lets nothing else allow a call that needs a person.
+    pub fn decide_permission(&self, permission_id: String, allow: bool, by_person: bool) {
         let url = self.url.get_untracked();
         let status = self.status;
         let pending = self.permission_view;
@@ -3872,12 +3943,7 @@ impl Daemon {
             );
             // Replay the request-bound decision token so the daemon's OCEAN-185
             // gate can verify this decision came from the turn submitter.
-            let decision = if allow { "allow" } else { "deny" };
-            let body = json!({
-                "permission_id": permission_id,
-                "decision": decision,
-                "decision_token": token,
-            });
+            let body = permission_decision_body(&permission_id, allow, by_person, &token);
             let res = Request::post(&post_url)
                 .header("content-type", "application/json")
                 .json(&body);
@@ -8384,19 +8450,7 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
                 .permissions
                 .into_iter()
                 .filter(|permission| permission.session_id.as_deref() == Some(self.session_id))
-                .map(|permission| PendingPermission {
-                    permission_id: permission.permission_id,
-                    session_id: self.session_id.to_string(),
-                    tool: permission.tool,
-                    reason: permission.reason,
-                    args_summary: summarize_args(&permission.args),
-                    deciding: false,
-                    // Carry the originating request id so decision authority can
-                    // be resolved per card; `actionable` is stamped on apply from
-                    // the local authority map (TASK-44, finding 4).
-                    request_id: permission.request_id,
-                    actionable: false,
-                })
+                .map(|permission| permission.into_card(self.session_id))
                 .collect())
         }
         .boxed_local()
@@ -8487,6 +8541,7 @@ fn apply_control_event(
             tool,
             reason,
             args,
+            person_required,
         } => {
             // Hard session isolation, matching the agent stream: a frame must
             // carry exactly the active session id, else drop it.
@@ -8508,7 +8563,8 @@ fn apply_control_event(
                 session_id: active_session_id.to_string(),
                 tool: tool.clone(),
                 reason: reason.clone(),
-                args_summary: summarize_args(args),
+                details: detail_lines(args),
+                person_required: *person_required,
                 deciding: false,
                 request_id: request_id.clone(),
                 actionable,
@@ -8533,7 +8589,7 @@ fn apply_control_event(
                 tombstone_permission(tombstones, id);
             }
         }
-        ControlEvent::Other => {}
+        ControlEvent::DeviceChange { .. } | ControlEvent::Other => {}
     }
 }
 
@@ -8702,25 +8758,25 @@ fn summarize_surface_patch(patch: &SurfacePatch) -> String {
     }
 }
 
-/// Render the tool's args JSON into a compact, human-readable summary for the
-/// approval card. Objects render as `key: value` lines; everything else is
-/// pretty-printed. Kept short so the card stays scannable.
-fn summarize_args(args: &Value) -> String {
-    match args {
-        Value::Null => String::new(),
-        Value::Object(map) if !map.is_empty() => map
-            .iter()
-            .map(|(k, v)| {
-                let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                format!("{k}: {val}")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-    }
+fn permission_decision_body(
+    permission_id: &str,
+    allow: bool,
+    by_person: bool,
+    token: &str,
+) -> Value {
+    json!({
+        "permission_id": permission_id,
+        "decision": if allow { "allow" } else { "deny" },
+        "decision_token": token,
+        "by_person": by_person,
+    })
+}
+
+fn detail_lines(args: &Value) -> Vec<String> {
+    permission_details(args)
+        .iter()
+        .flat_map(PermissionDetail::lines)
+        .collect()
 }
 
 /// Take back the user row a refused send had just echoed, returning its text.
@@ -10881,7 +10937,8 @@ mod tests {
             session_id: session.into(),
             tool: "bash".into(),
             reason: "run check".into(),
-            args_summary: String::new(),
+            details: vec![],
+            person_required: false,
             deciding: false,
             request_id: request_id.map(str::to_string),
             actionable: false,
@@ -12479,23 +12536,47 @@ mod tests {
     }
 
     #[test]
+    fn a_device_change_is_heard_and_reads_as_one_line() {
+        assert!(CONTROL_EVENT_NAMES.contains(&"device_change"));
+        for (what, line) in [
+            (
+                "waiting",
+                "A device asks to connect: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "connected",
+                "Device connected: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "removed",
+                "Device removed: iPhone, signed in as ana@example.com",
+            ),
+        ] {
+            let data = serde_json::json!({
+                "id": "evt-3",
+                "at": "2026-12-23T00:00:00Z",
+                "type": "device_change",
+                "what": what,
+                "name": "iPhone",
+                "sign_in": "ana@example.com"
+            })
+            .to_string();
+            match serde_json::from_str(&data).unwrap() {
+                ControlEvent::DeviceChange {
+                    what,
+                    name,
+                    sign_in,
+                } => assert_eq!(device_change_line(what, &name, &sign_in), line),
+                other => panic!("expected DeviceChange, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn control_event_unrelated_type_is_other() {
         let data = r#"{"type":"assistant_delta","text":"hi"}"#;
         let evt: ControlEvent = serde_json::from_str(data).unwrap();
         assert!(matches!(evt, ControlEvent::Other));
-    }
-
-    #[test]
-    fn summarize_args_renders_object_as_key_value_lines() {
-        let args = serde_json::json!({ "path": "/tmp/x", "contents": "hi" });
-        let summary = summarize_args(&args);
-        assert!(summary.contains("path: /tmp/x"));
-        assert!(summary.contains("contents: hi"));
-    }
-
-    #[test]
-    fn summarize_args_null_is_empty() {
-        assert_eq!(summarize_args(&Value::Null), "");
     }
 
     #[test]
@@ -13611,7 +13692,8 @@ mod tests {
                     session_id: "s1".into(),
                     tool: "bash".into(),
                     reason: "test".into(),
-                    args_summary: String::new(),
+                    details: vec![],
+                    person_required: false,
                     deciding: false,
                     request_id: None,
                     actionable: false,
@@ -13815,6 +13897,7 @@ mod tests {
             tool: "bash".to_string(),
             reason: "run".to_string(),
             args: serde_json::Value::Null,
+            person_required: false,
         }
     }
 
@@ -13829,6 +13912,33 @@ mod tests {
             daemon.permission_tombstones,
             &daemon.decision_authority.get_untracked(),
         );
+    }
+
+    #[test]
+    fn a_call_that_needs_a_person_says_so_live_and_after_a_reload() {
+        let call = serde_json::json!({
+            "permission_id": "perm-1",
+            "session_id": "s1",
+            "type": "permission_request",
+            "tool": "land_pr",
+            "reason": "permission required for land_pr",
+            "args": { "number": 7, "reason": "all\ngreen" },
+            "person_required": true
+        });
+        let daemon = wrapper_daemon();
+        drive_frame(&daemon, &serde_json::from_value(call.clone()).unwrap());
+        let live = daemon.permission_view.get_untracked().cards()[0].clone();
+        assert!(live.person_required);
+        assert_eq!(
+            live.details,
+            ["number: 7", "The agent says: all", "  green"]
+        );
+        let reloaded: PermissionStatusWire = serde_json::from_value(call).unwrap();
+        assert_eq!(reloaded.into_card("s1"), live);
+
+        let body = permission_decision_body("perm-1", true, true, "token");
+        assert_eq!(body["decision"], "allow");
+        assert_eq!(body["by_person"], true);
     }
 
     /// Run the real post-fetch commit wrapper with injected fetch results,
