@@ -233,7 +233,7 @@ pub fn project_skill_markdown(
     config_dir: &Path,
 ) -> Vec<(ProjectSource, PathBuf, String)> {
     let result = (|| -> Result<_> {
-        let config = crate::config::DaemonConfig::load(config_dir)?;
+        let config = crate::Settings::load(config_dir).config;
         let workspace = ProjectInstructions::resolve(cwd, &config.project_compatibility)?;
         let mut files = Vec::new();
         for (source, relative) in [
@@ -394,9 +394,7 @@ mod project_skill_tests {
             fs::write(config.join("ocean.toml"), format!(
                 "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\", \"opencode\", \"claude\"]\n", root.to_str().unwrap()
             )).unwrap();
-            let grants = crate::config::DaemonConfig::load(&config)
-                .unwrap()
-                .project_compatibility;
+            let grants = crate::Settings::load(&config).config.project_compatibility;
             Self {
                 _temp: temp,
                 root,

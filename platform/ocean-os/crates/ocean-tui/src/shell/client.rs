@@ -371,7 +371,8 @@ impl DaemonClient {
     ) -> tokio::task::JoinHandle<()> {
         let http = self.http.clone();
         let base = self.base.clone();
-        let config_dir = ocean_config_dir();
+        let config_dir =
+            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         tokio::spawn(async move {
             // An environment token is a boot-bound launch credential. If it
             // receives 401 after daemon restart, permanently fall back to the
@@ -503,21 +504,6 @@ impl DaemonClient {
             }
         })
     }
-}
-
-/// Match daemon config resolution without depending on the session-owning
-/// `ocean-agent` crate: explicit override, XDG, HOME, then cwd fallback.
-fn ocean_config_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("OCEAN_CONFIG_DIR") {
-        return PathBuf::from(path);
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("ocean-rs");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".config").join("ocean-rs");
-    }
-    PathBuf::from(".ocean-rs")
 }
 
 impl DaemonClient {

@@ -19,14 +19,38 @@ transcripts by session id.
 
 ## Local Contracts
 
-- `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
-  Verify focused changes with `cargo test -p ocean-agent config::tests`.
-- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
-  own, because a mistake elsewhere in that file must not drop protection. It
-  keeps valid entries and describes the rest in `problems` without their
-  values, which `/health` shows. Verify with
-  `cargo test --locked -p ocean-agent --lib delete_guard`.
+- `src/config.rs` owns what the sections of `ocean.toml` can say; a `validate`
+  there never quotes a value. `src/settings.rs` (`Settings::load`) is the only
+  reader. It never fails: it reads each section, and each entry of a list, on
+  its own, and turns what cannot be used into a `SettingsProblem`, which
+  `/health` shows without a credential. Two rules hold for every new section: a
+  broken one is off (never its default, which could allow more than the owner
+  wrote), and a mistake never approves anything. Add the section's name to
+  `SECTIONS`.
+- The daemon reads the file once at the start (`load_at_start`) and hands the
+  result to `AgentRuntime::with_settings`; that keeps the last good copy in the
+  state folder for a file that is not TOML. Project grants and approvals are
+  read again for each turn and never come from the copy.
+- An entry with an `on_failure` other than `continue` that is not in effect
+  makes `Settings::refusal` refuse every turn in `prompt_inner` with
+  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
+- `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
+  task of their own. A turn's ending is noted where it is saved
+  (`record_turn_completed_with_lease`) and told when the session operation lease
+  is dropped, so every route tells it once and after the lane is free;
+  `interrupt_unfinished_turns` tells the turns that a restart cut off. These
+  hooks come from the file as it is at that moment, or as it was last readable,
+  and a new mistake in them is logged. The daemon calls `finish_turn_hooks`
+  before it exits, because the end of the process kills them. The daemon gives each turn
+  one `TurnNotices`, which its permission policy and the turn's event loop share.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
+  `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
+  [Hooks](../../docs/HOOKS.md).
+- `src/settings_file.rs` changes one named entry and keeps the owner's comments.
+  It refuses an edit that would add a problem. Verify all of this with
+  `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
+  and `cargo test --locked -p ocean-daemon --test settings_problems`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
@@ -103,11 +127,11 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
-   `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
-   continue such a turn, and then ends it as failed in the same save.
-   Recovery takes its candidates from the session index, which ranks ID-named
-   regular bucket/loose copies by resume ordering, and checks each in its file, so
-   symlink aliases count once and settled winners are preserved. Legacy migration
+  `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
+  continue such a turn, and then ends it as failed in the same save.
+  Recovery takes its candidates from the session index, which ranks ID-named
+  regular bucket/loose copies by resume ordering, and checks each in its file, so
+  symlink aliases count once and settled winners are preserved. Legacy migration
   never replaces collisions. Nonregular/misnamed copies and dangling links are
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request

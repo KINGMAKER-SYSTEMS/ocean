@@ -1855,7 +1855,7 @@ async fn the_daemon_refuses_in_every_permission_mode() {
     let reason = health["reason"].as_str().unwrap();
     assert_eq!(
         reason,
-        "delete_guard.protect entry 2 is not an absolute or ~/ path"
+        "delete_guard.protect, line 3: must be an absolute or ~/ path"
     );
     assert!(!health.to_string().contains(&*home.to_string_lossy()));
     let record =
