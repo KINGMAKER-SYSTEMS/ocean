@@ -66,15 +66,17 @@ starts. In the TUI, run `/permissions` and choose:
 - **Manually approve** (`manual`) — pause for every known tool action.
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
-- **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+- **Skip all approvals** (`skip_all`) — run every tool, even unsafe ones, and
+  pause only for [calls that need a person](#calls-that-need-a-person).
   The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
   protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
 already-active request and releases its pending and later same-turn prompts
-through the normal token-bound decision endpoint. That bridge authorization is
-cleared when the request finishes and never applies to a new turn.
+through the normal token-bound decision endpoint, except those for
+[calls that need a person](#calls-that-need-a-person). That bridge authorization
+is cleared when the request finishes and never applies to a new turn.
 
 The call active lane is stricter and independent of that wrapper: every
 `client_type: "call-voice"` turn uses the Voice harness profile, forces

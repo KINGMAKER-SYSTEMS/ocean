@@ -171,8 +171,9 @@ The workspace currently contains 32 Rust packages.
 - `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
 - `ocean-rs prompt` asks at the terminal about a call that needs a person, with
   every detail, whatever `--permission-mode allow` or `--yolo` say. Without a
-  terminal it denies the call at once. Verify with
-  `cargo test --locked -p ocean-cli --test person_approval`.
+  terminal it denies the call at once. A call that the daemon settles by itself
+  takes its question back, and what was typed for it does not answer the next one.
+  Verify with `cargo test --locked -p ocean-cli --test person_approval`.
 - `ocean-rs extension list`, `inspect`, `doctor` and `status` only send GET
   requests to the daemon and print its JSON. `extension.rs` retries a list that
   answers 503 `extension_state_busy`, up to five requests in all. Verify with
@@ -198,7 +199,7 @@ The workspace currently contains 32 Rust packages.
 - ACP conversion tests in `ocean-acp/src/convert.rs` pin Markdown table escaping, cell formatting, and fenced JSON output. Run `cargo test -p ocean-acp convert`.
 - ACP daemon HTTP client fixtures live in `ocean-acp/src/daemon.rs`: loopback-only tests cover base URL normalization, optional session query filters, session creation, model selection, and cancellation/rejections. Validate with `cargo test -p ocean-acp`.
 - ACP editor modes prefer additive `/v1/models.routes` and `current.route`, preserving qualified auth ids as session-local per-turn overrides. Optional mode `_meta.ocean.ready` and `effort_levels` preserve daemon capability metadata for editor controls; never infer entitlement from readiness. Legacy daemons retain bare-id choices. Omit explicitly disconnected alternatives because ACP modes have no disabled field; retain the current route even when disconnected or retired. Validate with `cargo test -p ocean-acp`.
-- An ACP permission question carries the whole call and, when it needs a person, `_meta.ocean.person_required: true`; the editor must not answer that one from a setting. Validate with `cargo test -p ocean-acp a_person_must_answer`.
+- An ACP permission question carries the whole call and, when it needs a person, `_meta.ocean.person_required: true`; the editor must not answer that one from a setting. The bridge reads the control stream while questions are open, so a call that the daemon settles closes its question in the editor. Validate with `cargo test -p ocean-acp a_person_must_answer` and, over stdio against a stub daemon, `cargo test -p ocean-acp --test editor_permissions`.
 - Public picker auth choices are owned by `ocean-providers::model_routes`; qualified selection ids preserve provider identity through runtime resolution and persisted session pins. Legacy wire-id catalog entries are owned by `ocean-providers::known_models`; every advertised id must round-trip through `resolve_model_selection`; older pinned routes remain valid even when absent from the picker. Current subscription-plan routes include the [Codex OAuth model catalog](ocean-providers/AGENTS.md), Claude Opus 5.5 (`claude-opus-5-5`, 1M/128K), Fable 5.1 (`claude-fable-5-1`, 1M/128K) and Sonnet 5.5 (`claude-sonnet-5-5`, 1M/128K) through Claude Code OAuth, and GLM 5.3 plus multimodal GLM 5.3 Flash through the Z.AI coding endpoint; retired ids remain resolver-only for pinned sessions. Kimi K3 is the exact `kimi-k3` route with a 1M context window; its provider-specific dynamic-tool wire belongs to `ocean-protocol`, while bounded search/dispatch enforcement belongs to `ocean-runtime`.
 - Hosted model labels are shared across auth routes. The daemon picker and
   TUI credential rows distinguish providers with short headings. Preserve

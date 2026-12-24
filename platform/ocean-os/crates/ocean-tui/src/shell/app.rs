@@ -112,7 +112,7 @@ const PERMISSION_OPTIONS: [(PermissionMode, &str, &str); 3] = [
     (
         PermissionMode::SkipAll,
         "Skip all approvals",
-        "Ocean never pauses, even for unsafe actions.",
+        "Even unsafe actions run; only calls that need a person pause.",
     ),
 ];
 
@@ -12827,7 +12827,8 @@ mod tests {
         assert!(screen.contains("Skip all approvals"));
         assert!(screen.contains("approve each action"));
         assert!(screen.contains("anything looks unsafe"));
-        assert!(screen.contains("even for unsafe actions"));
+        assert!(screen.contains("Even unsafe actions run"));
+        assert!(screen.contains("calls that need a person pause"));
         assert!(screen.contains("current"));
         assert_eq!(app.permissions_hit.len(), 3);
     }
