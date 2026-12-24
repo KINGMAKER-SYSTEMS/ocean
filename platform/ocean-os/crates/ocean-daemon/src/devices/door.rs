@@ -413,21 +413,24 @@ async fn connected(
     request.extensions_mut().insert(caller.clone());
     let mut over = Box::pin(async move {
         tokio::select! {
-            () = checks.closed.cancelled() => {}
-            () = checks.devices.gone(&caller) => {}
+            () = checks.closed.cancelled() => door_closed(),
+            () = checks.devices.gone(&caller) => not_connected(),
         }
     });
-    // A request can still be on its way in when the device is removed.
+    // A request can still be on its way in then.
     let mut response = tokio::select! {
         biased;
         response = next.run(request) => response,
-        () = &mut over => return Err(not_connected()),
+        why = &mut over => return Err(why),
     };
     // Without its length an answer that is cut would look like a whole one.
     if let Some(length) = response.body().size_hint().exact() {
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_LENGTH, length.into());
     }
+    let over = async {
+        over.await;
+    };
     Ok(response.map(|body| Body::from_stream(stream_until(body.into_data_stream(), over))))
 }
 
@@ -526,6 +529,13 @@ fn caller(
 fn not_connected() -> ApiError {
     ApiError::unauthorized("device_not_connected")
         .saying("This device is not connected to Ocean. Connect it with a new code.")
+}
+
+fn door_closed() -> ApiError {
+    ApiError::service_unavailable("door_closed").saying(
+        "Ocean is restarting, or no longer lets devices in. If you sent something, look whether \
+         it arrived before you send it again.",
+    )
 }
 
 fn secret(headers: &HeaderMap) -> Option<&str> {

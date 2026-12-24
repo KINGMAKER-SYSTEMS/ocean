@@ -263,7 +263,7 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
     for removed in [false, true] {
         let work = tempfile::tempdir().unwrap();
         let write = |name| write(work.path(), name);
-        let script = [write("a"), write("b"), bash.clone(), write("c")];
+        let script = [write("a"), write("b"), bash.clone(), write("a")];
         let fixture = Fixture::new(&script).await;
         let devices = &fixture.ocean.state.devices;
         let (device, phone) = join(devices, "Ana's phone", false);
@@ -279,6 +279,7 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
         let other = fixture.question(&turn).await;
         assert_eq!(other.tool, "bash");
         assert!(work.path().join("b").exists());
+        std::fs::remove_file(work.path().join("a")).unwrap();
         if removed {
             devices.remove(&device.id).unwrap();
         }
@@ -289,7 +290,10 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
         assert_eq!(fixture.ocean.owner(&route, body).await.0, StatusCode::OK);
         if removed {
             let again = fixture.question(&turn).await;
-            assert_eq!(again.tool, "write");
+            // The same call as the first one, but not the same question: a screen
+            // that shows the first as answered would not show it again.
+            assert_eq!((&again.tool, &again.args), (&first.tool, &first.args));
+            assert_ne!(again.permission_id, first.permission_id);
             let (route, body) = decision(
                 &again,
                 json!({ "decision": "allow_session", "decision_token": SECRET }),
@@ -297,7 +301,7 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
             assert_eq!(fixture.ocean.owner(&route, body).await.0, StatusCode::OK);
         }
         fixture.ended(&turn).await;
-        assert!(work.path().join("c").exists());
+        assert!(work.path().join("a").exists());
         let mut expected = vec!["always allowed from Ana's phone", "allowed"];
         expected.extend(removed.then_some("always allowed"));
         assert_eq!(told(&mut events), expected);
@@ -665,22 +669,33 @@ async fn a_turn_that_goes_on_after_a_restart_is_still_the_devices() {
 
 /// The device sends the start of a request and waits.
 #[tokio::test]
-async fn a_request_on_its_way_in_ends_with_the_device() {
-    let ocean = Ocean::open().await;
-    let (device, phone) = join(&ocean.state.devices, "Ana's phone", true);
-    let (body, more) = tokio::sync::mpsc::channel::<io::Result<&'static str>>(1);
-    let more = tokio_stream::wrappers::ReceiverStream::new(more);
-    body.send(Ok("{")).await.unwrap();
-    let url = format!("http://127.0.0.1:{}/v1/agent/turns", ocean.port);
-    let request = ocean.client.post(url).headers(ocean.headers(&phone));
-    let request = request.header("content-type", "application/json");
-    let request = request.body(reqwest::Body::wrap_stream(more)).send();
-    let remove = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        ocean.state.devices.remove(&device.id).unwrap();
-    };
-    let (answer, ()) = tokio::join!(timeout(SOON, request), remove);
-    let answer = answer.expect("an answer").unwrap();
-    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
-    drop(body);
+async fn a_request_on_its_way_in_ends_with_the_device_or_the_door() {
+    for (end, status, code) in [
+        ("removed", StatusCode::UNAUTHORIZED, "device_not_connected"),
+        ("closed", StatusCode::SERVICE_UNAVAILABLE, "door_closed"),
+        ("stopped", StatusCode::SERVICE_UNAVAILABLE, "door_closed"),
+    ] {
+        let ocean = Ocean::open().await;
+        let (device, phone) = join(&ocean.state.devices, "Ana's phone", true);
+        let (body, more) = tokio::sync::mpsc::channel::<io::Result<&'static str>>(1);
+        let more = tokio_stream::wrappers::ReceiverStream::new(more);
+        body.send(Ok("{")).await.unwrap();
+        let url = format!("http://127.0.0.1:{}/v1/agent/turns", ocean.port);
+        let request = ocean.client.post(url).headers(ocean.headers(&phone));
+        let request = request.header("content-type", "application/json");
+        let request = request.body(reqwest::Body::wrap_stream(more)).send();
+        let over = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match end {
+                "removed" => ocean.state.devices.remove(&device.id).unwrap(),
+                "closed" => assert_eq!(ocean.access(false).await.0, StatusCode::OK),
+                _ => ocean.state.shutdown.cancel(),
+            }
+        };
+        let (answer, ()) = tokio::join!(timeout(SOON, request), over);
+        let answer = answer.expect("an answer").unwrap();
+        let answer = (answer.status(), answer.json().await.unwrap());
+        refused(answer, status, code, end);
+        drop(body);
+    }
 }
