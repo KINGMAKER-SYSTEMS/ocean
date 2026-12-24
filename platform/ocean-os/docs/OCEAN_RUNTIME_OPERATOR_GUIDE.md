@@ -119,13 +119,13 @@ applying a structural edit, and the room tools that stop, answer, land or pause
 AgentsWorld work. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
-  full card of the web client, the room card, `ocean-rs prompt` and the question
+  full card of the web client, the room card, `ocean prompt` and the question
   in your editor.
 - An Allow is for this one call. The same call asks again, and there is no
   "allow for the session".
-- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
-  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
-  denies it at once.
+- `skip_all`, `ocean prompt --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal,
+  `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
 
 In the terminal, `Ctrl-Y` first moves through a card that is longer than the
