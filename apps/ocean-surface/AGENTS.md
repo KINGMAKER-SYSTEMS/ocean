@@ -262,9 +262,12 @@ Native surface direction:
   Home/profile also owns native daemon logs. Verify native launch with
   `cargo test --lib daemon_` from `crates/ocean-tauri`.
   A native-process `OCEAN_DAEMON_LOG` may select an absolute log file for
-  diagnostics; no webview argument controls that path. Isolated startup
-  acceptance keeps config, auth, Claude fallback and logs in disposable paths
-  while preserving the operating-system home and the live daemon.
+  diagnostics; no webview argument controls that path. On macOS and Linux the
+  daemon leaves that file for its own log in the state folder once it has
+  started. Isolated startup acceptance keeps config, auth, Claude fallback and
+  logs in disposable paths while preserving the operating-system home and the
+  live daemon, so it also sets `OCEAN_UNSUPERVISED=1`, which keeps the daemon on
+  the selected file.
 - Explicit app Quit reaps only its owned daemon before exit, releasing the
   bundled executable for updates. Committed exit closes process admission under
   the child lock so queued starts/restarts cannot orphan a replacement. Closing

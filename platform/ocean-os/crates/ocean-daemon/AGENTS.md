@@ -991,6 +991,24 @@ target.
   logs with turn, request and session correlation. The one-shot SSE error frame
   and an `ok=false` summary alone are insufficient postmortem evidence. Never log
   prompt, response, tool output, credentials, or authorization material.
+  `turn_log.rs` writes this line for every turn that has a result, whichever
+  route started it. A turn whose task panicked leaves a warning with the same
+  code instead. A voice answer that runs out of time leaves only the warning of
+  its call.
+- `daemon_log.rs` owns the output of a daemon that writes to a file:
+  `<state_dir>/logs/daemon.log`, for the owner only, 20 MB and five full files.
+  Full files are copied and then emptied, never renamed, because child processes
+  keep writing to the same open file. Of the files the daemon was given, only one
+  named `*.log` may be emptied. Under `OCEAN_UNSUPERVISED` the given file becomes
+  private and stays in use.
+- `watchdog.rs` ends a hanging daemon with code 75. Every doubt must keep the
+  daemon running: no answer yet, a computer that slept or is overloaded, a
+  supervisor that does not confirm this process and its restart, three restarts
+  within an hour, or a report that cannot be saved. `/health` must never wait
+  without a limit or panic, because a missing answer now ends the daemon.
+  Verify all three with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
+  and `cargo test --locked -p ocean-daemon --test daemon_log`.
 - Build provenance must follow normal branch commits and linked worktrees: `build.rs` watches Git `HEAD`, its resolved symbolic branch ref, and `packed-refs`; `/health` and `/ready` must report the exact main-built revision after deployment.
 - `AgentEvent::TurnCheckpoint` is an internal persistence signal consumed by `ocean-agent`; daemon bridges must filter it rather than exposing transcript deltas on SSE.
 - `POST /v1/agent/sessions/{id}/steer` accepts `text` and an optional UUID

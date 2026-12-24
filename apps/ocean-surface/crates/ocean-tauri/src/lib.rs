@@ -1391,7 +1391,9 @@ fn parse_host_port(url: &str) -> Option<(String, u16)> {
 
 /// Log file for the supervised daemon's stdout/stderr. Prefers the XDG-style
 /// `~/.local/state/ocean/ocean-daemon.log`; falls back to the OS temp dir so
-/// a missing `$HOME` or an unwritable state dir never blocks the spawn.
+/// a missing `$HOME` or an unwritable state dir never blocks the spawn. On macOS
+/// and Linux the daemon moves on to its own log once it has started, unless
+/// `OCEAN_UNSUPERVISED` is set.
 fn daemon_log_path() -> PathBuf {
     // Native-process configuration only; useful for isolated desktop acceptance.
     // No webview argument can redirect the log or select an executable.

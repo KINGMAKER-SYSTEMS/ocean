@@ -611,8 +611,10 @@ Inspect service state and logs:
 
 ```bash
 launchctl print "gui/$(id -u)/dev.risingtides.ocean-daemon"
-tail -n 200 /private/tmp/ocean-daemon.log
+tail -n 200 ~/.local/state/ocean/logs/daemon.log
 ```
+
+If the daemon does not start, its reason is in `/private/tmp/ocean-daemon.log`.
 
 Use the actual plist/script paths if local configuration differs; the tracked
 installer and `ops/README.md` are authoritative.
@@ -717,7 +719,7 @@ There are no room or federation counters on `/metrics` yet. Until there are:
 - `outbox` on the snapshot: pending rows that age while the state is `live`
   mean the sender is not being confirmed. The ordered SSE stream is the only
   confirmation rail; a ledger 201 never is.
-- The daemon log (`/private/tmp/ocean-daemon.log`) carries the bridge's
+- The daemon log (`~/.local/state/ocean/logs/daemon.log`) carries the bridge's
   reconnects and refusals under the `room_federation` module; jittered
   reconnects cap at 60 s.
 - Presence follows the SSE lease: a disconnect downgrades every projected
@@ -912,8 +914,8 @@ hosted lanes.
 
 ## Recovery rules
 
-- If `/health` fails, inspect launchd state and the daemon error log before
-  restarting repeatedly.
+- If `/health` fails, inspect launchd state and the daemon log before restarting
+  repeatedly. The reason for a failed start is in `/private/tmp/ocean-daemon.log`.
 - If the daemon reports a repository cwd, fix the service working directory;
   do not bypass the startup guard with `OCEAN_ALLOW_REPO_CWD=1`.
 - If a surface appears stale, compare the daemon revision and client revision;

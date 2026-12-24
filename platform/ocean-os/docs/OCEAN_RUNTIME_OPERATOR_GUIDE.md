@@ -620,6 +620,7 @@ curl -fsS http://127.0.0.1:4780/ready | jq -e '.ok == true' >/dev/null
 | Check | Endpoint | What "pass" means |
 |---|---|---|
 | launchd `KeepAlive` (restart-on-death) | `GET /health` | process is alive |
+| The daemon's own watchdog (restart-on-hang) | `/health`, asked inside the process | the daemon still answers |
 | External readiness / monitoring probe (page on dead provider) | `GET /ready` + assert body `ok:true` | can actually run a turn |
 
 **Tradeoff and recommendation:**
@@ -643,6 +644,26 @@ so only restart when intended, not to clear a transient `/ready` blip):
 ```bash
 launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 ```
+
+### A daemon that hangs
+
+A daemon that runs on but no longer answers does not exit, so its supervisor
+does not restart it. The daemon therefore asks itself `/health` every 30
+seconds. After four misses in a row it writes down what each of its threads is
+doing, logs an error and exits with code 75, and its supervisor starts it again.
+The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
+
+A round does not count if the computer slept, or if its load is above 8 per
+processor core. The daemon ends itself at most three times an hour, and only if
+launchd or systemd confirms that it runs this process and starts it again
+(`KeepAlive`, `Restart=always` or `Restart=on-failure`). If not, it runs on and
+logs the reason.
+
+The daemon asks itself inside its own process, so it does not notice when it can
+no longer accept connections. Look for `accept error` in the log then.
+
+`OCEAN_WATCHDOG=off` turns this off, and so does `OCEAN_UNSUPERVISED=1`. A daemon
+that checks itself logs `watchdog started` when it starts.
 
 ### Graceful shutdown
 
@@ -1517,6 +1538,29 @@ Foreground daemon logs go to stderr/stdout through `tracing_subscriber`. Use `RU
 (cd "$HOME" && RUST_LOG=ocean_daemon=debug "$OCEAN_DAEMON_BIN")
 ```
 
+On macOS and Linux, if the output goes to a file, as it does under launchd, the
+daemon keeps a log of its own instead: `daemon.log` in `~/.local/state/ocean/logs`,
+or in `$XDG_STATE_HOME/ocean/logs` if that variable is set. Only its owner can
+read it. At 20 MB it starts over and keeps five full files, `daemon.log.1` (the
+newest) to `daemon.log.5`.
+
+The file that the daemon was given then holds one line that says where the log is.
+If its name ends in `.log`, its newest 20 MB move to the new log first and the rest
+is deleted. Any other file keeps its text. With `OCEAN_UNSUPERVISED=1` the daemon
+goes on writing to the file it was given, without a limit, and only makes it
+private.
+
+The daemon starts its own log when its settings are read and its address is free.
+**If it does not start, the reason is in the file it was given**, under launchd
+`/private/tmp/ocean-daemon.log`.
+
+Daemons with different config folders but the same state folder share this log and
+the limit of three restarts an hour. Give each its own `XDG_STATE_HOME` to
+separate them.
+
+Each finished turn leaves one line, `agent turn finished` or `agent turn failed`,
+with its ids, model rounds, duration and tokens.
+
 If running under a user service, inspect the relevant journal unit, for example:
 
 ```bash
@@ -1559,6 +1603,9 @@ Current caveat: streaming is improving, but some assistant output may still arri
 
 ### Daemon will not start
 
+- Read the reason in the file that the daemon was given for its output. Under
+  launchd: `tail -n 50 /private/tmp/ocean-daemon.log`. Its own log does not have
+  it yet.
 - Check for an existing process on `127.0.0.1:4780`.
 - Try a different bind with `OCEAN_BIND=127.0.0.1:4781`.
 - Confirm the repo builds: `cargo check --all-targets`.
