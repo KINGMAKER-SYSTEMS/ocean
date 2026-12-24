@@ -7,9 +7,10 @@
 //! Path search preserves exact native path identity and uses lossy normalized strings only for
 //! display and glob matching.
 //!
-//! Cancellation is cooperative. Heartbeats surround traversal, open, bounded read chunks,
-//! matching callbacks, ordered commit, and successful return, but cannot interrupt a blocking
-//! filesystem syscall or a matcher call already in progress.
+//! Cancellation is cooperative. Heartbeats surround traversal, open, bounded read chunks, the
+//! search of each such chunk or longer line, matching callbacks, ordered commit, and successful
+//! return, but cannot interrupt a blocking filesystem syscall or a matcher call already in progress.
+//! A multiline search is one such call from match to match.
 
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
@@ -485,6 +486,8 @@ pub enum PathOutput {
 pub struct SkipCounters {
     pub binary: u64,
     pub oversized: u64,
+    /// Files that were gone when their turn came. Nothing is missing without them.
+    pub vanished: u64,
     pub open_errors: u64,
     pub read_errors: u64,
     pub not_regular: u64,
@@ -504,6 +507,7 @@ impl SkipCounters {
     fn add_assign(&mut self, other: Self) {
         self.binary = self.binary.saturating_add(other.binary);
         self.oversized = self.oversized.saturating_add(other.oversized);
+        self.vanished = self.vanished.saturating_add(other.vanished);
         self.open_errors = self.open_errors.saturating_add(other.open_errors);
         self.read_errors = self.read_errors.saturating_add(other.read_errors);
         self.not_regular = self.not_regular.saturating_add(other.not_regular);
@@ -644,8 +648,8 @@ pub fn search_path(options: &PathOptions) -> Result<PathSearchResult, SearchErro
 }
 
 /// Search one trusted file or directory. Candidates are ordered by display projection, then exact
-/// native relative path, processed in fixed windows through ocean-walker's centralized helper,
-/// and committed by candidate ordinal.
+/// native relative path, searched in fixed windows by a few threads of this search alone, and
+/// committed by candidate ordinal.
 pub fn search_path_with_heartbeat<H>(
     options: &PathOptions,
     heartbeat: &H,
@@ -926,8 +930,9 @@ fn compile_globs(options: &PathOptions) -> Result<Option<CompiledWalkGlob>, Sear
         .globs
         .iter()
         .map(|glob| {
-            if glob.contains('/') || glob.contains('\\') {
-                glob.replace('\\', "/")
+            let glob = with_slashes(glob);
+            if glob.contains('/') {
+                glob
             } else {
                 format!("**/{glob}")
             }
@@ -1111,18 +1116,23 @@ where
 
 fn mentions_node_modules(globs: &[String]) -> bool {
     globs.iter().any(|glob| {
-        glob.replace('\\', "/")
+        with_slashes(glob)
             .split('/')
             .any(|component| component == "node_modules")
     })
 }
 
 fn display_path(path: &Path) -> String {
-    let display = path.to_string_lossy();
+    with_slashes(&path.to_string_lossy())
+}
+
+/// Only Windows separates folders with a backslash. Elsewhere it is a character of a name, and
+/// in a glob it makes the next character count as itself.
+fn with_slashes(text: &str) -> String {
     if cfg!(windows) {
-        display.replace('\\', "/")
+        text.replace('\\', "/")
     } else {
-        display.into_owned()
+        text.to_owned()
     }
 }
 
@@ -1153,30 +1163,9 @@ where
     beat(heartbeat)?;
     let mut file = match open_leaf(&candidate.identity.absolute) {
         Ok(file) => file,
-        Err(OpenFailure::Symlink) => {
+        Err(skipped) => {
             return Ok(FileWork {
-                skipped: SkipCounters {
-                    symlinks: 1,
-                    ..SkipCounters::default()
-                },
-                ..FileWork::default()
-            });
-        }
-        Err(OpenFailure::NotRegular) => {
-            return Ok(FileWork {
-                skipped: SkipCounters {
-                    not_regular: 1,
-                    ..SkipCounters::default()
-                },
-                ..FileWork::default()
-            });
-        }
-        Err(OpenFailure::Io) => {
-            return Ok(FileWork {
-                skipped: SkipCounters {
-                    open_errors: 1,
-                    ..SkipCounters::default()
-                },
+                skipped,
                 ..FileWork::default()
             });
         }
@@ -1223,56 +1212,55 @@ where
     search_loaded(&bytes, options, matcher, stage_budget, deliver, heartbeat)
 }
 
-#[derive(Clone, Copy)]
-enum OpenFailure {
-    Symlink,
-    NotRegular,
-    Io,
-}
-
-fn open_leaf(path: &Path) -> Result<File, OpenFailure> {
+/// Open a listed file, or say what it counts as instead.
+fn open_leaf(path: &Path) -> Result<File, SkipCounters> {
+    let mut options = OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
-    let file = {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|error| {
-                if error.raw_os_error() == Some(libc::ELOOP) {
-                    OpenFailure::Symlink
-                } else {
-                    OpenFailure::Io
-                }
-            })?
-    };
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
-    let file = {
+    {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| OpenFailure::Io)?
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = OpenOptions::new()
-        .read(true)
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let opened = options
         .open(path)
-        .map_err(|_| OpenFailure::Io)?;
-
-    let metadata = file.metadata().map_err(|_| OpenFailure::Io)?;
+        .and_then(|file| Ok((file.metadata()?, file)));
+    let (metadata, file) = opened.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => SkipCounters {
+            vanished: 1,
+            ..SkipCounters::default()
+        },
+        #[cfg(unix)]
+        _ if error.raw_os_error() == Some(libc::ELOOP) => SkipCounters {
+            symlinks: 1,
+            ..SkipCounters::default()
+        },
+        _ => SkipCounters {
+            open_errors: 1,
+            ..SkipCounters::default()
+        },
+    })?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(OpenFailure::Symlink);
+            return Err(SkipCounters {
+                symlinks: 1,
+                ..SkipCounters::default()
+            });
         }
     }
     if !metadata.is_file() {
-        return Err(OpenFailure::NotRegular);
+        return Err(SkipCounters {
+            not_regular: 1,
+            ..SkipCounters::default()
+        });
     }
     Ok(file)
 }
@@ -1335,20 +1323,23 @@ where
         before: Vec::new(),
         limited: false,
         cut: false,
-        interrupted: None,
     };
-    if searcher.search_slice(matcher, &content, &mut sink).is_err() {
-        if let Some(interruption) = sink.interrupted {
-            return Err(SearchError::Interrupted(interruption));
-        }
-        return Ok(FileWork {
-            searched: true,
-            skipped: SkipCounters {
-                search_errors: 1,
-                ..SkipCounters::default()
-            },
-            ..FileWork::default()
-        });
+    let reader = HeartbeatReader {
+        content: &content,
+        heartbeat,
+    };
+    if let Err(error) = searcher.search_reader(matcher, reader, &mut sink) {
+        return match error.downcast::<Interruption>() {
+            Ok(interruption) => Err(SearchError::Interrupted(interruption)),
+            Err(_) => Ok(FileWork {
+                searched: true,
+                skipped: SkipCounters {
+                    search_errors: 1,
+                    ..SkipCounters::default()
+                },
+                ..FileWork::default()
+            }),
+        };
     }
     beat(heartbeat)?;
     Ok(FileWork {
@@ -1367,6 +1358,24 @@ impl SearchOptions {
     }
 }
 
+/// Hands loaded text to the searcher in parts and asks the heartbeat before each one, so that a
+/// search can also be ended where nothing matches.
+struct HeartbeatReader<'a, H> {
+    content: &'a [u8],
+    heartbeat: &'a H,
+}
+
+impl<H> Read for HeartbeatReader<'_, H>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.heartbeat)().map_err(io::Error::other)?;
+        let size = buffer.len().min(READ_CHUNK_BYTES);
+        self.content.read(&mut buffer[..size])
+    }
+}
+
 struct CollectSink<'a, 'd, H> {
     heartbeat: &'a H,
     collect_content: bool,
@@ -1381,26 +1390,12 @@ struct CollectSink<'a, 'd, H> {
     before: Vec<TextLine>,
     limited: bool,
     cut: bool,
-    interrupted: Option<Interruption>,
 }
 
 impl<H> CollectSink<'_, '_, H>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
-    fn heartbeat(&mut self) -> io::Result<()> {
-        match (self.heartbeat)() {
-            Ok(()) => Ok(()),
-            Err(interruption) => {
-                self.interrupted = Some(interruption);
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "search interrupted",
-                ))
-            }
-        }
-    }
-
     fn stage_line(&mut self, line_number: u64, bytes: &[u8]) -> Option<TextLine> {
         let remaining = self.stage_budget.saturating_sub(self.staged_bytes);
         if remaining == 0 {
@@ -1430,7 +1425,7 @@ where
         _searcher: &Searcher,
         matched: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        self.heartbeat()?;
+        (self.heartbeat)().map_err(io::Error::other)?;
         self.count = self.count.saturating_add(1);
         if !self.collect_content {
             return Ok(if self.stop_after == usize::MAX {
@@ -1468,7 +1463,7 @@ where
         _searcher: &Searcher,
         context: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
-        self.heartbeat()?;
+        (self.heartbeat)().map_err(io::Error::other)?;
         if !self.collect_content {
             return Ok(true);
         }
@@ -1774,9 +1769,10 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        compile_globs, content_text_bytes, display_path, mentions_node_modules,
+        compile_globs, content_text_bytes, display_path, mentions_node_modules, open_leaf,
         path_output_saturated, text_line, trim_line_ending, ContentMatch, OutputMode, PathOptions,
-        SearchError, SearchLimits, SearchOptions, SearchSummary, TextLine, Truncation,
+        SearchError, SearchLimits, SearchOptions, SearchSummary, SkipCounters, TextLine,
+        Truncation,
     };
 
     #[test]
@@ -1841,9 +1837,26 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_gone_is_no_open_error() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("file"), "").unwrap();
+        let gone = SkipCounters {
+            vanished: 1,
+            ..SkipCounters::default()
+        };
+        // Its folder may have become a file.
+        for path in ["gone", "file/gone"] {
+            assert_eq!(open_leaf(&temp.path().join(path)).unwrap_err(), gone);
+        }
+    }
+
+    #[test]
     fn mentions_node_modules_requires_a_whole_path_component() {
         assert!(mentions_node_modules(&["node_modules/**".into()]));
-        assert!(mentions_node_modules(&[r"a\node_modules\b".into()]));
+        assert_eq!(
+            mentions_node_modules(&[r"a\node_modules\b".into()]),
+            cfg!(windows)
+        );
         assert!(!mentions_node_modules(&["my_node_modules/x".into()]));
     }
 

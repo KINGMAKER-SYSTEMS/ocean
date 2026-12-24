@@ -25,7 +25,9 @@ Own the bounded typed in-memory and trusted-root filesystem search engine over
   each candidate once, validate the opened handle, and read fixed chunks up to
   the hard validated cap plus one classifier byte. Oversized files are skipped.
 - Read a file whole before searching it. One that cannot be read delivers no
-  match and is only counted. Report a bad root or walk before the first match.
+  match and is only counted. One that is gone when its turn comes counts as
+  `vanished`, not as an error: files are replaced all the time, and nothing is
+  missing. Report a bad root or walk before the first match.
 - `search_path` and `visit_path_matches` share one window loop. Only
   `visit_path_matches` opens a file again: one that passes its row or text limit
   loses its stored rows, and everything reported about it comes from the second
@@ -40,9 +42,11 @@ Own the bounded typed in-memory and trusted-root filesystem search engine over
   of the runtime's own `grep` search. Resolve the root at most once, before the
   walk, and do not use the CRLF mode of the regex library, which is a different
   line rule.
-- Keep deterministic path-window completion through ocean-walker's centralized
-  helper. Heartbeat before validation and successful return, around I/O, during
-  callbacks, and during commit. Interruption never returns partial success.
+- Keep deterministic path-window completion through ocean-walker's
+  `parallel_for_each`, which gives each search its own threads. Heartbeat before
+  validation and successful return, around I/O, before each 64 KiB of text or
+  longer line that is searched, during callbacks, and during commit.
+  Interruption never returns partial success.
 - Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
   strict than the grep it replaces. Path authorization for all file tools is
   separate work: this trusted-root path engine is not confinement.
@@ -71,6 +75,8 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
   the open-file limit of its process, so keep it the only test in its file.
 - For `visit_path_matches` and `max_candidates`, run
   `cargo test -p ocean-search --test visit_matches`.
+- For cancellation, long texts and a search that hangs, run
+  `cargo test -p ocean-search --test search`.
 - `cargo test -p ocean-search`
 - `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`

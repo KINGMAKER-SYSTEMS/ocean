@@ -470,11 +470,11 @@ as a separate W2 architecture gap.
   parallel/serial behavior as a workspace crate, with bounded correctness fixes:
   exact native owned-path identity, explicit fresh/cache provenance, post-scan cache age,
   absolute lexical cache/invalidation keys, generation-linearized publication/invalidation,
-  strict cache capacity, pre-return heartbeat checks, and explicit serial fallback if its capped
-  dedicated Rayon pool cannot be built. `FollowLinks` and `same_file_system` are snapshot
-  traversal-selection policies, not sandbox/root-confinement controls. The crate is outside
-  `default-members`. `ocean-search` consumes it with cache disabled. Runtime grep may use the two
-  behind `OCEAN_SEARCH_ENGINE` and must be no less strict than the grep it replaces. Path
+  strict cache capacity, pre-return heartbeat checks, and a capped number of threads for each
+  parallel call, with serial fallback if none can be started. `FollowLinks` and `same_file_system`
+  are snapshot traversal-selection policies, not sandbox/root-confinement controls. The crate is
+  outside `default-members`. `ocean-search` consumes it with cache disabled. Runtime grep may use the
+  two behind `OCEAN_SEARCH_ENGINE` and must be no less strict than the grep it replaces. Path
   authorization for all file tools is separate work.
 
 ### Next high-leverage sequence

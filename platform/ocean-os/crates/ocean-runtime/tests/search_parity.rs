@@ -982,7 +982,7 @@ fn several_windows_of_files() {
         let path = format!("{}/{file}", file % 7);
         write(&dir, &path, "foo\n".repeat(file % 5));
     }
-    write(&dir, "3/many", "foo\n".repeat(200));
+    write(&dir, "3/many", "foo\n".repeat(1_000));
     assert_as_strict(&dir, "foo").unwrap();
 }
 

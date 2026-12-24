@@ -148,7 +148,9 @@ impl AgentTool for GrepTool {
         let (window, details) = tokio::task::spawn_blocking(move || match native {
             None => classic_search(&path, &pattern, compiled.as_ref(), window, &control)
                 .map(|window| (window, json!({"engine": "classic"}))),
-            Some(request) => native_search::search(&request, cwd.as_deref(), window, &control),
+            Some(request) => {
+                native_search::search(&request, cwd.as_deref(), window, || control.check())
+            }
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -373,7 +375,7 @@ mod tests {
             let request =
                 native_search::request(&json!({}), root, "absent", true, &mut window).unwrap();
             [
-                native_search::search(&request, None, window, control).unwrap_err(),
+                native_search::search(&request, None, window, || control.check()).unwrap_err(),
                 classic_search(
                     root,
                     "absent",
@@ -394,32 +396,38 @@ mod tests {
         );
     }
 
-    /// Two hundred million matches take either engine longer than its budget.
+    /// Hundreds of millions of matches take either engine longer than its budget,
+    /// and so does a slow pattern that matches nothing.
     #[test]
     fn dropping_the_call_stops_the_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("0");
-        fs::write(&first, "x\n".repeat(MAX_FILE_BYTES as usize / 2)).unwrap();
-        for link in 1..100 {
-            fs::hard_link(&first, dir.path().join(link.to_string())).unwrap();
-        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .max_blocking_threads(1)
             .build()
             .unwrap();
-        for engine in ENGINES {
-            let tool = GrepTool::for_cwd(dir.path().into()).with_engine(engine);
-            runtime.block_on(async {
-                let call = tool.execute("test", json!({"pattern":"x"}));
-                assert!(tokio::time::timeout(Duration::from_millis(200), call)
-                    .await
-                    .is_err());
-                // The only blocking thread is free once the search has ended.
-                let dropped = Instant::now();
-                tokio::task::spawn_blocking(|| ()).await.unwrap();
-                assert!(dropped.elapsed() < WALK_BUDGET / 3, "{engine:?}");
-            });
+        let prose = "no digit in any of these words ".repeat(200) + "\n";
+        let slow = "(?:[a-z ]{0,40}[aeiou]){1,40}[0-9]";
+        for (line, pattern) in [("x\n", "x"), (&prose, slow)] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("0");
+            fs::write(&first, line.repeat(MAX_FILE_BYTES as usize / line.len())).unwrap();
+            for link in 1..300 {
+                fs::hard_link(&first, dir.path().join(link.to_string())).unwrap();
+            }
+            for engine in ENGINES {
+                let tool = GrepTool::for_cwd(dir.path().into()).with_engine(engine);
+                runtime.block_on(async {
+                    let call = tool.execute("test", json!({"pattern": pattern}));
+                    assert!(tokio::time::timeout(Duration::from_millis(200), call)
+                        .await
+                        .is_err());
+                    // The only blocking thread is free once the search has ended.
+                    let dropped = Instant::now();
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                    let took = dropped.elapsed();
+                    assert!(took < WALK_BUDGET / 3, "{engine:?}, {pattern}: {took:?}");
+                });
+            }
         }
     }
 
@@ -451,6 +459,7 @@ mod tests {
                 "skipped": {
                     "binary": 1,
                     "oversized": 1,
+                    "vanished": 0,
                     "open_errors": 0,
                     "read_errors": 0,
                     "not_regular": 0,

@@ -115,7 +115,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   final comparison and rename. Cancellation before publication drops the staged
   file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
-- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry; glob must also check non-matching entries, not just yielded matches. Within a file, `Classic` grep checks before every line, and `Native` before every 64 KiB, or every line where one is longer, and at every match. `Native` lists the folder first and checks every 128 entries there. In-flight OS calls remain non-interruptible.
 - Grep, glob and ls own their bounded record windows in
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
@@ -133,7 +133,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `Classic` in `src/tools/grep.rs`, the default, or `Native` in
   `src/tools/native_search.rs`, on `ocean-search`. Result windows and time limit
   are the same for both. `Native` must be no less strict than `Classic` about
-  which files it may read. Only `Native` has the options `glob`, `context`,
+  which files it may read. All sessions share the daemon, so one search holds at
+  most 250,000 lines and 32 MiB of found text in memory, and a search that hangs
+  holds up no other. Only `Native` has the options `glob`, `context`,
   `ignore_case` and `output`, shows paths inside the session folder relative to
   it, and counts the files it skipped. A match with its context is one record. A
   record takes at most half a page, or a large one would hide the matches after

@@ -25,9 +25,10 @@ behind the `grep` tool.
   is searched under the rules of its real folder. Links below the root are never
   followed.
 - `SkipCounters` also counts folders that could not be read
-  (`directory_errors`) and links to files that the filters accept
-  (`linked_files`). A root that is gone or closed to the reader is counted too;
-  any other error on the root ends the search.
+  (`directory_errors`), links to files that the filters accept (`linked_files`)
+  and files that were gone when their turn came (`vanished`), which is no error.
+  A root that is gone or closed to the reader counts as a folder that could not
+  be read; any other error on the root ends the search.
 - `PatternMode::{Regex,Literal,RegexOrLiteral}` uses Rust's linear-time regex
   implementation only. Multiline is explicit. Fallback provenance is returned.
 - `OutputMode` selects real typed `Content`, `Count`, or `FilesWithMatches`
@@ -37,7 +38,9 @@ behind the `grep` tool.
 - Every filesystem result carries an absolute native path, exact native relative
   path, and separate lossy normalized display path. Only the display projection
   participates in glob filtering and display; operational identity never does.
-- Strict OR globs normalize basename-only patterns to recursive `**/pattern`.
+- Strict OR globs normalize basename-only patterns to recursive `**/pattern`. A
+  backslash makes the next character count as itself, so `\[id\]` matches a
+  folder named `[id]`; on Windows it separates folders.
   `NativeTypeFilter` compares owned native extensions/basenames without path
   reconstruction from lossy text.
 - Every candidate is freshly opened once, or twice as described above. Unix leaf
@@ -49,10 +52,11 @@ behind the `grep` tool.
   per-file byte cap (4 MiB default) are skipped and counted; no prefix is
   searched. Returned text alone may use lossy UTF-8 and is byte-bounded with
   character-boundary-safe truncation.
-- Candidate windows complete through ocean-walker's centralized parallel helper
-  before ordinal commit. Each file receives a deterministic share of the staged
-  text budget; offset and output limits apply in commit order, and saturation
-  stops later windows while allowing only the admitted window to overscan.
+- Candidate windows complete through ocean-walker's `parallel_for_each`, with
+  threads of their own for each search, before ordinal commit. Each file
+  receives a deterministic share of the staged text budget; offset and output
+  limits apply in commit order, and saturation stops later windows while
+  allowing only the admitted window to overscan.
 - The supplied root itself is explicit: hidden/gitignore/`.git`/`node_modules`
   traversal policies apply below directory roots, not to an explicit file root.
 
@@ -60,12 +64,13 @@ All allocation-related request controls are finite and cross-validated against
 hard engine ceilings; `max_candidates` bounds accepted candidates, or
 `max_global_items` when it is unset, and the result-text budget also bounds text
 staged by a path window. Heartbeats run before validation and around traversal,
-open, read chunks, search callbacks, commit, and successful return. A blocking
-native filesystem syscall, candidate sort, regex compilation, or one matcher
-invocation already in progress cannot be preempted; cancellation remains
-cooperative. Non-multiline matching retains the donor's LF line-terminator
-behavior by default; returned CRLF records trim the ending, but regex `$` is not
-promoted to a separate CRLF-aware dialect.
+open, read chunks, each 64 KiB of searched text or longer line, search
+callbacks, commit, and successful return. A blocking native filesystem syscall,
+candidate sort, regex compilation, or one matcher invocation already in progress
+cannot be preempted; cancellation remains cooperative. Non-multiline matching
+retains the donor's LF line-terminator behavior by default; returned CRLF
+records trim the ending, but regex `$` is not promoted to a separate CRLF-aware
+dialect.
 `LineRule::RustLines` searches a copy in which each CRLF is a plain LF, and match
 positions refer to that copy.
 

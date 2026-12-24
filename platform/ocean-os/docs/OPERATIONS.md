@@ -487,8 +487,9 @@ fail with `cannot execute binary file`.
 ## Search engine
 
 The `grep` tool searches with the engine `classic` by default. Start the daemon
-with `OCEAN_SEARCH_ENGINE=native` to search with `ocean-search` instead, which
-reads several files at a time. To go back, start it without the setting. Any
+with `OCEAN_SEARCH_ENGINE=native` to search with `ocean-search` instead. From 256
+files on, each search then reads four at a time; `OCEAN_WALK_WORKERS` sets
+another number. To go back, start the daemon without `OCEAN_SEARCH_ENGINE`. Any
 other value, and `native` on Windows, logs a warning and leaves `classic` in
 place.
 

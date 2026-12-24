@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 
 use super::grep::{clip_line, MAX_FILE_BYTES};
 use super::result_window::{ResultWindow, PREVIEW_BYTES};
-use super::walk_control::WalkControl;
 
 const MAX_CONTEXT: u64 = 20;
 
@@ -99,12 +98,12 @@ pub(super) fn request(
         max_file_bytes: MAX_FILE_BYTES as usize,
         max_line_bytes: MAX_FILE_BYTES as usize,
         max_candidates: Some(250_000),
-        // From 256 files on, the walker works on several at a time. The engine
-        // holds at most a million lines for them, context included. A file with
-        // more matches or text than its share is read again and loses nothing.
+        // From 256 files on, several are searched at a time. The engine holds at
+        // most a quarter of a million lines for them, context included. A file
+        // with more matches or text than its share is read again and loses nothing.
         path_window: 256,
-        max_matches_per_file: 1_000_000 / 256 / (2 * context + 1),
-        max_result_text_bytes: 128 * 1024 * 1024,
+        max_matches_per_file: 250_000 / 256 / (2 * context + 1),
+        max_result_text_bytes: 32 * 1024 * 1024,
         ..SearchLimits::default()
     };
     let search = SearchOptions {
@@ -132,39 +131,36 @@ pub(super) fn request(
     })
 }
 
-/// Search every file below the root, or the root itself when it is a file. Also
-/// returns what `details.search` says about the search.
+/// Search every file below the root, or the root itself when it is a file. An
+/// error of `check` ends the search. Also returns what `details.search` says
+/// about it.
 pub(super) fn search(
     request: &PathOptions,
     cwd: Option<&Path>,
     mut window: ResultWindow,
-    control: &WalkControl,
+    check: impl Fn() -> Result<(), String> + Sync,
 ) -> Result<(ResultWindow, Value), String> {
     let root = shown_path(&request.root, cwd);
     let root_is_file = request.root.is_file();
-    let found = visit_path_matches(
-        request,
-        &|| control.check().map_err(Interruption),
-        |event| {
-            let (PathEvent::Match { file, .. } | PathEvent::FileDone { file, .. }) = event;
-            let path = if root_is_file {
-                Cow::Borrowed(root)
-            } else {
-                Cow::Owned(root.join(&file.native_relative))
-            };
-            match event {
-                PathEvent::Match { matched, .. } => push_match(&mut window, &path, &matched),
-                PathEvent::FileDone { matches, .. } => {
-                    let row = match request.search.output_mode {
-                        OutputMode::Content => return,
-                        OutputMode::FilesWithMatches => format!("{}\n", path.display()),
-                        OutputMode::Count => format!("{}:{matches}\n", path.display()),
-                    };
-                    window.push(&row, || &row);
-                }
+    let found = visit_path_matches(request, &|| check().map_err(Interruption), |event| {
+        let (PathEvent::Match { file, .. } | PathEvent::FileDone { file, .. }) = event;
+        let path = if root_is_file {
+            Cow::Borrowed(root)
+        } else {
+            Cow::Owned(root.join(&file.native_relative))
+        };
+        match event {
+            PathEvent::Match { matched, .. } => push_match(&mut window, &path, &matched),
+            PathEvent::FileDone { matches, .. } => {
+                let row = match request.search.output_mode {
+                    OutputMode::Content => return,
+                    OutputMode::FilesWithMatches => format!("{}\n", path.display()),
+                    OutputMode::Count => format!("{}:{matches}\n", path.display()),
+                };
+                window.push(&row, || &row);
             }
-        },
-    );
+        }
+    });
     let summary = match found {
         Ok(found) => found.summary,
         // These come before the first match.
@@ -181,6 +177,7 @@ pub(super) fn search(
     let SkipCounters {
         binary,
         oversized,
+        vanished,
         open_errors,
         read_errors,
         not_regular,
@@ -214,6 +211,7 @@ pub(super) fn search(
         "skipped": {
             "binary": binary,
             "oversized": oversized,
+            "vanished": vanished,
             "open_errors": open_errors,
             "read_errors": read_errors,
             "not_regular": not_regular,
@@ -267,7 +265,13 @@ fn push_match(window: &mut ResultWindow, path: &Path, matched: &ContentMatch) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, iter, sync::Arc};
+    use std::{
+        fs, iter,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
     use proptest::{collection::vec, prelude::*, sample::select};
     use tempfile::TempDir;
@@ -411,6 +415,73 @@ mod tests {
         assert_eq!(text(&dir, json!({"glob": "*.md"})), "(no matches)");
         let missing = text(&dir, json!({"path": "missing", "glob": "*.rs"}));
         assert!(missing.ends_with("; capture incomplete (walk_io)]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_glob_makes_the_next_character_count_as_itself() {
+        let dir = folder(&[
+            ("app/[id]/page.tsx", "needle\n"),
+            ("app/i/page.tsx", "needle\n"),
+            ("a{b}.txt", "needle\n"),
+        ]);
+        for (glob, found) in [
+            (r"app/\[id\]/page.tsx", "app/[id]/page.tsx\n"),
+            ("app/[id]/page.tsx", "app/i/page.tsx\n"),
+            (r"a\{b\}.txt", "a{b}.txt\n"),
+        ] {
+            let options = json!({"glob": glob, "output": "files"});
+            assert_eq!(text(&dir, options), found, "{glob}");
+        }
+    }
+
+    /// Each search may hold this much in memory, however much it finds.
+    #[test]
+    fn a_window_has_at_most_a_quarter_of_a_million_lines() {
+        for context in 0..=MAX_CONTEXT {
+            let mut window = ResultWindow::new(1, 200, false);
+            let options = json!({"context": context});
+            let request = request(&options, Path::new("."), "needle", false, &mut window).unwrap();
+            let limits = request.search.limits;
+            let lines_per_match = 2 * context as usize + 1;
+            let lines = limits.path_window * limits.max_matches_per_file * lines_per_match;
+            assert!((240_000..=250_000).contains(&lines), "{context}: {lines}");
+            assert_eq!(limits.max_result_text_bytes, 32 * 1024 * 1024);
+        }
+    }
+
+    /// Editors and builds replace files all the time. At each check of the search
+    /// in turn, `b` is deleted.
+    #[test]
+    fn a_file_that_disappears_leaves_the_result_complete() {
+        let mut vanished = 0;
+        for last in 0.. {
+            let dir = folder(&[("a", "needle\n"), ("b", "needle\n"), ("c", "needle\n")]);
+            let mut window = ResultWindow::new(1, 200, false);
+            let mut options =
+                request(&json!({}), dir.path(), "needle", false, &mut window).unwrap();
+            options.search.limits.path_window = 1;
+            let checks = AtomicUsize::new(0);
+            let delete_b = || {
+                if checks.fetch_add(1, Ordering::Relaxed) == last {
+                    fs::remove_file(dir.path().join("b")).unwrap();
+                }
+                Ok(())
+            };
+            let (window, details) = search(&options, Some(dir.path()), window, delete_b).unwrap();
+            let result = window.finish("grep", None, "", "");
+            let text = result.content[0].as_text().unwrap();
+            let without_b = "a:1:needle\nc:1:needle\n";
+            assert!(
+                text == without_b || text == "a:1:needle\nb:1:needle\nc:1:needle\n",
+                "{text}"
+            );
+            vanished += details["skipped"]["vanished"].as_u64().unwrap();
+            if checks.into_inner() <= last {
+                break;
+            }
+        }
+        assert!(vanished > 0);
     }
 
     /// The records for one file: every match with the lines around it, but each
