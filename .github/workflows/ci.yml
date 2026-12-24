@@ -110,7 +110,7 @@ jobs:
       - name: Script tests on the built daemon
         run: python3 ../../.github/run-script-tests.py daemon
       - name: Test
-        run: cargo test --locked -p ocean-daemon
+        run: cargo test --locked --no-fail-fast -p ocean-daemon
 
   packages:
     name: Packages
@@ -124,7 +124,7 @@ jobs:
       - *rust
       - *platform-cache
       - name: Test
-        run: cargo test --locked --workspace --exclude ocean-daemon
+        run: cargo test --locked --no-fail-fast --workspace --exclude ocean-daemon
 
   mac-daemon:
     name: Daemon on macOS
@@ -138,7 +138,7 @@ jobs:
       - *rust
       - *platform-cache
       - name: Test
-        run: cargo test --locked -p ocean-daemon -p ocean-runtime -p ocean-hands
+        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands
       - name: Test Ocean Buddy
         run: swift test --package-path integrations/ocean-buddy
       - name: Test Ocean iMessage
@@ -194,7 +194,7 @@ jobs:
           tool: trunk@0.21.14
       - *node
       - name: Test
-        run: cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy
+        run: cargo test --locked --no-fail-fast -p ocean-surface-ui -p ocean-surface-proxy
       - name: Build Chrome extension
         run: scripts/build-extension.sh
       - name: Build VSCode extension
@@ -227,13 +227,13 @@ jobs:
       - name: Build proxy
         run: cargo build --locked -p ocean-surface-proxy
       - name: Test proxy
-        run: cargo test --locked -p ocean-surface-proxy
+        run: cargo test --locked --no-fail-fast -p ocean-surface-proxy
       - name: Build desktop app with the web bundle
         working-directory: apps/ocean-surface/crates/ocean-tauri
         run: cargo build --locked
       - name: Test desktop app
         working-directory: apps/ocean-surface/crates/ocean-tauri
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   # The two required checks. They always run, because GitHub takes a skipped
   # required check for a passed one.

@@ -177,7 +177,7 @@ class BuildWorkflowContract(unittest.TestCase):
         tested = set()
         for name, job in self.jobs.items():
             for command in commands(job, "cargo test"):
-                self.assertRegex(command, r"^cargo test --locked(( -p| --exclude) [\w-]+| --workspace)*$",
+                self.assertRegex(command, r"^cargo test --locked --no-fail-fast(( -p| --exclude) [\w-]+| --workspace)*$",
                                  "no suite filters or skips a test: fix a failing test instead")
                 # The macOS suites repeat some packages; Linux has to cover all of them.
                 if "ubuntu-latest" in job:
@@ -193,20 +193,20 @@ class BuildWorkflowContract(unittest.TestCase):
                       "run-script-tests.py rules ", "'installers'"],
             "daemon": ["cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp",
                        "run-script-tests.py daemon"],
-            "mac-daemon": ["cargo test --locked -p ocean-daemon -p ocean-runtime -p ocean-hands",
+            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands",
                            "swift test --package-path integrations/ocean-buddy",
                            "swift test --package-path integrations/ocean-imessage"],
             "lint": ["cargo clippy --locked --workspace --all-targets", "cargo deny check bans licenses sources",
                      "cargo check --locked -p ocean-daemon --features legacy-chromium"],
-            "surface-linux": ["cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy",
+            "surface-linux": ["cargo test --locked --no-fail-fast -p ocean-surface-ui -p ocean-surface-proxy",
                               "scripts/build-extension.sh", "npm run package", "run-script-tests.py extensions"],
             "surface": ["trunk build --locked", "cargo build --locked -p ocean-surface-proxy",
-                        "cargo test --locked -p ocean-surface-proxy"],
+                        "cargo test --locked --no-fail-fast -p ocean-surface-proxy"],
         }.items():
             for part in command:
                 self.assertIn(part, self.jobs[job], job)
         # The desktop app is its own workspace, so its commands name no package.
-        self.assertEqual(commands(self.jobs["surface"], "cargo")[-2:], ["cargo build --locked", "cargo test --locked"])
+        self.assertEqual(commands(self.jobs["surface"], "cargo")[-2:], ["cargo build --locked", "cargo test --locked --no-fail-fast"])
 
     def test_no_step_is_conditional_or_allowed_to_fail(self):
         for name, job in self.jobs.items():

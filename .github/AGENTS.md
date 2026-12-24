@@ -115,7 +115,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   there are findings to repair first. Clippy's errors fail it.
 - Surface's native tests read the daemon's source (event names, browser keys,
   room fixtures), so `surface-linux` runs for a change on either side.
-- No suite filters or skips a test. Fix a failing test; never skip it to make a
+- No suite filters or skips a test, and a failure does not hide the next one
+  (`--no-fail-fast`). Fix a failing test; never skip it to make a
   pull request pass. `platform/ocean-os/docs/ignored-tests.txt` names each
   ignored one.
 - Build with the repository's Rust pin and locked dependencies from explicit
