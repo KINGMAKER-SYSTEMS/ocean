@@ -22,6 +22,7 @@ libc = { version = "0.2", optional = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 futures = "0.3"
+regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

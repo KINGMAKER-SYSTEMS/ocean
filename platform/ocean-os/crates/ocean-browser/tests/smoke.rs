@@ -3,7 +3,9 @@
 
 #![cfg(feature = "legacy-chromium")]
 
-use ocean_browser::{read_budget, BrowserError, BrowserHandle, LaunchConfig};
+use ocean_browser::{
+    read_budget, BrowserError, BrowserHandle, LaunchConfig, PageRead, ReadRequest,
+};
 
 #[tokio::test]
 #[ignore]
@@ -23,15 +25,20 @@ async fn navigate_and_screenshot() {
     assert!(shot.data.len() > 100);
 }
 
+async fn read(h: &BrowserHandle, context_window: Option<u32>) -> PageRead {
+    let budget = read_budget(context_window);
+    h.read_page(&budget, ReadRequest::default()).await.unwrap()
+}
+
 #[tokio::test]
 #[ignore]
 async fn read_page_finds_link() {
     // A page of our own: example.com no longer has a link.
     let html = "<p>An example.</p><a href='#more'>More</a>";
     let h = open("link", html).await;
-    let read = h.read_page(&read_budget(None)).await.expect("read");
-    assert!(read.text.to_lowercase().contains("example"));
-    assert!(read
+    let page = read(&h, None).await;
+    assert!(page.text.to_lowercase().contains("example"));
+    assert!(page
         .elements
         .iter()
         .any(|e| e.role == "a" || e.role == "link"));
@@ -71,18 +78,18 @@ async fn a_ref_clicks_its_own_element_or_nothing() {
         card(2)
     );
     let h = open("refs", &html).await;
-    let read = h.read_page(&read_budget(None)).await.unwrap();
-    assert_eq!(read.elements.len(), 3);
-    assert_ne!(read.elements[0].r#ref, read.elements[1].r#ref);
-    assert_eq!(read.elements[2].text, "", "a password is not read out");
-    assert!(read.truncated.is_none());
+    let page = read(&h, None).await;
+    assert_eq!(page.elements.len(), 3);
+    assert_ne!(page.elements[0].r#ref, page.elements[1].r#ref);
+    assert_eq!(page.elements[2].text, "", "a password is not read out");
+    assert!(page.truncated.is_none());
 
-    h.click_selector(&read.elements[1].r#ref).await.unwrap();
+    h.click_selector(&page.elements[1].r#ref).await.unwrap();
     assert_eq!(h.eval_js("document.title").await.unwrap(), "\"2\"");
 
     // Read again: the first read's refs are over, even with the page unchanged.
-    let again = h.read_page(&read_budget(None)).await.unwrap();
-    let old = h.click_selector(&read.elements[0].r#ref).await;
+    let again = read(&h, None).await;
+    let old = h.click_selector(&page.elements[0].r#ref).await;
     assert!(matches!(old, Err(BrowserError::StaleRef)), "{old:?}");
     // Redraw the page: the new refs are over too.
     h.eval_js(
@@ -122,7 +129,7 @@ async fn a_small_model_gets_a_shorter_read_that_says_so() {
         "word ".repeat(2_000)
     );
     let h = open("budget", &html).await;
-    let small = h.read_page(&read_budget(Some(8_192))).await.unwrap();
+    let small = read(&h, Some(8_192)).await;
     assert_eq!(small.elements.len(), 40);
     assert_eq!(small.text.chars().count(), 1_500);
     let truncated = small.truncated.unwrap();

@@ -51,23 +51,45 @@ We embed Chromium (CEF / WebView2 / equivalent), we do **not** fork the engine.
 
 ### Element refs
 
-A read marks each element it lists with `data-ocean-ref="<read>-<n>"`, and that
-attribute selector is the element's `ref`. `<read>` is random for each read, and
-a new read removes the older marks. So:
+A read marks each element it finds with `data-ocean-ref="<reading>-<frame>-<n>"`,
+and that attribute selector is the element's `ref`. `<reading>` is random for
+each read, `<frame>` is the number of the frame (0 is the page itself), and a new
+read removes the older marks. So:
 
 - a ref matches one element of one read, never a look-alike;
 - after the page redraws the element, or is read again, the old ref matches
   nothing and the click answers "page changed since it was read";
 - a selector that matches several elements clicks nothing and says how many.
 
-If an element refuses the attribute, its ref falls back to a CSS path, checked
-the same way. Elements inside shadow roots and iframes are not listed.
+A click by ref looks in the frame that the ref names, scrolls to the element,
+waits until it stands still and clicks its middle; the position of the frame in
+the window is added. Any other selector is looked up in the page itself. Both
+also look in open shadow roots. Closed shadow roots cannot be read.
 
-### Size of a read and a picture
+### What a page read holds
 
-A page read is sized to the model's context window: up to 40 elements and 1,500
-characters of text at 16K tokens or less, 80 and 3,000 up to 64K, 120 and 6,000
-above that. When something is left out, `truncated` gives the totals.
+A read collects the text and every interactive element of the page, of its open
+shadow roots and of up to 200 frames, those of other sites too. It holds up to
+2,000,000 characters and 10,000 elements. Elements on the screen come first; the
+others have `on_screen: false`. The text of a frame follows that of the page,
+under a line `[frame <n>: <address>]`. What is missing is said in the text: a
+frame that could not be read is named there with the reason, and so are frames,
+text and elements over the limits. Frames that the page does not show are only
+counted. `frames` has the counts.
+
+The browser keeps the last reading, and an answer is one part of it, sized to the
+model's context window: up to 40 elements and 1,500 characters of text at 16K
+tokens or less, 80 and 3,000 up to 64K, 120 and 6,000 above that. When there is
+more, `truncated` gives the totals and `next` the place to go on.
+
+- `from: <next>` goes on in the same reading. When the page has changed since, the
+  answer still comes from that reading and has a `note` that says so. After a
+  newer read, or in another browser, the place is refused.
+- `find: <words>` returns only the elements and places in the text with these
+  words, in any case and with any white space between them, each place with 120
+  characters on either side. `matches` counts them all. It works with `from` too.
+
+### Size of a picture
 
 A screenshot is a JPEG at most 1280 pixels wide and never larger than its CSS
 size. If it is still too big for a tool result it is taken again at 960 pixels
@@ -110,7 +132,9 @@ action on the first line and what it changed below, one line for each:
 
 Each value is cut at 120 characters and the whole at 600. Text in password,
 one-time-code and card fields never leaves the page: its value reads
-`<8 chars, hidden>`. A page read leaves out password values too.
+`<8 chars, hidden>`. A page read leaves out password values too. The delta looks
+at the page itself and its open shadow roots; of a focused frame it names only
+the frame.
 
 ## Layer 3 — Browser shell (the biggest jump from embedding)
 

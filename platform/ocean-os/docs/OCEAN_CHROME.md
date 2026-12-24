@@ -55,9 +55,9 @@ All exposed to the agent, permission-gated except the read-only ones:
 | Tool | Permission | What it does |
 |---|---|---|
 | `browser_navigate` | ✅ prompts | Go to a URL |
-| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint`. Shorter for small models; `truncated` says how much there was |
+| `browser_read_page` | read-only | Structured read of the page and its frames: title, URL, interactive elements (each with a `ref`), text, `visual_hint`. In parts sized to the model: `truncated` says how much there is, `from` goes on, `find` searches |
 | `browser_screenshot` | read-only | JPEG of the page (for visual pages / canvas / video), at most 1280 pixels wide, with the factor that turns image pixels into click coordinates |
-| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
+| `browser_click` | ✅ prompts | Click by `ref` (from read_page, also in a frame) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
 | `browser_type` | ✅ prompts | Type into the focused element |
 | `browser_key` | ✅ prompts | Press a key or combo (Enter, Tab, Ctrl+A, …); an unknown name is an error |
 | `browser_scroll` | read-only | Scroll by a pixel delta |

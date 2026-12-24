@@ -16,7 +16,7 @@ impl AgentTool for BrowserClickTool {
         "browser_click"
     }
     fn description(&self) -> &str {
-        "Click an element. Provide `ref` (a selector from browser_read_page) for precise clicks, OR `x`/`y` viewport coordinates for visual pages."
+        "Click an element. Provide `ref` (a selector from browser_read_page) for precise clicks, also in frames and off the screen, OR `x`/`y` viewport coordinates for visual pages."
     }
     fn parameters(&self) -> Value {
         json!({

@@ -2,13 +2,17 @@
 //!
 //! **Quarantine:** this crate is the legacy Chromium backend and is scheduled
 //! for replacement by the OceanWebKit browser host. Apart from the pure page
-//! scripts and checks in [`perception`] and the key names in [`keys`], it compiles to an inert stub unless the default-off `legacy-chromium` feature is enabled (via
+//! scripts and checks in [`perception`], the parts of a page read in [`reading`]
+//! and the key names in [`keys`], it compiles to an inert stub unless the
+//! default-off `legacy-chromium` feature is enabled (via
 //! `ocean-daemon --features legacy-chromium`); without it, no chromiumoxide
 //! enters the build graph.
 
 #[cfg(feature = "legacy-chromium")]
 pub mod downloads;
 pub mod error;
+#[cfg(feature = "legacy-chromium")]
+mod frames;
 pub mod keys;
 #[cfg(feature = "legacy-chromium")]
 pub mod launch;
@@ -22,6 +26,7 @@ pub mod netcap;
 pub mod perception;
 #[cfg(feature = "legacy-chromium")]
 mod process;
+pub mod reading;
 #[cfg(feature = "legacy-chromium")]
 pub mod shell;
 
@@ -38,6 +43,7 @@ pub use leftovers::remove_leftovers;
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
 pub use perception::{read_budget, ElementRef, PageRead, ReadBudget, Screenshot};
+pub use reading::ReadRequest;
 #[cfg(feature = "legacy-chromium")]
 pub use shell::{BrowserContext, TabId, TabInfo};
 
@@ -52,6 +58,8 @@ use std::sync::Arc;
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams as KeyEvent, DispatchKeyEventType as KeyEventType,
 };
+#[cfg(feature = "legacy-chromium")]
+use chromiumoxide::layout::Point;
 #[cfg(feature = "legacy-chromium")]
 use chromiumoxide::page::Page;
 #[cfg(feature = "legacy-chromium")]
@@ -69,6 +77,8 @@ pub struct BrowserHandle {
     netcap: Arc<Mutex<Option<netcap::NetCapture>>>,
     /// Active download tracking (opt-in via `enable_downloads`). None until on.
     downloads: Arc<Mutex<Option<downloads::DownloadTracker>>>,
+    /// The last page read, which the agent can go on with.
+    reading: Arc<Mutex<Option<Arc<reading::Reading>>>>,
 }
 
 #[cfg(feature = "legacy-chromium")]
@@ -101,6 +111,7 @@ impl BrowserHandle {
             page: Arc::new(Mutex::new(None)),
             netcap: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(None)),
+            reading: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -126,6 +137,7 @@ impl BrowserHandle {
             self.page.lock().await.take();
             self.netcap.lock().await.take();
             self.downloads.lock().await.take();
+            self.reading.lock().await.take();
         };
         futures::join!(ended, forget);
     }
@@ -279,57 +291,29 @@ impl BrowserHandle {
         Err(BrowserError::ScreenshotTooLarge(size))
     }
 
-    /// Click the one element a CSS selector matches (precise path). Clicks
-    /// nothing when it matches none or several; see
-    /// [`perception::click_decision`].
+    /// Click the one element a CSS selector matches (precise path): a ref in the
+    /// frame it names, any other selector in the page itself. Clicks nothing when
+    /// it matches none or several; see [`perception::click_decision`].
     pub async fn click_selector(&self, selector: &str) -> Result<()> {
         let page = self.active_page().await?;
-        let matches: i64 = page
-            .evaluate(perception::count_matches_js(selector))
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?
-            .into_value()
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        perception::click_decision(selector, matches)?;
-        let el = page
-            .find_element(selector)
-            .await
-            .map_err(|_| BrowserError::ElementNotFound(selector.to_string()))?;
-        el.click()
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        Ok(())
+        let frame = match reading::parse_ref(selector) {
+            Some((id, frame)) => {
+                let kept = self.reading.lock().await.clone();
+                let frame = kept.as_ref().and_then(|kept| kept.frame_id(id, frame));
+                Some(frame.ok_or(BrowserError::StaleRef)?.to_string())
+            }
+            None => None,
+        };
+        let point = frames::Tab::open(self.websocket_address(), page.target_id().as_ref())
+            .await?
+            .locate(frame.as_deref(), selector)
+            .await?;
+        click(&page, point).await
     }
 
     /// Click a raw viewport coordinate (works on canvas/video/anything).
     pub async fn click_xy(&self, x: f64, y: f64) -> Result<()> {
-        use chromiumoxide::cdp::browser_protocol::input::{
-            DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-        };
-        let page = self.active_page().await?;
-        let press = DispatchMouseEventParams::builder()
-            .r#type(DispatchMouseEventType::MousePressed)
-            .x(x)
-            .y(y)
-            .button(MouseButton::Left)
-            .click_count(1)
-            .build()
-            .map_err(BrowserError::Cdp)?;
-        let release = DispatchMouseEventParams::builder()
-            .r#type(DispatchMouseEventType::MouseReleased)
-            .x(x)
-            .y(y)
-            .button(MouseButton::Left)
-            .click_count(1)
-            .build()
-            .map_err(BrowserError::Cdp)?;
-        page.execute(press)
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        page.execute(release)
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        Ok(())
+        click(&self.active_page().await?, Point::new(x, y)).await
     }
 
     /// Type text into the currently focused element (real keystrokes). Each
@@ -361,17 +345,42 @@ impl BrowserHandle {
         Ok(())
     }
 
-    /// Hybrid structured read of the page, no larger than `budget`.
-    pub async fn read_page(&self, budget: &ReadBudget) -> Result<perception::PageRead> {
+    /// Hybrid structured read of the page and its frames, no larger than `budget`.
+    /// The whole reading is kept until the next one; `request.from` goes on in it.
+    pub async fn read_page(
+        &self,
+        budget: &ReadBudget,
+        request: ReadRequest<'_>,
+    ) -> Result<PageRead> {
+        if request.from.is_some() {
+            self.chrome.browser()?;
+            let kept = self.reading.lock().await.clone();
+            let kept = kept.ok_or(BrowserError::ReadingOver)?;
+            let mut read = kept.answer(request, budget)?;
+            let now = self.whole_page(&kept.tab, None).await;
+            if !now.is_ok_and(|now| now.same_content(&kept)) {
+                read.note = Some(
+                    "The page has changed since; this is what it said before. \
+                     Call browser_read_page without `from` to read it anew.",
+                );
+            }
+            return Ok(read);
+        }
         let page = self.active_page().await?;
-        let val = page
-            .evaluate(perception::read_page_js(budget))
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        let json: String = val
-            .into_value()
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        serde_json::from_str(&json).map_err(|e| BrowserError::Cdp(e.to_string()))
+        let id = reading::new_id();
+        let whole = self
+            .whole_page(page.target_id().as_ref(), Some(&id))
+            .await?;
+        let read = whole.answer(request, budget);
+        let mut kept = self.reading.lock().await;
+        self.chrome.browser()?;
+        *kept = Some(Arc::new(whole));
+        read
+    }
+
+    async fn whole_page(&self, tab: &str, mark: Option<&str>) -> Result<reading::Reading> {
+        let opened = frames::Tab::open(self.websocket_address(), tab).await?;
+        opened.read(tab, mark).await
     }
 
     /// Evaluate arbitrary JS, return its result as a JSON string.
@@ -453,6 +462,13 @@ impl BrowserHandle {
             *guard = None;
         }
     }
+}
+
+#[cfg(feature = "legacy-chromium")]
+async fn click(page: &Page, point: Point) -> Result<()> {
+    let clicked = page.click(point).await;
+    clicked.map_err(|error| BrowserError::Cdp(error.to_string()))?;
+    Ok(())
 }
 
 /// CDP's bit for each modifier, in the order they are pressed.

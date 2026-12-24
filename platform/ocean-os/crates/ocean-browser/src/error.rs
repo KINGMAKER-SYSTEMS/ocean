@@ -24,6 +24,10 @@ pub enum BrowserError {
     StaleRef,
     #[error("ref matches {1} elements: {0}; call browser_read_page again and use one of its refs")]
     AmbiguousRef(String, usize),
+    #[error("`from` names no reading that is still kept; call browser_read_page without it")]
+    ReadingOver,
+    #[error("invalid `find`: {0}")]
+    InvalidFind(String),
     #[error("screenshot too large to send ({0} bytes after shrinking); try full_page=false or read the page as text")]
     ScreenshotTooLarge(usize),
     #[error("timeout: {0}")]
