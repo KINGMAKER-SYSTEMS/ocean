@@ -345,8 +345,8 @@ async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
                 "message_id": id,
                 "on_restart": on_restart,
                 "prompt": "soak-turn-1",
-                "model_id": "glm/glm-4.6",
-                "thinking_level": "medium",
+                "model_id": "glm/glm-5.3",
+                "thinking_level": "high",
                 "cwd": harness.root,
                 "client_type": "test",
             });
@@ -384,8 +384,8 @@ async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
             tokio::time::sleep(WINDOW).await;
             assert_eq!(env.stub.hits(), turns, "{case}");
             let request = env.stub.last_request();
-            assert_eq!(request["model"], "glm-4.6", "{case}");
-            assert_eq!(request["reasoning_effort"], "medium", "{case}");
+            assert_eq!(request["model"], "glm-5.3", "{case}");
+            assert_eq!(request["reasoning_effort"], "high", "{case}");
         }
     }
 }

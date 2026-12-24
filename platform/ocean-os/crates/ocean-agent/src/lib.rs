@@ -14,7 +14,9 @@ use ocean_core::{
     SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
     SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
-use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
+use ocean_protocol::{
+    AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
+};
 use ocean_providers::{
     account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
     RefusalObservation, RefusalStore, SecretString, UnreadyReason,
@@ -70,7 +72,7 @@ mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
-pub use ocean_memory::RoomMemoryAdmission;
+pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::TurnNotices;
 mod oauth_refresh;
@@ -104,9 +106,7 @@ pub use room_resources::{
 mod rooms;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 
-/// How long to wait for a single MCP server to connect + list its tools at
-/// startup. A server that exceeds this contributes no tools (non-fatal) rather
-/// than wedging daemon startup.
+/// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An observed refusal is evidence about fallback eligibility, never a probe.
@@ -495,39 +495,35 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
-    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+    /// Replace what Ocean assumes about the model with what the operator set or
+    /// the model's own server says. Both answers can only be had at a turn.
+    async fn refresh_model_facts(&mut self, env: &ProviderEnv, lookup: WindowLookup) {
         let selection = &mut self.provider_config.selection;
-        let override_window = ocean_providers::configured_local_context_window(
+        let (provider, id) = (selection.provider.as_str(), selection.model.as_str());
+        let window = ocean_providers::configured_local_context_window(
             env,
-            selection.provider.as_str(),
-            &selection.model,
+            provider,
+            id,
             selection.max_output_tokens,
         );
-        let override_vision = ocean_providers::configured_local_vision(
-            env,
-            selection.provider.as_str(),
-            &selection.model,
-        );
-        let serving = if override_window.is_some() && override_vision.is_some() {
-            Default::default()
+        let images = ocean_providers::configured_local_vision(env, provider, id);
+        let local = ocean_providers::is_local_selection(selection);
+        let mut listed = if local && window.is_some() && images.is_some() {
+            ocean_providers::ListedModel::default()
         } else {
-            ocean_protocol::local_context::backend_serving(&self.model, override_window.is_some())
-                .await
+            ocean_protocol::listed_model(
+                &self.model,
+                self.api_key.as_deref(),
+                AuthMethod::of(self.provider_config.credential.as_ref()),
+                window.map_or(lookup, |_| WindowLookup::Known),
+            )
+            .await
         };
-        if let Some(vision) = override_vision {
-            self.model.supports_images = vision;
-        } else if serving.vision == Some(true) {
-            self.model.supports_images = true;
-        }
-        let window = override_window.or(serving.context_window);
-        if let Some(window) = window.filter(|window| *window >= 2) {
-            if window <= self.model.max_tokens {
-                self.model.max_tokens = window / 2;
-                selection.max_output_tokens = self.model.max_tokens;
-            }
-            selection.context_window = window;
-            self.model.context_window = window;
-        }
+        listed.context_window = window.or(listed.context_window);
+        listed.images = images.or(listed.images);
+        self.model.apply(&listed);
+        selection.context_window = self.model.context_window;
+        selection.max_output_tokens = self.model.max_tokens;
     }
 }
 
@@ -691,7 +687,9 @@ pub struct AgentRuntime {
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
-    startup_native_mcp: std::collections::HashSet<String>,
+    /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
+    /// capabilities are assembled.
+    tool_servers: Option<Arc<ConfiguredServers>>,
     /// Per-session turn serialization. A turn against a session must hold this
     /// session's lock across load → run → save, so two concurrent turns on the
     /// same session can't both load the same history and clobber each other's
@@ -806,7 +804,7 @@ impl AgentRuntime {
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
-            startup_native_mcp: Default::default(),
+            tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
@@ -841,7 +839,7 @@ impl AgentRuntime {
     }
 
     /// What `ocean.toml` asked for when the runtime was built, and what of it
-    /// is not in effect.
+    /// was not in effect then. [`Self::settings_problems`] has what is not now.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -908,11 +906,11 @@ impl AgentRuntime {
         AdmittedRoomResources::from_admission(admission, authority, catalog)
     }
 
-    /// Connect configured MCP servers and fold their tools into the capability
-    /// registry, on top of the built-ins. Without any configured in
-    /// `ocean.toml` the registry stays built-ins-only. Each server is
-    /// connected with a timeout and non-fatally — a server that fails to start
-    /// logs a warning and contributes no tools, never blocking startup.
+    /// Fold plugins and the tools of the configured MCP servers into the
+    /// capability registry, on top of the built-ins. Without any configured in
+    /// `ocean.toml` the registry stays built-ins-only. The servers connect side
+    /// by side in the background, so none of them holds up the start; see
+    /// [`Self::tool_servers`].
     ///
     /// Consuming builder so the daemon can do
     /// `AgentRuntime::from_env()?.with_extensions(longhouse).await` before sharing
@@ -930,7 +928,7 @@ impl AgentRuntime {
     ) -> Self {
         let built = build_capability_registry(
             &self.config_dir,
-            &self.settings.config,
+            &self.settings,
             longhouse,
             &self.owned_plugins,
         )
@@ -938,7 +936,7 @@ impl AgentRuntime {
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
         self.memory_factory = built.memory_factory;
-        self.startup_native_mcp = built.startup_native_mcp;
+        self.tool_servers = Some(built.tool_servers);
         self
     }
 
@@ -1160,16 +1158,12 @@ impl AgentRuntime {
         {
             return stored;
         }
-        match state_from_provider_config(fresh) {
-            Ok(state) => {
-                let mut current = self.state.write().expect("runtime state poisoned");
-                if current.provider_config == stored.provider_config {
-                    *current = state.clone();
-                }
-                state
-            }
-            Err(_) => stored,
+        let state = state_from_provider_config(fresh);
+        let mut current = self.state.write().expect("runtime state poisoned");
+        if current.provider_config == stored.provider_config {
+            *current = state.clone();
         }
+        state
     }
 
     /// The per-turn environment snapshot driving provider failover (OCEAN-275).
@@ -1268,7 +1262,7 @@ impl AgentRuntime {
                 return Err(error.into());
             }
         }
-        let state = state_from_provider_config(provider_config)?;
+        let state = state_from_provider_config(provider_config);
         let label = (
             state
                 .provider_config
@@ -1306,7 +1300,7 @@ impl AgentRuntime {
             .insert("OCEAN_MODEL".to_string(), model_spec.to_string());
         let provider_config = resolve_provider_config(&env)
             .map_err(|e| anyhow::anyhow!("failed to resolve model `{model_spec}`: {e}"))?;
-        state_from_provider_config(provider_config)
+        Ok(state_from_provider_config(provider_config))
     }
 
     /// Whether the current turn resolver can construct this model's wire route.
@@ -1314,6 +1308,16 @@ impl AgentRuntime {
     /// or entitlement. Callers must leave actual turn resolution to `prompt`.
     pub fn model_is_routable(&self, model_spec: &str) -> bool {
         self.resolve_state_for_model(model_spec).is_ok()
+    }
+
+    /// The model that runs in place of the one `model_spec` names, when the
+    /// provider of that one shut it down.
+    pub fn successor_of(&self, model_spec: &str) -> Option<String> {
+        let state = self.resolve_state_for_model(model_spec).ok()?;
+        let selection = state.provider_config.selection;
+        selection
+            .took_the_place_of(model_spec)
+            .then(|| format!("{}/{}", selection.provider.as_str(), selection.model))
     }
 
     /// One-shot, single-completion call against an arbitrary model alias on a
@@ -1361,7 +1365,7 @@ impl AgentRuntime {
             )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
-            auth: auth_method_for(&state.provider_config),
+            auth: AuthMethod::of(state.provider_config.credential.as_ref()),
             ..Default::default()
         };
         if let Some(account_id) = &state.provider_config.account_id {
@@ -2279,7 +2283,28 @@ impl AgentRuntime {
                 .await
         } else {
             let mut snapshot = snapshot.clone();
-            snapshot.refresh_local_context(&self.turn_env()).await;
+            let env = self.turn_env();
+            let cancel = control.cancel.clone().unwrap_or_default();
+            let started = Instant::now();
+            let local = ocean_providers::is_local_selection(&snapshot.provider_config.selection);
+            // A local server answers at once unless it has to load the model.
+            let loading = async {
+                if !local {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let phase = ocean_runtime::types::WaitPhase::Load;
+                let sink = &control.event_sink;
+                ocean_runtime::agent_loop::announce_waiting(sink, &None, phase, started, || None)
+                    .await
+            };
+            tokio::select! {
+                biased;
+                // The run itself ends a cancelled turn.
+                () = cancel.cancelled() => {}
+                () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
+                never = loading => match never {},
+            }
             self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
@@ -3194,16 +3219,34 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
-        snapshot.refresh_local_context(&self.turn_env()).await;
-        let model = snapshot.model.clone();
+        let env = self.turn_env();
+        snapshot.refresh_model_facts(&env, WindowLookup::Ask).await;
 
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
         let mut active_messages = session.active_messages();
+        let provider = &snapshot.provider_config.selection.provider;
+        strip_unsent_thinking(provider, None, &mut active_messages);
+        let split_for = |snapshot: &RuntimeState| {
+            compact_protected_split(&active_messages, snapshot.model.context_window)
+        };
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let mut split = split_for(&snapshot);
+        if split > 0 {
+            // The summary needs the model anyway, and its window is known for
+            // certain only once it is loaded.
+            let load = snapshot.refresh_model_facts(&env, WindowLookup::Load);
+            if tokio::time::timeout_at(deadline, load).await.is_err() {
+                let reason =
+                    format!("compact: the model did not load within {COMPACT_TIMEOUT_SECS}s");
+                return Ok(fail(reason, &start));
+            }
+            split = split_for(&snapshot);
+        }
+        let model = snapshot.model.clone();
         let selection = &snapshot.provider_config.selection;
-        strip_unsent_thinking(&selection.provider, None, &mut active_messages);
-        let split = compact_protected_split(&active_messages, model.context_window);
         if split == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
@@ -3288,7 +3331,7 @@ impl AgentRuntime {
             )),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             hub_upstream_api: snapshot.hub_upstream_api.clone(),
-            auth: auth_method_for(&snapshot.provider_config),
+            auth: AuthMethod::of(snapshot.provider_config.credential.as_ref()),
             session_id: Some(id.to_string()),
             ..Default::default()
         };
@@ -3341,12 +3384,7 @@ impl AgentRuntime {
             }
             Ok(text)
         };
-        let summary = match tokio::time::timeout(
-            std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS),
-            summarize,
-        )
-        .await
-        {
+        let summary = match tokio::time::timeout_at(deadline, summarize).await {
             Ok(Ok(text)) => text.trim().to_string(),
             Ok(Err(stderr)) => return Ok(fail(stderr, &start)),
             Err(_elapsed) => {
@@ -3992,7 +4030,6 @@ impl AgentRuntime {
         let (project_tools, project_mcp_leases) = project_mcp::connect(
             &self.config_dir,
             Path::new(&req.cwd),
-            &self.startup_native_mcp,
             &project_cancel,
             &control,
         )
@@ -4056,7 +4093,15 @@ impl AgentRuntime {
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
         };
-        let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let mut missing_tools = std::collections::BTreeSet::new();
+        let mut tools = if tools_disabled {
+            Vec::new()
+        } else {
+            let named = [tool_allowlist.as_deref(), strict_tool_allowlist.as_deref()];
+            missing_tools = self.prepare_tool_servers(named, &project_cancel).await;
+            self.capabilities.tools_for_session(&tool_ctx).await
+        };
+        missing_tools.retain(|name| !tools.iter().any(|tool| tool.name() == name));
         if lean_tool_route(
             &snapshot.provider_config.selection,
             snapshot.model.context_window,
@@ -4184,6 +4229,8 @@ impl AgentRuntime {
                 use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
                 known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
             }
+            // Named in the system prompt instead.
+            known_tools.extend(missing_tools.iter().cloned());
             // Built-ins that only some surfaces or workspaces offer are real
             // tools: absent here, but not typos.
             known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
@@ -4247,6 +4294,7 @@ impl AgentRuntime {
         if room_mail.is_some() && !tools_disabled {
             system_prompt::append_room_mail_context(&mut system_prompt);
         }
+        system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
             rules += instructions.len();
@@ -4300,7 +4348,7 @@ impl AgentRuntime {
         ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
-        cfg.stream_options.auth = auth_method_for(&snapshot.provider_config);
+        cfg.stream_options.auth = AuthMethod::of(snapshot.provider_config.credential.as_ref());
         cfg.stream_options.cancel = cancel;
         if let Some(account_id) = &snapshot.provider_config.account_id {
             cfg.stream_options
@@ -4716,8 +4764,8 @@ fn usage_of_completed_rounds(messages: &[Message], context_window: u32) -> Token
         } else {
             usage.total_tokens = 0;
         }
-        if assistant.usage.total_tokens > 0 {
-            usage.context_tokens = assistant.usage.total_tokens;
+        if assistant.context_tokens() > 0 {
+            usage.context_tokens = assistant.context_tokens();
         }
     }
     if usage.context_tokens > 0 {
@@ -5705,21 +5753,16 @@ impl PermissionPolicy for StaticPermissionPolicy {
     }
 }
 
-/// Assemble the capability registry: built-ins first, then one provider per
-/// configured MCP server. Built-ins-first ordering means an MCP server can never
-/// shadow a built-in tool name (the registry dedups first-wins).
-///
-/// Secrets are resolved by env-var name from the daemon's process environment
-/// (`std::env::var`), which is loaded from `tools.env`. Names only ever leave
-/// this layer; values are injected straight into the child by `ocean-mcp` and
-/// are never logged.
+/// Assemble the capability registry: built-ins first, then the configured MCP
+/// servers. Built-ins-first ordering means an MCP server can never shadow a
+/// built-in tool name (the registry dedups first-wins).
 struct BuiltCapabilities {
     registry: CapabilityRegistry,
     /// The same provider the registry serves browser tools from, kept so the
     /// daemon can close, list and take over session browsers.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
-    startup_native_mcp: std::collections::HashSet<String>,
+    tool_servers: Arc<ConfiguredServers>,
 }
 
 /// Marks one running turn on the session's browser. Ocean has no "session
@@ -5823,10 +5866,11 @@ fn search_engine(setting: &str) -> SearchEngine {
 
 async fn build_capability_registry(
     config_dir: &Path,
-    cfg: &DaemonConfig,
+    settings: &Settings,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
+    let cfg = &settings.config;
     let mut providers: Vec<Arc<dyn CapabilityProvider>> =
         vec![Arc::new(builtin_provider(config_dir))];
 
@@ -5904,51 +5948,12 @@ async fn build_capability_registry(
         ));
     }
 
-    // Load tools.env once. Process env takes precedence (an explicitly exported
-    // var overrides the file), so the closure falls back to the file only when
-    // the var isn't already set. We log only how many keys were loaded — never
-    // names or values.
-    let file_env = load_tools_env(config_dir);
-    let mut search_servers = HashMap::new();
-
-    for server in &cfg.mcp.server {
-        let lookup = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .or_else(|| file_env.get(name).cloned())
-        };
-        let search_recipient = cfg.web_search.as_ref().is_some_and(|search| {
-            search
-                .providers
-                .iter()
-                .any(|target| target.server == server.name)
-        });
-        let connected = if search_recipient {
-            ocean_mcp::McpProvider::connect_for_web_search(server, lookup, MCP_CONNECT_TIMEOUT)
-                .await
-        } else {
-            ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await
-        };
-        match connected {
-            Ok(provider) => {
-                let provider = Arc::new(provider);
-                if search_recipient {
-                    search_servers.insert(server.name.clone(), provider.clone());
-                }
-                providers.push(provider);
-            }
-            Err(e) => {
-                // Connect only errors for an unusable *config* (e.g. stdio with
-                // no command); server-side failures are already folded into an
-                // empty provider inside connect().
-                tracing::error!(server = %server.name, error = %e, "skipping misconfigured MCP server");
-            }
-        }
-    }
+    let tool_servers = Arc::new(ConfiguredServers::start(config_dir, settings));
+    providers.push(tool_servers.provider());
     if let Some(search) = &cfg.web_search {
         providers.push(Arc::new(web_search::WebSearchProvider::new(
             search.clone(),
-            search_servers,
+            tool_servers.provider(),
         )));
     }
 
@@ -5977,12 +5982,7 @@ async fn build_capability_registry(
         registry: CapabilityRegistry::new(providers),
         browser,
         memory_factory,
-        startup_native_mcp: cfg
-            .mcp
-            .server
-            .iter()
-            .map(|server| server.name.clone())
-            .collect(),
+        tool_servers,
     }
 }
 
@@ -6249,7 +6249,7 @@ fn load_tools_env(config_dir: &Path) -> HashMap<String, String> {
         map.insert(key.to_string(), val.to_string());
     }
     if !map.is_empty() {
-        tracing::info!(path = %path.display(), keys = map.len(), "loaded tools.env");
+        tracing::debug!(path = %path.display(), keys = map.len(), "loaded tools.env");
     }
     map
 }
@@ -6276,7 +6276,7 @@ fn build_state_from_env(config_dir: &Path) -> anyhow::Result<RuntimeState> {
             env.vars.insert("OCEAN_MODEL".into(), last);
         }
     }
-    state_from_provider_config(resolve_provider_config(&env)?)
+    Ok(state_from_provider_config(resolve_provider_config(&env)?))
 }
 
 /// Returns the provider of the REQUESTED route for a turn whose failover
@@ -6318,13 +6318,12 @@ fn reroute_event_route(model: &str, provider: &str, other_model: &str) -> String
 }
 
 /// Build a runtime state from an already-resolved provider config.
-fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result<RuntimeState> {
-    let model = model_from_provider_config(&provider_config)?;
+fn state_from_provider_config(provider_config: ProviderConfig) -> RuntimeState {
+    let model = model_from_provider_config(&provider_config);
     let hub_upstream_api = provider_config
         .hub
         .as_ref()
-        .map(|_| model_from_selection(&provider_config.selection).map(|upstream| upstream.api))
-        .transpose()?;
+        .map(|_| Model::from_selection(&provider_config.selection).api);
     let api_key = provider_config
         .credential
         .as_ref()
@@ -6338,13 +6337,13 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
         provider_config.selection.provider.as_str(),
         provider_config.selection.model,
     );
-    Ok(RuntimeState {
+    RuntimeState {
         model,
         hub_upstream_api,
         api_key,
         backend_name,
         provider_config,
-    })
+    }
 }
 
 // Reject unsupported controls before durable admission and on every provider attempt.
@@ -6391,7 +6390,7 @@ fn compatible_fallback(
 ) -> Option<RuntimeState> {
     candidates
         .into_iter()
-        .filter_map(|config| state_from_provider_config(config).ok())
+        .map(state_from_provider_config)
         .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
 }
 
@@ -6486,186 +6485,14 @@ async fn approve_sandboxed_native_cli(
     }
 }
 
-fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
-    let mut model = model_from_selection(&config.selection)?;
+fn model_from_provider_config(config: &ProviderConfig) -> Model {
+    let mut model = Model::from_selection(&config.selection);
     if let Some(hub) = &config.hub {
         model.api = "ocean-hub".into();
         model.provider = config.selection.provider.as_str().into();
         model.base_url.clone_from(&hub.base_url);
     }
-    Ok(model)
-}
-
-fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::Result<Model> {
-    match selection.provider {
-        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
-            let mut model = Model::openai_compat(
-                selection.provider.as_str(),
-                selection.model.clone(),
-                String::new(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            model.api = "native-cli".into();
-            Ok(model)
-        }
-        ProviderId::Glm | ProviderId::Xai => {
-            let mut model = Model::openai_compat(
-                selection.provider.as_str(),
-                selection.model.clone(),
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            model.supports_images =
-                selection.provider == ProviderId::Xai || selection.model == "glm-5.3-flash";
-            model.reasoning = selection.provider == ProviderId::Xai;
-            Ok(model)
-        }
-        // The selection keeps `@<peer>` in its model id; the peer is sent the
-        // model's own name.
-        ProviderId::Mesh => Ok(Model::openai_compat(
-            selection.provider.as_str(),
-            ocean_providers::mesh_wire_model(&selection.model),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::DeepSeek
-        | ProviderId::OpenAiCompatible
-        | ProviderId::Ollama
-        | ProviderId::LlamaCpp
-        | ProviderId::MiniMax
-        | ProviderId::Kimi
-        | ProviderId::Fake => Ok(Model::openai_compat(
-            selection.provider.as_str(),
-            selection.model.clone(),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::OpenAi if ocean_providers::openai_uses_responses(&selection.model) => {
-            Ok(Model::openai_responses(
-                selection.model.clone(),
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            ))
-        }
-        ProviderId::OpenAi => Ok(match selection.model.as_str() {
-            "gpt-4o" => Model::openai_gpt_4o(),
-            "gpt-4o-mini" => Model::openai_gpt_4o_mini(),
-            _ => {
-                // Genuine OpenAI endpoint, just an id outside the named
-                // constructors (gpt-4.1 / gpt-5 / o3 …) — all current OpenAI
-                // chat models take image parts, so keep vision on even though
-                // the compat constructor defaults it off for third-party
-                // backends (OCEAN-386).
-                let mut m = Model::openai_compat(
-                    selection.provider.as_str(),
-                    selection.model.clone(),
-                    selection.base_url.clone(),
-                    selection.context_window,
-                    selection.max_output_tokens,
-                );
-                m.supports_images = true;
-                m
-            }
-        }),
-        ProviderId::OpenAiCodex => Ok(Model::codex(
-            selection.model.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::OpenAiChatGpt => Ok(Model::openai_responses(
-            selection.model.clone(),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::KimiCoding => {
-            let mut model = Model::kimi_coding_k3(
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            // The constructor defaults to k3.1-pro; keep the selected catalog id
-            // (for example k3.1-pro-highspeed) on the wire model.
-            model.id = selection.model.clone();
-            Ok(model)
-        }
-        ProviderId::Anthropic => Ok(match selection.model.as_str() {
-            "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
-            "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
-            "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
-            "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
-            "claude-opus-5" => Model::anthropic_claude_opus_5(),
-            "claude-sonnet-5" => Model::anthropic_claude_sonnet_5(),
-            "claude-haiku-5-5" => Model::anthropic_claude_haiku_5_5(),
-            "claude-haiku-4-5" => Model::anthropic_claude_haiku_4_5(),
-            "claude-fable-5-2" => Model::anthropic_claude_fable_5_2(),
-            "claude-fable-5-1" => Model::anthropic_claude_fable_5_1(),
-            "claude-fable-5" => Model::anthropic_claude_fable_5(),
-            // Legacy ids — pinned sessions from before the 2026-07 refresh.
-            "claude-opus-4-8" => Model::anthropic_claude_opus_4_8(),
-            "claude-sonnet-4-6" => Model::anthropic_claude_sonnet_4_6(),
-            "claude-opus-4-7" => Model::anthropic_claude_opus_4_7(),
-            _ => {
-                anyhow::bail!("unsupported anthropic model '{}'", selection.model);
-            }
-        }),
-        ProviderId::Google => Ok(match selection.model.as_str() {
-            "gemini-2.0-flash" => Model::gemini_2_0_flash(),
-            id if id.starts_with("gemini-") => {
-                Model::gemini(id, selection.context_window, selection.max_output_tokens)
-            }
-            _ => {
-                anyhow::bail!("unsupported google model '{}'", selection.model);
-            }
-        }),
-        ProviderId::ClaudeCode => Ok(match selection.model.as_str() {
-            "claude-code-opus-5-6" | "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
-            "claude-code-sonnet-5-6" | "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
-            "claude-code-opus-5-5" | "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
-            "claude-code-sonnet-5-5" | "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
-            // The claude-code alias maps to the REAL Anthropic API model id on
-            // the wire — "claude-code-sonnet-5" is never sent to the API.
-            "claude-code-fable-5-2" | "claude-fable-5-2" => Model::anthropic_claude_fable_5_2(),
-            "claude-code-fable-5-1" | "claude-fable-5-1" => Model::anthropic_claude_fable_5_1(),
-            "claude-code-fable-5" | "claude-fable-5" => Model::anthropic_claude_fable_5(),
-            "claude-code-opus-5" | "claude-opus-5" => Model::anthropic_claude_opus_5(),
-            "claude-code-sonnet-5" | "claude-sonnet-5" => Model::anthropic_claude_sonnet_5(),
-            "claude-code-haiku-5-5" | "claude-haiku-5-5" => Model::anthropic_claude_haiku_5_5(),
-            "claude-code-haiku-4-5" | "claude-haiku-4-5" => Model::anthropic_claude_haiku_4_5(),
-            // Legacy ids — pinned sessions from before the 2026-07 refresh.
-            "claude-code-opus-4-8" | "claude-opus-4-8" => Model::anthropic_claude_opus_4_8(),
-            "claude-code-sonnet-4-6" | "claude-sonnet-4-6" => Model::anthropic_claude_sonnet_4_6(),
-            "claude-code-opus-4-7" | "claude-opus-4-7" => Model::anthropic_claude_opus_4_7(),
-            _ => {
-                anyhow::bail!("unsupported claude-code model '{}'", selection.model);
-            }
-        }),
-    }
-}
-
-/// Map a resolved provider credential's kind onto the protocol wire auth
-/// method so the request presents the token correctly. OAuth providers
-/// (openai-codex, claude-code) resolve a bearer-kind credential and must
-/// authenticate with `authorization: Bearer`; every other provider — including
-/// a missing credential (e.g. the keyless fake provider) — keeps the default
-/// `x-api-key`-style API-key auth so existing callers are unchanged. Carries
-/// no secret: the token still arrives via `StreamOptions::api_key`.
-fn auth_method_for(config: &ProviderConfig) -> ocean_protocol::types::AuthMethod {
-    match config
-        .credential
-        .as_ref()
-        .map(|credential| &credential.kind)
-    {
-        Some(ocean_providers::CredentialKind::OAuthBearer) => {
-            ocean_protocol::types::AuthMethod::Bearer
-        }
-        _ => ocean_protocol::types::AuthMethod::ApiKey,
-    }
+    model
 }
 
 /// File under `config_dir` that remembers the last qualified provider/model route,
@@ -6829,13 +6656,9 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
     // cross-provider privacy drop still holds on that route.
     matches!(
         provider,
-        ProviderId::OpenAiCompatible
-            | ProviderId::MiniMax
-            | ProviderId::Ollama
-            | ProviderId::LlamaCpp
-            | ProviderId::Mesh
+        ProviderId::OpenAiCompatible | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
     ) || (*provider == ProviderId::OpenAi && !ocean_providers::openai_uses_responses(model))
-        || (*provider == ProviderId::Kimi && model != "kimi-k3")
+        || (*provider == ProviderId::Kimi && !ocean_protocol::is_kimi_k3("kimi", model))
 }
 
 /// Drop stored reasoning that the encoders never send, so that it does not
@@ -7068,6 +6891,8 @@ mod tests {
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    #[cfg(unix)]
+    mod tool_servers;
     #[cfg(unix)]
     mod turn_hooks;
     #[cfg(unix)]
@@ -8618,8 +8443,8 @@ mod tests {
     }
 
     async fn registry_with_config(config_dir: &Path) -> BuiltCapabilities {
-        let config = Settings::load(config_dir).config;
-        build_capability_registry(config_dir, &config, None, &OwnedPlugins::default()).await
+        let settings = Settings::load(config_dir);
+        build_capability_registry(config_dir, &settings, None, &OwnedPlugins::default()).await
     }
 
     /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
@@ -10016,8 +9841,7 @@ mod tests {
             std::num::NonZeroU32::new(2400).unwrap(),
         );
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Antigravity, "auto", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Antigravity, "auto", false));
         let resolved = provider_round_timeout_secs(&configured, "antigravity", "auto");
         assert_eq!(
             AgentConfig::new(model, "test")
@@ -10111,7 +9935,8 @@ mod tests {
             (res.usage.input, res.usage.output, res.usage.total_tokens),
             (12, 3, 15)
         );
-        assert!(res.usage.context_is_floor);
+        // A run total says nothing about how full the context is.
+        assert_eq!(res.usage.context_tokens, 0);
         let detail = runtime.session_detail(session_id).unwrap();
         assert!(detail
             .transcript
@@ -10802,14 +10627,19 @@ mod tests {
         (format!("http://{address}/v1"), server)
     }
 
-    /// A stub local server that reports whether its one model takes images, on
-    /// both Ollama's and llama.cpp's endpoint, and logs the request lines.
-    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A stub server that gives every request the same answer, and logs the
+    /// requests.
+    async fn json_stub(answer: serde_json::Value) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = log.clone();
+        let body = answer.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = String::new();
@@ -10824,27 +10654,68 @@ mod tests {
                     }
                     request.push_str(&String::from_utf8_lossy(&buffer[..read]));
                 }
-                let capabilities = if vision {
-                    vec!["tools", "vision"]
-                } else {
-                    vec!["tools"]
-                };
-                let body = serde_json::json!({
-                    "capabilities": capabilities,
-                    "serving_context_length": 32_768,
-                    "default_generation_settings": {"n_ctx": 32_768},
-                    "modalities": {"vision": vision},
-                })
-                .to_string();
                 requests.lock().unwrap().push(request);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
         (format!("http://{address}/v1"), log)
+    }
+
+    /// A stub local server that reports whether its one model takes images, on
+    /// both Ollama's and llama.cpp's endpoint.
+    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let capabilities = if vision {
+            vec!["tools", "vision"]
+        } else {
+            vec!["tools"]
+        };
+        json_stub(serde_json::json!({
+            "capabilities": capabilities,
+            "serving_context_length": 32_768,
+            "default_generation_settings": {"n_ctx": 32_768},
+            "modalities": {"vision": vision},
+        }))
+        .await
+    }
+
+    /// What the provider lists about a model that is newer than this build comes
+    /// before what Ocean assumes, and what the operator set before both.
+    #[tokio::test]
+    async fn a_newer_hosted_model_is_what_its_provider_says() {
+        let (base, log) = json_stub(serde_json::json!({"data": [{
+            "id": "deepseek-v9",
+            "context_window": 2_000_000,
+            "max_output_tokens": 32_768,
+            "input_modalities": ["text", "image"],
+            "effort": {"supported_levels": ["low", "high"]},
+        }]}))
+        .await;
+        let mut config = provider_config(ProviderId::DeepSeek, "deepseek-v9", true);
+        config.selection.base_url = base;
+        config.selection.context_window = 1_000_000;
+        config.selection.max_output_tokens = 65_536;
+        let mut state = state_from_provider_config(config);
+        let assumed = state.model.clone();
+        state
+            .refresh_model_facts(&provider_env(&[]), WindowLookup::Load)
+            .await;
+
+        let model = &state.model;
+        assert_eq!(
+            (model.context_window, model.max_tokens),
+            (2_000_000, 32_768)
+        );
+        let selection = &state.provider_config.selection;
+        assert_eq!(selection.context_window, model.context_window);
+        assert_eq!(selection.max_output_tokens, model.max_tokens);
+        assert!(!assumed.supports_images && model.supports_images);
+        assert_eq!(assumed.thinking.names(), ["off", "low", "high", "max"]);
+        assert_eq!(model.thinking.names(), ["off", "low", "high"]);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/models "), "{requests:?}");
+        let request = requests[0].to_ascii_lowercase();
+        assert!(request.contains("authorization: bearer test-secret"));
     }
 
     #[tokio::test]
@@ -10872,7 +10743,7 @@ mod tests {
                         let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
                         let mut state = rt.snapshot();
                         assert!(!state.model.supports_images);
-                        state.refresh_local_context(&env).await;
+                        state.refresh_model_facts(&env, WindowLookup::Load).await;
                         state.model
                     }
                 };
@@ -10922,7 +10793,7 @@ mod tests {
             let config = resolve_provider_config(&env).unwrap();
             let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
             let mut state = rt.snapshot();
-            state.refresh_local_context(&env).await;
+            state.refresh_model_facts(&env, WindowLookup::Load).await;
             assert_eq!(state.model.supports_images, expected, "{setting}");
         }
     }
@@ -10978,6 +10849,88 @@ mod tests {
         assert_eq!(result.content[0].as_text(), Some(body.as_str()));
     }
 
+    /// An Ollama server with one idle model, which it loads with a window of
+    /// 65,536 tokens, or never. It logs the requests.
+    async fn idle_ollama(loads: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = log.clone();
+        tokio::spawn(async move {
+            let (mut loaded, mut waiting) = (false, Vec::new());
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = String::new();
+                while !(request.contains("\r\n\r\n")
+                    && (request.starts_with("GET") || request.ends_with('}')))
+                {
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "{request}");
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                }
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                let body = match &*path {
+                    "/api/show" => r#"{"details":{"format":"gguf"}}"#,
+                    "/api/ps" if loaded => r#"{"models":[{"name":"idle","context_length":65536}]}"#,
+                    "/api/ps" => r#"{"models":[]}"#,
+                    _ => "{}",
+                };
+                asked.lock().unwrap().push(path.clone());
+                if path == "/api/generate" {
+                    if !loads {
+                        waiting.push(socket);
+                        continue;
+                    }
+                    loaded = true;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (base, log)
+    }
+
+    fn idle_ollama_runtime(base: &str) -> (tempfile::TempDir, AgentRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            ("OCEAN_MODEL", "ollama/idle"),
+            ("OCEAN_OLLAMA_BASE_URL", base),
+        ]);
+        let config = resolve_provider_config(&env).unwrap();
+        let rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
+        std::fs::create_dir_all(rt.config_dir.join("workspace")).unwrap();
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn a_turn_shows_that_its_model_loads_and_can_be_cancelled_then() {
+        let (base, _) = idle_ollama(false).await;
+        let (_dir, rt) = idle_ollama_runtime(&base);
+        let cancel = CancellationToken::new();
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let control = PromptControl::yolo(false)
+            .with_cancel(cancel.clone())
+            .with_event_sink(sink);
+        let cancel_the_load = async {
+            let first = events.recv().await;
+            let Some(AgentEvent::ProviderWaiting { phase, .. }) = first else {
+                panic!("{first:?}");
+            };
+            assert_eq!(phase.as_str(), "load");
+            cancel.cancel();
+        };
+        let turn = rt.prompt(provider_refusal_prompt(&rt), control);
+        let both = async { tokio::join!(turn, cancel_the_load).0 };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+            .await
+            .expect("the turn ends without the model");
+        assert_eq!(response.stop_reason, "cancelled", "{}", response.stderr);
+    }
+
     #[tokio::test]
     async fn local_context_manual_compaction_uses_the_served_window() {
         let (base, server) = local_context_fixture(Some(65_536)).await;
@@ -10995,6 +10948,60 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_loads_an_idle_model_only_when_there_is_something_to_summarize() {
+        let (base, log) = idle_ollama(true).await;
+        let (_dir, mut rt) = idle_ollama_runtime(&base);
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+
+        let (short, _) = seeded_session(&rt, vec![Message::user_text("hello")]);
+        let result = rt.compact_session(short).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(result.elided_messages, 0);
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/api/generate"));
+
+        // Too long for the assumed window and not for the real one, which only
+        // the loaded model shows.
+        let long = (0..40).map(|_| big_user(2_200)).collect::<Vec<_>>();
+        assert!(compact_protected_split(&long, 65_536) > 0);
+        let (long, _) = seeded_session(&rt, long);
+        let result = rt.compact_session(long).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert!(result.elided_messages > 0);
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/api/generate"));
+        let (model, _, _) = provider.request.lock().unwrap().take().unwrap();
+        assert_eq!(model.context_window, 65_536);
+    }
+
+    #[tokio::test]
+    async fn compaction_ends_when_its_model_does_not_load() {
+        let (base, log) = idle_ollama(false).await;
+        let (_dir, rt) = idle_ollama_runtime(&base);
+        let (id, path) = seeded_session(&rt, (0..40).map(|_| big_user(2_200)).collect());
+        let before = std::fs::read(&path).unwrap();
+        let run_out_of_time = async {
+            while log.lock().unwrap().last().map(String::as_str) != Some("/api/generate") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS)).await;
+        };
+        let (result, ()) = tokio::join!(rt.compact_session(id), run_out_of_time);
+        let result = result.unwrap();
+        assert!(!result.ok);
+        assert!(result.stderr.contains("did not load"), "{}", result.stderr);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     async fn assert_compaction_refuses_missing_source(name: &str, original: Vec<Message>) {
@@ -12371,12 +12378,12 @@ done
 
     #[test]
     fn hub_route_keeps_upstream_api_and_login_identity() {
-        let mut config = provider_config(ProviderId::ClaudeCode, "claude-code-sonnet-5-5", true);
+        let mut config = provider_config(ProviderId::ClaudeCode, "claude-sonnet-5-5", true);
         config.selection.base_url = "https://api.anthropic.com".into();
         config.hub = Some(ocean_providers::HubRoute {
             base_url: "http://hub.test:4780".into(),
         });
-        let state = state_from_provider_config(config).unwrap();
+        let state = state_from_provider_config(config);
         assert_eq!(state.model.api, "ocean-hub");
         assert_eq!(state.model.base_url, "http://hub.test:4780");
         assert_eq!(state.model.provider, "claude-code");
@@ -12604,7 +12611,7 @@ done
         provider_config: ProviderConfig,
         test_env: Option<ProviderEnv>,
     ) -> AgentRuntime {
-        let state = state_from_provider_config(provider_config).unwrap();
+        let state = state_from_provider_config(provider_config);
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
@@ -12615,7 +12622,7 @@ done
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
-            startup_native_mcp: Default::default(),
+            tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             settings,
@@ -12627,81 +12634,6 @@ done
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
             test_provider_now: None,
         }
-    }
-
-    #[test]
-    fn current_openai_api_models_use_responses_and_preserve_reasoning() {
-        for id in [
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-        ] {
-            let config = provider_config(ProviderId::OpenAi, id, true);
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.api, "openai-responses");
-            assert_eq!(model.provider, "openai");
-            assert_eq!(model.id, id);
-            assert_eq!(model.base_url, config.selection.base_url);
-            assert!(model.supports_images);
-            assert!(!should_strip_assistant_thinking(&ProviderId::OpenAi, id));
-            assert!(should_strip_assistant_thinking(
-                &ProviderId::OpenAiCompatible,
-                id
-            ));
-        }
-        assert!(should_strip_assistant_thinking(
-            &ProviderId::OpenAi,
-            "gpt-4o"
-        ));
-        assert_eq!(
-            model_from_provider_config(&provider_config(ProviderId::OpenAi, "gpt-4o", true))
-                .unwrap()
-                .api,
-            "openai-completions"
-        );
-    }
-
-    #[test]
-    fn glm_provider_config_maps_to_openai_compat_model() {
-        // GLM (Zhipu) is an OpenAI-compatible chat-completions endpoint: the
-        // resolved Model must carry provider "glm", the openai-completions api,
-        // the selected model id, and preserve the selection's base URL and
-        // token limits verbatim.
-        let config = provider_config(ProviderId::Glm, "glm-4.6", true);
-        let model = model_from_provider_config(&config).expect("glm model resolves");
-
-        assert_eq!(model.provider, "glm");
-        assert_eq!(model.api, "openai-completions");
-        assert_eq!(model.id, "glm-4.6");
-        assert_eq!(model.base_url, "fake://local");
-        assert_eq!(model.context_window, 1_000);
-        assert_eq!(model.max_tokens, 1_000);
-    }
-
-    #[test]
-    fn glm_5_3_flash_enables_multimodal_input_only_for_the_flash_route() {
-        let flash = provider_config(ProviderId::Glm, "glm-5.3-flash", true);
-        let flash_model = model_from_provider_config(&flash).expect("glm flash resolves");
-        assert!(flash_model.supports_images);
-
-        let text_only = provider_config(ProviderId::Glm, "glm-5.3", true);
-        let text_model = model_from_provider_config(&text_only).expect("glm 5.3 resolves");
-        assert!(!text_model.supports_images);
-    }
-
-    #[test]
-    fn claude_fable_5_1_maps_to_current_anthropic_model() {
-        let config = provider_config(ProviderId::ClaudeCode, "claude-fable-5-1", true);
-        let model = model_from_provider_config(&config).expect("fable 5.1 resolves");
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-fable-5-1");
-        assert_eq!(model.context_window, 1_000_000);
-        assert_eq!(model.max_tokens, 128_000);
     }
 
     /// Explicit operator diagnostic for the Anthropic thinking-binding check:
@@ -12753,14 +12685,14 @@ done
         let config =
             ocean_providers::resolve_provider_config(&env).expect("catalog route resolves");
         assert!(config.readiness().ok, "{id}: no credential visible");
-        let model = model_from_provider_config(&config).expect("catalog model constructs");
+        let model = model_from_provider_config(&config);
         let mut options = ocean_protocol::StreamOptions {
             api_key: config
                 .credential
                 .as_ref()
                 .map(|credential| credential.secret.expose().to_owned()),
             base_url: Some(config.selection.base_url.clone()),
-            auth: auth_method_for(&config),
+            auth: AuthMethod::of(config.credential.as_ref()),
             // High enough that adaptive thinking produces a block to replay.
             reasoning: Some(ocean_protocol::ThinkingLevel::Xhigh),
             max_tokens: Some(4096),
@@ -12997,14 +12929,14 @@ done
                 disconnected += 1;
                 continue;
             }
-            let model = model_from_provider_config(&config).expect("catalog model constructs");
+            let model = model_from_provider_config(&config);
             let mut options = ocean_protocol::StreamOptions {
                 api_key: config
                     .credential
                     .as_ref()
                     .map(|credential| credential.secret.expose().to_owned()),
                 base_url: Some(config.selection.base_url.clone()),
-                auth: auth_method_for(&config),
+                auth: AuthMethod::of(config.credential.as_ref()),
                 reasoning: Some(ocean_protocol::ThinkingLevel::Low),
                 max_tokens: Some(1024),
                 ..Default::default()
@@ -13079,136 +13011,6 @@ done
     }
 
     #[test]
-    fn every_auth_route_constructs_the_selected_runtime_model() {
-        for route in ocean_providers::model_routes() {
-            let env = ProviderEnv {
-                vars: [
-                    ("OCEAN_MODEL".into(), route.id.clone()),
-                    ("OCEAN_PROVIDER".into(), "google".into()),
-                ]
-                .into(),
-                auth_file: None,
-                codex_auth_file: None,
-            };
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.id, route.model_id);
-            assert_eq!(config.selection.provider.as_str(), route.provider);
-            assert_eq!(model.context_window, config.selection.context_window);
-            assert_eq!(model.max_tokens, config.selection.max_output_tokens);
-            if route.provider == "openai" && ocean_providers::openai_uses_responses(&route.model_id)
-            {
-                assert_eq!(model.api, "openai-responses");
-            }
-        }
-    }
-
-    #[test]
-    fn every_catalog_model_constructs_a_runtime_wire_model() {
-        for known in ocean_providers::known_models() {
-            // Selection-only resolution never reads auth or calls a provider.
-            let env = ProviderEnv {
-                vars: std::collections::BTreeMap::from([("OCEAN_MODEL".into(), known.id.clone())]),
-                ..Default::default()
-            };
-            let selection = ocean_providers::resolve_model_selection(&env).unwrap();
-            let config = ProviderConfig {
-                hub: None,
-                selection,
-                credential: None,
-                account_id: None,
-            };
-            let model = model_from_provider_config(&config)
-                .unwrap_or_else(|error| panic!("{}: {error}", known.id));
-            assert_eq!(model.id, known.id);
-            assert_eq!(
-                model.context_window, config.selection.context_window,
-                "{}",
-                known.id
-            );
-            assert_eq!(
-                model.max_tokens, config.selection.max_output_tokens,
-                "{}",
-                known.id
-            );
-        }
-    }
-
-    #[test]
-    fn claude_code_sonnet_alias_maps_to_anthropic_messages_model() {
-        // Claude Code plan OAuth speaks the Anthropic Messages wire protocol;
-        // the public picker alias must resolve to the real Anthropic model id
-        // so ocean-agent never sends "claude-code-sonnet-4-6" on the wire.
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-sonnet-4-6", true);
-        let model = model_from_provider_config(&config).expect("claude-code sonnet alias resolves");
-
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-sonnet-4-6");
-    }
-
-    #[test]
-    fn claude_code_opus_alias_maps_to_anthropic_messages_model() {
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-opus-4-7", true);
-        let model = model_from_provider_config(&config).expect("claude-code opus alias resolves");
-
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-opus-4-7");
-    }
-
-    #[test]
-    fn claude_code_opus_5_alias_maps_to_real_anthropic_id() {
-        // "claude-code-opus-5" is never sent on the wire — it must map to the
-        // real Anthropic API id for the current Opus generation.
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-opus-5", true);
-        let model = model_from_provider_config(&config).expect("claude-code opus 5 resolves");
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-opus-5");
-
-        // Legacy pinned sessions on Opus 4.8 still resolve.
-        let legacy = provider_config(ProviderId::ClaudeCode, "claude-opus-4-8", true);
-        let model = model_from_provider_config(&legacy).expect("legacy opus 4.8 resolves");
-        assert_eq!(model.id, "claude-opus-4-8");
-    }
-
-    #[test]
-    fn auth_method_follows_resolved_credential_kind() {
-        use ocean_protocol::types::AuthMethod;
-
-        // OAuth bearer credential (Codex / Claude Code) → Bearer.
-        let bearer = ProviderConfig {
-            hub: None,
-            selection: ocean_providers::ModelSelection {
-                provider: ProviderId::OpenAiCodex,
-                model: "gpt-5.4".into(),
-                base_url: "fake://local".into(),
-                context_window: 1_000,
-                max_output_tokens: 1_000,
-            },
-            credential: Some(ocean_providers::ResolvedCredential {
-                secret: ocean_providers::SecretString::new("oauth-access-token").unwrap(),
-                source: ocean_providers::CredentialSource::OceanAuthFile {
-                    path: "auth.json".into(),
-                },
-                kind: ocean_providers::CredentialKind::OAuthBearer,
-            }),
-            account_id: None,
-        };
-        assert_eq!(auth_method_for(&bearer), AuthMethod::Bearer);
-
-        // Regular env API-key credential → ApiKey (default wire shape).
-        let api_key = provider_config(ProviderId::DeepSeek, "deepseek-chat", true);
-        assert_eq!(auth_method_for(&api_key), AuthMethod::ApiKey);
-
-        // No credential at all (keyless fake provider) → ApiKey default, never
-        // Bearer: a missing token must not flip the wire convention.
-        let none = provider_config(ProviderId::Fake, "fake-ok", false);
-        assert_eq!(auth_method_for(&none), AuthMethod::ApiKey);
-    }
-
-    #[test]
     fn create_session_mints_empty_workspace_bound_session_without_a_prompt() {
         let config_dir = temp_config_dir("create-session");
         let runtime = runtime(
@@ -13280,27 +13082,41 @@ done
 
     #[test]
     fn session_model_spec_preserves_catalog_auth_route_for_turn_resolution() {
-        for route in ocean_providers::model_routes() {
+        let listed = ocean_providers::model_routes().into_iter();
+        let listed = listed.map(|route| (route.provider, route.model_id));
+        // Models that are newer than this build.
+        let newer = [
+            ("anthropic", "claude-opus-7"),
+            ("google", "gemini-9"),
+            ("deepseek", "deepseek-v9"),
+            ("openai", "gpt-7"),
+        ];
+        let newer = newer.map(|(provider, model)| (provider.to_owned(), model.to_owned()));
+        for (provider, model) in listed.chain(newer) {
             let config = SessionModelConfig {
-                model: route.model_id.clone(),
-                provider: route.provider.clone(),
+                model: model.clone(),
+                provider: provider.clone(),
                 config_revision: 1,
                 client_type: None,
                 title: None,
                 title_source: None,
                 goal: None,
             };
-            assert_eq!(config.model_spec(), route.id);
+            assert_eq!(config.model_spec(), format!("{provider}/{model}"));
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
                 vars: std::collections::BTreeMap::from([
                     ("OCEAN_MODEL".into(), config.model_spec()),
                     ("OCEAN_PROVIDER".into(), "google".into()),
+                    (
+                        "OCEAN_OPENAI_BASE_URL".into(),
+                        "https://models.example/v1".into(),
+                    ),
                 ]),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(selection.model, route.model_id);
-            assert_eq!(selection.provider.as_str(), route.provider);
+            assert_eq!(selection.model, model);
+            assert_eq!(selection.provider.as_str(), provider);
         }
     }
 
@@ -13339,16 +13155,25 @@ done
 
     #[test]
     fn strips_assistant_thinking_for_openai_compatible_history_replay() {
-        assert!(should_strip_assistant_thinking(
-            &ProviderId::OpenAiCompatible,
-            "example-reasoner"
-        ));
-        // DeepSeek wants the reasoning of earlier turns back.
-        for model in ["deepseek-flash", "deepseek-v4-pro"] {
-            assert!(!should_strip_assistant_thinking(
-                &ProviderId::DeepSeek,
-                model
-            ));
+        for (provider, model) in [
+            (ProviderId::OpenAiCompatible, "example-reasoner"),
+            (ProviderId::OpenAiCompatible, "gpt-6-sol"),
+            (ProviderId::OpenAi, "gpt-4o"),
+        ] {
+            assert!(should_strip_assistant_thinking(&provider, model), "{model}");
+        }
+        // These want the reasoning of earlier turns back.
+        for (provider, model) in [
+            (ProviderId::DeepSeek, "deepseek-flash"),
+            (ProviderId::DeepSeek, "deepseek-v4-pro"),
+            (ProviderId::MiniMax, "MiniMax-M4"),
+            (ProviderId::OpenAi, "gpt-6-sol"),
+            (ProviderId::OpenAi, "gpt-5.4-mini"),
+        ] {
+            assert!(
+                !should_strip_assistant_thinking(&provider, model),
+                "{model}"
+            );
         }
 
         let mut messages = vec![Message::Assistant(AssistantMessage {
@@ -13377,11 +13202,10 @@ done
     }
 
     #[test]
-    fn history_shaping_preserves_thinking_only_for_exact_kimi_k3_route() {
-        assert!(!should_strip_assistant_thinking(
-            &ProviderId::Kimi,
-            "kimi-k3"
-        ));
+    fn history_shaping_preserves_thinking_only_for_the_kimi_k3_series() {
+        for model in ["kimi-k3", "kimi-k3.1-pro"] {
+            assert!(!should_strip_assistant_thinking(&ProviderId::Kimi, model));
+        }
         assert!(should_strip_assistant_thinking(
             &ProviderId::Kimi,
             "kimi-k2.6"
@@ -15782,8 +15606,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             true,
-        ))
-        .unwrap();
+        ));
         assert!(
             AgentRuntime::preflight_error_for(&ready).is_none(),
             "a credentialed state must pass preflight"
@@ -15795,8 +15618,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let err = AgentRuntime::preflight_error_for(&degraded)
             .expect("an uncredentialed state must fail preflight");
         assert!(err.contains("deepseek"));
@@ -15825,8 +15647,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             true,
-        ))
-        .unwrap();
+        ));
         let env = provider_env(&[("ANTHROPIC_API_KEY", "sk-ant")]);
         let out = AgentRuntime::resolve_turn_state_with_failover(
             ready.clone(),
@@ -15857,8 +15678,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let env = provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")]);
         let out = AgentRuntime::resolve_turn_state_with_failover(
             degraded,
@@ -15889,8 +15709,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         // No credentials for any alternate.
         let env = provider_env(&[]);
         let err = AgentRuntime::resolve_turn_state_with_failover(
@@ -15917,8 +15736,7 @@ done
             ProviderId::Google,
             "gemini-2.0-flash",
             false,
-        ))
-        .unwrap();
+        ));
         // Both deepseek and anthropic are credentialed; override puts deepseek
         // first, so it must win over the default anthropic-first order.
         let env = provider_env(&[
@@ -16046,8 +15864,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let selected = AgentRuntime::resolve_turn_state_with_failover(
             degraded.clone(),
             &env,
@@ -16078,8 +15895,7 @@ done
             ProviderId::ClaudeCode,
             "claude-fable-5-1",
             true,
-        ))
-        .unwrap();
+        ));
         let explicit = AgentRuntime::resolve_turn_state_with_failover(
             ready,
             &env,
@@ -16099,8 +15915,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let error = AgentRuntime::resolve_turn_state_with_failover(
             degraded,
             &env,
@@ -16238,8 +16053,7 @@ done
                 ProviderId::DeepSeek,
                 "deepseek-v4-pro",
                 true,
-            ))
-            .unwrap();
+            ));
             runtime
                 .test_dispatch_status
                 .insert(ProviderId::DeepSeek.as_str(), 503);
@@ -16346,8 +16160,7 @@ done
     async fn provider_refusal_success_clears_primary_and_expired_alternate_evidence() {
         let primary = provider_refusal_runtime("refusal-primary-recovery", provider_env(&[]));
         *primary.state.write().unwrap() =
-            state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false));
         let rejected_at = primary.provider_now();
         primary
             .provider_quarantine
@@ -17062,8 +16875,7 @@ done
     fn session_detail_includes_tool_context_when_persisted() {
         let config_dir = temp_config_dir("tool-context");
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false));
         let mut session = session::Session::new(&model);
         let tool_call_id = "call-1".to_string();
         session.replace_messages(vec![
@@ -17126,8 +16938,7 @@ done
     #[test]
     fn session_sync_snapshot_bounds_rows_and_text_without_full_detail_projection() {
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false));
         let mut session = session::Session::new(&model);
         let mut messages = vec![Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "secret-call".into(),
@@ -17795,13 +17606,16 @@ done
     }
 }
 
+mod client_text;
 pub mod project_command;
 pub mod project_instruction;
 mod project_mcp;
+mod system_prompt;
+mod tool_servers;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
-mod client_text;
-mod system_prompt;
+use tool_servers::ConfiguredServers;
+pub use tool_servers::ToolServers;
 
 #[cfg(test)]
 mod native_cli_tests {
@@ -17926,7 +17740,7 @@ mod native_cli_tests {
             let resolved = resolve_provider_config(&env).unwrap();
             assert_eq!(resolved.selection.provider, provider);
             assert_eq!(resolved.selection.model, "grok-4.7");
-            let model = model_from_provider_config(&resolved).unwrap();
+            let model = model_from_provider_config(&resolved);
             assert_eq!(model.api, api);
             let result = validate_native_cli_control(&model, &control, "/tmp");
             if provider == ProviderId::Xai {
@@ -17958,27 +17772,5 @@ mod native_cli_tests {
             .unwrap_err()
             .to_string()
             .contains("restricted_context"));
-    }
-    #[test]
-    fn native_cli_models_construct_the_native_transport() {
-        for (spec, provider, model) in [
-            ("grok/grok-4.6", "grok", "grok-4.6"),
-            ("cursor/auto", "cursor", "auto"),
-            ("antigravity", "antigravity", "auto"),
-            ("antigravity/auto", "antigravity", "auto"),
-            (
-                "antigravity/gemini-4-hydrogen-medium",
-                "antigravity",
-                "gemini-4-hydrogen-medium",
-            ),
-        ] {
-            let mut env = ocean_providers::ProviderEnv::default();
-            env.vars.insert("OCEAN_MODEL".into(), spec.into());
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let m = model_from_provider_config(&config).unwrap();
-            assert_eq!(m.api, "native-cli");
-            assert_eq!(m.provider, provider);
-            assert_eq!(m.id, model);
-        }
     }
 }

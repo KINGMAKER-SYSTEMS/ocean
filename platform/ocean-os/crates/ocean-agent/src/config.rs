@@ -5,12 +5,12 @@
 //!
 //! Secrets are never stored here. Each server lists the *names* of the env vars
 //! it needs (`env = ["LINEAR_API_KEY"]`); the values are resolved from the
-//! daemon's process environment (loaded from `tools.env`) at spawn time.
+//! daemon's process environment, or else from `tools.env`, at spawn time.
 //!
 //! `GET /health` shows why a section was refused, so a `validate` here never
 //! quotes a value.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +64,16 @@ pub struct DaemonConfig {
     pub project_mcp: Vec<ProjectMcpApproval>,
     /// More folders for the bash tool's delete guard to protect.
     pub delete_guard: DeleteGuardSection,
+    /// `None` → the copies of the data stay on one disk.
+    pub copies: Option<CopiesSection>,
+}
+
+/// The `[copies]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiesSection {
+    /// The folder on another disk that gets the newest copy once a day.
+    pub second_disk: PathBuf,
 }
 
 /// The `[delete_guard]` table. Both lists can only add protection.
@@ -335,18 +345,9 @@ impl DaemonConfig {
 #[derive(Debug, Clone, Default)]
 pub struct McpSection {
     pub server: Vec<McpServerConfig>,
-}
-
-/// Tools are named `mcp__<server>__<tool>`, so a server's name must not hold
-/// the separator: a server `a__b` with a tool `c` and a server `a` with a tool
-/// `b__c` would share one name.
-pub(crate) fn validate_server(server: &McpServerConfig) -> Result<()> {
-    let mut chars = server.name.chars();
-    ensure!(
-        !server.name.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || c == '-'),
-        "`name` can only have ASCII letters, digits and `-`"
-    );
-    Ok(())
+    /// The entries that cannot be used but have a usable name, by that name,
+    /// and why.
+    pub refused: BTreeMap<String, String>,
 }
 
 const MAX_SEARCH_PROVIDERS: usize = 3;
@@ -373,13 +374,11 @@ impl WebSearchConfig {
                 names.insert(&provider.name) && recipients.insert(&provider.server),
                 "every `name` and every `server` must be unique"
             );
-            let usable = |server: &McpServerConfig| {
-                let command = server.command.as_deref().unwrap_or_default();
-                server.name == provider.server && server.enabled && !command.trim().is_empty()
-            };
             ensure!(
-                servers.iter().any(usable),
-                "every `server` must be an enabled `[[mcp.server]]` with a command"
+                servers
+                    .iter()
+                    .any(|server| server.name == provider.server && server.enabled),
+                "every `server` must be an enabled `[[mcp.server]]` that can be used"
             );
         }
         Ok(())
@@ -829,10 +828,6 @@ mod tests {
             (SEARCH.into(), "enabled `[[mcp.server]]`"),
             (
                 format!("{SERVER}enabled = false\n{SEARCH}"),
-                "enabled `[[mcp.server]]`",
-            ),
-            (
-                good.replace("command = \"fixture\"\n", ""),
                 "enabled `[[mcp.server]]`",
             ),
             (good.replace("primary", "two words"), "ASCII letters"),

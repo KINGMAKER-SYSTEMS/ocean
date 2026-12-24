@@ -131,14 +131,21 @@ fn ready_council_models(response: CouncilModelsResponse) -> Vec<ModelInfo> {
     response
         .models
         .into_iter()
-        // Longhouse ModelHandle uses openai_compat (Chat Completions) for
-        // every worker. Readiness alone does not imply that transport works.
-        // Fail closed for unknown providers and OpenAI Responses-only models.
+        // A seat calls its provider directly with an API key. It has no account id
+        // for a plan and starts no CLI, and an unknown provider may need either.
         .filter(|m| {
             m.ready == Some(true)
-                && (matches!(m.provider.as_str(), "deepseek" | "kimi" | "minimax" | "glm")
-                    || (m.provider == "openai"
-                        && matches!(m.id.as_str(), "gpt-4o" | "gpt-4o-mini")))
+                && matches!(
+                    m.provider.as_str(),
+                    "anthropic"
+                        | "deepseek"
+                        | "glm"
+                        | "google"
+                        | "kimi"
+                        | "minimax"
+                        | "openai"
+                        | "xai"
+                )
         })
         .collect()
 }
@@ -687,16 +694,13 @@ mod tests {
     }
 
     #[test]
-    fn council_roster_excludes_unsupported_transports_even_when_ready() {
+    fn council_roster_has_the_providers_that_take_an_api_key() {
         let decode =
             |models| serde_json::from_value(serde_json::json!({ "models": models })).unwrap();
         let unsupported = serde_json::json!([
             {"id": "claude-sonnet-5-5", "provider": "claude-code", "ready": true},
-            {"id": "claude-opus-5-5", "provider": "anthropic", "ready": true},
-            {"id": "gemini-4-carbon", "provider": "google", "ready": true},
             {"id": "gpt-6.1-sol", "provider": "openai-codex", "ready": true},
             {"id": "gpt-6.1-sol", "provider": "openai-chatgpt", "ready": true},
-            {"id": "gpt-6.1-sol", "provider": "openai", "ready": true},
             {"id": "k3", "provider": "kimi-coding", "ready": true},
             {"id": "grok-4.7", "provider": "grok", "ready": true},
             {"id": "auto", "provider": "cursor", "ready": true},
@@ -712,7 +716,9 @@ mod tests {
             ("MiniMax-M3", "minimax"),
             ("glm-5.4", "glm"),
             ("gpt-4o", "openai"),
-            ("gpt-4o-mini", "openai"),
+            ("gemini-4-carbon", "google"),
+            ("claude-opus-5-5", "anthropic"),
+            ("xai/grok-4.7", "xai"),
         ] {
             mixed.push(serde_json::json!({"id": id, "provider": provider, "ready": true}));
         }
@@ -728,7 +734,9 @@ mod tests {
                 "MiniMax-M3",
                 "glm-5.4",
                 "gpt-4o",
-                "gpt-4o-mini"
+                "gemini-4-carbon",
+                "claude-opus-5-5",
+                "xai/grok-4.7"
             ]
         );
     }

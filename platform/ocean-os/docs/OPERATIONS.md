@@ -59,14 +59,39 @@ curl -fsS http://127.0.0.1:4780/metrics | head
 In another terminal:
 
 ```bash
-./target/release/ocean-rs health
-./target/release/ocean-rs prompt "Reply with: pong"
+./target/release/ocean-tui health
+./target/release/ocean-tui prompt "Reply with: pong"
 ./target/release/ocean-tui
 ```
+
+An installed `ocean-tui` is called `ocean`. With a command, such as `health`, it runs
+that command; without one the terminal opens. `ocean-rs` has the same commands and
+no terminal.
 
 The TUI startup chooser creates a new session or enters the resume, editor, or
 project-graph flow. An explicit TUI session argument bypasses discovery; session
 persistence still belongs to the daemon.
+
+## When something is wrong
+
+`ocean doctor` prints one line for each check, with `ok`, `warn` or `fail` and how to
+fix it. It only reads, and works without a daemon. `--json` prints the same as JSON.
+The exit code is 0, 1 for a warning or 2 for a failure.
+
+| Check | What it looks at |
+|---|---|
+| `daemon` | Whether it answers, and the codes in `problems` of `/health` |
+| `version` | How far this `ocean` and the running daemon are behind `main`. It asks GitHub, and is a warning without internet |
+| `updater` | The last result of `ops/update-ocean-daemon.sh` |
+| `disk` | A warning below 5 GB of free space, a failure below 1 GB |
+| `copies` | When the last [copy](#copies) was checked, what it could not read, and an unfinished restore |
+| `logins` | The names of the providers that this terminal has a login for |
+| `settings` | What in `ocean.toml` is [not in effect](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml), one line for each, without its content |
+| `databases` | Their versions, and whether they can be read |
+| `jobs` | launchd or systemd jobs with `ocean` in their name whose program is gone or that ended with an error |
+
+Run it with the same environment as the daemon. A login that only the daemon has,
+for example from its `mesh.env`, is not in the list.
 
 ## Model and provider selection
 
@@ -85,8 +110,8 @@ can clear the account-wide refusal and any refusal for that model.
 
 ### Local model first token
 
-A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on a
-loopback URL) waits longer for its first token than for later ones: a long
+A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on your
+own network) waits longer for its first token than for later ones: a long
 prompt's prefill or a model loading its weights can outlast the 120s stall
 window (`OCEAN_PROVIDER_STALL_SECS`). `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default
 600; unset, empty, zero or invalid means the default; never below the stall
@@ -97,6 +122,26 @@ that would queue a second copy behind the first: the turn fails once with a 503
 "local model unavailable" error. A reply that has already sent its
 `finish_reason` is kept even if the closing `[DONE]` comes late. Cloud routes
 keep their current timeouts and retries.
+
+Ollama decides how much context a model gets when it loads it. A turn on a model
+that is not loaded therefore loads it first, shows that wait, and then fits the
+chat to the real window. To skip this, name the window yourself in
+`OCEAN_LOCAL_CONTEXT_WINDOWS`.
+
+Your own network means this machine, a private, link-local or tailnet address,
+a host name without a dot, and a name that ends in `.localhost`, `.local`,
+`.lan`, `.internal`, `.home.arpa` or `.ts.net`.
+
+### Models that Ocean does not know
+
+Ocean has a table with the context window, reply length, thinking levels, picture
+and cache support and price of every hosted model that it knows by name. Another
+id is sent as written and counts as a newer model of its provider. Where the
+provider's own model list is free to read, Ocean asks it about such a model: with
+an Anthropic or Gemini API key, at DeepSeek and Kimi, and on an OpenAI-compatible
+gateway such as OpenRouter. The question goes to the address of the route with its
+key, at most once an hour while it gets an answer. Where a gateway's list does not
+state the window, name it yourself in `OCEAN_LOCAL_CONTEXT_WINDOWS`.
 
 ### Backup accounts for one provider
 
@@ -123,10 +168,10 @@ answering when one engine is stuck, list other local routes in
 that fails before producing any output (connection refused, dropped, or silent
 past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
 not the route that failed. Entries that resolve to anything but Ollama,
-llama.cpp, a mesh peer or an `openai-compatible` server on a loopback URL are
-ignored. A loopback `openai-compatible` route counts as local: it never falls
-back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
-entries, and such a server can itself be listed there.
+llama.cpp, a mesh peer or an `openai-compatible` server on your own network are
+ignored. Such a server counts as local: its chats never fall back to a hosted
+model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK` entries, and it
+can itself be listed there.
 
 To give one kind of work its own local model, name it in `[roles]` and list the
 other engine as its backup. For computer control the role is `hands` (reserved:
@@ -486,7 +531,157 @@ fail with `cannot execute binary file`.
   starts, or other machines.
 - It does not stop an agent that sets out to get around it. That needs a
   sandbox.
-- It does not replace backups.
+- It does not replace [copies](#copies).
+
+## Copies
+
+While the daemon runs, it copies Ocean's data every 15 minutes, so a mistake, a
+failed update or a damaged file costs little work. No setting is needed.
+`ocean-daemon --copy-now` makes a copy at once, for example before an update, and
+prints where it is. Run it with the same environment as the daemon, which may
+keep running.
+
+The copies are in `copies/<name of the config folder>-<code>` in Ocean's state
+folder, `$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`. The code stands for
+the path of the config folder, because several daemons can share a state folder.
+Only your account can read the copies.
+
+Nothing deletes the copies of a config folder that is gone, because that is when you
+need them. So give a daemon with a temporary config folder its own state folder too,
+with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
+
+| Copied | Not copied |
+|---|---|
+| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `operator.key`, `*.pem` and `*.env` |
+| `skills`, and `assistants` with what each client tells the model | Extensions and their settings |
+| `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
+| `observatory.db`, once a day and with `--copy-now` | The browser profile |
+| `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
+
+Nothing else in the state folder is copied. The log and the reports of the
+watchdog are about this computer and stay where they are after a restore. The
+last good `ocean.toml` in `settings/` is a copy itself, and the next start with a
+correct file renews it.
+
+The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
+that stands in a chat or in an agent's own text is copied with it.
+
+- All copies from the last 2 hours are kept, then the last one of each hour for
+  24 hours and the last one of each day for 14 days. What you delete in Ocean can
+  stay in the copies that long.
+- Without a change there is no new copy. `last-check` has the time of the last
+  round, and a line for everything that round could not read.
+- A copy is a folder of gzipped files under their usual names. `list.json.gz`
+  has the size and SHA-256 of what each one unpacks to. A file that did not
+  change is the same file on disk in several copies and takes no more space, so
+  never change anything inside a copy.
+- In a test with 770 MB of data, the first copy took 220 MB and all copies of two
+  weeks together 1.6 GB, almost half of that for `observatory.db`.
+
+### Put a copy back
+
+```bash
+ocean restore                 # lists the copies, the newest first
+ocean restore 128             # checks copy 128 and unpacks it into a new folder
+ocean restore 128 --use       # puts it in the place of the present data
+```
+
+Run it with the same environment as the daemon. If it finds no copy, it names the
+folders with copies of other config folders. It takes the number or the name of
+a copy, or the path of one from a second disk. Every file is compared with its
+SHA-256 first, and a copy with a changed byte is refused before anything happens.
+
+`--use` needs a stopped daemon. A supervised one starts again by itself, and the
+update schedule starts one that does not run. So disable its job too:
+
+```bash
+# macOS
+launchctl disable "gui/$(id -u)/dev.risingtides.ocean-daemon"
+launchctl bootout "gui/$(id -u)/dev.risingtides.ocean-daemon"
+# Linux
+systemctl --user disable --now ocean-daemon
+```
+
+`--use` shows what it will replace and waits for a typed `yes`. The present data
+moves to `replaced-<time>` in the state folder, and only then the data from the copy
+takes its place. Nothing is deleted. What the copy does not have stays where it is.
+A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
+chat misses one, take it from `replaced-<time>`. Then start the daemon again:
+
+```bash
+# macOS
+launchctl enable "gui/$(id -u)/dev.risingtides.ocean-daemon"
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist
+# Linux
+systemctl --user enable --now ocean-daemon
+```
+
+If a restore is cut off, for example by a power cut, neither the daemon nor a new
+copy starts before `ocean restore --use` has finished it.
+
+Delete the `replaced-` and `restored-` folders yourself when you no longer need
+them.
+
+`ocean restore --use` does not work when the data and the copies are on different
+disks. Then, and without the `ocean` program, stop the daemon as above and do it by
+hand. Move the present folder away and do not unpack a copy over it, because an old
+`rooms.db-wal` damages another `rooms.db`.
+
+```bash
+copy=~/.local/state/ocean/copies/ocean-rs-<code>/<number>-<time>
+mv ~/.config/ocean-rs ~/ocean-rs-before
+cp -Rp "$copy" ~/.config/ocean-rs
+gunzip -r ~/.config/ocean-rs
+```
+
+Then bring back what a copy leaves out, such as logins, extensions, links and
+`chrome-profile`, from `~/ocean-rs-before`. When `OCEAN_DB_PATH`,
+`OCEAN_TITLES_DB_PATH`, `OCEAN_AGENTS_DIR`, `OCEAN_ASSISTANTS_DIR` or
+`OCEAN_SKILLS_DIR` is set, move that item to its place; `room-attachments` belongs
+beside `rooms.db`.
+
+For a single file, `gunzip -c "$copy/ocean.toml.gz"` prints it.
+
+### Second disk
+
+The copies do not help when the disk itself breaks. To have the newest one on
+another disk as well, name a folder there in `<config_dir>/ocean.toml`, a separate
+one for each Ocean, and restart the daemon.
+
+```toml
+[copies]
+second_disk = "/Volumes/Backup/ocean"
+```
+
+Once a day (UTC) the daemon writes `ocean-<date>.tar` there, with its SHA-256 in
+a file beside it, and keeps the newest 14. Until the next day begins, the disk may
+be disconnected. After `tar -xf`, the folder in the file is a copy like the
+others, except for one thing: such a disk may not protect its files, so the keys
+of shared rooms are not in it. After a restore those rooms are there but not
+connected, and need a new invitation. Everything else, such as your chats, can be
+read by whoever has the disk.
+
+On macOS and Linux the daemon refuses a folder on the disk of the system or of
+the data. That is how it notices that the second disk is not connected.
+
+### When a copy fails
+
+`problems` in `/health` then has a code, and the daemon log has the reason. The
+code disappears after the next round that works. A mistake in `[copies]` is in
+`settings_problems` instead.
+
+| Code | Meaning |
+|---|---|
+| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
+| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
+
+### Databases from a newer Ocean
+
+`rooms.db`, `memory.sqlite` and `titles.db` carry a version number. A daemon that
+finds a higher one than it knows names the file and does not start, because it
+could damage the data. Start the newer daemon again, or put back a copy from
+before the update.
 
 ## Search engine
 
@@ -621,10 +816,12 @@ installer and `ops/README.md` are authoritative.
 
 ## Rooms and federation
 
-Rooms are daemon-local by default: a room, its transcript, roster, artifacts
-and attachments live in `rooms.db` beside the config dir (`OCEAN_CONFIG_DIR`,
-else `$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`; `OCEAN_DB_PATH`
-overrides the full path). Federation is what lets a room span daemons: invites,
+Rooms are daemon-local by default: a room, its transcript, roster and artifacts
+live in `rooms.db` in the config dir (`OCEAN_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`; `OCEAN_DB_PATH`
+overrides the full path). The files that people attach are in the folder
+`room-attachments` beside `rooms.db`, which has only their names and sizes.
+Federation is what lets a room span daemons: invites,
 the Bedrock room stream, and the container workspace lane.
 `OCEAN_FEDERATION_URL` enables transport for rooms that already hold a Bedrock
 credential; `OCEAN_FEDERATION_OWNER_TOKEN` separately lets this daemon bootstrap
@@ -813,13 +1010,16 @@ restores a database without them. The gate remains open until a new
    (cd "$rooms_rehearsal_dir" && \
      env -u OCEAN_FEDERATION_URL -u OCEAN_FEDERATION_OWNER_TOKEN \
        -u OCEAN_TITLES_DB_PATH -u OCEAN_PLUGINS_DIR \
+       XDG_STATE_HOME="$rooms_rehearsal_dir/state" \
        OCEAN_CONFIG_DIR="$rooms_rehearsal_dir/candidate-config" \
        OCEAN_DB_PATH="$rooms_rehearsal_dir/candidate-config/rooms.db" \
        OCEAN_BIND=127.0.0.1:18791 OCEAN_UNSUPERVISED=1 \
        "$candidate_bin")
    ```
 
-   Keep this process in its own terminal. Only the copied `rooms.db` enters the
+   Keep this process in its own terminal. `XDG_STATE_HOME` keeps the
+   [copies](#copies) that it makes of the rehearsal data, room tokens included,
+   inside the rehearsal directory. Only the copied `rooms.db` enters the
    isolated config root; no production config file is imported. Federation,
    title-database, and plugin-directory overrides are explicitly removed from
    the rehearsal process even if the operator shell exported them, so copied
@@ -846,6 +1046,7 @@ restores a database without them. The gate remains open until a new
    (cd "$rooms_rehearsal_dir" && \
      env -u OCEAN_FEDERATION_URL -u OCEAN_FEDERATION_OWNER_TOKEN \
        -u OCEAN_TITLES_DB_PATH -u OCEAN_PLUGINS_DIR \
+       XDG_STATE_HOME="$rooms_rehearsal_dir/state" \
        OCEAN_CONFIG_DIR="$rooms_rehearsal_dir/rollback-config" \
        OCEAN_DB_PATH="$rooms_rehearsal_dir/rollback-config/rooms.db" \
        OCEAN_BIND=127.0.0.1:18792 OCEAN_UNSUPERVISED=1 \
@@ -926,3 +1127,5 @@ hosted lanes.
 - If a turn is active, preserve it or wait for it to drain before deployment.
 - Roll back by rebuilding and deploying a reviewed known-good `main` revision;
   never mix binaries from an uncommitted checkout.
+- If data is lost or damaged, stop the daemon and [put a copy
+  back](#put-a-copy-back).

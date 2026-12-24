@@ -373,9 +373,10 @@ pub struct AgentTurnRequest {
     /// Run this turn on the requested model or fail: never on another provider,
     /// whatever failover the daemon or the named agent allows. The failure is
     /// the provider's own error. Another login of the same provider may still
-    /// serve the turn. A blank `model_id` or an unknown `role` is refused. The
-    /// rule also holds when the daemon continues the turn after a restart.
-    /// Omission keeps normal failover. `GET /v1/models` reports
+    /// serve the turn. A blank `model_id`, an unknown `role` and a model that its
+    /// provider replaced with another (`model_retired`) are refused. The rule
+    /// also holds when the daemon continues the turn after a restart. Omission
+    /// keeps normal failover. `GET /v1/models` reports
     /// `exact_model: true` on a daemon that honors it; older ones ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_model: bool,
@@ -776,10 +777,11 @@ pub enum AgentTurnEvent {
         /// minutes when finished rounds are at stake).
         scope: String,
     },
-    /// A local-route turn is waiting at the model gate (`phase: "gate"`) or
-    /// for its first token (`"first_token"`). Sent when the wait starts and
-    /// again on an interval. Transient status, never persisted; clear it on
-    /// the next delta or `TurnFinished`.
+    /// A local-route turn is waiting while its idle model is loaded (`phase:
+    /// "load"`), at the model gate (`"gate"`) or for its first token
+    /// (`"first_token"`). Sent when the wait starts and again on an interval.
+    /// Transient status, never persisted; clear it on the next delta or
+    /// `TurnFinished`.
     ProviderWaiting {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
