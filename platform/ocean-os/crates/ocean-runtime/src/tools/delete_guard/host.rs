@@ -310,7 +310,7 @@ impl DeleteGuard {
         command.env(program::VAR_SELF_TEST, "1");
         let limit = SELF_TEST_LIMIT.as_millis() as u64;
         let output = BashTool::for_cwd(folder.to_path_buf())
-            .run_captured(command, None, limit, limit)
+            .run_captured(command, None, None, limit, limit)
             .await
             .map_err(|error| {
                 // The lines after the first are its output, which has paths.

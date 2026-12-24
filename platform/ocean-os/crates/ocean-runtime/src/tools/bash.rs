@@ -24,7 +24,7 @@ const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 /// How much of a long stream a result shows.
 const SHOWN_BYTES: usize = 10_000;
-/// The same for the text of a command that failed or timed out, whose end
+/// The same for the text of a command that did not simply succeed, whose end
 /// usually says why.
 const SHOWN_HEAD_BYTES: usize = 3_000;
 const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
@@ -790,50 +790,58 @@ impl BashTool {
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(120_000);
-        let (command, execution_timeout_ms) = if self.argv_mode {
-            match parse_argv_mode_args(args)? {
-                Invocation::Command(cmd) => (guarded(shell_command(cmd), launch), timeout_ms),
-                Invocation::Argv(tokens) => {
-                    // Direct execution: no shell, alias, function, expansion,
-                    // redirection, pipeline, or re-tokenization.
-                    let started = tokio::time::Instant::now();
-                    let program = resolve_login_path(
-                        tokens[0],
-                        self.cwd.as_deref(),
-                        launch,
-                        Duration::from_millis(timeout_ms),
-                    )
-                    .await
-                    .map_err(|()| format!("{TIMED_OUT} {timeout_ms}ms"))?;
-                    let Some((program, path)) = program else {
-                        return Err(format!("'argv' executable '{}' was not found in the login-shell PATH (use 'command' otherwise)", tokens[0]));
-                    };
-                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    let remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
-                    if remaining_ms == 0 {
-                        return Err(format!("{TIMED_OUT} {timeout_ms}ms"));
-                    }
-                    let mut command = guarded(Command::new(program), launch);
-                    command.args(&tokens[1..]);
-                    // The executable was selected from the login shell's
-                    // post-profile PATH. Preserve that environment for
-                    // shebangs such as `#!/usr/bin/env node` as well.
-                    command.env(
-                        "PATH",
-                        launch.map_or(path.clone(), |l| l.search_path(&path)),
-                    );
-                    (command, remaining_ms)
-                }
-            }
+        let invocation = if self.argv_mode {
+            parse_argv_mode_args(args)?
         } else {
-            let cmd = args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .ok_or("missing 'command'")?;
-            (guarded(shell_command(cmd), launch), timeout_ms)
+            let cmd = args.get("command").and_then(|v| v.as_str());
+            Invocation::Command(cmd.ok_or("missing 'command'")?)
         };
-        self.run_captured(command, launch, execution_timeout_ms, timeout_ms)
-            .await
+        let (command, stages, execution_timeout_ms) = match invocation {
+            Invocation::Command(cmd) => {
+                let (command, stages) = pipeline_shell(cmd).unzip();
+                let command = command.unwrap_or_else(|| shell_command(cmd));
+                (guarded(command, launch), stages, timeout_ms)
+            }
+            Invocation::Argv(tokens) => {
+                // Direct execution: no shell, alias, function, expansion,
+                // redirection, pipeline, or re-tokenization.
+                let started = tokio::time::Instant::now();
+                let program = resolve_login_path(
+                    tokens[0],
+                    self.cwd.as_deref(),
+                    launch,
+                    Duration::from_millis(timeout_ms),
+                )
+                .await
+                .map_err(|()| format!("{TIMED_OUT} {timeout_ms}ms"))?;
+                let Some((program, path)) = program else {
+                    return Err(format!("'argv' executable '{}' was not found in the login-shell PATH (use 'command' otherwise)", tokens[0]));
+                };
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
+                if remaining_ms == 0 {
+                    return Err(format!("{TIMED_OUT} {timeout_ms}ms"));
+                }
+                let mut command = guarded(Command::new(program), launch);
+                command.args(&tokens[1..]);
+                // The executable was selected from the login shell's
+                // post-profile PATH. Preserve that environment for
+                // shebangs such as `#!/usr/bin/env node` as well.
+                command.env(
+                    "PATH",
+                    launch.map_or(path.clone(), |l| l.search_path(&path)),
+                );
+                (command, None, remaining_ms)
+            }
+        };
+        self.run_captured(
+            command,
+            launch,
+            stages.as_deref(),
+            execution_timeout_ms,
+            timeout_ms,
+        )
+        .await
     }
 }
 
@@ -841,6 +849,43 @@ pub(super) fn shell_command(cmd: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new("bash");
     command.arg("-lc").arg(cmd);
     command
+}
+
+/// A shell for a `cmd` with a pipeline. When it ends, it writes the exit code of
+/// every stage of its last pipeline to the file, because its own exit code is
+/// only that of the last stage.
+///
+/// Nothing else about `cmd` may change. A trap of the login files stays, and one
+/// of `cmd` replaces this one. Options such as `set -e`, `-C` and `-x` neither
+/// make it fail nor show it. What comes before `cmd` is short and on the same
+/// line, because errors quote the first line and count lines.
+fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
+    if !cfg!(unix) || !cmd.contains('|') {
+        return None;
+    }
+    let file = tempfile::Builder::new().prefix("ocean-stages-").tempfile();
+    let stages = file.ok()?.into_temp_path();
+    let path = shell_words::quote(stages.to_str()?);
+    let action =
+        format!(r#"{{ builtin echo "${{PIPESTATUS[@]}}" >|{path}; }} >/dev/null 2>&1 || :"#);
+    let action = shell_words::quote(&action);
+    let mut command = shell_command(format!(r#"eval "$OCEAN_EXIT_TRAP"; {cmd}"#));
+    command.env(
+        "OCEAN_EXIT_TRAP",
+        format!(r#"unset OCEAN_EXIT_TRAP; [ "$(trap -p EXIT)" ] || trap {action} EXIT"#),
+    );
+    Some((command, stages))
+}
+
+/// What to say after the exit code if a stage before the last one failed. 141 is
+/// no failure: that program was stopped because the next one had read enough, as
+/// in `yes | head`.
+fn hidden_failure(stages: &std::path::Path) -> Option<String> {
+    let codes = std::fs::read_to_string(stages).ok()?;
+    let codes = codes.trim_end();
+    let (earlier, _last) = codes.rsplit_once(' ')?;
+    let failed = earlier.split(' ').any(|code| !["0", "141"].contains(&code));
+    failed.then(|| format!("; pipeline stages exited {codes}"))
 }
 
 /// Give `command` the delete guard's environment. Every process that a tool
@@ -1005,11 +1050,13 @@ async fn resolve_login_path_probe(
 impl BashTool {
     /// Shared capture path for both modes: cwd, closed stdin, piped streams,
     /// timeout, Unix session, `kill_on_drop`, exact byte capture, bounded
-    /// stream previews, and background processes.
+    /// stream previews, and background processes. `stages` is the file of
+    /// `pipeline_shell`.
     pub(super) async fn run_captured(
         &self,
         mut command: Command,
         launch: Option<&Launch>,
+        stages: Option<&std::path::Path>,
         timeout_ms: u64,
         reported_timeout_ms: u64,
     ) -> Result<AgentToolResult, String> {
@@ -1044,6 +1091,8 @@ impl BashTool {
         };
         let (stdout, stderr) = (Mutex::default(), Mutex::default());
         let captured = || [&stdout, &stderr].map(|c| std::mem::take(&mut *lock(c)));
+        // Only for a shell that has ended.
+        let hidden = || stages.and_then(hidden_failure).unwrap_or_default();
         let mut output = Box::pin(maybe_done(async {
             tokio::join!(
                 drain(&mut stdout_pipe, capture_cap, &stdout),
@@ -1069,7 +1118,7 @@ impl BashTool {
                 process_tree.disarm();
                 let [stdout, stderr] = captured();
                 let code = status.code().unwrap_or(-1);
-                return Ok(self.render(stdout, stderr, Some(code), ""));
+                return Ok(self.render(stdout, stderr, Some(code), &hidden()));
             }
         };
 
@@ -1092,7 +1141,8 @@ impl BashTool {
             process_tree.disarm();
             let code = status.and_then(|status| status.code()).unwrap_or(-1);
             let log = log.display();
-            let note = format!("{STILL_RUNNING}{stop}; any further output goes to {log}");
+            let hidden = hidden();
+            let note = format!("{hidden}{STILL_RUNNING}{stop}; any further output goes to {log}");
             return Ok(self.render(stdout, stderr, Some(code), &note));
         }
 
@@ -1120,7 +1170,8 @@ impl BashTool {
     }
 
     /// The result of a command that ended with the exit code `exit`, or that
-    /// timed out (`None`). Bounded, because nothing shortens an error later.
+    /// timed out (`None`). `note` is what else there is to say about its end.
+    /// Bounded, because nothing shortens an error later.
     fn render(
         &self,
         stdout: Capture,
@@ -1150,6 +1201,7 @@ impl BashTool {
         let mut combined = String::new();
         let mut streams = serde_json::Map::new();
         let mut capture_failed = false;
+        let simply_succeeded = exit == Some(0) && note.is_empty();
         let mut store = self.artifacts.as_ref().and_then(|store| store.lock().ok());
         // Keep the two previews below the transcript cap together. Only show
         // a valid UTF-8 prefix; invalid bytes are recoverable via byte reads.
@@ -1170,7 +1222,7 @@ impl BashTool {
             capture_failed |= !complete;
             let ends = capture
                 .text_so_far()
-                .filter(|text| exit != Some(0) && text.len() > SHOWN_BYTES)
+                .filter(|text| !simply_succeeded && text.len() > SHOWN_BYTES)
                 .map(|text| (head_and_tail(text), text.len()));
             let shown = ends.map_or(shown, |((head, _), _)| head);
             let tail = ends.map(|((_, start), end)| (start, end));
@@ -1321,7 +1373,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 60 & echo now"]);
         let result = BashTool::new()
-            .run_captured(command, None, limit, limit)
+            .run_captured(command, None, None, limit, limit)
             .await
             .unwrap();
         let text = result.content[0].as_text().unwrap();
@@ -1331,6 +1383,21 @@ mod tests {
         let stopped = Command::new("sh").args(["-c", stop]).status().await;
         assert!(stopped.unwrap().success(), "{stop}");
         std::fs::remove_file(log.trim_end_matches(']')).unwrap();
+    }
+
+    /// It can be there to stop what the login files started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trap_of_the_login_files_stays() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".bash_profile"), "trap 'echo bye' EXIT").unwrap();
+        let (mut command, stages) = pipeline_shell("false | true").unwrap();
+        command.env("HOME", home.path());
+        let result = BashTool::new()
+            .run_captured(command, None, Some(&stages), 60_000, 60_000)
+            .await
+            .unwrap();
+        assert_eq!(result.content[0].as_text(), Some("bye\n\n[exit 0]"));
     }
 
     #[cfg(unix)]

@@ -930,9 +930,13 @@ struct Background {
 
 #[cfg(unix)]
 impl Background {
-    /// Run a command that ends with `code` but leaves something running. Returns
+    /// Run a command that ends with `exit` but leaves something running. Returns
     /// what the result shows of its output.
-    async fn start(dir: &std::path::Path, command: &str, code: i32) -> (String, Self) {
+    async fn start(
+        dir: &std::path::Path,
+        command: &str,
+        exit: impl std::fmt::Display,
+    ) -> (String, Self) {
         let start = std::time::Instant::now();
         let result = bash::BashTool::for_cwd(dir.to_path_buf())
             .execute("1", json!({ "command": command, "timeout_ms": 30_000 }))
@@ -942,7 +946,7 @@ impl Background {
         let budget = std::time::Duration::from_secs(20);
         assert!(start.elapsed() < budget, "`{command}` waited for its limit");
         let text = result.content[0].as_text().unwrap();
-        let note = format!("\n[exit {code}; a background process is still running");
+        let note = format!("\n[exit {exit}; a background process is still running");
         let (output, note) = text
             .rsplit_once(&note)
             .unwrap_or_else(|| panic!("`{command}` left nothing running: {text}"));
@@ -1119,6 +1123,179 @@ async fn bash_halt_kills_what_an_ended_shell_left_running() {
         "background process {child} survived Halt cancellation"
     );
     cleanup.disarm();
+}
+
+/// Run a command that ends by itself.
+#[cfg(unix)]
+async fn run_bash(command: &str) -> String {
+    let result = bash::BashTool::new()
+        .execute("1", json!({ "command": command }))
+        .await
+        .unwrap_or_else(|error| panic!("`{command}`: {error}"));
+    result.content[0].as_text().unwrap().to_owned()
+}
+
+/// `cargo test | tail` returns the exit code of `tail`.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_every_stage_when_a_pipeline_hides_a_failure() {
+    for (command, expected) in [
+        (
+            "(echo boom; exit 101) | tail -n 5",
+            "boom\n\n[exit 0; pipeline stages exited 101 0]",
+        ),
+        ("false | false", "\n[exit 1; pipeline stages exited 1 1]"),
+        (
+            "cd / && echo a | grep b | cat",
+            "\n[exit 0; pipeline stages exited 0 1 0]",
+        ),
+        (
+            "nosuch 2>/dev/null | cat; exit 3",
+            "\n[exit 3; pipeline stages exited 127 0]",
+        ),
+        (
+            "set -o pipefail; false | true",
+            "\n[exit 1; pipeline stages exited 1 0]",
+        ),
+        // No redirection may replace a file here, and a failure ends the shell.
+        (
+            "set -eC; false | true",
+            "\n[exit 0; pipeline stages exited 1 0]",
+        ),
+        (
+            "echo() { :; }; false | true",
+            "\n[exit 0; pipeline stages exited 1 0]",
+        ),
+    ] {
+        assert_eq!(run_bash(command).await, expected, "{command}");
+    }
+
+    let dir = scratch_dir();
+    let exit = "0; pipeline stages exited 1 0";
+    Background::start(&dir, "sleep 60 & false | true", exit).await;
+    time_out(&dir, "(echo boom; exit 3) | cat; sleep 60", |rest| {
+        rest == "\nboom\n"
+    })
+    .await;
+}
+
+/// Only the last stage can fail here, or `head` has read enough and that stops
+/// the program before it.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_adds_nothing_when_no_stage_hides_a_failure() {
+    for (command, expected) in [
+        ("yes | head -n 1", "y\n\n[exit 0]"),
+        ("echo a | cat", "a\n\n[exit 0]"),
+        ("echo a | grep b", "\n[exit 1]"),
+        ("true || false", "\n[exit 0]"),
+        ("echo 'a|b'", "a|b\n\n[exit 0]"),
+    ] {
+        assert_eq!(run_bash(command).await, expected, "{command}");
+    }
+}
+
+/// A command must not notice what Ocean does to learn about its stages.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_runs_a_pipeline_like_any_shell() {
+    for command in [
+        "trap 'echo own trap' EXIT; false | true",
+        "true | true; nosuch\nnosuch; echo $LINENO",
+        "env | grep OCEAN_EXIT",
+        "trap 'echo debug' DEBUG; true | true",
+        "true || true; set -x; true",
+        "false | true; exec echo last",
+        "kill -9 $$ | true",
+    ] {
+        let direct = std::process::Command::new("bash")
+            .args(["-lc", command])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let mut expected = String::from_utf8(direct.stdout).unwrap();
+        if !direct.stderr.is_empty() {
+            expected.push_str("[stderr]\n");
+            expected.push_str(&String::from_utf8(direct.stderr).unwrap());
+        }
+        let code = direct.status.code().unwrap_or(-1);
+        expected.push_str(&format!("\n[exit {code}]"));
+        assert_eq!(run_bash(command).await, expected, "{command}");
+    }
+
+    // Only a syntax error shows it, because it quotes the whole first line. That
+    // must stay short.
+    let error = run_bash("echo (a | b").await;
+    let quoted = "`eval \"$OCEAN_EXIT_TRAP\"; echo (a | b'\n";
+    assert!(error.contains(quoted), "{error}");
+}
+
+/// Ocean gets the stages in a temporary file. The test runs itself again to have
+/// a temporary folder for itself, with a name that needs quotes.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_leaves_no_file_behind_after_a_pipeline() {
+    const NAME: &str = "bash_leaves_no_file_behind_after_a_pipeline";
+    const FOLDER: &str = "it's \"$HOME\" & more";
+    let temp = std::env::temp_dir();
+    if !temp.ends_with(FOLDER) {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(FOLDER);
+        std::fs::create_dir(&folder).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("TMPDIR", folder)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        return;
+    }
+    let is_empty = || std::fs::read_dir(&temp).unwrap().next().is_none();
+    let outside = temp.parent().unwrap();
+    let command = "echo \"$TMPDIR\"/*";
+
+    let text = run_bash(&format!("{command} | cat; false | true")).await;
+    let expected = format!("{}/ocean-stages-", temp.display());
+    assert!(text.starts_with(&expected), "{text}");
+    assert!(
+        text.ends_with("\n[exit 0; pipeline stages exited 1 0]"),
+        "{text}"
+    );
+    assert!(is_empty(), "after its end");
+
+    let expected = format!("\n{expected}");
+    let endless = format!("{command} | cat; sleep 60");
+    time_out(outside, &endless, |rest| rest.starts_with(&expected)).await;
+    assert!(is_empty(), "after its time limit");
+
+    let dir = outside.to_owned();
+    let mut task = AbortTaskOnDrop::new(tokio::spawn(async move {
+        bash::BashTool::for_cwd(dir)
+            .execute(
+                "halt",
+                json!({ "command": "echo $$ | cat > shell; sleep 60" }),
+            )
+            .await
+    }));
+    wait_for_pid(&outside.join("shell")).await;
+    assert!(!is_empty());
+    task.abort();
+    assert!(task.join().await.unwrap_err().is_cancelled());
+    assert!(is_empty(), "after a halt");
+
+    let (_, background) = Background::start(outside, "sleep 60 & true | true", 0).await;
+    std::fs::remove_file(&background.log).unwrap();
+    assert!(is_empty(), "with a background process");
+
+    // Without the folder there is no report, and no other change.
+    let text = run_bash("rm -r \"$TMPDIR\"; set -e; false | true").await;
+    assert_eq!(text, "\n[exit 0]");
+    assert!(!temp.exists());
 }
 
 /// stdin is closed, not inherited: a command that reads stdin terminates

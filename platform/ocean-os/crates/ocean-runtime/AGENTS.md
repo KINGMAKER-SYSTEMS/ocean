@@ -185,9 +185,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the artifact entry quota (or the legacy cap when unbound); login-PATH
   probes keep their own cap. Bounded results describe each stream's byte
   range, known total, continuation and recovery independently of exit status.
-  Of a long text stream they show the first 10,000 bytes, or the first 3,000
-  and last 7,000 when the command failed or timed out; binary and incomplete
-  streams always show their beginning. A timeout stays an error: the sentence
+  Of a long text stream they show the first 3,000 and last 7,000 bytes, or the
+  first 10,000 after a plain `[exit 0]`; binary and incomplete streams always
+  show their beginning. A timeout stays an error: the sentence
   `command timed out after Nms`, then what was captured, bounded here because
   nothing shortens an error later. At the limit every process gets SIGKILL at
   once, parents before children, except pipe filters such as `tail`, which print
@@ -204,6 +204,16 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   daemon goes on reading the pipes into that log, which starts over after 8 MiB:
   a process stops at a full pipe, and gets an error when it prints after the
   daemon has ended. Windows still waits for the pipes.
+  The exit code of a pipeline is that of its last stage. When an earlier stage
+  failed, the trailer has them all: `[exit 0; pipeline stages exited 101 0]`.
+  The result stays a success, and 141 is no failure: `head` causes that SIGPIPE
+  when it has read enough. On Unix, the shell of a command with a `|` starts with
+  an `EXIT` trap that writes `PIPESTATUS` to a temporary file. It must not change
+  what the command does, prints or returns: never turn on `pipefail`, which makes
+  `| head` fail and skips the rest of `a | b && c`, and never replace a trap of
+  the login files. It only sees a pipeline that is the last command, and none in
+  parentheses or in a function. A command with its own `EXIT` trap or a final
+  `exec` reports nothing.
   Only EOF-complete streams with successful store publication receive artifact
   links; never spill or minimize a bounded preview. Small complete UTF-8
   results retain the existing provider-only minimization envelope. Validate

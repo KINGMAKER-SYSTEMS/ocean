@@ -1133,6 +1133,18 @@ fn a_failure_reaches_the_traps_of_a_script() {
 }
 
 #[test]
+fn a_pipeline_that_hides_a_failure_reports_it() {
+    in_sample_home(
+        "a_pipeline_that_hides_a_failure_reports_it",
+        |bed| async move {
+            let text = bed.bash("rm missing | cat").await.unwrap();
+            let end = "\n[exit 0; pipeline stages exited 1 0]";
+            assert!(text.ends_with(end), "{text}");
+        },
+    );
+}
+
+#[test]
 fn a_find_in_the_background_can_be_stopped() {
     in_sample_home(
         "a_find_in_the_background_can_be_stopped",

@@ -1002,6 +1002,26 @@ async fn bash_shows_both_ends_of_a_long_failed_output() {
     assert!(body(&binary).contains("[stdout: bytes 0..10000 of 40001; "));
 }
 
+/// It does so too when the exit code hides the failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_output_with_a_hidden_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-hidden"), "bash").await;
+    let command = format!("({LONG_OUTPUT}; exit 1) | cat");
+    let result = bash
+        .execute("c", json!({ "command": command }))
+        .await
+        .unwrap();
+    let text = body(&result);
+    let (head, tail) = (long_output(1..=93), long_output(1033..=1250));
+    let shown = format!("[stdout]\n{head}[... 30048 bytes not shown ...]\n{tail}\n[stderr]\n");
+    assert!(text.starts_with(&shown), "{text}");
+    let end = "]\n[exit 0; pipeline stages exited 1 0]";
+    assert!(text.ends_with(end), "{text}");
+}
+
 /// An error result is not spilled by the wrapper, so it must be short already.
 /// A command that is stopped can leave half a character at the end.
 #[tokio::test]
