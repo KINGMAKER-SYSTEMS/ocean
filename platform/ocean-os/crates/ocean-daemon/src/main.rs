@@ -102,6 +102,8 @@ mod browser_stream;
 mod bus;
 /// Call HTTP adapters, LiveKit room tokens, session leases and isolated voice turns.
 mod calls;
+/// Titles that chats get from a turn or a model, and the event about them.
+mod chat_titles;
 /// HTTP fulfillment adapter for runtime-owned interactive component waits.
 mod component_interaction;
 /// Copies of chats, databases and agents, every 15 minutes and before an update.
@@ -1507,6 +1509,8 @@ async fn main() -> anyhow::Result<()> {
         turn_limiter: Arc::new(tokio::sync::Semaphore::new(max_concurrent_turns())),
         advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
     };
+
+    chat_titles::announce_written(&state);
 
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
@@ -7046,6 +7050,7 @@ async fn agent_voice(
         agent: None,
         require_named_agent: false,
         message_id: None,
+        title: None,
         exact_model: false,
     };
     agent_turn(State(state), turn.into()).await
@@ -7176,6 +7181,7 @@ pub(crate) async fn agent_turn_admission(
         max_turns,
         advisor: advisor_ctl,
         message_id,
+        title,
     } = req;
 
     // OCEAN-320: `TurnImage` is now `pub use ocean_core::PromptImage as TurnImage`
@@ -7434,10 +7440,14 @@ pub(crate) async fn agent_turn_admission(
     // Admission owns the session mutation lane before any TurnStarted or
     // request-registry claim. This makes lifecycle truth match execution and
     // lets compact reject an already-admitted turn without a check/lock race.
-    let session_lease = match continuation_lease
-        .map(Ok)
-        .unwrap_or_else(|| state.runtime.try_session_operation(core_sid(session_id)))
-    {
+    let admitted = match continuation_lease {
+        Some(lease) => Ok(lease),
+        None => {
+            let session_id = core_sid(session_id);
+            state.runtime.session_operation_soon(session_id).await
+        }
+    };
+    let session_lease = match admitted {
         Ok(lease) => lease,
         Err(_) => {
             return (
@@ -7749,6 +7759,9 @@ pub(crate) async fn agent_turn_admission(
                 cwd: prompt_req.cwd.clone(),
             },
         );
+    }
+    if let Some(title) = &title {
+        chat_titles::give(&state, &session_lease, title);
     }
     emit_agent(
         &state.events,
@@ -9536,20 +9549,8 @@ fn persist_session_title_with_lease(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
     // Publish a session-scoped title notification while the lease is held,
     // without advancing `config_revision` or triggering transcript `/sync`.
-    emit_agent(
-        &state.events,
-        &state.agent_events,
-        session_id,
-        AgentTurnEvent::Extension {
-            extension: "ocean.session_title_changed".into(),
-            payload: json!({
-                "session_id": session_id,
-                "title": &reloaded.title,
-                "title_source": reloaded.title_source,
-            }),
-            scope: Some(session_id),
-        },
-    );
+    let source = reloaded.title_source;
+    chat_titles::announce(state, session_id, reloaded.title.as_deref(), source);
     Ok(reloaded)
 }
 
@@ -19953,6 +19954,7 @@ esac
             max_turns: None,
             advisor: None,
             message_id: None,
+            title: None,
         }
     }
 

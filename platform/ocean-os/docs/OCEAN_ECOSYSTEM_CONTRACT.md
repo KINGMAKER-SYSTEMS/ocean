@@ -105,6 +105,9 @@ POST /v1/agent/turns
                                           #   mutate the runtime's global thinking_level)
     "message_id": "<uuid>",               # optional; the caller's own id for this turn,
                                           #   so a repeated request never runs twice
+    "title": "Fix the build",             # optional; what a person called this work, such as
+                                          #   an issue's title. The chat gets it as if a
+                                          #   person had typed it, unless a person did
     "model_id": "claude-opus-4-7" }       # optional; per-turn / per-session model override
                                           #   (OCEAN-36). Drives this turn only, leaving the
                                           #   runtime's global model selection untouched, so

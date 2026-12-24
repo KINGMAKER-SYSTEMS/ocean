@@ -8380,6 +8380,7 @@ impl App {
                 max_turns: None,
                 advisor,
                 message_id: None,
+                title: None,
             };
             let on_retry = retry_status("turn", tx.clone());
             match client.agent_turn_retrying(&req, on_retry).await {

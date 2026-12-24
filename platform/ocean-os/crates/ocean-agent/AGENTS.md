@@ -844,10 +844,19 @@ execution context while retaining the original durable prompt.
   moved to a fresh session"` notices), records `TitleSource::Auto`, keeps
   first-write-wins for auto titles, and never overwrites a `TitleSource::User`
   title. `Session::new_continuation` / `Session::inherit_title_from` inherit
-  the parent's title and source; `session_display_title` applies the same
+  the parent's title, source and count of title calls; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
-- Auto-title prompt tests pin the system instruction to an unquoted,
-  punctuation-free 3-7 word title and preserve multiline or empty conversation
-  excerpts verbatim. Validate with
-  `cargo test --locked -p ocean-agent session::autotitle::`.
+- `src/session/autotitle.rs` owns every change of a title after a chat has begun,
+  and the calls to a small model that writes one. `record_turn_completed_with_lease`
+  asks `TitleCall::due` when a turn has answered. `Session::title_calls` counts a
+  call as made in that same save, so neither a failure, a restart nor a compaction
+  brings a third one. The rules hold for every change here: only a chat whose
+  client is a person's, never one that a Room used; only the provider that has
+  just answered, checked again on the resolved route; one call at a time, 20
+  seconds, sent once. Neither a title nor the error of such a call may reach a log
+  line, because both can hold the words of a chat. Saving never queues for the
+  session lane: it would get the lane just when the person's next message comes.
+  That message in turn waits out a short save (`session_operation_soon`).
+  `on_title` tells the daemon while the lane is held. Validate with
+  `cargo test --locked -p ocean-agent --lib title`.

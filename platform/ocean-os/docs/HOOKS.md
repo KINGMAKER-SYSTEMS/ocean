@@ -18,8 +18,8 @@ From then on, the computer that runs the daemon shows a desktop alert when
 
 This covers your own chats and the foreman, not worker sessions. The alert shows
 the title of the chat, what happened and how long it took, never the text of the
-chat. A chat without a title of its own is called by the start of its first
-message. Alerts need `osascript` (part of macOS) or `notify-send` (Linux).
+chat. Until a chat has a [title](OPERATIONS.md#chat-titles), it is called by the
+start of its first message, also in the alert about its first turn. Alerts need `osascript` (part of macOS) or `notify-send` (Linux).
 
 The command writes the two entries below. It keeps the rest of the file, and it
 counts at once, without a restart.

@@ -443,6 +443,12 @@ pub struct AgentTurnRequest {
     /// `session_messages` of 1 or more: older daemons ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<AgentTurnId>,
+    /// What a person called the work of this chat, such as the title of an
+    /// issue. The chat gets it as its title, as if a person had typed it there,
+    /// so no model writes one. It never replaces a title that a person gave
+    /// before, and a blank one changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Per-turn control for the post-turn advisor observer (the fresh-context
@@ -1765,6 +1771,7 @@ mod tests {
             max_turns: Some(3),
             advisor: None,
             message_id: None,
+            title: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"prompt\""));
@@ -1871,6 +1878,7 @@ mod tests {
             max_turns: None,
             advisor: None,
             message_id: None,
+            title: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("thinking_level"));
@@ -1978,6 +1986,7 @@ mod tests {
             max_turns: None,
             advisor: None,
             message_id: None,
+            title: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"client_context\""));

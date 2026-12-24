@@ -161,6 +161,7 @@ async fn continue_one(
         max_turns: None,
         advisor: None,
         message_id: None,
+        title: None,
     };
     let (status, axum::Json(ack)) =
         agent_turn_admission(state.clone(), request, permit, Some(lease), None).await;

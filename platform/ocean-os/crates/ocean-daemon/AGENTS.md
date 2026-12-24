@@ -471,6 +471,11 @@ target.
   ids and fixed codes; a title must never get there. Verify with
   `cargo test --locked -p ocean-daemon running` and
   `cargo test --locked -p ocean-daemon --bin ocean-daemon the_snapshot_never_carries`.
+- `chat_titles.rs` announces each new title of a chat as the event
+  `ocean.session_title_changed`, whether a person, the `title` of a turn or a small
+  model gave it. Which title wins is `ocean-agent`'s rule. The event goes to the
+  two client buses only: the Observatory adapter drops it, and no log line may
+  repeat a title. Verify with `cargo test --locked -p ocean-daemon --test chat_titles`.
 - `host_sessions.rs` owns read-only `GET /v1/host-sessions`: the Claude Code,
   Codex and Pi sessions under the user's home folder, last changed first, at
   most 500 counted after filtering. Files are ordered by their own time, not by

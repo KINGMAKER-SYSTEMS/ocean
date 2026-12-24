@@ -932,7 +932,7 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, title, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn; title names the chat unless a person has
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1247,8 +1247,9 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 
 Both lists have the newest entry first. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
-of `GET /v1/requests`. A field that is not known is `null`; a title that is not
-known is empty.
+of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
+its first words. A field that is not known is `null`; a title that is not known is
+empty.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
