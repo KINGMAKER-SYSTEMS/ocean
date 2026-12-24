@@ -216,26 +216,47 @@ impl SubprocessCapability {
     /// set, else the `command`'s file stem, else the raw `command`. Never empty
     /// for a non-empty `command`.
     pub fn effective_name(&self) -> String {
-        if let Some(name) = self
-            .name
-            .as_ref()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-        {
-            return name.to_string();
+        match self.name.as_deref().map(str::trim) {
+            None | Some("") => program_name(&self.command),
+            Some(name) => name.to_string(),
         }
-        Path::new(&self.command)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.command.clone())
+    }
+
+    /// Clients that may not read the agent's file see the name of a program.
+    /// `command` is one path, but some files have variables before it or arguments
+    /// after it, and those can hold a key. So if `root` has no such program, only
+    /// the first word counts, and of `NAME=value` only `NAME`.
+    fn leave_arguments_out_of_name(&mut self, root: &Path) {
+        let named = self.name.as_ref().is_some_and(|n| !n.trim().is_empty());
+        let Some(first) = self.command.split_whitespace().next() else {
+            return;
+        };
+        let program = match first.split_once('=') {
+            Some((variable, _)) if !variable.contains('/') => variable,
+            _ => first,
+        };
+        if named || program == self.command {
+            return;
+        }
+        let exists = ["", std::env::consts::EXE_SUFFIX]
+            .iter()
+            .any(|suffix| root.join(format!("{}{suffix}", self.command)).is_file());
+        if !exists {
+            self.name = Some(program_name(program));
+        }
     }
 
     /// The `capabilities` entry that authorizes this capability's tools.
     pub fn capability(&self) -> String {
         format!("subprocess:{}", self.effective_name())
     }
+}
+
+fn program_name(command: &str) -> String {
+    let stem = Path::new(command)
+        .file_stem()
+        .and_then(|stem| stem.to_str());
+    stem.unwrap_or(command).to_string()
 }
 
 /// A discovered skill: `skills/<name>.md`. Body is read lazily by the caller.
@@ -339,7 +360,7 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
     let config = if has_config {
         let raw = fs::read_to_string(dir.join("agent.toml"))
             .map_err(|e| ResolveError::Io(dir.join("agent.toml"), e.to_string()))?;
-        parse_config(name, &raw)?
+        parse_config(&dir, name, &raw)?
     } else {
         AgentConfig::default()
     };
@@ -374,9 +395,6 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
     })
 }
 
-/// Parse one `agent.toml`. The error is a single line, because callers put it in
-/// a refusal: the line number, what is wrong and, for a misspelled key, the
-/// known key closest to it.
 /// The parser quotes a value that does not fit. An agent file can hold a key for
 /// one of the agent's programs, and this error reaches clients that may not read
 /// the file, so it only says what was expected.
@@ -390,8 +408,11 @@ fn wrong_value(message: &str) -> Option<String> {
         })
 }
 
-fn parse_config(name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
-    toml::from_str(raw).map_err(|error| {
+/// Parse one `agent.toml`. The error is a single line, because callers put it in
+/// a refusal: the line number, what is wrong and, for a misspelled key, the
+/// known key closest to it.
+fn parse_config(root: &Path, name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
+    let mut config: AgentConfig = toml::from_str(raw).map_err(|error| {
         let message = error.message();
         let mut text = misspelled_key(message)
             .or_else(|| wrong_value(message))
@@ -402,7 +423,11 @@ fn parse_config(name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
             text = format!("line {line}: {text}");
         }
         ResolveError::Config(name.to_string(), text)
-    })
+    })?;
+    for capability in &mut config.subprocess_capabilities {
+        capability.leave_arguments_out_of_name(root);
+    }
+    Ok(config)
 }
 
 /// Serde answers a wrong key with every known one: "unknown field `tool`,
@@ -424,6 +449,8 @@ fn misspelled_key(message: &str) -> Option<String> {
 /// The caller owns filesystem confinement and captures every file before this
 /// function runs; parsing never reopens a pathname. This lets authorization
 /// layers bind the exact bytes they hashed to the runtime profile they admit.
+/// The one look at the disk is whether an unnamed program with a space or `=` in its
+/// path exists, which decides its name.
 pub fn resolve_snapshot(
     root: &Path,
     name: &str,
@@ -442,7 +469,7 @@ pub fn resolve_snapshot(
         Some(bytes) => {
             let raw = std::str::from_utf8(bytes)
                 .map_err(|error| ResolveError::Io(root.join("agent.toml"), error.to_string()))?;
-            parse_config(name, raw)?
+            parse_config(root, name, raw)?
         }
         None => AgentConfig::default(),
     };
@@ -1095,6 +1122,49 @@ mod tests {
     }
 
     #[test]
+    fn a_capability_is_never_named_after_its_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("bot");
+        for directory in ["My Tools", "tools"] {
+            fs::create_dir_all(folder.join(directory)).unwrap();
+        }
+        for program in ["serve", "My Tools/scrape.py", "My Tools/en rich"] {
+            fs::write(folder.join(program), "").unwrap();
+        }
+        let elsewhere = folder.join("My Tools/scrape.py");
+        for (command, name) in [
+            ("./serve --token=KEY", "serve"),
+            ("./serve --token=a/KEY.x", "serve"),
+            (" tools/serve.py\tKEY", "serve"),
+            (".. KEY", ".."),
+            ("/no/such/serve KEY", "serve"),
+            ("./My Tools/scrape.py", "scrape"),
+            (elsewhere.to_str().unwrap(), "scrape"),
+            ("My Tools/en rich", "en rich"),
+            ("My Tools/scrape.py KEY", "My"),
+            ("TOKEN=abc ./serve", "TOKEN"),
+            ("TOKEN=a/KEY.x PORT=1 ./serve KEY", "TOKEN"),
+            ("AUTH=\"Bearer KEY\" ./serve", "AUTH"),
+            ("./a=b/serve KEY", "serve"),
+            ("TOKEN=a/KEY.x", "TOKEN"),
+        ] {
+            let table = |name: &str| {
+                format!("[[subprocess_capability]]\n{name}command = {command:?}\n").into_bytes()
+            };
+            for (raw, name) in [(table(""), name), (table("name = 'search'\n"), "search")] {
+                fs::write(folder.join("agent.toml"), &raw).unwrap();
+                let live = resolve(root.path(), "bot").unwrap();
+                let files = BTreeMap::from([("agent.toml".to_string(), raw)]);
+                for agent in [live, resolve_snapshot(&folder, "bot", &files).unwrap()] {
+                    let capability = &agent.config.subprocess_capabilities[0];
+                    assert_eq!(capability.effective_name(), name, "{command}");
+                    assert_eq!(capability.capability(), format!("subprocess:{name}"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unknown_keys_are_refused_with_the_nearest_known_one() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("bot");
@@ -1158,14 +1228,20 @@ mod tests {
             ("env = { TOKEN = 31337 }", "wrong value, expected a string"),
         ] {
             let raw = format!("[[subprocess_capability]]\ncommand = './serve'\n{line}\n");
-            let text = parse_config("bot", &raw).unwrap_err().to_string();
+            let text = parse_config(Path::new("."), "bot", &raw)
+                .unwrap_err()
+                .to_string();
             assert_eq!(text, format!("agent \"bot\" agent.toml: line 3: {wanted}"));
         }
     }
 
     #[test]
     fn capability_limit_covers_the_agents_own_subprocess_tools() {
-        let parse = |config| parse_config("bot", config).unwrap().capability_limit();
+        let parse = |config| {
+            parse_config(Path::new("."), "bot", config)
+                .unwrap()
+                .capability_limit()
+        };
         assert_eq!(parse(""), None);
         assert_eq!(parse("capabilities = []\ntools = ['read']"), None);
         assert_eq!(

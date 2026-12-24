@@ -387,13 +387,19 @@ transcripts by session id.
   explicit Ocean trust. OMP's `@` imports, layered rule delivery, and
   conditional streaming rules remain outside this contract.
 - `agentdir::resolve_snapshot` parses runtime fields only from the caller's
-  immutable relative-path byte map and never reopens the live tree. The caller
+  immutable relative-path byte map and never reopens the live tree; it only looks
+  whether an unnamed program with a space or `=` in its path exists. The caller
   owns confined capture and hashes the same bytes it passes to the parser.
 - `agent.toml` refuses an unknown key, also inside `[[subprocess_capability]]`,
   and names the nearest known one, because a misspelled limit must not read as no
   limit. A new setting is a field of `agentdir::AgentConfig`. Its errors are one
-  line and never quote the file's other lines. `agentdir::validate` reports
-  settings that parse but do nothing, such as `yolo = true`.
+  line and never quote a value or the file's other lines, because the file can
+  hold a key and the errors reach clients that may not read it. For the same
+  reason an unnamed `[[subprocess_capability]]` whose `command` has arguments, or
+  variables before it, and is no existing program is named after its first word,
+  and `TOKEN=abc ./serve` after `TOKEN`. A quoted value can have spaces, so no
+  later word is safe. `agentdir::validate` reports settings that parse but do
+  nothing, such as `yolo = true`.
 - `config_dir_from_env` delegates directory selection to
   `ocean_providers::default_config_dir`, keeping state and default auth under
   the same Windows profile. Only when that returns None does Agent retain
