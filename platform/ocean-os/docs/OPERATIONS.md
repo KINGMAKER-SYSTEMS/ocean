@@ -218,12 +218,12 @@ operator approval (see the trust boundary in
 A supervised hub is not supported yet. The shipped LaunchAgent leaves
 `OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
 hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` and
-`ops/update-ocean-daemon.sh` need for their `/health` and `/ready` checks. Until
-the daemon can listen on both, run the hub as an operator-started daemon outside
-launchd, in place of the supervised daemon on that host, with the approved
-`OCEAN_BIND` on its tailnet address and the caller-facing hostname in
-`OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay supervised.
+loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
+and `/ready` checks. Until the daemon can listen on both, run the hub as an
+operator-started daemon outside launchd, in place of the supervised daemon on
+that host, with the approved `OCEAN_BIND` on its tailnet address and the
+caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
+supervised.
 
 On every other host set:
 

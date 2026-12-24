@@ -33,8 +33,8 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - `npm/ocean-daemon-update-common.sh` owns idle observation and named service
   restart helpers for launchd and named Linux user units (stop proven before
   selection changes). Source-only recovery requires fully unreachable health
-  and activity endpoints; package updates still require idle. The source installer deploys it beside its updater and
-  restores both on rollback. The npm release ships it beside `ocean-update.sh`.
+  and activity endpoints; package updates still require idle. The source installers deploy it beside the updater and
+  restore both on rollback. The npm release ships it beside `ocean-update.sh`.
 - The npm updater compares the staged `oceanRevision` with full daemon
   health provenance. It verifies the idle sibling listener or promotes the
   named service under the shared installer lock, restoring the exact previous

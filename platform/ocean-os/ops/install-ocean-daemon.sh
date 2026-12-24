@@ -251,10 +251,9 @@ fi
 mkdir -p "$LIBEXEC/update"
 install -m 0755 "$UPDATE_SCRIPT_SRC" "$STAGE/update-script"
 install -m 0644 "$UPDATE_HELPER_SRC" "$STAGE/update-helper"
-# Allow the unchanged pre-extraction updater to migrate with its new helper.
+# Replace any version that this repository knows, but never a local change.
 if [[ -f "$UPDATE_SCRIPT_DST" ]] &&
-   ! cmp -s "$STAGE/update-script" "$UPDATE_SCRIPT_DST" &&
-   [[ "$(git -C "$REPO" hash-object --no-filters -- "$UPDATE_SCRIPT_DST")" != c2db31113f93dabf67cc3612652324fd6fb85e2e ]]; then
+   ! git -C "$REPO" cat-file -e "$(git -C "$REPO" hash-object --no-filters -- "$UPDATE_SCRIPT_DST")" 2>/dev/null; then
   echo "FATAL: refusing to overwrite a locally modified $UPDATE_SCRIPT_DST" >&2
   exit 65
 fi
