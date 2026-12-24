@@ -1,0 +1,379 @@
+//! `GET /v1/host-sessions`: the Claude Code, Codex and Pi sessions kept on the
+//! computer this daemon runs on, for a client that lists them next to Ocean's.
+//!
+//! Read-only, from the session files those programs write under `HOME`. A
+//! session's folder is the `cwd` recorded in its file, because the names of the
+//! folders around it cannot be turned back into a path. Codex compresses the
+//! sessions it has not touched for about a week; those are not listed.
+//!
+//! A title holds a person's own words. It goes into the answer and nowhere
+//! else: no log line, no error and no Observatory row, and no type here that
+//! holds one implements `Debug`. The answer goes only to a caller on the same
+//! computer, which is also the only place where the resume command works.
+
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    extract::connect_info::{ConnectInfo, Connected},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    serve::IncomingStream,
+    Json,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::{net::TcpListener, sync::Mutex};
+
+/// How many sessions one answer lists, counted after filtering.
+const MAX_SESSIONS: usize = 500;
+/// A session whose file changed this recently counts as active.
+const ACTIVE_WINDOW: Duration = Duration::from_secs(90);
+/// How much of a session file is searched for its folder and first words.
+const HEAD_BYTES: u64 = 1024 * 1024;
+const MAX_TITLE_CHARS: usize = 70;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Program {
+    Claude,
+    Codex,
+    Pi,
+}
+
+/// Where each program keeps its sessions under `HOME`, and how many folders
+/// down the files are: one per project, or year, month and day for Codex.
+const STORES: [(Program, &str, usize); 3] = [
+    (Program::Claude, ".claude/projects", 1),
+    (Program::Codex, ".codex/sessions", 3),
+    (Program::Pi, ".pi/agent/sessions", 1),
+];
+
+#[derive(Serialize)]
+struct HostSession {
+    program: Program,
+    id: String,
+    /// The name the program or its user gave the session, else the first words
+    /// typed into it. `None` when it has neither.
+    title: Option<String>,
+    folder: String,
+    updated_ms: u64,
+    active: bool,
+    /// Opens the session again when run in `folder`. Needs no quoting.
+    resume: String,
+}
+
+struct SessionFile {
+    program: Program,
+    path: PathBuf,
+    size: u64,
+    changed: SystemTime,
+}
+
+/// What the start of a session file says about the session.
+#[derive(Clone)]
+struct Head {
+    id: String,
+    folder: String,
+    title: Option<String>,
+}
+
+/// What a file's head said when the file had this size and time. The head is
+/// `None` for a file that does not belong in the list.
+struct SeenHead {
+    size: u64,
+    changed: SystemTime,
+    head: Option<Head>,
+}
+
+type SeenHeads = HashMap<PathBuf, SeenHead>;
+
+/// Whether a connection comes from the computer the daemon runs on.
+#[derive(Clone, Copy)]
+pub(super) struct Caller {
+    on_this_computer: bool,
+}
+
+impl Caller {
+    fn between(peer: IpAddr, own: Option<IpAddr>) -> Self {
+        let peer = peer.to_canonical();
+        Self {
+            on_this_computer: peer.is_loopback()
+                || own.is_some_and(|own| own.to_canonical() == peer),
+        }
+    }
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for Caller {
+    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+        let own = stream.io().local_addr().ok();
+        Self::between(stream.remote_addr().ip(), own.map(|own| own.ip()))
+    }
+}
+
+pub(super) async fn list(ConnectInfo(caller): ConnectInfo<Caller>) -> Response {
+    static SEEN: LazyLock<Arc<Mutex<SeenHeads>>> = LazyLock::new(Arc::default);
+
+    if !caller.on_this_computer {
+        return refusal(StatusCode::FORBIDDEN, "not_this_computer");
+    }
+    // One scan at a time: the next one finds the heads this one read.
+    let mut seen = Arc::clone(&SEEN).lock_owned().await;
+    let scan = tokio::task::spawn_blocking(move || match std::env::var_os("HOME") {
+        Some(home) => sessions(Path::new(&home), SystemTime::now(), &mut seen),
+        None => Vec::new(),
+    });
+    match scan.await {
+        Ok(sessions) => Json(json!({ "ok": true, "sessions": sessions })).into_response(),
+        Err(_) => refusal(StatusCode::INTERNAL_SERVER_ERROR, "host_sessions_failed"),
+    }
+}
+
+fn refusal(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "ok": false, "code": code }))).into_response()
+}
+
+/// The sessions kept under `home`, the last changed one first. `seen` holds the
+/// heads read by the previous call and afterwards those this call needed.
+fn sessions(home: &Path, now: SystemTime, seen: &mut SeenHeads) -> Vec<HostSession> {
+    let mut files = Vec::new();
+    for (program, store, depth) in STORES {
+        collect_files(program, &home.join(store), depth, &mut files);
+    }
+    files.sort_unstable_by_key(|file| Reverse(file.changed));
+
+    let codex_names = codex_names(home);
+    let mut known = std::mem::take(seen);
+    let mut listed = Vec::new();
+    for file in files {
+        if listed.len() == MAX_SESSIONS {
+            break;
+        }
+        let head = match known.remove(&file.path) {
+            Some(known) if known.size == file.size && known.changed == file.changed => known.head,
+            _ => read_head(file.program, &file.path),
+        };
+        if let Some(mut head) = head.clone() {
+            if file.program == Program::Codex {
+                head.title = codex_names.get(&head.id).cloned().or(head.title);
+            }
+            listed.push(host_session(&file, head, now));
+        }
+        seen.insert(
+            file.path,
+            SeenHead {
+                size: file.size,
+                changed: file.changed,
+                head,
+            },
+        );
+    }
+    listed
+}
+
+fn host_session(file: &SessionFile, head: Head, now: SystemTime) -> HostSession {
+    let open_again = match file.program {
+        Program::Claude => "claude --resume",
+        Program::Codex => "codex resume",
+        Program::Pi => "pi --session",
+    };
+    HostSession {
+        program: file.program,
+        resume: format!("{open_again} {}", head.id),
+        id: head.id,
+        title: head.title,
+        folder: head.folder,
+        updated_ms: file
+            .changed
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64),
+        // A time ahead of the clock is a change that just happened.
+        active: now
+            .duration_since(file.changed)
+            .map_or(true, |age| age <= ACTIVE_WINDOW),
+    }
+}
+
+/// Collect the session files exactly `depth` folders below `dir`.
+fn collect_files(program: Program, dir: &Path, depth: usize, files: &mut Vec<SessionFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if depth > 0 {
+            collect_files(program, &path, depth - 1, files);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+        {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if let (true, Ok(changed)) = (meta.is_file(), meta.modified()) {
+                files.push(SessionFile {
+                    program,
+                    path,
+                    size: meta.len(),
+                    changed,
+                });
+            }
+        }
+    }
+}
+
+/// Read a session's id, folder and title from the start of its file. `None`
+/// when no person can go on with it: a helper that another session started, a
+/// session of AgentsWorld, or a file without a folder or a usable id.
+fn read_head(program: Program, path: &Path) -> Option<Head> {
+    let mut lines = BufReader::new(File::open(path).ok()?.take(HEAD_BYTES));
+    // Claude Code knows a session by its file name, the others by a recorded id.
+    let mut id = match program {
+        Program::Claude => path.file_stem()?.to_str().map(str::to_owned),
+        Program::Codex | Program::Pi => None,
+    };
+    let mut folder = None;
+    let mut title = None;
+    let mut line = Vec::new();
+    while folder.is_none() || title.is_none() {
+        line.clear();
+        if lines.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let (facts, message) = match program {
+            Program::Codex => (&entry["payload"], &entry["payload"]),
+            Program::Claude | Program::Pi => (&entry, &entry["message"]),
+        };
+        if entry["isSidechain"] == true
+            || facts["thread_source"] == "subagent"
+            || !facts["source"]["subagent"].is_null()
+        {
+            return None;
+        }
+        if folder.is_none() {
+            if let Some(cwd) = facts["cwd"].as_str() {
+                if is_agentsworld_folder(cwd) {
+                    return None;
+                }
+                folder = Some(cwd.to_owned());
+                id = id.or_else(|| facts["id"].as_str().map(str::to_owned));
+            }
+        }
+        if title.is_none() {
+            title = given_name(&entry).or_else(|| typed_words(&entry, message));
+        }
+    }
+    Some(Head {
+        id: id.filter(|id| is_plain_id(id))?,
+        folder: folder?,
+        title,
+    })
+}
+
+/// AgentsWorld's checkouts and its scratch folder. The rule for Ocean's own
+/// chats, `ocean_core::is_interactive_session`, knows only the checkouts.
+fn is_agentsworld_folder(folder: &str) -> bool {
+    let names: Vec<_> = Path::new(folder).iter().collect();
+    names
+        .windows(2)
+        .any(|pair| pair[0] == "factory" && (pair[1] == "worktrees" || pair[1] == "scratch"))
+}
+
+/// Whether an id can stand in a shell command as it is, and not as an option.
+fn is_plain_id(id: &str) -> bool {
+    id.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || each == '-' || each == '_')
+}
+
+/// The name in an entry that Claude Code or Pi writes to name its session.
+fn given_name(entry: &Value) -> Option<String> {
+    let name = match entry["type"].as_str()? {
+        "custom-title" => &entry["customTitle"],
+        "ai-title" => &entry["aiTitle"],
+        "summary" => &entry["summary"],
+        "session_info" => &entry["name"],
+        _ => return None,
+    };
+    tidy_title(name.as_str()?)
+}
+
+/// The first words a person typed in this message, if it is a person's.
+fn typed_words(entry: &Value, message: &Value) -> Option<String> {
+    if message["role"] != "user" || entry["isMeta"] == true {
+        return None;
+    }
+    match &message["content"] {
+        Value::String(text) => tidy_title(without_injected_text(text)),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .find_map(|text| tidy_title(without_injected_text(text))),
+        _ => None,
+    }
+}
+
+/// Drop what a program put in front of the typed text: whole `<tag>` elements,
+/// and Codex's copy of the project's instructions.
+fn without_injected_text(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    if rest.starts_with("# AGENTS.md instructions") {
+        return "";
+    }
+    while let Some(after) = after_leading_element(rest) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
+/// The text behind the `<tag ...>...</tag>` element that `text` starts with.
+fn after_leading_element(text: &str) -> Option<&str> {
+    let tag = text
+        .strip_prefix('<')?
+        .split(|each: char| !(each.is_ascii_alphanumeric() || "-_:".contains(each)))
+        .next()
+        .filter(|tag| !tag.is_empty())?;
+    let (_, after) = text.split_once(&format!("</{tag}>"))?;
+    Some(after)
+}
+
+/// One line without control characters, cut to a length a list can show.
+fn tidy_title(text: &str) -> Option<String> {
+    let line = text
+        .split(|each: char| each.is_whitespace() || each.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match line.char_indices().nth(MAX_TITLE_CHARS) {
+        Some((end, _)) => Some(format!("{}…", &line[..end])),
+        None => Some(line).filter(|line| !line.is_empty()),
+    }
+}
+
+/// The names Codex keeps for its sessions, by session id. It adds a line for
+/// every new name, so the last one counts.
+fn codex_names(home: &Path) -> HashMap<String, String> {
+    let index = fs::read(home.join(".codex/session_index.jsonl")).unwrap_or_default();
+    index
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter_map(|entry| {
+            let name = tidy_title(entry["thread_name"].as_str()?)?;
+            Some((entry["id"].as_str()?.to_owned(), name))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

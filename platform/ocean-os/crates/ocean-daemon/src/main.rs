@@ -138,6 +138,8 @@ mod history_search;
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
 mod host_guard;
+/// `GET /v1/host-sessions`: this computer's Claude Code, Codex and Pi sessions.
+mod host_sessions;
 /// Login hub relay: `POST /v1/hub/model-stream` (issue #970).
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
@@ -823,6 +825,7 @@ fn app_router(
         // FLOW rail host card: load, memory and swap of this daemon's box,
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
+        .route("/v1/host-sessions", get(host_sessions::list))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
@@ -1585,7 +1588,8 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
-        .layer(axum::Extension(github_service));
+        .layer(axum::Extension(github_service))
+        .into_make_service_with_connect_info::<host_sessions::Caller>();
 
     tracing::info!(%addr, "ocean-daemon listening");
 
@@ -1994,6 +1998,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /metrics",
         "GET /v1/identity",
         "GET /v1/host",
+        "GET /v1/host-sessions",
         "POST /v1/agent/turns",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
@@ -2174,6 +2179,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /metrics",
             "GET /v1/identity",
             "GET /v1/host",
+            "GET /v1/host-sessions",
             "POST /v1/agent/turns",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
@@ -34397,9 +34403,10 @@ esac
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760) and the extension list and
         // status reads.
+        // 165 adds GET /v1/host-sessions.
         assert_eq!(
             banner.len(),
-            164,
+            165,
             "route baseline changed; review the manifest"
         );
 

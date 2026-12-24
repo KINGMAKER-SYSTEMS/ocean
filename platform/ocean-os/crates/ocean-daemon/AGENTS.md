@@ -345,6 +345,21 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `host_sessions.rs` owns read-only `GET /v1/host-sessions`: the Claude Code,
+  Codex and Pi sessions under the daemon's `HOME`, last changed first, at most
+  500 counted after filtering. Files are ordered by their own time, not by
+  Codex's dated folders, because a continued session stays in its old folder.
+  The folder comes from the `cwd` in the file, never from a folder name. A file
+  is read again only when its size or time changed. AgentsWorld's folders and
+  helper sessions are skipped, and so is a session whose id would need quoting
+  in a shell. Codex compresses sessions after about a week (`.jsonl.zst`);
+  those are not listed. Titles are private: keep them out of logs, errors and
+  the Observatory, and do not derive `Debug` on a type that holds one. Only a
+  caller on the same computer gets an answer (`Caller`, from the connection's
+  two addresses); others get 403 `not_this_computer`. A proxy or tunnel on this
+  computer counts as local, so never add this route to one that serves others.
+  `cargo test --locked -p ocean-daemon host_sessions` runs the unit tests and
+  the real daemon.
 - `GET /v1/models` adds lowercase `tier` to every `routes[]` and
   `picker[].models[]` entry, including account and discovery rows.
   `model_picker::route_entry` projects the provider's `ModelRoute::tier()`
