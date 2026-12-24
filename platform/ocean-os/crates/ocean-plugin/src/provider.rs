@@ -9,7 +9,7 @@
 //! `PluginTool` in a thin `AgentTool` adapter whose `execute` forwards to
 //! [`Plugin::invoke_tool`]". This module is exactly that adapter, plus the
 //! provider that lists the wrapped tools — mirroring how `ocean-mcp`'s
-//! `McpProvider` plugs an MCP server into the same seam.
+//! `McpServers` plugs an MCP server into the same seam.
 //!
 //! ## Dependency direction
 //!
@@ -70,7 +70,7 @@ impl PluginProvider {
     /// Never returns `Err` for a plugin-side failure: a plugin that can't list
     /// its tools produces a healthy-typed but empty provider with
     /// [`ProviderHealth::Unavailable`], logged at warn — same posture as
-    /// `McpProvider`. The provider stays registered and simply contributes
+    /// `McpServers`. The provider stays registered and simply contributes
     /// nothing, so one broken plugin can't wedge a turn.
     pub async fn connect(plugin: Arc<dyn Plugin>) -> Self {
         let id = format!("plugin:{}", plugin.name());

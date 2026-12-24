@@ -484,7 +484,7 @@ async fn an_overload_inside_the_stream_is_retried_to_success() {
             json!({"choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}]}),
         ),
         (
-            Model::gemini_2_0_flash(),
+            Model::gemini("gemini-4-hydrogen", 8192, 1024),
             json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "PROVIDER TEXT"}}),
             // Feedback without a `blockReason` does not end the reply.
             json!({"promptFeedback": {"safetyRatings": []}, "candidates": [{"content": {"parts": [{"text": "recovered"}]}, "finishReason": "STOP"}]}),
@@ -508,7 +508,7 @@ async fn an_overload_inside_the_stream_is_retried_to_success() {
 async fn refused_content_inside_the_stream_is_sent_once() {
     for (model, refusal, text) in [
         (
-            Model::gemini_2_0_flash(),
+            Model::gemini("gemini-4-hydrogen", 8192, 1024),
             json!({"promptFeedback": {"blockReason": "SAFETY"}}),
             "blockReason: SAFETY",
         ),

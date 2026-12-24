@@ -11,13 +11,32 @@
 # servers; their tools appear to the agent namespaced as  mcp__<name>__<tool>
 # and flow through the same capability registry as the built-ins.
 #
-# SECRETS: list the NAMES of the env vars each server needs under `env`. The
-# values are read from the daemon's process environment (which you load from
-# ~/.config/ocean-rs/tools.env) and injected into the child at spawn. Never put
-# secret *values* in this file.
+# SECRETS: list the NAMES of the variables each server needs under `env`. The
+# values are read from the daemon's process environment, or else from
+# ~/.config/ocean-rs/tools.env, and given to the server when it starts. Besides
+# these it gets only a basic environment (PATH, HOME, language and the like).
+# Never put secret *values* in this file.
 #
-# Servers connect once at startup, with a timeout, non-fatally: a server that
-# fails to start logs a warning and simply contributes no tools.
+# Servers connect side by side while the daemon already works; a turn waits up to
+# 10 seconds for one that is still starting. One that is down is tried again after
+# 1 second, doubling to 5 minutes, and keeps its tools meanwhile: a call then
+# says why it did not run. GET /v1/mcp/servers shows how each one is doing. A
+# change of these entries counts from the next turn, without a restart. An entry
+# that cannot be used is left out by itself and listed there with the reason.
+
+# One tool call may run for 600 seconds. `timeout_secs = 1800` in an entry sets
+# another limit for that server. When the time is up, or you stop the turn, the
+# server is told to stop working.
+
+# A server that is reached over HTTP has a `url`. A header takes its value from a
+# variable; a value written out here is refused. `tools` and `deny_tools` choose
+# what the agent sees; `*` stands for any text, and `deny_tools` wins.
+# [[mcp.server]]
+# name = "github"
+# url = "https://api.githubcopilot.com/mcp/"
+# headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }
+# tools = ["get_*", "list_*", "search_*"]
+# deny_tools = ["*_secret_*"]
 
 [[mcp.server]]
 name = "brave"

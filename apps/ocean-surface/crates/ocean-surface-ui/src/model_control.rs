@@ -36,41 +36,16 @@ fn model_label(models: &[ModelInfo], id: &str) -> String {
         })
 }
 
-fn effort_levels(id: &str) -> &'static [&'static str] {
-    let id = id.split_once('/').map_or(id, |(_, model)| model);
-    if matches!(
-        id,
-        "gpt-6-astra"
-            | "gpt-6.1-sol"
-            | "claude-fable-5-2"
-            | "claude-fable-5-1"
-            | "claude-opus-5-6"
-            | "claude-sonnet-5-6"
-            | "claude-opus-5-5"
-    ) {
-        &["low", "medium", "high", "xhigh"]
-    } else if id.starts_with("gpt-6")
-        || id.starts_with("gpt-5.6")
-        || id.starts_with("claude-opus-5")
-        || id.starts_with("claude-sonnet-5")
-    {
-        &["off", "low", "medium", "high", "xhigh"]
-    } else {
-        &["off", "minimal", "low", "medium", "high", "xhigh"]
-    }
-}
+/// What to offer for a model that the daemon does not describe. It requests the
+/// nearest level that the model has.
+const UNDESCRIBED_EFFORTS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
 fn available_efforts(models: &[ModelInfo], id: &str) -> Vec<String> {
     models
         .iter()
         .find(|model| matches_model(model, id))
         .and_then(|model| model.effort_levels.clone())
-        .unwrap_or_else(|| {
-            effort_levels(id)
-                .iter()
-                .map(|level| (*level).into())
-                .collect()
-        })
+        .unwrap_or_else(|| UNDESCRIBED_EFFORTS.map(Into::into).to_vec())
 }
 
 fn model_choices(picker: &[ModelInfo], catalog: &[ModelInfo], show_all: bool) -> Vec<ModelInfo> {
@@ -365,21 +340,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_always_thinking_models_do_not_offer_off_or_minimal() {
-        for id in [
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "claude-fable-5-1",
-            "claude-opus-5-5",
-        ] {
-            assert!(!effort_levels(id).contains(&"off"));
-            assert!(!effort_levels(id).contains(&"minimal"));
-            assert!(effort_levels(id).contains(&"xhigh"));
-        }
-        assert!(effort_levels("gpt-6-luna").contains(&"off"));
-    }
-
-    #[test]
     fn matches_model_accepts_exact_id_and_aliases_only() {
         let model: ModelInfo = serde_json::from_value(serde_json::json!({
             "id": "claude-code/claude-opus-5-5",
@@ -509,26 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_metadata_uses_wire_model_for_qualified_saved_routes() {
-        for id in [
-            "openai/gpt-6.1-sol",
-            "openai-codex/gpt-6-astra",
-            "claude-code/claude-fable-5-1",
-            "anthropic/claude-opus-5-5",
-        ] {
-            let levels = available_efforts(&[], id);
-            assert!(!levels.contains(&"off".into()), "{id}");
-            assert!(!levels.contains(&"minimal".into()), "{id}");
-            assert!(
-                !levels.contains(&"max".into()),
-                "legacy metadata cannot establish max support"
-            );
-            assert!(levels.contains(&"high".into()));
-        }
-        assert!(available_efforts(&[], "openai-codex/gpt-6-luna").contains(&"off".into()));
-    }
-
-    #[test]
     fn explicit_empty_effort_capability_does_not_restore_legacy_options() {
         let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
             {"id":"openai/gpt-6.1-sol", "effort_levels":[]},
@@ -538,7 +478,7 @@ mod tests {
         assert!(available_efforts(&models, "openai/gpt-6.1-sol").is_empty());
         assert_eq!(
             available_efforts(&models, "openai-codex/gpt-6.1-sol"),
-            ["low", "medium", "high", "xhigh"]
+            UNDESCRIBED_EFFORTS
         );
     }
 

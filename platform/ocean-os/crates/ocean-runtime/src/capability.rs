@@ -11,7 +11,7 @@
 //! load *dynamically* through one seam instead of being hardcoded into the agent.
 //! Adding a new tool source must never mean editing the agent loop or this crate
 //! — the `ocean-mcp` crate, for example, depends on `ocean-runtime` and registers
-//! an `McpProvider`; this crate never depends back on it.
+//! its `McpServers`; this crate never depends back on it.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
 use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::progress::ToolProgress;
+use crate::tool_files::StoredFiles;
 use crate::tools::default_tools;
 use crate::tools::grep::{GrepTool, SearchEngine};
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
@@ -333,7 +334,7 @@ pub enum ProviderHealth {
 #[async_trait]
 pub trait CapabilityProvider: Send + Sync {
     /// Stable identifier for this provider, used in diagnostics and dedup
-    /// warnings (e.g. `"builtin"`, `"mcp:linear"`).
+    /// warnings (e.g. `"builtin"`, `"mcp"`).
     fn id(&self) -> &str;
 
     /// Tools this provider offers for the given session context.
@@ -790,7 +791,8 @@ pub const SPILL_HEAD_BYTES: usize = 16_000;
 /// result: any text block over [`SPILL_THRESHOLD_BYTES`] is replaced with its
 /// HEAD (cut at a line boundary) plus a truncation notice stating the shown
 /// range and the `read artifact://<id>` handle for the full output, which is
-/// `put` into the store. Under-threshold blocks, non-text blocks, `details`,
+/// `put` into the store. Files beside the content go into the same store and are
+/// named after it. Under-threshold blocks, non-text blocks, `details`,
 /// `terminate`, and `side_effects` pass through untouched — so with the same
 /// input a small result is byte-identical to the undecorated tool.
 ///
@@ -990,6 +992,11 @@ impl AgentTool for SpillingTool {
         if result.is_bounded_by_producer() {
             return Ok(ToolExecutionResult::plain(result));
         }
+        let files = StoredFiles::put(
+            std::mem::take(&mut result.files),
+            self.inner.name(),
+            Some(&self.store),
+        );
         let oversized = result
             .content
             .iter()
@@ -1002,6 +1009,7 @@ impl AgentTool for SpillingTool {
                     return Ok(ToolExecutionResult::with_projection(result, projection));
                 }
             }
+            result.content.extend(files.notice());
             return Ok(ToolExecutionResult::plain(result));
         }
         let tool = self.inner.name().to_string();
@@ -1021,6 +1029,7 @@ impl AgentTool for SpillingTool {
                 other => other,
             })
             .collect();
+        result.content.extend(files.notice());
         if let Some(meta) = spill_meta {
             result = result.with_output_meta(meta);
         }

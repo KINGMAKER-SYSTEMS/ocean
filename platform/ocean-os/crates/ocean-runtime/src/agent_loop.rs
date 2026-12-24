@@ -22,6 +22,7 @@ use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
+use crate::tool_files::StoredFiles;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
     RetryScope, ToolSideEffect, WaitPhase,
@@ -319,8 +320,7 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     else {
         return None;
     };
-    if assistant.provider != "kimi"
-        || assistant.model != "kimi-k3"
+    if !ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
         || !assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id, name, .. }
                 if id == &result.tool_call_id && name == DYNAMIC_SEARCH_TOOL)
@@ -379,8 +379,7 @@ fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -
     else {
         return false;
     };
-    assistant.provider == "kimi"
-        && assistant.model == "kimi-k3"
+    ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
         && assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id: called_id, name: called, .. }
                 if called_id == id && called == name)
@@ -503,7 +502,7 @@ fn dynamic_declarations_for_messages(
             .position(|message| {
                 match message {
                 Message::Assistant(assistant)
-                    if assistant.provider == "kimi" && assistant.model == "kimi-k3" =>
+                    if ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model) =>
                 {
                     assistant.content.iter().any(|content| {
                         matches!(content, Content::ToolCall { name: called, .. } if called == name)
@@ -1260,7 +1259,7 @@ pub async fn run_agent_with_history(
                             } else {
                                 total_usage.total_tokens = 0;
                             }
-                            latest_context_tokens = message.usage.total_tokens;
+                            latest_context_tokens = message.context_tokens();
                             local_trim.observe(request_estimate, &message.usage);
                             // A native CLI builds its own request around the
                             // one it is given, and its usage sums several.
@@ -2252,15 +2251,18 @@ async fn run_one(
                 Ok(execution) => {
                     let (
                         AgentToolResult {
-                            content,
+                            mut content,
                             details,
                             terminate,
                             side_effects,
+                            files,
                             output,
                             ..
                         },
                         projection,
                     ) = execution.into_parts();
+                    // Only a turn without an artifact store still has files here.
+                    content.extend(StoredFiles::put(files, &name, None).notice());
                     Outcome {
                         content,
                         is_error: false,
@@ -2694,7 +2696,10 @@ impl LocalTrim {
 
     fn for_model(model: &ocean_protocol::Model) -> Self {
         Self {
-            enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
+            enabled: ocean_protocol::providers::openai::is_local_route(
+                &model.provider,
+                &model.base_url,
+            ),
             density: 1.0,
             sends_images: model.supports_images,
         }
@@ -3208,7 +3213,7 @@ const WAIT_NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// Emit [`AgentEvent::ProviderWaiting`] now and then every
 /// [`WAIT_NOTICE_INTERVAL`]; never completes, so callers race it against the
 /// wait it reports on.
-async fn announce_waiting(
+pub async fn announce_waiting(
     sink: &Option<mpsc::UnboundedSender<AgentEvent>>,
     session_id: &Option<String>,
     phase: WaitPhase,
@@ -3413,13 +3418,18 @@ mod tests {
 
     #[test]
     fn local_trim_scales_the_budget_by_the_servers_count() {
-        let model = Model::openai_compat("mesh", "glm@studio", "", 32_768, 2_048);
-        let mut trim = LocalTrim::for_model(&model);
-        // Before any sample: the plain window, the reply plus the tool schemas.
-        assert_eq!(trim.budget(&model, 3_000), (32_768, 5_048));
-        // The server counted 13,000 prompt tokens for a 10,000-token estimate.
-        trim.observe(10_000, &usage(13_000, 500));
-        assert_eq!(trim.budget(&model, 3_000), (25_206, 4_575));
+        for (provider, base_url) in [
+            ("mesh", ""),
+            ("openai-compatible", "http://192.168.1.20:8000/v1"),
+        ] {
+            let model = Model::openai_compat(provider, "glm@studio", base_url, 32_768, 2_048);
+            let mut trim = LocalTrim::for_model(&model);
+            // Before any sample: the plain window, the reply plus the tool schemas.
+            assert_eq!(trim.budget(&model, 3_000), (32_768, 5_048), "{provider}");
+            // The server counted 13,000 prompt tokens for a 10,000-token estimate.
+            trim.observe(10_000, &usage(13_000, 500));
+            assert_eq!(trim.budget(&model, 3_000), (25_206, 4_575), "{provider}");
+        }
     }
 
     #[test]
@@ -3744,6 +3754,53 @@ mod tests {
         assert!(outcome.content[0].as_text().unwrap().contains("exceeded"));
     }
 
+    #[tokio::test]
+    async fn a_file_without_an_artifact_store_is_reported_not_dropped() {
+        struct FileTool;
+
+        #[async_trait::async_trait]
+        impl AgentTool for FileTool {
+            fn name(&self) -> &str {
+                "export"
+            }
+            fn description(&self) -> &str {
+                "fixture"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({})
+            }
+            async fn execute(
+                &self,
+                _: &str,
+                _: Value,
+            ) -> std::result::Result<AgentToolResult, String> {
+                Ok(AgentToolResult {
+                    files: vec![crate::ToolFile {
+                        name: "report.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        bytes: vec![1, 2, 3],
+                    }],
+                    ..Default::default()
+                })
+            }
+        }
+
+        let outcome = run_one(
+            Some(Arc::new(FileTool)),
+            "call".into(),
+            "export".into(),
+            Value::Null,
+            &tracing::Span::none(),
+            |_, _| {},
+        )
+        .await;
+        let text = outcome.content[0].as_text().unwrap();
+        assert!(
+            text.contains("report.pdf") && text.contains("not kept"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_blank_tool_search_uses_the_users_words() {
         let tool = |name: &str, description: &str| ocean_protocol::Tool {
@@ -3910,7 +3967,7 @@ mod tests {
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
-                model: "kimi-k3".into(),
+                model: "kimi-k3.1-pro".into(),
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
@@ -4138,7 +4195,7 @@ mod tests {
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
-                model: "kimi-k3".into(),
+                model: "kimi-k3.1-pro".into(),
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
@@ -4635,6 +4692,22 @@ mod tests {
         assert!(error.to_string().contains("delegated native CLI turn"));
         assert!(error.to_string().contains("provider_round_timeout_secs"));
         assert!(events.iter().any(|event| matches!(event, AgentEvent::NativeUsage { usage, .. } if usage.input == 12 && usage.output == 3)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_native_run_total_is_not_a_context_reading() {
+        let AssistantMessageEvent::Done {
+            reason,
+            mut message,
+        } = native_done()
+        else {
+            unreachable!()
+        };
+        message.usage = usage(1_500_000, 4_000);
+        let done = AssistantMessageEvent::Done { reason, message };
+        let run = timed_native(vec![(0, done)], None, true).await.0.unwrap();
+        assert_eq!(run.usage.total_tokens, 1_504_000);
+        assert_eq!(run.context_tokens, 0);
     }
 
     #[tokio::test(start_paused = true)]

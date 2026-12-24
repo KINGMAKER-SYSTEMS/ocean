@@ -1,13 +1,16 @@
 //! Adapter for the `brave_web_search` wire format of the configured
 //! `@modelcontextprotocol/server-brave-search` integration.
 
+use std::sync::Arc;
+
 use ocean_runtime::tools::citation::SourceCitation;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
-use super::McpProvider;
-use crate::{client::McpUnavailable, jsonrpc::RpcError, transport::http_failure_status};
+use super::{send, McpServers, State, Status};
+use crate::client::{McpClient, McpUnavailable};
+use crate::{jsonrpc::RpcError, transport::http_failure_status};
 
 const REMOTE_TOOL: &str = "brave_web_search";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -29,33 +32,48 @@ pub struct BraveSearchHit {
     citation: SourceCitation,
 }
 
-impl McpProvider {
+impl McpServers {
+    /// Search with the server named `server`, waiting for it if it is still
+    /// starting.
     pub async fn brave_web_search(
         &self,
+        server: &str,
         query: &str,
         count: usize,
         deadline: Instant,
     ) -> Result<Vec<BraveSearchHit>, BraveSearchError> {
-        let client = timeout_at(deadline, self.tools.read())
-            .await
-            .map_err(|_| BraveSearchError::Unavailable)?
-            .iter()
-            .find(|tool| tool.remote_name == REMOTE_TOOL)
-            .map(|tool| tool.client.clone())
-            .ok_or(self.search_connection_error)?;
-        let response = client
-            .call_raw_tool(
-                REMOTE_TOOL,
-                json!({"query": query, "count": count}),
-                deadline,
-            )
+        let mut state = self.state(server).ok_or(BraveSearchError::Rejected)?;
+        let client = {
+            let state = timeout_at(deadline, state.wait_for(State::is_settled))
+                .await
+                .map_err(|_| BraveSearchError::Unavailable)?
+                .map_err(|_| BraveSearchError::Unavailable)?;
+            match &state.status {
+                Status::Ready(client)
+                    if state
+                        .tools()
+                        .iter()
+                        .any(|tool| tool.remote_name == REMOTE_TOOL) =>
+                {
+                    client.clone()
+                }
+                Status::Down { error, .. } => return Err(classify_mcp_error(error)),
+                Status::NeedsSignIn | Status::Off => return Err(BraveSearchError::Rejected),
+                Status::Starting | Status::Ready(_) => return Err(BraveSearchError::Unavailable),
+            }
+        };
+        let search = |client: Arc<McpClient>| async move {
+            let arguments = json!({"query": query, "count": count});
+            client.call_raw_tool(REMOTE_TOOL, arguments, deadline).await
+        };
+        let response = send(&state, server, client, deadline, search)
             .await
             .map_err(|error| classify_mcp_error(&error))?;
         parse_response(&response, count)
     }
 }
 
-pub(super) fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
+fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
     if error.is::<McpUnavailable>() {
         return BraveSearchError::Unavailable;
     }
@@ -67,12 +85,7 @@ pub(super) fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
     }
     if let Some(rpc) = error.downcast_ref::<RpcError>() {
         return match rpc.code {
-            -32603 => rpc
-                .data
-                .as_ref()
-                .and_then(|data| data.get("http_status"))
-                .and_then(Value::as_i64)
-                .map_or_else(|| classify_brave_error(&rpc.message), classify_status),
+            -32603 => classify_brave_error(&rpc.message),
             status => classify_status(status),
         };
     }
@@ -415,41 +428,24 @@ mod tests {
     }
 
     #[test]
-    fn classify_mcp_error_uses_rpc_data_http_status_before_message() {
-        let rpc = |message: &str, data: Option<Value>| {
+    fn classify_mcp_error_reads_the_message_of_an_internal_error() {
+        let rpc = |message: &str| {
             anyhow::Error::new(RpcError {
                 code: -32603,
                 message: message.to_string(),
-                data,
+                data: None,
             })
         };
-        // data.http_status wins over the message text.
         assert!(matches!(
-            classify_mcp_error(&rpc(
-                "Brave API error: 503",
-                Some(json!({"http_status": 429}))
-            )),
-            BraveSearchError::RateLimited
-        ));
-        assert!(matches!(
-            classify_mcp_error(&rpc("anything", Some(json!({"http_status": 503})))),
+            classify_mcp_error(&rpc("Brave API error: 503 Service Unavailable")),
             BraveSearchError::Unavailable
         ));
         assert!(matches!(
-            classify_mcp_error(&rpc("anything", Some(json!({"http_status": 401})))),
-            BraveSearchError::Rejected
-        ));
-        // Without data.http_status the message is classified.
-        assert!(matches!(
-            classify_mcp_error(&rpc("Brave API error: 503 Service Unavailable", None)),
-            BraveSearchError::Unavailable
-        ));
-        assert!(matches!(
-            classify_mcp_error(&rpc("Error: Rate limit exceeded", Some(json!({})))),
+            classify_mcp_error(&rpc("Error: Rate limit exceeded")),
             BraveSearchError::RateLimited
         ));
         assert!(matches!(
-            classify_mcp_error(&rpc("unknown failure", None)),
+            classify_mcp_error(&rpc("unknown failure")),
             BraveSearchError::Rejected
         ));
     }

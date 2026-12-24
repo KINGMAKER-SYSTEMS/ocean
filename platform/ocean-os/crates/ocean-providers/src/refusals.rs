@@ -200,19 +200,10 @@ impl RefusalProjection {
         account: &RefusalAccount,
         selection: &ModelSelection,
     ) -> Option<UnreadyDetails> {
-        let model = selection.model.as_str();
-        // Match the protocol model ids used by the observer.
-        let claude;
+        // The observer knows a model by the id that was sent.
         let wire_model = match selection.provider {
-            // Kimi Coding sends the selected id verbatim (see
-            // `Model::kimi_coding_k3` in ocean-agent); the resolver has already
-            // turned aliases such as `kimi-coding` into the wire id.
-            ProviderId::Mesh => mesh_wire_model(model),
-            ProviderId::ClaudeCode => {
-                claude = model.replacen("claude-code-", "claude-", 1);
-                &claude
-            }
-            _ => model,
+            ProviderId::Mesh => mesh_wire_model(&selection.model),
+            _ => &selection.model,
         };
         self.lookup(account, wire_model)
             .map(|refusal| UnreadyDetails {

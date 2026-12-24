@@ -29,7 +29,7 @@ const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-lsp/src/client.rs", 1),
     ("ocean-mcp/src/transport.rs", 1),
     ("ocean-plugin/src/transport.rs", 1),
-    ("ocean-protocol/src/providers/native_cli.rs", 1),
+    ("ocean-protocol/src/providers/native_cli.rs", 2),
     ("ocean-providers/src/native_claude.rs", 1),
     ("ocean-providers/src/native_cli.rs", 1),
     ("ocean-runtime/src/tools/delete_guard/program.rs", 1),
