@@ -1,5 +1,5 @@
 use super::*;
-use ocean_mcp::{McpServerConfig, McpTransportKind};
+use ocean_mcp::McpServerConfig;
 use ocean_protocol::{AssistantMessageEvent, StopReason, ToolResultMessage};
 use serde_json::json;
 use std::sync::Mutex;
@@ -65,7 +65,6 @@ impl Fixture {
                 std::fs::write(&reply_file, reply).unwrap();
                 McpServerConfig {
                     name: (*server).into(),
-                    transport: McpTransportKind::Stdio,
                     command: Some("/bin/sh".into()),
                     args: vec![
                         script.display().to_string(),
@@ -73,8 +72,7 @@ impl Fixture {
                         log.display().to_string(),
                         reply_file.display().to_string(),
                     ],
-                    env: Vec::new(),
-                    enabled: true,
+                    ..Default::default()
                 }
             })
             .collect();

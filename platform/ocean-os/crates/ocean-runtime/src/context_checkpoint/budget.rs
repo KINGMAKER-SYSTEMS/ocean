@@ -130,10 +130,9 @@ impl ContextHistory {
             .find_map(|(index, (message, row))| match message {
                 Message::Assistant(answer)
                     if row.is_some_and(|row| row >= since)
-                        && answer.api != "native-cli"
-                        && answer.usage.total_tokens > answer.usage.output =>
+                        && answer.context_tokens() > answer.usage.output =>
                 {
-                    let prompt = answer.usage.total_tokens - answer.usage.output;
+                    let prompt = answer.context_tokens() - answer.usage.output;
                     Some((index, prompt as usize))
                 }
                 _ => None,
@@ -151,7 +150,10 @@ mod tests {
 
     /// A Claude Haiku 5.5 turn: a budget of 90,000 tokens.
     fn config() -> AgentConfig {
-        AgentConfig::new(Model::anthropic_claude_haiku_5_5(), "test")
+        AgentConfig::new(
+            Model::claude("claude-haiku-5-5", 1_000_000, 128_000),
+            "test",
+        )
     }
 
     fn answer(api: &str, content: Content, total_tokens: u64, output: u64) -> Message {

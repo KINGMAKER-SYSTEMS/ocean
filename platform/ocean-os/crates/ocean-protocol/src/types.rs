@@ -1,18 +1,10 @@
+use ocean_providers::{
+    mesh_wire_model, model_facts, openai_uses_responses, CredentialKind, ListedModel, ModelFacts,
+    ModelSelection, ProviderId, ResolvedCredential,
+};
+pub use ocean_providers::{PromptCache, ThinkingLevel, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    #[default]
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -120,6 +112,19 @@ pub struct AssistantMessage {
     pub error_message: Option<String>,
     #[serde(default = "now_ms")]
     pub timestamp: i64,
+}
+
+impl AssistantMessage {
+    /// How full the context was after this message, or zero when nothing
+    /// measured it. A native CLI reports the sum of its own rounds, which can
+    /// be many times its window.
+    pub fn context_tokens(&self) -> u64 {
+        if self.api == "native-cli" {
+            0
+        } else {
+            self.usage.total_tokens
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +247,16 @@ pub enum AuthMethod {
     Bearer,
 }
 
+impl AuthMethod {
+    /// How `credential` is presented; without one, the way an API key is.
+    pub fn of(credential: Option<&ResolvedCredential>) -> Self {
+        match credential.map(|credential| &credential.kind) {
+            Some(CredentialKind::OAuthBearer) => Self::Bearer,
+            Some(CredentialKind::ApiKey) | None => Self::ApiKey,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
     /// Native CLI execution is disabled unless the agent checked an explicit
@@ -310,323 +325,168 @@ pub struct Model {
     pub api: String,
     pub provider: String,
     pub base_url: String,
-    pub reasoning: bool,
-    /// Whether the model's API accepts image content parts. When false the
-    /// encoders degrade `Content::Image` to a short text placeholder instead
-    /// of emitting `image_url` parts — strict text-only OpenAI-compatible
-    /// backends (DeepSeek, Kimi, MiniMax) reject unknown content variants with
-    /// a 400, which permanently bricks any session whose history contains an
-    /// image (OCEAN-386).
+    pub thinking: ThinkingLevels,
+    /// Whether the model takes pictures. When false the encoders send a short
+    /// note in the place of each one: a model that takes none answers 400, and
+    /// would do so for every later request of the same chat (OCEAN-386).
     pub supports_images: bool,
+    pub cache: PromptCache,
     pub context_window: u32,
     pub max_tokens: u32,
 }
 
+/// Whether this is a model of the K3 series on Kimi's metered API. These always
+/// think, want their earlier reasoning back and take tool declarations inside
+/// `messages`; K2.x rejects such a declaration during tokenization.
+pub fn is_kimi_k3(provider: &str, model: &str) -> bool {
+    provider == "kimi"
+        && model
+            .strip_prefix("kimi-k3")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 impl Model {
-    /// Whether this is the Kimi K3 route delegated through the Ocean hub.
+    /// Whether this is a Kimi K3 route delegated through the Ocean hub.
     pub fn supports_dynamic_tools_via_hub(&self) -> bool {
-        self.api == "ocean-hub" && self.provider == "kimi" && self.id == "kimi-k3"
+        self.api == "ocean-hub" && is_kimi_k3(&self.provider, &self.id)
     }
 
     /// Whether this exact route supports request-scoped dynamic tool
-    /// declarations. Moonshot currently exposes the message shape only on K3;
-    /// K2.x rejects it during tokenization.
+    /// declarations.
     pub fn supports_dynamic_tools(&self) -> bool {
         self.api == "openai-completions"
-            && self.provider == "kimi"
-            && self.id == "kimi-k3"
+            && is_kimi_k3(&self.provider, &self.id)
             && self.base_url.trim_end_matches('/') == "https://api.moonshot.ai/v1"
     }
 
-    /// The prompt size, in tokens, above which the whole request costs more, for
-    /// models that are priced by prompt length. Sources (read 2026-12-24):
-    /// <https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing>,
-    /// <https://developers.openai.com/api/docs/pricing> and
-    /// <https://docs.x.ai/developers/pricing>.
+    /// The prompt size, in tokens, above which the provider charges more for the
+    /// whole request.
     pub fn long_prompt_price_step(&self) -> Option<u32> {
-        match self.provider.as_str() {
-            "openai" if self.context_window == 1_050_000 => Some(272_000),
-            "xai" => Some(200_000),
-            _ if self.id.ends_with("haiku-5-5") => Some(100_000),
-            _ => None,
-        }
+        let price = model_facts(&self.provider, &self.id).price?;
+        Some(price.long_prompt?.above)
     }
 
-    /// Anthropic Claude Sonnet 5 — current Sonnet generation. Verified live
-    /// against api.anthropic.com (2026-07-08): the undated id is recognized on
-    /// both API-key and Claude-subscription OAuth auth.
-    /// Kimi CODING SUBSCRIPTION K3 — the "kimi code" plan model, spoken over the
-    /// Anthropic Messages wire at api.kimi.com/coding (verified live). Uses the
-    /// anthropic-messages path so it reuses Ocean's Claude request/stream/thinking
-    /// handling; auth is x-api-key with the subscription key (TASK-19).
-    pub fn kimi_coding_k3(
+    /// A model on the wire of `api`, with what `ocean-providers` knows about it.
+    fn new(
+        api: &str,
+        provider: impl Into<String>,
+        id: impl Into<String>,
         base_url: impl Into<String>,
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        Self {
-            id: "k3.1-pro".into(),
-            name: "Kimi K3.1 Pro (coding plan)".into(),
-            api: "anthropic-messages".into(),
-            provider: "kimi-coding".into(),
-            base_url: base_url.into(),
-            reasoning: true,
-            supports_images: true,
-            context_window,
-            max_tokens,
-        }
-    }
-
-    pub fn anthropic_claude_sonnet_5() -> Self {
-        Self {
-            id: "claude-sonnet-5".into(),
-            name: "Claude Sonnet 5".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    pub fn anthropic_claude_opus_5_6() -> Self {
-        Self {
-            id: "claude-opus-5-6".into(),
-            name: "Claude Opus 5.6".into(),
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-            ..Self::anthropic_claude_opus_5()
-        }
-    }
-
-    pub fn anthropic_claude_sonnet_5_6() -> Self {
-        Self {
-            id: "claude-sonnet-5-6".into(),
-            name: "Claude Sonnet 5.6".into(),
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-            ..Self::anthropic_claude_sonnet_5()
-        }
-    }
-
-    pub fn anthropic_claude_opus_5_5() -> Self {
-        Self {
-            id: "claude-opus-5-5".into(),
-            name: "Claude Opus 5.5".into(),
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-            ..Self::anthropic_claude_opus_5()
-        }
-    }
-
-    pub fn anthropic_claude_sonnet_5_5() -> Self {
-        Self {
-            id: "claude-sonnet-5-5".into(),
-            name: "Claude Sonnet 5.5".into(),
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-            ..Self::anthropic_claude_sonnet_5()
-        }
-    }
-
-    /// Anthropic Claude Opus 5 — current Opus generation (2026-07 release).
-    pub fn anthropic_claude_opus_5() -> Self {
-        Self {
-            id: "claude-opus-5".into(),
-            name: "Claude Opus 5".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    /// Anthropic Claude Opus 4.8 — previous Opus generation (retired from the
-    /// menu at the Opus 5 release; stays routable for pinned sessions).
-    pub fn anthropic_claude_opus_4_8() -> Self {
-        Self {
-            id: "claude-opus-4-8".into(),
-            name: "Claude Opus 4.8".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    /// Anthropic Claude Haiku 4.5 — current Haiku generation (verified
-    /// 2026-07-08; the undated alias resolves).
-    pub fn anthropic_claude_haiku_4_5() -> Self {
-        Self {
-            id: "claude-haiku-4-5".into(),
-            name: "Claude Haiku 4.5".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    /// Anthropic Claude Fable 5.2 (2026-11). 1M input / 128K output, adaptive
-    /// thinking only (rejects `disabled` and `temperature`; verified live).
-    pub fn anthropic_claude_fable_5_2() -> Self {
-        Self {
-            id: "claude-fable-5-2".into(),
-            name: "Claude Fable 5.2".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-        }
-    }
-
-    /// Anthropic Claude Haiku 5.5 (2026-10). 1M input / 128K output, adaptive
-    /// thinking that can be disabled (verified live 2026-11-13).
-    pub fn anthropic_claude_haiku_5_5() -> Self {
-        Self {
-            id: "claude-haiku-5-5".into(),
-            name: "Claude Haiku 5.5".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-        }
-    }
-
-    /// Anthropic Claude Fable 5.1 — demanding reasoning and long-horizon
-    /// agentic work, with the current 1M input / 128K output limits.
-    pub fn anthropic_claude_fable_5_1() -> Self {
-        Self {
-            id: "claude-fable-5-1".into(),
-            name: "Claude Fable 5.1".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 1_000_000,
-            max_tokens: 128_000,
-        }
-    }
-
-    /// Anthropic Claude Fable 5 (legacy; retained for pinned sessions).
-    pub fn anthropic_claude_fable_5() -> Self {
-        Self {
-            id: "claude-fable-5".into(),
-            name: "Claude Fable 5".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    /// Anthropic Claude Sonnet 4.6 (LEGACY — kept so sessions pinned to the
-    /// old id still resolve; not in the public model menu).
-    pub fn anthropic_claude_sonnet_4_6() -> Self {
-        Self {
-            id: "claude-sonnet-4-6".into(),
-            name: "Claude Sonnet 4.6".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 8_192,
-        }
-    }
-
-    pub fn anthropic_claude_opus_4_7() -> Self {
-        Self {
-            id: "claude-opus-4-7".into(),
-            name: "Claude Opus 4.7".into(),
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 200_000,
-            max_tokens: 8_192,
-        }
-    }
-
-    pub fn openai_gpt_4o_mini() -> Self {
-        Self {
-            id: "gpt-4o-mini".into(),
-            name: "GPT-4o mini".into(),
-            api: "openai-completions".into(),
-            provider: "openai".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            reasoning: false,
-            supports_images: true,
-            context_window: 128_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    pub fn openai_gpt_4o() -> Self {
-        Self {
-            id: "gpt-4o".into(),
-            name: "GPT-4o".into(),
-            api: "openai-completions".into(),
-            provider: "openai".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            reasoning: false,
-            supports_images: true,
-            context_window: 128_000,
-            max_tokens: 16_384,
-        }
-    }
-
-    /// Any current Gemini id on the v1beta generativelanguage surface.
-    pub fn gemini(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
-        let id = id.into();
+        let (provider, id) = (provider.into(), id.into());
+        let facts = model_facts(&provider, &id);
         Self {
             name: id.clone(),
             id,
-            api: "google-generative-ai".into(),
-            provider: "google".into(),
-            base_url: "https://generativelanguage.googleapis.com".into(),
-            reasoning: false,
-            supports_images: true,
+            api: api.into(),
+            provider,
+            base_url: base_url.into(),
+            thinking: facts.thinking,
+            supports_images: facts.images,
+            cache: facts.cache,
             context_window,
             max_tokens,
         }
     }
 
-    pub fn gemini_2_0_flash() -> Self {
+    /// The model that a route selects, on the wire that its provider speaks.
+    pub fn from_selection(selection: &ModelSelection) -> Self {
+        let provider = selection.provider.as_str();
+        let id = selection.model.as_str();
+        let base_url = selection.base_url.as_str();
+        let (window, reply) = (selection.context_window, selection.max_output_tokens);
+        let model = match selection.provider {
+            ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
+                Self::new("native-cli", provider, id, base_url, window, reply)
+            }
+            ProviderId::OpenAiCodex => Self::codex(id, window, reply),
+            // A ChatGPT plan speaks as OpenAI but has models of its own.
+            ProviderId::OpenAiChatGpt => Self {
+                provider: "openai".into(),
+                ..Self::new("openai-responses", provider, id, base_url, window, reply)
+            },
+            ProviderId::OpenAi if openai_uses_responses(id) => {
+                Self::openai_responses(id, base_url, window, reply)
+            }
+            ProviderId::KimiCoding => Self::kimi_coding(id, base_url, window, reply),
+            ProviderId::Anthropic | ProviderId::ClaudeCode => Self::claude(id, window, reply),
+            ProviderId::Google => Self::gemini(id, window, reply),
+            // The selection keeps `@<peer>` in its model id; the peer is sent the
+            // model's own name.
+            ProviderId::Mesh => {
+                Self::openai_compat(provider, mesh_wire_model(id), base_url, window, reply)
+            }
+            ProviderId::DeepSeek
+            | ProviderId::Fake
+            | ProviderId::Glm
+            | ProviderId::Kimi
+            | ProviderId::LlamaCpp
+            | ProviderId::MiniMax
+            | ProviderId::Ollama
+            | ProviderId::OpenAi
+            | ProviderId::OpenAiCompatible
+            | ProviderId::Xai => Self::openai_compat(provider, id, base_url, window, reply),
+        };
         Self {
-            id: "gemini-2.0-flash".into(),
-            name: "Gemini 2.0 Flash".into(),
-            api: "google-generative-ai".into(),
-            provider: "google".into(),
-            base_url: "https://generativelanguage.googleapis.com".into(),
-            reasoning: false,
-            supports_images: true,
-            context_window: 1_000_000,
-            max_tokens: 8_192,
+            base_url: base_url.into(),
+            ..model
         }
+    }
+
+    /// Put what the route's own server lists about this model in the place of
+    /// what Ocean assumed.
+    pub fn apply(&mut self, listed: &ListedModel) {
+        let facts = ModelFacts {
+            context_window: self.context_window,
+            max_output_tokens: self.max_tokens,
+            thinking: self.thinking,
+            images: self.supports_images,
+            cache: self.cache,
+            price: None,
+        }
+        .listed_as(listed);
+        self.context_window = facts.context_window;
+        self.max_tokens = facts.max_output_tokens;
+        self.thinking = facts.thinking;
+        self.supports_images = facts.images;
+    }
+
+    /// A model of the Kimi Code plan, spoken over the Anthropic Messages wire at
+    /// api.kimi.com/coding. It reuses Ocean's Claude request/stream/thinking
+    /// handling; auth is x-api-key with the subscription key (TASK-19).
+    pub fn kimi_coding(
+        id: impl Into<String>,
+        base_url: impl Into<String>,
+        context_window: u32,
+        max_tokens: u32,
+    ) -> Self {
+        let api = "anthropic-messages";
+        Self::new(api, "kimi-coding", id, base_url, context_window, max_tokens)
+    }
+
+    /// A Claude model on the Messages API.
+    pub fn claude(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
+        let base_url = "https://api.anthropic.com";
+        let api = "anthropic-messages";
+        Self::new(api, "anthropic", id, base_url, context_window, max_tokens)
+    }
+
+    pub fn anthropic_claude_sonnet_4_6() -> Self {
+        Self::claude("claude-sonnet-4-6", 1_000_000, 128_000)
+    }
+
+    pub fn openai_gpt_4o_mini() -> Self {
+        let base_url = "https://api.openai.com/v1";
+        Self::openai_compat("openai", "gpt-4o-mini", base_url, 128_000, 16_384)
+    }
+
+    /// Any Gemini id on the v1beta generativelanguage surface.
+    pub fn gemini(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
+        let base_url = "https://generativelanguage.googleapis.com";
+        let api = "google-generative-ai";
+        Self::new(api, "google", id, base_url, context_window, max_tokens)
     }
 
     /// Official OpenAI Responses API authenticated by an API key.
@@ -636,35 +496,23 @@ impl Model {
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "openai-responses".into(),
-            provider: "openai".into(),
-            base_url: base_url.into(),
-            reasoning: true,
-            supports_images: true,
-            context_window,
-            max_tokens,
-        }
+        let api = "openai-responses";
+        Self::new(api, "openai", id, base_url, context_window, max_tokens)
     }
 
     /// Codex (Responses API) over a ChatGPT/Codex OAuth subscription token.
-    /// Used for `gpt-5.x` driven without an API key.
+    /// Used for the GPT models that run without an API key.
     pub fn codex(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
+        let base_url = "https://chatgpt.com/backend-api/codex";
+        let api = "codex-responses";
+        Self::new(
+            api,
+            "openai-codex",
             id,
-            api: "codex-responses".into(),
-            provider: "openai-codex".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            reasoning: true,
-            supports_images: true,
+            base_url,
             context_window,
             max_tokens,
-        }
+        )
     }
 
     /// OpenAI-compatible passthrough: any provider whose API matches OpenAI Chat
@@ -678,22 +526,8 @@ impl Model {
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "openai-completions".into(),
-            provider: provider.into(),
-            base_url: base_url.into(),
-            reasoning: false,
-            // Text-only by default: the compat lane serves DeepSeek / Kimi /
-            // MiniMax / custom gateways, none of which take image parts. A
-            // caller that KNOWS its compat endpoint is vision-capable flips
-            // this after construction.
-            supports_images: false,
-            context_window,
-            max_tokens,
-        }
+        let api = "openai-completions";
+        Self::new(api, provider, id, base_url, context_window, max_tokens)
     }
 }
 
@@ -772,23 +606,16 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
-    fn long_prompt_price_step_follows_the_route_and_the_model() {
-        let compat = |provider, window| {
-            Model::openai_compat(provider, "m", "http://localhost", window, 8_000)
+    fn long_prompt_price_step_comes_from_the_price_of_the_model() {
+        let step = |provider: &str, id: &str| {
+            Model::openai_compat(provider, id, "http://localhost", 1_000_000, 8_000)
                 .long_prompt_price_step()
         };
-        assert_eq!(compat("openai", 1_050_000), Some(272_000));
-        assert_eq!(compat("openai", 128_000), None);
-        assert_eq!(compat("openai-codex", 1_050_000), None, "a plan");
-        assert_eq!(compat("xai", 500_000), Some(200_000));
-        assert_eq!(
-            Model::anthropic_claude_haiku_5_5().long_prompt_price_step(),
-            Some(100_000)
-        );
-        assert_eq!(
-            Model::anthropic_claude_haiku_4_5().long_prompt_price_step(),
-            None
-        );
+        assert_eq!(step("openai", "gpt-6.3-astra"), Some(272_000));
+        assert_eq!(step("xai", "grok-4.7"), Some(199_999));
+        assert_eq!(step("anthropic", "claude-haiku-5-5"), Some(100_000));
+        assert_eq!(step("anthropic", "claude-haiku-4-5"), None);
+        assert_eq!(step("ollama", "a-local-model"), None);
     }
 
     #[test]
@@ -809,29 +636,232 @@ mod tests {
     }
 
     #[test]
-    fn supports_dynamic_tools_via_hub_requires_exact_kimi_k3_route() {
+    fn supports_dynamic_tools_via_hub_requires_a_kimi_k3_route() {
         for (api, provider, id, expected) in [
             ("ocean-hub", "kimi", "kimi-k3", true),
+            ("ocean-hub", "kimi", "kimi-k3.1-pro", true),
+            ("ocean-hub", "kimi", "kimi-k3.1-pro-highspeed", true),
+            ("ocean-hub", "kimi", "kimi-k30", false),
             ("ocean-hub", "kimi", "kimi-k2.5", false),
             ("ocean-hub", "moonshot", "kimi-k3", false),
             ("openai-completions", "kimi", "kimi-k3", false),
         ] {
             let model = Model {
                 api: api.into(),
-                provider: provider.into(),
-                id: id.into(),
-                name: String::new(),
-                base_url: String::new(),
-                reasoning: false,
-                supports_images: false,
-                context_window: 0,
-                max_tokens: 0,
+                ..Model::openai_compat(provider, id, "", 0, 0)
             };
             assert_eq!(
                 model.supports_dynamic_tools_via_hub(),
                 expected,
                 "{api}/{provider}/{id}"
             );
+        }
+    }
+
+    /// The selection of `spec`, with an address and limits that are only its own.
+    fn selection(spec: &str) -> ModelSelection {
+        let env = ocean_providers::ProviderEnv {
+            vars: [
+                ("OCEAN_MODEL", spec),
+                ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("OCEAN_MESH_PEERS", "studio=http://127.0.0.1:9/v1"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+            ..Default::default()
+        };
+        ModelSelection {
+            base_url: "http://route.example/v1".into(),
+            context_window: 456,
+            max_output_tokens: 78,
+            ..ocean_providers::resolve_model_selection(&env).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_route_speaks_the_wire_of_its_provider() {
+        const CHAT: &str = "openai-completions";
+        const RESPONSES: &str = "openai-responses";
+        const MESSAGES: &str = "anthropic-messages";
+        const NATIVE: &str = "native-cli";
+        for (spec, api, provider, id) in [
+            (
+                "anthropic/claude-opus-5-6",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-5-6",
+            ),
+            (
+                "claude-code/claude-haiku-5-5",
+                MESSAGES,
+                "anthropic",
+                "claude-haiku-5-5",
+            ),
+            // A model that is newer than this build.
+            (
+                "anthropic/claude-opus-7",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-7",
+            ),
+            // Sessions still hold these older names, which the API does not know.
+            (
+                "claude-code-fable-5",
+                MESSAGES,
+                "anthropic",
+                "claude-fable-5",
+            ),
+            (
+                "claude-code/claude-code-opus-5",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-5",
+            ),
+            ("kimi-coding/k3.1-pro", MESSAGES, "kimi-coding", "k3.1-pro"),
+            (
+                "google/gemini-4-neon",
+                "google-generative-ai",
+                "google",
+                "gemini-4-neon",
+            ),
+            (
+                "openai-codex/gpt-6.2-sol",
+                "codex-responses",
+                "openai-codex",
+                "gpt-6.2-sol",
+            ),
+            (
+                "openai-chatgpt/gpt-6.2-sol",
+                RESPONSES,
+                "openai",
+                "gpt-6.2-sol",
+            ),
+            ("openai/gpt-5.5", RESPONSES, "openai", "gpt-5.5"),
+            ("openai/gpt-4o", CHAT, "openai", "gpt-4o"),
+            (
+                "deepseek/deepseek-flash",
+                CHAT,
+                "deepseek",
+                "deepseek-flash",
+            ),
+            ("glm/glm-4.6", CHAT, "glm", "glm-4.6"),
+            ("kimi/kimi-k3", CHAT, "kimi", "kimi-k3"),
+            ("minimax/MiniMax-M4", CHAT, "minimax", "MiniMax-M4"),
+            ("xai/grok-4.7", CHAT, "xai", "grok-4.7"),
+            ("ollama/qwen4:35b", CHAT, "ollama", "qwen4:35b"),
+            ("llama-cpp/model", CHAT, "llama-cpp", "model"),
+            ("mesh/qwen4:35b@studio", CHAT, "mesh", "qwen4:35b"),
+            (
+                "openai-compatible/vendor/model",
+                CHAT,
+                "openai-compatible",
+                "vendor/model",
+            ),
+            ("fake-ok", CHAT, "fake", "fake-ok"),
+            ("grok/grok-4.6", NATIVE, "grok", "grok-4.6"),
+            ("cursor/auto", NATIVE, "cursor", "auto"),
+            ("antigravity", NATIVE, "antigravity", "auto"),
+            (
+                "antigravity/gemini-4-hydrogen-medium",
+                NATIVE,
+                "antigravity",
+                "gemini-4-hydrogen-medium",
+            ),
+        ] {
+            let model = Model::from_selection(&selection(spec));
+            assert_eq!(
+                (&*model.api, &*model.provider, &*model.id, &*model.base_url),
+                (api, provider, id, "http://route.example/v1"),
+                "{spec}"
+            );
+            assert_eq!(
+                (model.context_window, model.max_tokens),
+                (456, 78),
+                "{spec}"
+            );
+        }
+    }
+
+    /// The picker offers what the table has for a route, so the model on the wire
+    /// needs the same.
+    #[test]
+    fn a_model_has_the_facts_of_its_route() {
+        let routes = ocean_providers::model_routes();
+        let unnamed = [
+            "anthropic/claude-opus-7",
+            "openai/gpt-9",
+            "openai/gpt-next",
+            "openai-chatgpt/gpt-next",
+            "openai-codex/gpt-next",
+            "kimi/kimi-k4",
+            "ollama/qwen4:35b",
+            "mesh/qwen4:35b@studio",
+        ];
+        for spec in routes.iter().map(|route| &*route.id).chain(unnamed) {
+            let selection = selection(spec);
+            let facts = model_facts(selection.provider.as_str(), &selection.model);
+            let model = Model::from_selection(&selection);
+            assert_eq!(
+                (model.thinking, model.supports_images, model.cache),
+                (facts.thinking, facts.images, facts.cache),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_server_lists_replaces_what_ocean_assumed() {
+        let mut model = Model::from_selection(&selection("openai-compatible/vendor/model"));
+        let facts = |model: &Model| {
+            let limits = (model.context_window, model.max_tokens);
+            (limits, model.thinking, model.supports_images)
+        };
+        model.apply(&ListedModel::default());
+        assert_eq!(facts(&model), ((456, 78), ThinkingLevels::default(), false));
+        let thinking = ThinkingLevels::new(&[ThinkingLevel::Low, ThinkingLevel::High]);
+        model.apply(&ListedModel {
+            context_window: Some(32_768),
+            longest_reply: Some(50),
+            images: Some(true),
+            thinking: Some(thinking),
+            price: None,
+        });
+        assert_eq!(facts(&model), ((32_768, 50), thinking, true));
+    }
+
+    #[test]
+    fn only_a_login_is_a_bearer_token() {
+        let credential = |kind| ResolvedCredential {
+            secret: ocean_providers::SecretString::new("secret").unwrap(),
+            source: ocean_providers::CredentialSource::OceanAuthFile {
+                path: "auth.json".into(),
+            },
+            kind,
+        };
+        let login = credential(CredentialKind::OAuthBearer);
+        let key = credential(CredentialKind::ApiKey);
+        assert_eq!(AuthMethod::of(Some(&login)), AuthMethod::Bearer);
+        assert_eq!(AuthMethod::of(Some(&key)), AuthMethod::ApiKey);
+        assert_eq!(AuthMethod::of(None), AuthMethod::ApiKey);
+    }
+
+    #[test]
+    fn a_native_cli_total_is_no_reading_of_the_context() {
+        for (api, expected) in [("anthropic", 900_000), ("native-cli", 0)] {
+            let message = AssistantMessage {
+                content: Vec::new(),
+                api: api.into(),
+                provider: String::new(),
+                model: String::new(),
+                usage: Usage {
+                    total_tokens: 900_000,
+                    ..Default::default()
+                },
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: 0,
+            };
+            assert_eq!(message.context_tokens(), expected, "{api}");
         }
     }
 
@@ -958,27 +988,11 @@ mod tests {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Off);
         assert_eq!(AuthMethod::default(), AuthMethod::ApiKey);
         assert!(now_ms() > 0);
-        let kimi_coding = Model::kimi_coding_k3("https://example.com/coding", 123, 45);
-        assert_eq!(
-            (
-                kimi_coding.id.as_str(),
-                kimi_coding.provider.as_str(),
-                kimi_coding.api.as_str(),
-                kimi_coding.base_url.as_str(),
-                kimi_coding.context_window,
-                kimi_coding.max_tokens,
-            ),
-            (
-                "k3.1-pro",
-                "kimi-coding",
-                "anthropic-messages",
-                "https://example.com/coding",
-                123,
-                45
-            )
-        );
+        for id in ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
+            let model = Model::openai_compat("kimi", id, "https://api.moonshot.ai/v1", 1, 1);
+            assert!(model.supports_dynamic_tools(), "{id}");
+        }
         let kimi = Model::openai_compat("kimi", "kimi-k3", "https://api.moonshot.ai/v1", 1, 1);
-        assert!(kimi.supports_dynamic_tools());
         for (mut model, field, value) in [
             (kimi.clone(), "base_url", "https://example.com/v1"),
             (kimi.clone(), "api", "other-api"),
@@ -992,113 +1006,11 @@ mod tests {
             }
             assert!(!model.supports_dynamic_tools(), "{field}");
         }
-        assert!(!Model {
-            id: "kimi-k2".into(),
-            ..kimi.clone()
+        for id in ["kimi-k2.6", "kimi-k30"] {
+            let id = id.into();
+            let model = Model { id, ..kimi.clone() };
+            assert!(!model.supports_dynamic_tools(), "{}", model.id);
         }
-        .supports_dynamic_tools());
-        let gemini = Model::gemini("gem-custom", 123, 45);
-        assert_eq!(
-            (
-                gemini.api.as_str(),
-                gemini.provider.as_str(),
-                gemini.id.as_str(),
-                gemini.context_window,
-                gemini.max_tokens
-            ),
-            ("google-generative-ai", "google", "gem-custom", 123, 45)
-        );
-        let codex = Model::codex("codex-custom", 456, 78);
-        assert_eq!(
-            (
-                codex.api.as_str(),
-                codex.provider.as_str(),
-                codex.id.as_str(),
-                codex.context_window,
-                codex.max_tokens
-            ),
-            ("codex-responses", "openai-codex", "codex-custom", 456, 78)
-        );
-        let compat = Model::openai_compat("vendor", "model-x", "https://example.com/v1", 789, 12);
-        assert_eq!(
-            (
-                compat.api.as_str(),
-                compat.provider.as_str(),
-                compat.id.as_str(),
-                compat.base_url.as_str(),
-                compat.context_window,
-                compat.max_tokens
-            ),
-            (
-                "openai-completions",
-                "vendor",
-                "model-x",
-                "https://example.com/v1",
-                789,
-                12
-            )
-        );
-        let gemini_flash = Model::gemini_2_0_flash();
-        assert_eq!(
-            (
-                gemini_flash.id.as_str(),
-                gemini_flash.api.as_str(),
-                gemini_flash.provider.as_str()
-            ),
-            ("gemini-2.0-flash", "google-generative-ai", "google")
-        );
-        assert_eq!(Model::openai_gpt_4o().api, "openai-completions");
-        assert_eq!(Model::openai_gpt_4o_mini().api, "openai-completions");
-        let responses =
-            Model::openai_responses("resp-custom", "https://api.openai.com/v1", 321, 54);
-        assert_eq!(
-            (
-                responses.api.as_str(),
-                responses.provider.as_str(),
-                responses.id.as_str(),
-                responses.base_url.as_str(),
-                responses.context_window,
-                responses.max_tokens
-            ),
-            (
-                "openai-responses",
-                "openai",
-                "resp-custom",
-                "https://api.openai.com/v1",
-                321,
-                54
-            )
-        );
-        assert_eq!(Model::anthropic_claude_sonnet_5().api, "anthropic-messages");
-        assert_eq!(Model::anthropic_claude_opus_5_5().api, "anthropic-messages");
-        assert_eq!(
-            Model::anthropic_claude_sonnet_5_5().api,
-            "anthropic-messages"
-        );
-        assert_eq!(Model::anthropic_claude_opus_5().api, "anthropic-messages");
-        assert_eq!(Model::anthropic_claude_opus_4_8().api, "anthropic-messages");
-        assert_eq!(
-            Model::anthropic_claude_haiku_4_5().api,
-            "anthropic-messages"
-        );
-        assert_eq!(
-            Model::anthropic_claude_fable_5_2().api,
-            "anthropic-messages"
-        );
-        assert_eq!(
-            Model::anthropic_claude_haiku_5_5().api,
-            "anthropic-messages"
-        );
-        assert_eq!(
-            Model::anthropic_claude_fable_5_1().api,
-            "anthropic-messages"
-        );
-        assert_eq!(Model::anthropic_claude_fable_5().api, "anthropic-messages");
-        assert_eq!(
-            Model::anthropic_claude_sonnet_4_6().api,
-            "anthropic-messages"
-        );
-        assert_eq!(Model::anthropic_claude_opus_4_7().api, "anthropic-messages");
         assert!(
             matches!(Message::user_text("hello"), Message::User { content, .. } if content == vec![Content::text("hello")])
         );

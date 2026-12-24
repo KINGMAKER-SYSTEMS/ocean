@@ -79,6 +79,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `tools::read::tests`, `capability::session_store_tests`, `output_economy::tests`;
   text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`
   (m2a pins the #520 byte envelope for a bash with no artifact store).
+- `AgentToolResult.files` holds files a tool returned beside its content.
+  `SpillingTool` puts their bytes into the session's artifact store and adds one
+  line per file with its `artifact://` address; without a store, or when the file
+  was pushed out again, the line says that it was not kept. `src/tool_files.rs`
+  owns this and reduces the foreign file name to a label. Tests: `--lib
+  tool_files` and `--test artifact_spill_wiring files_beside`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
@@ -407,9 +413,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   When `query` is missing or blank, search the newest user message instead,
   with the tools it names first; the result says so in `note` and never copies
   the message. Only already permitted tools can match.
-- Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
-  the synthetic permission-free `search_tools` globally and return at most eight
-  deterministic matches per search. Durable search results persist names only;
+- Turns on a model of the `kimi` K3 series use bounded dynamic tool discovery:
+  expose only the synthetic permission-free `search_tools` globally and return at
+  most eight deterministic matches per search. Durable search results persist
+  names only;
   every run starts by reconstructing up to sixteen loaded definitions / 512 KiB
   from session transcript truth and then pins activations for that run. Retain
   each search epoch as a separate declaration after its result and before later

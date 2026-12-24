@@ -18,12 +18,12 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, refuses_request, states_nothing};
-use crate::providers::Provider;
+use crate::providers::{effort_name, stable_session_id, thinking_level, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Usage,
+    StreamOptions, Usage,
 };
 
 /// Prefix marking a `thinking_signature` that carries a verbatim Responses API
@@ -86,6 +86,18 @@ impl Default for CodexProvider {
     }
 }
 
+/// Assistant text as a `message` item. `phase` tells the model whether it reads
+/// a note from the middle of a turn or a finished answer; without it a note can
+/// pass for the answer and the model stops too early.
+fn assistant_message(text: &str, phase: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "phase": phase,
+        "content": [{"type": "output_text", "text": text}],
+    })
+}
+
 /// Build the Responses API `input` array from Ocean messages.
 ///
 /// - user/assistant text → `message` items with typed content parts
@@ -115,6 +127,15 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                 }));
             }
             Message::Assistant(a) => {
+                let calls_tools = a
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, Content::ToolCall { .. }));
+                let phase = if a.stop_reason == StopReason::Stop && !calls_tools {
+                    "final_answer"
+                } else {
+                    "commentary"
+                };
                 let mut text = String::new();
                 for (i, c) in a.content.iter().enumerate() {
                     match c {
@@ -128,12 +149,8 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                             // Flush any accumulated text as its own message item
                             // ahead of the call, preserving order.
                             if !text.is_empty() {
-                                out.push(json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": [{"type": "output_text", "text": text}],
-                                }));
-                                text = String::new();
+                                out.push(assistant_message(&text, phase));
+                                text.clear();
                             }
                             out.push(json!({
                                 "type": "function_call",
@@ -166,12 +183,8 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                                 continue;
                             }
                             if !text.is_empty() {
-                                out.push(json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": [{"type": "output_text", "text": text}],
-                                }));
-                                text = String::new();
+                                out.push(assistant_message(&text, phase));
+                                text.clear();
                             }
                             match serde_json::from_str::<Value>(&sig[REASONING_ITEM_MARKER.len()..])
                             {
@@ -194,11 +207,7 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                     }
                 }
                 if !text.is_empty() {
-                    out.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
-                    }));
+                    out.push(assistant_message(&text, phase));
                 }
             }
             Message::ToolResult(tr) => {
@@ -245,41 +254,13 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
     out
 }
 
-fn reasoning_effort(model: &str, level: ThinkingLevel) -> Option<&'static str> {
-    let always_thinks = matches!(
-        model,
-        "gpt-6.3-astra"
-            | "gpt-6.2-sol"
-            | "gpt-6.2-astra"
-            | "gpt-reserve"
-            | "codex-auto-review"
-            | "gpt-6-astra"
-            | "gpt-6.1-sol"
-    );
-    if always_thinks || model.starts_with("gpt-6") || model.starts_with("gpt-5.6") {
-        return Some(match level {
-            ThinkingLevel::Off if always_thinks => "low",
-            ThinkingLevel::Off => "none",
-            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High => "high",
-            ThinkingLevel::Xhigh => "xhigh",
-            ThinkingLevel::Max => "max",
-        });
-    }
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal"),
-        ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
-    }
-}
-
 /// Record the usage carried by a terminal Responses envelope
 /// (`response.completed`, or `response.incomplete` for a length cap). An
 /// envelope without usage leaves the running figures untouched.
 fn apply_terminal_usage(usage: &mut Usage, envelope: Value) {
+    if let Some(reasons) = withheld_reasoning(&envelope) {
+        tracing::warn!(reasons, "the model did not get back all of its reasoning");
+    }
     let Ok(event) = serde_json::from_value::<CompletedEvent>(envelope) else {
         return;
     };
@@ -295,10 +276,23 @@ fn apply_terminal_usage(usage: &mut Usage, envelope: Value) {
     };
     if let Some(details) = reported.input_tokens_details {
         usage.cache_read = details.cached_tokens;
+        usage.cache_write = details.cache_write_tokens;
     }
     if let Some(details) = reported.output_tokens_details {
         usage.reasoning = details.reasoning_tokens;
     }
+}
+
+/// Why the provider withheld replayed reasoning items from the model, such as
+/// `prefix_mismatch` after a change to earlier history. Nothing else in the
+/// answer says so.
+fn withheld_reasoning(envelope: &Value) -> Option<String> {
+    let reasons: Vec<&str> = envelope["response"]["input_transformations"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| item["reason"].as_str())
+        .collect();
+    (!reasons.is_empty()).then(|| reasons.join(", "))
 }
 
 /// Pull `response.incomplete_details.reason` out of a `response.incomplete` SSE
@@ -324,10 +318,6 @@ fn incomplete_is_length_cap(reason: Option<&str>) -> bool {
     reason == Some("max_output_tokens")
 }
 
-fn stable_session_id(options: &StreamOptions) -> Option<&str> {
-    options.session_id.as_deref().filter(|id| !id.is_empty())
-}
-
 fn request_session_id(options: &StreamOptions) -> String {
     stable_session_id(options)
         .map(str::to_owned)
@@ -343,18 +333,32 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     // providers (openai.rs, anthropic, google.rs) never set this field and so ride
     // their API default; omitting it here restores parity — Codex now allows
     // parallel tool calls like the rest.
+    let mut input = convert_input(
+        &context.messages,
+        (model.api == "openai-responses").then_some((model.api.as_str(), model.provider.as_str())),
+    );
+    // The system prompt opens the conversation as a developer message, the way
+    // the Codex client sends it. From GPT-6.2 on, top-level `instructions` are
+    // placed after the whole conversation and billed uncached every round.
+    if let Some(prompt) = &context.system_prompt {
+        input.insert(
+            0,
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": prompt}],
+            }),
+        );
+    }
     let mut body = json!({
         "model": model.id,
-        "input": convert_input(&context.messages, (model.api == "openai-responses").then_some((model.api.as_str(), model.provider.as_str()))),
+        "input": input,
         "tool_choice": context.tool_choice.as_str(),
         "store": false,
         "stream": true,
     });
     if let Some(session_id) = stable_session_id(options) {
         body["prompt_cache_key"] = json!(session_id);
-    }
-    if let Some(sp) = &context.system_prompt {
-        body["instructions"] = json!(sp);
     }
     if !context.tools.is_empty() {
         let tools: Vec<Value> = context
@@ -377,10 +381,8 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     // needs the encrypted item back on the NEXT turn to keep tool calling
     // coherent (see REASONING_ITEM_MARKER).
     body["include"] = json!(["reasoning.encrypted_content"]);
-    if let Some(level) = options.reasoning {
-        if let Some(effort) = reasoning_effort(&model.id, level) {
-            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
-        }
+    if let Some(level) = thinking_level(model, options) {
+        body["reasoning"] = json!({"effort": effort_name(level), "summary": "auto"});
     }
     // OCEAN-176: Codex speaks the OpenAI Responses API, whose output cap is the
     // top-level `max_output_tokens` (NOT Chat-Completions `max_tokens` /
@@ -468,6 +470,8 @@ struct ResponsesUsage {
 struct InputTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
 }
 
 #[derive(Deserialize, Default)]
@@ -964,7 +968,7 @@ impl Provider for CodexProvider {
                 let value: Value = match serde_json::from_str(&ev.data) {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::debug!(error = %e, "skipping unparseable Codex SSE frame");
+                        tracing::warn!(error = %e, "skipping unparseable Codex SSE frame");
                         continue;
                     }
                 };
@@ -1105,6 +1109,7 @@ impl Provider for CodexProvider {
                     }
                     "response.completed" => {
                         apply_terminal_usage(&mut usage, value);
+                        crate::http::read_to_end(sse);
                         saw_terminal = true;
                         break;
                     }
@@ -1149,6 +1154,7 @@ impl Provider for CodexProvider {
                             // reported zero tokens for the most expensive rounds.
                             apply_terminal_usage(&mut usage, value);
                             stop = StopReason::Length;
+                            crate::http::read_to_end(sse);
                             saw_terminal = true;
                             break;
                         }
@@ -1296,7 +1302,7 @@ impl Provider for CodexProvider {
             }
             let salvage_base = pieces.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
             for (i, (name, arguments)) in salvaged_calls.into_iter().enumerate() {
-                let id = format!("dsml-salvage-{i}");
+                let id = super::new_tool_call_id();
                 let block_index = salvage_base + i;
                 yield Ok(AssistantMessageEvent::ToolCallEnd {
                     content_index: block_index,
@@ -1329,7 +1335,7 @@ impl Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{now_ms, Tool, ToolChoice, ToolResultMessage};
+    use crate::types::{now_ms, ThinkingLevel, Tool, ToolChoice, ToolResultMessage};
     #[test]
     fn codex_request_includes_client_version_header() {
         let built = apply_request_headers(
@@ -1509,17 +1515,11 @@ mod tests {
         socket.write_all(response.as_bytes()).await.unwrap();
     }
 
-    /// The whole stream path: a tool call whose arguments are cut short reaches
-    /// the final message as the invalid-arguments marker (never `{}`), and none
-    /// of the argument text is carried in it.
-    #[tokio::test]
-    async fn malformed_tool_arguments_fail_closed_through_the_stream() {
+    /// What the whole stream path makes of `events`.
+    async fn reply_to(events: &'static str) -> AssistantMessage {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_one_sse(
-            listener,
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\": \\\"/home/SECRET\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
-        ));
+        let server = tokio::spawn(serve_one_sse(listener, events));
         let model = Model::openai_responses(
             "gpt-6.1-sol",
             format!("http://{address}/v1"),
@@ -1545,79 +1545,54 @@ mod tests {
                 }
             }
             server.await.unwrap();
-            let message = done.expect("the round completes");
-            let args = message
-                .content
-                .iter()
-                .find_map(|c| match c {
-                    Content::ToolCall {
-                        name, arguments, ..
-                    } if name == "read" => Some(arguments.clone()),
-                    _ => None,
-                })
-                .expect("the tool call is kept, not dropped");
-            assert_ne!(
-                args,
-                serde_json::json!({}),
-                "never coerced to an empty object"
-            );
-            let refusal = crate::tool_args::invalid_tool_arguments_message(&args)
-                .expect("marked invalid so the runtime refuses it");
-            assert!(refusal.contains("truncated"), "{refusal}");
-            assert!(!args.to_string().contains("SECRET"));
+            done.expect("the round completes")
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), probe)
             .await
-            .unwrap();
+            .unwrap()
     }
 
-    /// The whole stream path, not just the helper: a round that ends on the
-    /// output cap finishes as `Length` with its partial text and its usage.
+    /// A tool call whose arguments are cut short reaches the final message as
+    /// the invalid-arguments marker (never `{}`), and none of the argument text
+    /// is carried in it.
+    #[tokio::test]
+    async fn malformed_tool_arguments_fail_closed_through_the_stream() {
+        let message = reply_to(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\": \\\"/home/SECRET\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        )
+        .await;
+        let args = message
+            .content
+            .iter()
+            .find_map(|c| match c {
+                Content::ToolCall {
+                    name, arguments, ..
+                } if name == "read" => Some(arguments.clone()),
+                _ => None,
+            })
+            .expect("the tool call is kept, not dropped");
+        assert_ne!(args, json!({}), "never coerced to an empty object");
+        let refusal = crate::tool_args::invalid_tool_arguments_message(&args)
+            .expect("marked invalid so the runtime refuses it");
+        assert!(refusal.contains("truncated"), "{refusal}");
+        assert!(!args.to_string().contains("SECRET"));
+    }
+
+    /// A round that ends on the output cap finishes as `Length` with its partial
+    /// text and its usage.
     #[tokio::test]
     async fn length_capped_stream_finishes_with_text_and_usage() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_one_sse(
-            listener,
+        let message = reply_to(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":250000,\"input_tokens_details\":{\"cached_tokens\":240000},\"output_tokens\":128000,\"output_tokens_details\":{\"reasoning_tokens\":90000},\"total_tokens\":378000}}}\n\n",
-        ));
-        let model = Model::openai_responses(
-            "gpt-6.1-sol",
-            format!("http://{address}/v1"),
-            1_050_000,
-            128_000,
-        );
-        let context = Context {
-            messages: vec![Message::user_text("fixture")],
-            ..Default::default()
-        };
-        let options = StreamOptions {
-            api_key: Some("synthetic-api-key".into()),
-            ..Default::default()
-        };
-        let probe = async {
-            let mut stream = crate::stream_simple(&model, &context, &options)
-                .await
-                .unwrap();
-            let mut done = None;
-            while let Some(event) = stream.next().await {
-                if let AssistantMessageEvent::Done { reason, message } = event.unwrap() {
-                    done = Some((reason, message));
-                }
-            }
-            server.await.unwrap();
-            let (reason, message) = done.expect("a capped round still completes");
-            assert_eq!(reason, StopReason::Length);
-            assert_eq!(message.content[0].as_text(), Some("partial"));
-            assert_eq!(message.usage.input, 250_000);
-            assert_eq!(message.usage.output, 128_000);
-            assert_eq!(message.usage.cache_read, 240_000);
-            assert_eq!(message.usage.reasoning, 90_000);
-            assert_eq!(message.usage.total_tokens, 378_000);
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), probe)
-            .await
-            .unwrap();
+        )
+        .await;
+        assert_eq!(message.stop_reason, StopReason::Length);
+        assert_eq!(message.content[0].as_text(), Some("partial"));
+        assert_eq!(message.usage.input, 250_000);
+        assert_eq!(message.usage.output, 128_000);
+        assert_eq!(message.usage.cache_read, 240_000);
+        assert_eq!(message.usage.reasoning, 90_000);
+        assert_eq!(message.usage.total_tokens, 378_000);
     }
 
     // OCEAN-99: vision parity for the OpenAI Responses API. A user image must
@@ -1812,15 +1787,81 @@ mod tests {
 
     fn codex_model() -> Model {
         Model {
-            id: "gpt-5-codex".into(),
-            name: "GPT-5 Codex".into(),
             api: "responses".into(),
             provider: "codex".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 272_000,
-            max_tokens: 16_384,
+            ..Model::codex("gpt-5-codex", 272_000, 16_384)
+        }
+    }
+
+    /// OpenAI places top-level `instructions` after the whole conversation from
+    /// GPT-6.2 on and bills them uncached every round.
+    #[test]
+    fn system_prompt_opens_the_input_as_a_developer_message() {
+        let mut context = Context {
+            system_prompt: Some("You are Ocean.".into()),
+            messages: vec![Message::user_text("hello")],
+            ..Default::default()
+        };
+        for model in [
+            Model::codex("gpt-6.3-astra", 272_000, 128_000),
+            Model::openai_responses(
+                "gpt-6.3-astra",
+                "https://api.openai.com/v1",
+                1_050_000,
+                128_000,
+            ),
+        ] {
+            let body = build_body(&model, &context, &StreamOptions::default());
+            assert_eq!(
+                body["input"][0],
+                json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "You are Ocean."}],
+                })
+            );
+            assert_eq!(body["input"][1]["role"], "user");
+            assert!(body.get("instructions").is_none(), "{body}");
+        }
+        context.system_prompt = None;
+        let body = build_body(&codex_model(), &context, &StreamOptions::default());
+        assert_eq!(body["input"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    /// Text beside a tool call and text that was cut off are notes; only a reply
+    /// that ended on its own is the answer.
+    #[test]
+    fn replayed_assistant_text_says_whether_it_is_the_answer() {
+        let reply = |stop_reason, calls_a_tool: bool| {
+            let mut content = vec![Content::text("text")];
+            if calls_a_tool {
+                content.push(Content::ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                });
+            }
+            Message::Assistant(AssistantMessage {
+                content,
+                api: "codex-responses".into(),
+                provider: "openai-codex".into(),
+                model: "gpt-6.3-astra".into(),
+                usage: Usage::default(),
+                stop_reason,
+                error_message: None,
+                timestamp: now_ms(),
+            })
+        };
+        for (message, phase) in [
+            (reply(StopReason::Stop, false), "final_answer"),
+            (reply(StopReason::ToolUse, true), "commentary"),
+            (reply(StopReason::Stop, true), "commentary"),
+            (reply(StopReason::Length, false), "commentary"),
+        ] {
+            let input = convert_input(&[message, Message::user_text("next")], None);
+            assert_eq!(input[0]["phase"], phase, "{input:?}");
+            assert!(input.last().unwrap().get("phase").is_none(), "{input:?}");
         }
     }
 
@@ -1980,7 +2021,7 @@ mod tests {
                 "incomplete_details": { "reason": "max_output_tokens" },
                 "usage": {
                     "input_tokens": 250_000,
-                    "input_tokens_details": { "cached_tokens": 240_000 },
+                    "input_tokens_details": { "cached_tokens": 240_000, "cache_write_tokens": 9_000 },
                     "output_tokens": 128_000,
                     "output_tokens_details": { "reasoning_tokens": 90_000 },
                     "total_tokens": 378_000
@@ -1996,6 +2037,7 @@ mod tests {
         assert_eq!(usage.input, 250_000);
         assert_eq!(usage.output, 128_000);
         assert_eq!(usage.cache_read, 240_000);
+        assert_eq!(usage.cache_write, 9_000);
         assert_eq!(usage.reasoning, 90_000);
         assert_eq!(usage.total_tokens, 378_000);
     }
@@ -2021,6 +2063,22 @@ mod tests {
             json!({"response": {"usage": {"input_tokens": 40, "output_tokens": 2}}}),
         );
         assert_eq!(usage.total_tokens, 42);
+    }
+
+    #[test]
+    fn withheld_reasoning_names_every_reason() {
+        let envelope = |items: Value| json!({"response": {"input_transformations": items}});
+        assert_eq!(
+            withheld_reasoning(&envelope(json!([
+                {"id": "rs_1", "type": "reasoning", "action": "removed", "reason": "prefix_mismatch"},
+                {"id": "rs_2", "type": "reasoning", "action": "removed", "reason": "model_mismatch"},
+            ])))
+            .as_deref(),
+            Some("prefix_mismatch, model_mismatch")
+        );
+        for nothing in [envelope(json!([])), envelope(json!(null)), json!({})] {
+            assert_eq!(withheld_reasoning(&nothing), None, "{nothing}");
+        }
     }
 
     #[test]
@@ -2205,56 +2263,61 @@ mod tests {
         );
     }
 
-    // Older model mappings retain their existing wire vocabulary; modern
-    // GPT-6/5.6 mappings are covered separately above.
     #[test]
-    fn modern_codex_effort_preserves_xhigh_and_normalizes_retired_levels() {
-        let off = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        for id in [
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "gpt-reserve",
-            "codex-auto-review",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
+    fn every_level_reaches_a_model_in_the_words_it_takes() {
+        use ThinkingLevel::*;
+        for (ids, expected) in [
+            (
+                &[
+                    "gpt-6.3-astra",
+                    "gpt-6.2-sol",
+                    "gpt-6.2-astra",
+                    "gpt-6.1-sol",
+                    "gpt-6-astra",
+                    "gpt-reserve",
+                    "codex-auto-review",
+                    "gpt-9-test",
+                ][..],
+                ["low", "low", "low", "medium", "high", "xhigh", "max"],
+            ),
+            (
+                &["gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol"],
+                ["none", "low", "low", "medium", "high", "xhigh", "max"],
+            ),
+            (
+                &["gpt-5.5", "gpt-5.4-mini"],
+                ["none", "low", "low", "medium", "high", "xhigh", "xhigh"],
+            ),
+            (
+                &["gpt-5.3-codex"],
+                ["low", "low", "low", "medium", "high", "xhigh", "xhigh"],
+            ),
+            (
+                &["gpt-5.1"],
+                ["none", "low", "low", "medium", "high", "high", "high"],
+            ),
         ] {
-            let model = Model::codex(id, 400_000, 128_000);
-            let body = build_body(&model, &Context::default(), &off);
-            assert_eq!(body["reasoning"]["effort"], "low", "{id}");
-            assert_eq!(reasoning_effort(id, ThinkingLevel::Minimal), Some("low"));
-            assert_eq!(reasoning_effort(id, ThinkingLevel::Xhigh), Some("xhigh"));
-            assert_eq!(reasoning_effort(id, ThinkingLevel::Max), Some("max"));
+            for id in ids {
+                let sent = [Off, Minimal, Low, Medium, High, Xhigh, Max].map(|level| {
+                    let options = StreamOptions {
+                        reasoning: Some(level),
+                        ..Default::default()
+                    };
+                    // An API key has them all. A plan runs the older ones on newer models.
+                    let model = Model::openai_responses(*id, "", 1, 1);
+                    let body = build_body(&model, &Context::default(), &options);
+                    body["reasoning"]["effort"].as_str().unwrap().to_owned()
+                });
+                assert_eq!(sent, expected, "{id}");
+            }
         }
-        assert_eq!(
-            reasoning_effort("gpt-6-luna", ThinkingLevel::Off),
-            Some("none")
-        );
     }
 
     #[test]
-    fn reasoning_effort_maps_every_level() {
-        assert_eq!(reasoning_effort("gpt-4o", ThinkingLevel::Off), None);
-        assert_eq!(
-            reasoning_effort("gpt-4o", ThinkingLevel::Minimal),
-            Some("minimal")
-        );
-        assert_eq!(reasoning_effort("gpt-4o", ThinkingLevel::Low), Some("low"));
-        assert_eq!(
-            reasoning_effort("gpt-4o", ThinkingLevel::Medium),
-            Some("medium")
-        );
-        assert_eq!(
-            reasoning_effort("gpt-4o", ThinkingLevel::High),
-            Some("high")
-        );
-        assert_eq!(
-            reasoning_effort("gpt-4o", ThinkingLevel::Xhigh),
-            Some("high"),
-            "Xhigh has no distinct Responses level; it folds into high"
+    fn every_offered_effort_changes_the_request() {
+        super::super::assert_offered_efforts_differ(
+            &["openai-codex", "openai", "openai-chatgpt"],
+            build_body,
         );
     }
 
