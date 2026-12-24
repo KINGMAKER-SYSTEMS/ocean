@@ -883,6 +883,7 @@ GET    /                                  root banner (JSON route list)
 GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
+GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 

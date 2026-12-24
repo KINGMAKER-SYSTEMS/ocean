@@ -4,12 +4,12 @@
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
-use axum::{body::Body, http::HeaderValue};
+use axum::{body::Body, extract::ConnectInfo, http::HeaderValue};
 use http_body_util::BodyExt as _;
 use ocean_agent::AgentRuntime;
 use serde_json::Value;

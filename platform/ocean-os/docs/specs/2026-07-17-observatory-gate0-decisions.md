@@ -235,7 +235,7 @@ Specifically:
 
 - **Metadata events:** 7 days and 1 GiB maximum (whichever comes first)
 - **Nonterminal nodes/edges:** Never prune during activity; only clean up after daemon restart sets them to `interrupted`
-- **Terminal projections:** 30 days (e.g., a completed execution remains queryable for a month)
+- **Terminal projections:** 30 days (e.g., a completed execution remains queryable for a month); replaced by R4
 - **Restart behavior:** Previous nonterminal host executions transition to `interrupted` state; this is a state change, not deletion
 - **Lease expiry:** Extension-attested children whose lease expires transition to `disconnected`, never `completed`
 - **Schema:** Operator-configurable per environment; defaults are reasonable for single-host development/small-team deployment
@@ -337,7 +337,7 @@ Specifically:
 - [x] **Decision 4:** Executions as canonical nodes; sessions/turns as attached facts
 - [x] **Decision 5:** Metadata-only, no content retention by default
 - [x] **Decision 6:** Omit remote children in V1 (extension-attested only)
-- [x] **Decision 7:** 7d/1GiB metadata, 30d terminal projections retention defaults
+- [x] **Decision 7:** 7d/1GiB metadata, 30d terminal projections retention defaults (projections revised in R4 below)
 - [x] **Decision 8:** Read-only Observatory in V1; mutations via existing authoritative routes
 
 **If any decision is revised, update this document and document the revision in a clear "Revision" section below before proceeding to Gate 1.**
@@ -378,6 +378,24 @@ The operator (Smaths) accepted all eight decisions and issued one product ruling
 Decision 2's draft described a "non-cryptographic signature." Corrected: observer tokens must be
 cryptographically signed (HMAC with a daemon-local secret) or opaque random tokens validated
 against daemon-held state. Unauthenticated token structure is not acceptable.
+
+### R3 — `interrupted` is `canceled` on the wire (Task 9 F12)
+
+Decision 7 calls the state that a restart gives to unfinished work `interrupted`. The wire enum
+has no such phase, so the restart sweep writes `canceled`. The event tells the two apart: the sweep
+appends `execution_phase_changed` from the new boot, a cancelled turn ends with
+`execution_finished`.
+
+### R4 — Only a turn is ever unfinished; a row leaves with its last event (2026-12-24)
+
+Decision 7 exempted every nonterminal row from pruning and kept finished ones for 30 days. No code
+ever removed a row, and nothing ever ends the row of a chat or of the daemon itself, so the oldest
+one held back all pruning until the next restart, which then closed it as `canceled`. Corrected:
+
+- Only a row with a `turn_id` can be unfinished. Only such a row holds events back, and only such a
+  row is closed by the restart sweep. A chat is `finished` from the event that opens it. A
+  snapshot also reports the daemon's row, and chats stored as `admitted` before, as `finished`.
+- Every other row leaves with its last event, so after 7 days, or earlier under the 1 GiB bound.
 
 ---
 
