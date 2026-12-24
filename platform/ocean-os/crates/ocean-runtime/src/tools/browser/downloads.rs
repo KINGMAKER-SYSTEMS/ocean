@@ -77,14 +77,15 @@ impl AgentTool for BrowserDownloadsTool {
          otherwise `problem` says why. `dropped` counts older ones that are no longer \
          listed. Waits up to 30 seconds for downloads that are \
          still running; call it again for longer ones, or when one that you just \
-         started is not listed yet. Copy a file that is to stay: `folder` is emptied \
-         of files older than seven days."
+         started is not listed yet. Copy a file that is to stay, do not move it: \
+         `folder` is Ocean's, and files older than seven days are deleted from it."
     }
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": {} })
     }
     fn requires_permission(&self) -> bool {
-        false
+        // The shared browser is a person's too, and so are files in this list.
+        self.ctx.is_shared()
     }
     async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]

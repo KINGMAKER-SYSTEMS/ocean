@@ -340,6 +340,11 @@ impl Log {
         let entry = entry.ok_or("this capture does not have that request (any more)")?;
         Err(match (entry.seen.state, entry.seen.body) {
             (_, Some(Body::Kept)) => return Ok(entry.text.clone()),
+            (RequestState::Loading, _) if entry.seen.status.is_some() => {
+                "the answer has arrived, but not to its end: the page is still reading it, \
+                 or never will"
+                    .into()
+            }
             (RequestState::Loading, _) => "it is still loading; try again".into(),
             (RequestState::Failed, _) => format!(
                 "the request failed: {}",
@@ -729,6 +734,11 @@ mod tests {
         ] {
             assert!(text(n).unwrap_err().contains(reason), "{:?}", text(n));
         }
+
+        let answer = json!({ "requestId": "slow", "response": { "status": 200 } });
+        event(&mut log, "", "Network.responseReceived", &answer);
+        let unread = log.text_of(&format!("{}-7", log.id)).unwrap_err();
+        assert!(unread.contains("not to its end"), "{unread}");
     }
 
     #[test]

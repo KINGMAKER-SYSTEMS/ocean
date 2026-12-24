@@ -202,7 +202,9 @@ tabs that open later. `browser_captured_requests` answers with:
   `tab`, `method`, `url`, `status`, `mime_type`, `bytes`, `state` (`loading`,
   `finished`, `failed` with `error`, also for what was still running when its page
   moved on, or its frame or tab was closed) and `body`: `kept`, `too_large` (over 1 MB),
-  `not_text`, or `failed` when Chrome did not hand it out.
+  `not_text`, or `failed` when Chrome did not hand it out. A row that has a `status`
+  and stays `loading` was answered, but its page has not read the answer to the end.
+  The script of a worker stays `loading` too, without a `status`.
 
 Bodies are fetched as soon as they are complete, so `browser_response_body` has
 them after the page has moved on or the tab is closed. Request headers, request
