@@ -5799,6 +5799,11 @@ impl Drop for BrowserTurn {
     }
 }
 
+/// Where the files that chats download from private browsers are kept.
+pub fn browser_files_dir() -> Option<PathBuf> {
+    ocean_providers::default_state_dir().map(|dir| dir.join("browser-files"))
+}
+
 /// Turn the `[browser]` table into the provider's settings. The pool token is
 /// looked up on every pool call (auth file `browser-pool` block or
 /// `OCEAN_BROWSER_POOL_TOKEN`), never stored here.
@@ -5837,6 +5842,7 @@ fn browser_provider_config(
         max_sessions: section.max_sessions,
         idle_secs: section.idle_secs,
         temp_root: None,
+        files_root: browser_files_dir(),
         extension_dir,
         chrome_executable: resolve_chrome_for_testing(config_dir),
         remote,
@@ -12078,6 +12084,7 @@ done
         );
         assert!(!per_session.is_shared() && per_session.shared_profile.is_none());
         assert_eq!(per_session.release_after_turn_secs, 45);
+        assert!(per_session.files_root.unwrap().ends_with("browser-files"));
         assert_eq!(default_cfg.release_after_turn_secs, 300);
         let remote_cfg = browser_provider_config(
             &local,
