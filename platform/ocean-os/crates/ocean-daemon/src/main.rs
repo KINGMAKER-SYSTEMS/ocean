@@ -7913,16 +7913,23 @@ pub(crate) async fn agent_turn_admission(
                             arguments: args.clone(),
                         });
                     }
-                    bridge_bus.emit(AgentTurnEvent::ToolCallStarted {
+                    let started = AgentTurnEvent::ToolCallStarted {
                         session_id: bridge_session_id,
                         turn_id: bridge_turn_id,
                         call: ToolCall {
-                            id: call_id,
+                            id: call_id.clone(),
                             name: tool_name,
                             args_json: args,
                         },
                         started_at_ms: Some(started_at_ms),
-                    });
+                    };
+                    bridge_tool_output.start_call(
+                        bridge_session_id,
+                        bridge_turn_id,
+                        call_id,
+                        started.clone(),
+                    );
+                    bridge_bus.emit(started);
                 }
                 AgentEvent::ToolOutput {
                     tool_call_id,
@@ -7931,13 +7938,7 @@ pub(crate) async fn agent_turn_admission(
                     ..
                 } => {
                     if let Some(call_id) = tool_call_ids.get(&tool_call_id) {
-                        bridge_tool_output.emit(
-                            bridge_session_id,
-                            bridge_turn_id,
-                            call_id,
-                            offset,
-                            chunk,
-                        );
+                        bridge_tool_output.emit(call_id, offset, chunk);
                     }
                 }
                 AgentEvent::ToolExecutionEnd {
@@ -8750,6 +8751,11 @@ struct AgentEventsQuery {
     /// unscoped subscribers, so the firehose is never replayed to them.
     #[serde(default)]
     replay: Option<String>,
+    /// `?live_output=1` (with `?session_id=`) asks for what running tool calls
+    /// print. A client that does not know the rules for these pieces must not get
+    /// them: it could keep them instead of the result.
+    #[serde(default)]
+    live_output: Option<String>,
 }
 
 /// `GET /v1/agent/events` — the full-fidelity agent-turn SSE stream.
@@ -8768,8 +8774,9 @@ struct AgentEventsQuery {
 /// `/v1/events` mirror of agent output is provenance-marked `origin: "agent"`
 /// so the agent rail stays the single writer of shared render surfaces).
 ///
-/// A reader of one session also gets the output of running tool calls, see
-/// [`ToolOutputBus`].
+/// Live output: `?live_output=1` + `?session_id=` adds what running tool calls
+/// print, see [`ToolOutputBus`]. Such a reader first gets, after any replay, the
+/// `tool_call_started` of every running call again and the newest output of each.
 async fn agent_events(
     State(state): State<AppState>,
     Query(q): Query<AgentEventsQuery>,
@@ -8847,6 +8854,17 @@ async fn agent_events(
     }
     replay_events.extend(frames.into_iter().map(|frame| Ok(frame.into_sse_event())));
 
+    // What running tool calls print. These frames have no id, because they are not
+    // replayed.
+    let without_id = |event: AgentTurnEvent| {
+        let data = serde_json::to_string(&event).unwrap_or_default();
+        let name = agent_event_type_name(&event);
+        Ok(Event::default().event(name).data(data))
+    };
+    let live_output = query_flag_truthy(q.live_output.as_deref());
+    let (running, tool_output) = state.tool_output.subscribe(want.filter(|_| live_output));
+    replay_events.extend(running.into_iter().map(without_id));
+
     // OCEAN-372: clone the daemon-wide SSE-lag occurrence counter into the live
     // closure so every `Lagged` event bumps it. NOTE: this rail does NOT feed the
     // dropped-events SUM (`sse_events_dropped`). `skipped` here is the number of
@@ -8879,7 +8897,7 @@ async fn agent_events(
         }
         Err(BroadcastStreamRecvError::Lagged(skipped)) => {
             // A slow `/v1/agent/events` consumer overflowed the ring and lost
-            // `skipped` GLOBAL broadcast envelopes (thinking deltas, tool chunks).
+            // `skipped` GLOBAL broadcast envelopes (thinking deltas).
             // Log at warn so the drop is visible in the daemon log, not just
             // pushed to the client (OCEAN-87), and bump the daemon-wide lag
             // OCCURRENCE counter (OCEAN-372). We do NOT add `skipped` to
@@ -8913,16 +8931,11 @@ async fn agent_events(
         }
     });
 
-    // What running tool calls print. These frames have no id, because they are not
-    // replayed, and they go only when no event waits.
-    let tool_output = state.tool_output.subscribe(want).map(|chunk| {
-        let data = serde_json::to_string(&chunk).unwrap_or_default();
-        let name = agent_event_type_name(&chunk);
-        Ok(Event::default().event(name).data(data))
-    });
-    let live = futures::stream::select_with_strategy(live, tool_output, |_: &mut ()| {
-        futures::stream::PollNext::Left
-    });
+    // A piece goes only when no event waits.
+    let live =
+        futures::stream::select_with_strategy(live, tool_output.map(without_id), |_: &mut ()| {
+            futures::stream::PollNext::Left
+        });
 
     // Replay first (in emission order), then the live broadcast. Terminate the
     // whole stream when the daemon shuts down so this connection can't pin

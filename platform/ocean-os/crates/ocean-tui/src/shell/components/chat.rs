@@ -5435,6 +5435,10 @@ impl Component for ChatComponent {
                     // A tool call is progress too, and often a model's first output.
                     self.retry_status = None;
                     self.waiting_status = None;
+                    // A new connection starts with the calls that are running.
+                    if self.tool_by_id(&call.id).is_some() {
+                        return None;
+                    }
                     let name = call.name.to_string();
                     // Edit tools render as diff cards; a malformed payload yields
                     // `None` and falls back to the plain output card.
@@ -11976,6 +11980,20 @@ mod tests {
         for line in ["│ first", "│ Compiling 2", "│ last"] {
             assert!(screen.contains(line), "{line}: {screen}");
         }
+        // A new connection names the call again.
+        let again = AgentTurnEvent::ToolCallStarted {
+            session_id,
+            turn_id,
+            call: ocean_agent_sdk::ToolCall {
+                id: id.clone(),
+                name: "bash".into(),
+                args_json: serde_json::Value::Null,
+            },
+            started_at_ms: Some(started_at_ms),
+        };
+        send(&mut chat, again);
+        assert_eq!(chat.turns.len(), 1);
+        assert!(render_chat_to_string(&mut chat, 80, 12).contains("│ last"));
         send(&mut chat, piece(&id, 500, "after a gap\n"));
         let screen = render_chat_to_string(&mut chat, 80, 12);
         assert!(screen.contains("after a gap") && !screen.contains("first"));

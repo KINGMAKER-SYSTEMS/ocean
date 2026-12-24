@@ -77,6 +77,11 @@ The stream honors the `Last-Event-ID` header on reconnect: send the last event
 id you saw and the daemon replays everything newer before resuming the live
 feed, so a dropped connection mid-turn doesn't lose output.
 
+Add `&live_output=1` to see what running commands print. The stream then has
+`tool_call_chunk` events, and it starts with the `tool_call_started` of every call
+that is running, without an SSE id: ignore one whose call you know. Ask for it only
+if you follow the rules of `tool_call_chunk` below.
+
 Subscribe to the stream **before** (or concurrently with) submitting the turn so
 you don't miss early events.
 
@@ -118,7 +123,7 @@ Tagged by a snake_case `type` field. The ones an integrator cares about most:
 | `assistant_text_delta` | Incremental assistant output (`delta`) — append to your buffer. |
 | `thinking_delta` | Incremental extended-thinking output; show separately/collapsed. |
 | `tool_call_started` | A tool call was dispatched (`call: ToolCall`, `started_at_ms` for a clock). |
-| `tool_call_chunk` | What a running call printed (`chunk`), only on a stream with `session_id`. Append it if `offset` (in UTF-8 bytes) is where your text ends, otherwise replace the text; ignore it if the call is not running. `live_output::LiveOutput` does this. |
+| `tool_call_chunk` | What a running call printed (`chunk`), only on a stream with `session_id` and `live_output=1`. Append it if `offset` (in UTF-8 bytes) is where your text ends, otherwise replace the text; ignore it if the call is not running. `live_output::LiveOutput` does this. |
 | `tool_call_finished` | A tool call completed (`result: ToolResult`). The result has the whole output and replaces the chunks. |
 | `turn_finished` | The turn ended; carries final `status`, plus `wall_ms` / token counts when known. |
 | `session_created` | A session was implicitly created by a turn with `session_id: null`. |

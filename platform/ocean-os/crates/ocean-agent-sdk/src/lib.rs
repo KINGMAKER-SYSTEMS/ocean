@@ -754,8 +754,9 @@ pub enum AgentTurnEvent {
         started_at_ms: Option<u64>,
     },
     /// What a running tool call printed, to be shown until its result is there.
-    /// Only a reader of one session gets these. They have no event id and are not
-    /// replayed, but a reader that joins gets the newest text first.
+    /// Only a reader of one session that asks with `live_output=1` gets these. They
+    /// have no event id and are not replayed, but a reader that joins first gets the
+    /// start of every running call again, with its newest text.
     ///
     /// Append a piece that starts where the text ends, and let any other one
     /// replace the text ([`live_output::LiveOutput`] does so). Ignore a piece for a

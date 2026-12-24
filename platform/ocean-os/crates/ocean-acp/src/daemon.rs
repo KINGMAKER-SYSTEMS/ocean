@@ -300,7 +300,9 @@ impl DaemonClient {
     /// names none (OCEAN-15), so such a turn needs `?all=1` or it would never see
     /// its own `TurnFinished`. It gets no live output of running commands.
     pub async fn event_stream(&self, session_id: Option<&str>) -> Result<EventStream> {
-        let scope = session_id.map_or("all=1".into(), |id| format!("session_id={id}"));
+        let scope = session_id.map_or("all=1".into(), |id| {
+            format!("session_id={id}&live_output=1")
+        });
         let url = format!("{}/v1/agent/events?{scope}", self.base_url);
         let resp = self
             .http

@@ -1061,11 +1061,13 @@ target.
 - `longhouse_convene.rs` owns only the real convene HTTP handler, its request type, and the federation parser: ready-model admission against `known_models_with_readiness` (audit-grade rosters, never silent fallback), the awaited `ocean_longhouse::convene` council over the production provider wire with the `SystemClock`, registry-first projection (`ingest` before `bus.emit`, std Mutex guard dropped before any await), the durable firekeeper grant plus `bind_decision` into `AppState.titles`, and one-time raw-token delivery in the direct HTTP response only — the token and durable title id never appear on any bus frame, event, or projection. `converged` reflects grant success (grant failure maps a converged council to `converged: false`); grant-success/bind-failure still delivers the token. The deterministic characterization (`convene_converged_council_grants_binds_and_delivers_the_raw_token`) uses only the production GLM configuration seam (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) against a loopback OpenAI-compatible endpoint; do not add a resolver, clock, or handle seam. Keep `longhouse_routes()`, both convene mounts, `AppState`, startup registry/title construction, and SSE/bus policy in `main.rs`; council/quorum/title algorithms remain in `ocean-longhouse`.
 - `bus.rs::ToolOutputBus` carries `tool_call_chunk` apart from the agent bus, so that
   a chatty command cannot push out an event there: only for readers with
-  `session_id`, not for `?all=1`, without an SSE id, without replay, and only when no
-  other event waits. A reader that joins first gets the last 16 KiB of each running
-  call. Forget a call before its result goes out, and all calls of a turn when its
-  bridge ends. A lag on this bus is ignored, because the next piece replaces the text
-  and the result has everything. Verify with
+  `session_id` and `live_output=1`, not for `?all=1`, without an SSE id, without
+  replay, and only when no other event waits. The flag keeps the pieces from clients
+  that would show them in place of the result. A reader that joins first gets the
+  `tool_call_started` of each running call again, with its last 16 KiB; so register a
+  call before its start goes out, forget it before its result does, and forget all
+  calls of a turn when its bridge ends. A lag on this bus is ignored, because the
+  next piece replaces the text and the result has everything. Verify with
   `cargo test --locked -p ocean-daemon --test live_output` and
   `--bin ocean-daemon bus::tests`.
 - Agent SSE replay is globally bounded by both 2,048 events and 32 MiB of serialized event payload. Oldest envelopes evict until both limits hold; an individually oversized event remains live but is not replay-retained. Empty, non-UTF-8, malformed, foreign-session, unknown, or evicted `Last-Event-ID`, and live broadcast lag, emit the existing `event:error` frame with a typed `AgentReplayGap` body and `reset_required:true`; never silently attach live-only after an unavailable anchor. Gap bounds are filtered to the requested session and remain diagnostic opaque UUIDs. Preserve full live delivery and first-party error-frame compatibility.

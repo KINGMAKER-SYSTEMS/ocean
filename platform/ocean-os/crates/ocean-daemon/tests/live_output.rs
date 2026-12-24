@@ -164,8 +164,10 @@ async fn a_reader_sees_each_line_while_the_command_runs() {
     let created = send("/v1/agent/sessions", json!({"workspace_root": root})).await;
     let session = created["session_id"].as_str().unwrap();
     let events = format!("{base}/v1/agent/events");
-    let mut first = read(&client, format!("{events}?session_id={session}")).await;
-    let mut all = read(&client, format!("{events}?all=1")).await;
+    let live = format!("{events}?session_id={session}&live_output=1");
+    let mut first = read(&client, live.clone()).await;
+    let mut unasked = read(&client, format!("{events}?session_id={session}")).await;
+    let mut all = read(&client, format!("{events}?all=1&live_output=1")).await;
     let turn = json!({"prompt": "go", "cwd": root, "session_id": session, "client_type": "test"});
     assert_eq!(send("/v1/agent/turns", turn).await["ok"], true);
 
@@ -184,14 +186,13 @@ async fn a_reader_sees_each_line_while_the_command_runs() {
     assert_eq!(piece.event, expected);
     assert!(!piece.has_id, "a piece must not become a replay anchor");
 
-    // One that joins now gets what was printed before, once.
-    let joined = format!("{events}?session_id={session}&replay=1");
-    let mut second = read(&client, joined).await;
+    // One that joins now gets the call and what was printed before, once.
+    let mut second = read(&client, live).await;
     let second = until(&mut second, "tool_call_finished").await;
     let rest = until(&mut first, "turn_finished").await;
-    let all = until(&mut all, "turn_finished").await;
 
-    assert_eq!(second[0].event["type"], "tool_call_started");
+    assert_eq!(second[0].event, start[0].event);
+    assert!(!second[0].has_id, "it is not a new event");
     let texts: Vec<_> = second[1..second.len() - 1]
         .iter()
         .map(|seen| (seen.event["offset"].as_u64(), seen.event["chunk"].as_str()))
@@ -208,6 +209,10 @@ async fn a_reader_sees_each_line_while_the_command_runs() {
     assert_eq!(finished.event["result"]["output"], "a\nb\n\n[exit 0]");
     let ahead = finished.at - piece.at;
     assert!(ahead > Duration::from_secs(1), "only {ahead:?} ahead");
-    let ends = ["tool_call_started", "tool_call_finished", "turn_finished"];
-    assert_eq!(kinds(&all), ends, "nobody asked for one session");
+    // Without the flag or without a session there are no pieces.
+    for events in [&mut unasked, &mut all] {
+        let seen = until(events, "turn_finished").await;
+        let ends = ["tool_call_started", "tool_call_finished", "turn_finished"];
+        assert_eq!(kinds(&seen), ends);
+    }
 }

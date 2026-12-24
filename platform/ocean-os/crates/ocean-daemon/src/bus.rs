@@ -524,21 +524,25 @@ const TOOL_OUTPUT_KEPT: usize = 16 * 1024;
 #[derive(Clone)]
 pub(crate) struct ToolOutputBus {
     tx: broadcast::Sender<AgentTurnEvent>,
-    running: Arc<Mutex<HashMap<Uuid, RunningCall>>>,
+    /// In the order in which they started.
+    running: Arc<Mutex<Vec<RunningCall>>>,
 }
 
 struct RunningCall {
     session_id: AgentSessionId,
     turn_id: AgentTurnId,
+    call_id: ToolCallId,
+    /// The `ToolCallStarted` of the call.
+    started: AgentTurnEvent,
     output: LiveOutput,
 }
 
 impl RunningCall {
-    fn chunk(&self, call_id: Uuid, offset: u64, chunk: String) -> AgentTurnEvent {
+    fn chunk(&self, offset: u64, chunk: String) -> AgentTurnEvent {
         AgentTurnEvent::ToolCallChunk {
             session_id: self.session_id,
             turn_id: self.turn_id,
-            call_id: ToolCallId(call_id),
+            call_id: self.call_id.clone(),
             offset: Some(offset),
             chunk,
         }
@@ -553,59 +557,71 @@ impl ToolOutputBus {
         }
     }
 
-    fn running(&self) -> MutexGuard<'_, HashMap<Uuid, RunningCall>> {
+    fn running(&self) -> MutexGuard<'_, Vec<RunningCall>> {
         self.running
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub(crate) fn emit(
+    /// Remember a call. Do this before `started` goes out.
+    pub(crate) fn start_call(
         &self,
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
-        call_id: &ToolCallId,
-        offset: u64,
-        chunk: String,
+        call_id: ToolCallId,
+        started: AgentTurnEvent,
     ) {
-        let mut running = self.running();
-        let call = running.entry(call_id.0).or_insert_with(|| RunningCall {
+        self.running().push(RunningCall {
             session_id,
             turn_id,
+            call_id,
+            started,
             output: LiveOutput::default(),
         });
+    }
+
+    pub(crate) fn emit(&self, call_id: &ToolCallId, offset: u64, chunk: String) {
+        let mut running = self.running();
+        let Some(call) = running.iter_mut().find(|call| call.call_id == *call_id) else {
+            return;
+        };
         call.output.add(Some(offset), &chunk, TOOL_OUTPUT_KEPT);
         // Sent under the lock, so that a reader that joins gets this piece once. An
         // error only says that nobody reads.
-        let _ = self.tx.send(call.chunk(call_id.0, offset, chunk));
+        let _ = self.tx.send(call.chunk(offset, chunk));
     }
 
     /// Forget the output of a call. Do this before its result goes out.
     pub(crate) fn finish_call(&self, call_id: &ToolCallId) {
-        self.running().remove(&call_id.0);
+        self.running().retain(|call| call.call_id != *call_id);
     }
 
     /// Forget the calls of a turn that ended before they did.
     pub(crate) fn finish_turn(&self, turn_id: AgentTurnId) {
-        self.running().retain(|_, call| call.turn_id != turn_id);
+        self.running().retain(|call| call.turn_id != turn_id);
     }
 
-    /// The newest output of every running call of `session`, then each new piece.
-    /// Nothing for a reader without a session.
+    /// The running calls of `session`, each with its newest output, and a stream of
+    /// every new piece. Nothing for a reader without a session.
     pub(crate) fn subscribe(
         &self,
         session: Option<AgentSessionId>,
-    ) -> impl Stream<Item = AgentTurnEvent> {
+    ) -> (Vec<AgentTurnEvent>, impl Stream<Item = AgentTurnEvent>) {
         let running = self.running();
         let live = BroadcastStream::new(self.tx.subscribe());
-        let kept: Vec<_> = running
-            .iter()
-            .filter(|(_, call)| Some(call.session_id) == session)
-            .map(|(id, call)| call.chunk(*id, call.output.offset(), call.output.text().into()))
-            .collect();
+        let mut kept = Vec::new();
+        for call in running.iter() {
+            if Some(call.session_id) == session {
+                kept.push(call.started.clone());
+                if !call.output.text().is_empty() {
+                    kept.push(call.chunk(call.output.offset(), call.output.text().into()));
+                }
+            }
+        }
         let live = live
             .filter_map(Result::ok)
             .filter(move |event| event.session_id() == session);
-        tokio_stream::iter(kept).chain(live)
+        (kept, live)
     }
 }
 
@@ -613,7 +629,7 @@ impl ToolOutputBus {
 mod tests {
     use super::*;
     use futures::FutureExt as _;
-    use ocean_agent_sdk::{AgentTurnId, AgentTurnStatus, ToolCallId, ToolResult};
+    use ocean_agent_sdk::{AgentTurnId, AgentTurnStatus, ToolCall, ToolCallId, ToolResult};
     use tokio::sync::broadcast::error::TryRecvError;
 
     fn turn_finished(session_id: AgentSessionId) -> AgentTurnEvent {
@@ -643,44 +659,78 @@ mod tests {
         }
     }
 
-    /// What a reader has got so far, as `(offset, chunk)`.
-    fn waiting(reader: &mut (impl Stream<Item = AgentTurnEvent> + Unpin)) -> Vec<(u64, String)> {
+    fn start(bus: &ToolOutputBus, session_id: AgentSessionId, turn_id: AgentTurnId) -> ToolCallId {
+        let id = ToolCallId::new_v4();
+        let call = ToolCall {
+            id: id.clone(),
+            name: "bash".into(),
+            args_json: serde_json::Value::Null,
+        };
+        let started = AgentTurnEvent::ToolCallStarted {
+            session_id,
+            turn_id,
+            call,
+            started_at_ms: Some(1),
+        };
+        bus.start_call(session_id, turn_id, id.clone(), started);
+        id
+    }
+
+    /// `(offset, chunk)` of a piece, `None` for the start of a call.
+    fn piece(event: AgentTurnEvent) -> Option<(u64, String)> {
+        match event {
+            AgentTurnEvent::ToolCallChunk { offset, chunk, .. } => Some((offset.unwrap(), chunk)),
+            AgentTurnEvent::ToolCallStarted { .. } => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What a reader gets that joins now.
+    fn kept(bus: &ToolOutputBus, session: AgentSessionId) -> Vec<Option<(u64, String)>> {
+        let (kept, _) = bus.subscribe(Some(session));
+        kept.into_iter().map(piece).collect()
+    }
+
+    /// What has come for a reader since it joined.
+    fn waiting(reader: impl Stream<Item = AgentTurnEvent>) -> Vec<(u64, String)> {
+        let mut reader = std::pin::pin!(reader);
         let mut pieces = Vec::new();
         // Otherwise Tokio pauses the reader after 128 of them.
         let mut next = || tokio::task::unconstrained(reader.next()).now_or_never();
         while let Some(Some(event)) = next() {
-            let AgentTurnEvent::ToolCallChunk { offset, chunk, .. } = event else {
-                panic!("only pieces");
-            };
-            pieces.push((offset.unwrap(), chunk));
+            pieces.push(piece(event).unwrap());
         }
         pieces
     }
 
     #[tokio::test]
-    async fn a_reader_that_joins_gets_the_output_of_its_running_calls_once() {
+    async fn a_reader_that_joins_gets_its_running_calls_and_their_output_once() {
         let bus = ToolOutputBus::new();
         let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
-        let call = ToolCallId::new_v4();
-        let emit = |offset, chunk: &str| bus.emit(session, turn, &call, offset, chunk.into());
+        let call = start(&bus, session, turn);
+        assert_eq!(kept(&bus, session), [None], "it has not printed yet");
+        let emit = |offset, chunk: &str| bus.emit(&call, offset, chunk.into());
         emit(0, "one\n");
         emit(4, "two\n");
-        let mut reader = Box::pin(bus.subscribe(Some(session)));
-        let mut of_another_session = Box::pin(bus.subscribe(Some(AgentSessionId::new_v4())));
-        let mut of_no_session = Box::pin(bus.subscribe(None));
+        let (joined, reader) = bus.subscribe(Some(session));
+        let (nothing, of_another_session) = bus.subscribe(Some(AgentSessionId::new_v4()));
+        let (nothing_either, of_no_session) = bus.subscribe(None);
         emit(8, "three\n");
-        let expected = [(0, "one\ntwo\n".to_owned()), (8, "three\n".to_owned())];
-        assert_eq!(waiting(&mut reader), expected);
-        assert_eq!(waiting(&mut of_another_session), []);
-        assert_eq!(waiting(&mut of_no_session), []);
+        let joined: Vec<_> = joined.into_iter().map(piece).collect();
+        assert_eq!(joined, [None, Some((0, "one\ntwo\n".into()))]);
+        assert_eq!(waiting(reader), [(8, "three\n".into())]);
+        assert!(nothing.is_empty() && nothing_either.is_empty());
+        assert_eq!(waiting(of_another_session), []);
+        assert_eq!(waiting(of_no_session), []);
 
-        let ended = ToolCallId::new_v4();
-        bus.emit(session, turn, &ended, 0, "other\n".into());
+        let ended = start(&bus, session, turn);
+        bus.emit(&ended, 0, "other\n".into());
+        assert_eq!(kept(&bus, session).len(), 4);
         bus.finish_call(&ended);
-        let all = [(0, "one\ntwo\nthree\n".to_owned())];
-        assert_eq!(waiting(&mut Box::pin(bus.subscribe(Some(session)))), all);
+        bus.emit(&ended, 6, "late\n".into());
+        let all = [None, Some((0, "one\ntwo\nthree\n".into()))];
+        assert_eq!(kept(&bus, session), all);
         bus.finish_turn(turn);
-        assert_eq!(waiting(&mut Box::pin(bus.subscribe(Some(session)))), []);
         assert!(bus.running().is_empty());
     }
 
@@ -688,19 +738,21 @@ mod tests {
     async fn a_slow_reader_of_tool_output_gets_the_newest_pieces() {
         let bus = ToolOutputBus::new();
         let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
-        let call = ToolCallId::new_v4();
-        let mut slow = Box::pin(bus.subscribe(Some(session)));
+        let call = start(&bus, session, turn);
+        let (_, slow) = bus.subscribe(Some(session));
         let piece = format!("{}\n", "x".repeat(99));
         for number in 0..1000 {
-            bus.emit(session, turn, &call, number * 100, piece.clone());
+            bus.emit(&call, number * 100, piece.clone());
         }
-        let pieces = waiting(&mut slow);
+        let pieces = waiting(slow);
         assert_eq!(pieces.len(), TOOL_OUTPUT_PIECES);
         assert_eq!(pieces.last(), Some(&(99_900, piece)));
-        let kept = waiting(&mut Box::pin(bus.subscribe(Some(session))));
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].0 + kept[0].1.len() as u64, 100_000);
-        assert!(kept[0].1.len() <= TOOL_OUTPUT_KEPT);
+        let kept = kept(&bus, session);
+        let [None, Some((offset, text))] = &kept[..] else {
+            panic!("{} events", kept.len());
+        };
+        assert_eq!(offset + text.len() as u64, 100_000);
+        assert!(text.len() <= TOOL_OUTPUT_KEPT);
     }
 
     /// Characterize finite byte pressure at the bounded downstream bus. The

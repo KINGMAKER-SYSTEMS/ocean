@@ -8,7 +8,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnStatus};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnStatus, ToolCall, ToolCallId,
+};
 use ocean_core::{EventEnvelope, OceanEvent};
 use serde_json::{json, Value};
 use tokio::{
@@ -187,15 +189,26 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
         .await;
     let turn = soon(daemon.turns.recv()).await.unwrap();
     let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
+    // The stream starts with a command of a turn that somebody else began.
+    let running = AgentTurnEvent::ToolCallStarted {
+        session_id,
+        turn_id: AgentTurnId(Uuid::from_u128(5)),
+        call: ToolCall {
+            id: ToolCallId(Uuid::from_u128(6)),
+            name: "bash".into(),
+            args_json: json!({}),
+        },
+        started_at_ms: Some(1),
+    };
     let started = AgentTurnEvent::TurnStarted {
         turn_id,
         session_id,
         model: None,
     };
-    daemon
-        .agent
-        .send(serde_json::to_string(&started).unwrap())
-        .unwrap();
+    for event in [running, started] {
+        let event = serde_json::to_string(&event).unwrap();
+        daemon.agent.send(event).unwrap();
+    }
 
     daemon.ask(FIRST);
     let first = editor.receive().await;

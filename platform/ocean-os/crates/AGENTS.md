@@ -78,7 +78,7 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
 
 ## Workspace Package Index
 
-The workspace currently contains 33 Rust packages.
+The workspace currently contains 34 Rust packages.
 
 | Package | Owns | Does not own | Primary entry | Local contract | Narrow validation |
 |---|---|---|---|---|---|

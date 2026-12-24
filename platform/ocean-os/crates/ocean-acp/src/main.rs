@@ -906,19 +906,22 @@ async fn run_turn(
             );
         }
 
-        // Learn the turn id (== request id) the first time we see a turn-scoped
-        // event for our session, then hand it to the permission bridge and
-        // record the cancel target.
+        // Learn the turn id (== request id) from the first `TurnStarted` of our
+        // session, then hand it to the permission bridge and record the cancel
+        // target. What comes before it is of a turn that was already running: a new
+        // stream starts with its commands and what they printed.
         if turn_id.is_none() {
-            if let Some(seen_turn) = event_turn_id(&event) {
-                turn_id = Some(seen_turn.clone());
-                sessions.set_active_request(acp_session_id, seen_turn.clone());
-                if let Some(tx) = request_id_tx.take() {
-                    // Bridge dropped early (e.g. control stream gone) → ignore.
-                    let _ = tx.send(seen_turn.clone());
-                }
-                tracing::info!(%acp_session_id, turn_id = %seen_turn, "turn id learned from stream");
+            let ocean_agent_sdk::AgentTurnEvent::TurnStarted { turn_id: seen, .. } = &event else {
+                continue;
+            };
+            let seen_turn = seen.0.to_string();
+            turn_id = Some(seen_turn.clone());
+            sessions.set_active_request(acp_session_id, seen_turn.clone());
+            if let Some(tx) = request_id_tx.take() {
+                // Bridge dropped early (e.g. control stream gone) → ignore.
+                let _ = tx.send(seen_turn.clone());
             }
+            tracing::info!(%acp_session_id, turn_id = %seen_turn, "turn id learned from stream");
         }
 
         // Is this the terminal event for our turn?
