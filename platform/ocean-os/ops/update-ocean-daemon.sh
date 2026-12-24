@@ -2,18 +2,19 @@
 # Keep the supervised Ocean daemon current with reviewed main (#499).
 #
 # Runs from launchd or a systemd --user timer.
-# Each run is idempotent and fails closed: nothing is restarted unless main is
-# ahead of the installed revision AND its required checks are green AND a
+# Each run is idempotent and fails closed: no new version is installed unless main
+# is ahead of the installed revision AND its required checks are green AND a
 # release binary actually builds AND the daemon is idle (or fully unreachable). A failed build or
 # promotion rejects that sha. A failed promotion also attempts verified rollback.
 # A finished build waits up to a day for an idle daemon; a newer main does not replace it.
+# A dead daemon is restarted on the installed version when no new one can be built.
 #
 # Install layout (shared with ops/install-ocean-daemon.sh):
 #   ~/.local/libexec/ocean-daemon/ocean-daemon-<full-sha>   immutable artifacts
 #   ~/.local/libexec/ocean-daemon/current                    -> artifact
 #   ~/.local/libexec/ocean-daemon/launch.sh                  exec's current
 #   ~/.local/libexec/ocean-daemon/update/state.json          last update result
-#   ~/.local/libexec/ocean-daemon/update/pending             finished build that still waits
+#   ~/.local/libexec/ocean-daemon/update/pending             last finished build, until it is installed or dropped
 #   ~/.local/libexec/ocean-daemon/update/log                 rolling updater log
 set -euo pipefail
 umask 077
@@ -60,7 +61,11 @@ if [[ ! -f "$HELPER" || ! -r "$HELPER" ]]; then
   exit 69
 fi
 source "$HELPER"
-ALLOW_UNREACHABLE_RECOVERY=1
+# curl: connection refused, empty reply, reset. Nothing serves the address.
+DEAD="7 52 56"
+# A timeout (28) can also be an overloaded daemon in the middle of a turn. It may
+# get a new version, but is not restarted when there is none.
+UNREACHABLE="$DEAD 28"
 
 mkdir -p "$STATE_DIR"
 if ! mkdir "$RUN_LOCK" 2>/dev/null; then
@@ -164,9 +169,8 @@ wait_for_idle() {
   idle wait
 }
 
-# Neither health nor the activity endpoints answer at all.
-unreachable() {
-  local status=0
+dead() {
+  local status=0 UNREACHABLE="$DEAD"
   { start_idle_deadline && idle recheck; } || status=$?
   (( status == 4 ))
 }
@@ -284,7 +288,7 @@ HOLD="" # why main is not built now
 # A dead daemon already on main needs recovery, not another build.
 if [[ -z "$WAITING" && "$MAIN" != "$INSTALLED" ]]; then
 # One update in MIN_AGE seconds is enough, unless the daemon is dead: main may hold the fix.
-if updated_recently && ! unreachable; then skip_target updated-recently; fi
+if updated_recently && ! dead; then skip_target updated-recently; fi
 # --- 1. Did main's required checks pass? --------------------------------------
 # Derive `owner/repo` from the origin URL. Pure bash: BSD sed cannot do the
 # non-greedy split, and a greedy capture would leave `.git` on the slug.
@@ -348,8 +352,9 @@ if [[ -z "$HOLD" && -f "$STATE_DIR/rejected/$TARGET" ]]; then HOLD=sha-rejected;
 if [[ -z "$HOLD" ]] && disk_low; then HOLD=disk-low; fi
 
 if [[ -n "$HOLD" ]]; then
-  # A daemon that answers stays as it is. A dead one comes back on the installed version.
-  unreachable || skip_target "$HOLD"
+  # Only a dead daemon is restarted now, on the installed version.
+  UNREACHABLE="$DEAD"
+  dead || skip_target "$HOLD"
 else
 # --- 2. Build a release binary from main --------------------------------------
 BUILD_LOG="$STATE_DIR/build-$TARGET_REV.log"
@@ -567,7 +572,6 @@ elif [[ "$TARGET" == "$PREVIOUS" ]]; then
 else
   record installed "installed" "$TARGET" "$TARGET"
 fi
-rm -f "$PENDING"
 # Retire old artifacts only after a verified success; keep current + previous.
 ls -t "$LIBEXEC"/ocean-daemon-* 2>/dev/null | tail -n +$((KEEP + 1)) | while IFS= read -r old; do
   [[ "$old" == "$DEST_BIN" || "$old" == "$PREVIOUS_BIN" ]] || rm -f "$old" || true

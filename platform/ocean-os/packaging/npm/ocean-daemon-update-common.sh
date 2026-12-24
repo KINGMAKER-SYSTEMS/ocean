@@ -28,13 +28,16 @@ start_idle_deadline() {
 
 # Idle is an observation, not an atomic drain of request intake.
 # Both the polling loop and the lock-held recheck share a monotonic deadline.
+# UNREACHABLE lists the curl exit codes that prove an unreachable daemon (status 4)
+# when every endpoint fails with one of them. Without it no failure does.
 idle() {
-  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${ALLOW_UNREACHABLE_RECOVERY:-0}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
+  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${UNREACHABLE:-}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
 import json, re, subprocess, sys, time
 from decimal import Decimal, InvalidOperation
 
-bind, deadline, retry, allow_recovery = sys.argv[1:]
+bind, deadline, retry, unreachable_codes = sys.argv[1:]
 deadline = float(deadline)
+unreachable_codes = set(map(int, unreachable_codes.split()))
 terminal = {"cancelled", "completed", "errored"}
 active = {"queued", "running", "waiting_for_permission", "cancelling"}
 
@@ -53,6 +56,10 @@ def get(endpoint):
     if status != "200":
         raise ValueError(f"{endpoint} returned non-200 HTTP status")
     return body
+
+def proves_unreachable(exc):
+    timed_out = isinstance(exc, subprocess.TimeoutExpired)
+    return (28 if timed_out else getattr(exc, "returncode", None)) in unreachable_codes
 
 def observe():
     executing = nonterminal = "unknown"
@@ -74,8 +81,7 @@ def observe():
             raise ValueError("invalid executing-turn count")
         executing = count
     except (OSError, ValueError, InvalidOperation, subprocess.SubprocessError) as exc:
-        if (isinstance(exc, subprocess.TimeoutExpired) or
-                isinstance(exc, subprocess.CalledProcessError) and exc.returncode in {7, 28, 52, 56}):
+        if proves_unreachable(exc):
             unreachable.add("metrics")
         print(f"Activity observation unavailable: metrics ({type(exc).__name__})", flush=True)
     try:
@@ -97,22 +103,19 @@ def observe():
         sessions = {session for session in pending if session is not None}
         missing = pending.count(None)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        if (isinstance(exc, subprocess.TimeoutExpired) or
-                isinstance(exc, subprocess.CalledProcessError) and exc.returncode in {7, 28, 52, 56}):
+        if proves_unreachable(exc):
             unreachable.add("requests")
         print(f"Activity observation unavailable: requests ({type(exc).__name__})", flush=True)
     print(f"Activity: executing={executing} nonterminal={nonterminal} "
           f"sessions={json.dumps(sorted(sessions))} missing_session_id={missing if nonterminal != 'unknown' else 'unknown'}",
           flush=True)
-    if allow_recovery == "1" and unreachable == {"metrics", "requests"}:
+    if unreachable == {"metrics", "requests"}:
         try:
             get("health")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            if isinstance(exc, subprocess.TimeoutExpired) or exc.returncode in {7, 28, 52, 56}:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if proves_unreachable(exc):
                 print("Daemon unreachable; supervised recovery required", flush=True)
                 sys.exit(4)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
     return executing == 0 and nonterminal == 0 and time.monotonic() < deadline
 
 while time.monotonic() < deadline:

@@ -234,6 +234,10 @@ elif name == "curl":
             sys.exit()
         if endpoint == "requests" and phase == "locked" and fixture["main_at_promotion"]:
             (home / "origin-main").write_text(fixture["main_at_promotion"])
+        if endpoint == "requests" and phase == "locked" and fixture["built_at_promotion"]:
+            # Another run finishes its build while this one restarts the daemon.
+            (libexec / ("ocean-daemon-" + fixture["built_at_promotion"])).touch(mode=0o755)
+            (libexec / "update/pending").write_text(fixture["built_at_promotion"])
         delay = observation.get(endpoint + "_delay", 0)
         limit = float(args[args.index("-m") + 1])
         time.sleep(min(delay, limit))
@@ -253,8 +257,10 @@ elif name == "curl":
             (home / "violation").write_text("health probe without installer lock")
             sys.exit(98)
         rev = running.read_text()
-        if not rev or observation.get("health_transport"):
+        if not rev:
             sys.exit(7)
+        if "-w" in args and observation.get("health_transport"):
+            sys.exit(observation["health_transport"])
         mode = fixture["recovery"] if rev.startswith("2") else fixture["promotion"]
         endpoint = url.rsplit("/", 1)[-1]
         if mode == "stale-" + endpoint:
@@ -283,7 +289,7 @@ class Fixture(unittest.TestCase):
     @contextmanager
     def updater(self, checks, promotion="success", recovery="success",
                 activity=None, idle_wait=30, unload="absent", override="false",
-                main_at_promotion=None, repo_mode=False, kernel="Darwin",
+                main_at_promotion=None, built_at_promotion=None, repo_mode=False, kernel="Darwin",
                 unit="ocean-rs.service", unit_state="enabled", dead=False,
                 on_main=False, managed=True, job_state=None, running_rev=None, guard=None,
                 free_kb=20 * 1024 * 1024, updated_ago=None, daemon_env=None, installer=False,
@@ -338,6 +344,7 @@ class Fixture(unittest.TestCase):
                 "activity": activity or {}, "free_kb": free_kb,
                 "unload": unload, "override": override, "guard": guard,
                 "main_at_promotion": main_at_promotion, "installer": installer,
+                "built_at_promotion": built_at_promotion,
                 "update_override": update_override, "update_load": update_load,
             }))
             mocks = home / ".cargo/bin"
@@ -603,6 +610,8 @@ class UpdaterFixture(Fixture):
                 result = self.run_once(home, libexec, command, env)
                 self.assertEqual(self.status["result"], "installed", result.stderr)
                 self.assertEqual(self.running, TARGET[:12])
+                self.run_once(home, libexec, command, env)
+                self.assertEqual(self.status["reason"], "updated-recently")
                 self.assertEqual(self.builds(), 1)
                 self.assertFalse(pending.exists())
 
@@ -695,6 +704,36 @@ class UpdaterFixture(Fixture):
                         self.assertEqual(result.returncode, 75 if reason == "checks-unknown" else 0, result.stderr)
                         self.assertEqual(self.status["reason"], reason)
                         self.assertFalse(self.launch_calls("bootout") or self.systemd_calls("stop"))
+
+    def test_overloaded_daemon_is_restarted_only_for_a_new_version(self):
+        refused, timeout = ({f"{endpoint}_transport": code for endpoint in ("metrics", "requests", "health")}
+                            for code in (7, 28))
+        green = [BUILD_OCEAN, BUILD_SURFACE]
+        for reason, checks, updated_ago, activity in (
+            ("checks-pending", [BUILD_OCEAN], None, {"default": timeout}),
+            ("updated-recently", green, 60 * 60, {"default": timeout}),
+            ("busy-after-wait", [BUILD_OCEAN], None, {"1": refused, "default": timeout}),
+            ("busy-at-promotion", [BUILD_OCEAN], None, {"locked": timeout, "default": refused}),
+            ("unreachable-daemon-recovered", green, None, {"default": timeout}),
+        ):
+            with self.subTest(reason=reason):
+                result = self.run_update(checks, activity=activity, updated_ago=updated_ago, idle_wait=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.status["reason"], reason)
+                updated = reason == "unreachable-daemon-recovered"
+                self.assertEqual(self.builds(), updated)
+                self.assertEqual(len(self.launch_calls("bootout")), updated)
+                self.assertEqual(self.running, (TARGET if updated else PREVIOUS)[:12])
+
+    def test_recovery_keeps_the_build_of_another_run(self):
+        with self.updater([BUILD_OCEAN], dead=True, built_at_promotion=TARGET) as (home, libexec, command, env):
+            self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["result"], "recovered")
+            self.assertEqual(self.running, PREVIOUS[:12])
+            result = self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["result"], "installed", result.stderr)
+            self.assertEqual(self.running, TARGET[:12])
+            self.assertEqual(self.builds(), 0)
 
     def test_daemon_that_comes_back_by_itself_is_not_restarted(self):
         result = self.run_update([BUILD_OCEAN], activity={
