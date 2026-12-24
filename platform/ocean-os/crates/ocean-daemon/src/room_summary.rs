@@ -19,7 +19,7 @@ use std::{collections::HashMap, future::Future, time::Duration};
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomArtifact, RoomArtifactKind, RoomKey, RoomMessage, RoomParticipantKind};
-use ocean_store::{RoomStore as _, RoomStoreError, SqliteRoomStore};
+use ocean_store::{RoomStoreError, SqliteRoomStore};
 
 use crate::persistent_rooms::{
     read_transcript_page, room_history_text, with_client_artifact_author, with_rooms_handle,
@@ -376,15 +376,14 @@ where
         // transcript read would happily succeed against the frozen audit view,
         // which would mean paying for a model turn and then 404ing on the write.
         // Refusing here gives the caller the identical 404 for free.
-        let Some(record) = store.get(&key)? else {
+        let Some(room) = store.load_room(&key, false)? else {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         };
         // Same rule and same rejection as `room_create_artifact`: `requested_by`
         // is caller-supplied, and Agent|System are daemon-only author kinds. It
         // is checked BEFORE the provider call so a forged request never costs a
         // model turn.
-        let claimed_kind = record
-            .room
+        let claimed_kind = room
             .participants
             .iter()
             .find(|p| p.id == requested_by)
@@ -410,7 +409,7 @@ where
         let page = read_transcript_page(store, &key, cursor, Some(effective_limit))?;
         Ok(Prepared::Ready {
             page,
-            room_name: record.room.name,
+            room_name: room.name,
             artifact: store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?,
         })
     });

@@ -189,21 +189,42 @@ pub fn default_dir(repo_root: &Path) -> PathBuf {
 }
 
 /// Write a codified handoff into `dir`. Returns the path written.
+///
+/// A handoff quotes the user, so a new folder keeps itself out of Git.
 pub fn write_handoff(dir: &Path, h: &Handoff) -> Result<PathBuf> {
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    if !dir.exists() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let ignore = dir.join(".gitignore");
+        fs::write(&ignore, "*\n").with_context(|| format!("writing {}", ignore.display()))?;
+    }
     let path = dir.join(file_name(h));
     fs::write(&path, to_markdown(h)?).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
 /// Most recent handoff for (repo, branch) in `dir`, by `written_at`.
-/// Unparseable files are skipped (warned to stderr), not fatal.
 pub fn read_freshest(dir: &Path, repo: &str, branch: &str) -> Result<Option<Handoff>> {
-    let mut best: Option<Handoff> = None;
+    let newest = read_all(dir)?
+        .into_iter()
+        .map(|(_, h)| h)
+        .filter(|h| h.repo == repo && h.branch == branch)
+        .max_by_key(|h| h.written_at);
+    Ok(newest)
+}
+
+/// Most recent handoff in `dir` of any branch, and its path.
+pub fn read_newest(dir: &Path) -> Result<Option<(PathBuf, Handoff)>> {
+    Ok(read_all(dir)?.into_iter().max_by_key(|(_, h)| h.written_at))
+}
+
+/// Every handoff in `dir`. Unparseable files are skipped (warned to stderr),
+/// not fatal.
+fn read_all(dir: &Path) -> Result<Vec<(PathBuf, Handoff)>> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return Ok(None), // no handoff dir yet
+        Err(_) => return Ok(Vec::new()), // no handoff dir yet
     };
+    let mut handoffs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path
@@ -214,19 +235,14 @@ pub fn read_freshest(dir: &Path, repo: &str, branch: &str) -> Result<Option<Hand
         }
         let text = fs::read_to_string(&path)?;
         match from_markdown(&text) {
-            Ok(h) if h.repo == repo && h.branch == branch => {
-                if best.as_ref().is_none_or(|b| h.written_at > b.written_at) {
-                    best = Some(h);
-                }
-            }
-            Ok(_) => {}
+            Ok(h) => handoffs.push((path, h)),
             Err(e) => eprintln!(
                 "ocean-context: skipping unparseable {}: {e}",
                 path.display()
             ),
         }
     }
-    Ok(best)
+    Ok(handoffs)
 }
 
 #[cfg(test)]
@@ -529,6 +545,30 @@ The old prose narrative.
             .is_none());
     }
 
+    #[test]
+    fn read_newest_finds_the_latest_of_any_branch_with_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("handoffs");
+        assert!(read_newest(&dir).unwrap().is_none());
+
+        let mut old = sample_handoff();
+        let mut new = sample_handoff();
+        old.written_at -= 60;
+        new.branch = "topic/other".into();
+        let path = write_handoff(&dir, &new).unwrap();
+        write_handoff(&dir, &old).unwrap();
+        fs::write(dir.join("broken.handoff.md"), "not a handoff").unwrap();
+        assert_eq!(read_newest(&dir).unwrap(), Some((path, new)));
+    }
+
+    /// A folder somebody already keeps, tracked in Git or not, is theirs.
+    #[test]
+    fn write_handoff_leaves_an_existing_folder_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        write_handoff(dir.path(), &sample_handoff()).unwrap();
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+
     /// The handoff location contract: `<repo_root>/.ocean/handoffs`.
     #[test]
     fn default_dir_is_repo_root_dot_ocean_handoffs() {
@@ -549,6 +589,7 @@ The old prose narrative.
         let path = write_handoff(&dir, &h).unwrap();
         assert!(dir.is_dir(), "write_handoff must create the nested dir");
         assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
         let got = read_freshest(&dir, "ocean-os", "main")
             .unwrap()
             .expect("freshest read finds the handoff in default_dir");

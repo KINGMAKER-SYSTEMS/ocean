@@ -37,6 +37,7 @@ use crate::shell::{
     diff::{self, DiffKind, DiffRow},
     errfmt,
     history::PromptHistory,
+    inspect::Topic,
     kitty::{self, LogicalImage, Placement},
     markdown::Markdown,
     panel, slash,
@@ -484,7 +485,6 @@ struct PaletteCommand {
     name: String,
     desc: String,
     group: &'static str,
-    soon: bool,
 }
 
 #[derive(Default)]
@@ -789,6 +789,16 @@ pub(crate) fn sanitize_line(s: &str) -> String {
         }
     }
     out
+}
+
+/// A message somebody typed: its first line after `mark`, the others beneath.
+fn typed_lines(mark: Span<'static>, text: &str, style: Style) -> Vec<Line<'static>> {
+    let mut mark = Some(mark);
+    let lines = text.split('\n').map(|line| {
+        let start = mark.take().unwrap_or_else(|| Span::raw("  "));
+        Line::from(vec![start, Span::styled(sanitize_line(line), style)])
+    });
+    lines.collect()
 }
 
 /// Row cursor for a pending `choice` card. `row` is the highlighted option
@@ -1364,7 +1374,7 @@ fn component_projection(
 /// Render one diff-card row: a coloured gutter sigil + the (possibly word-diffed)
 /// body on the dark bed. Changed word runs carry `Modifier::REVERSED` (SGR
 /// inverse), matching OMP's intra-line diff highlight.
-fn diff_line(row: &DiffRow, body_width: usize) -> Line<'static> {
+pub(crate) fn diff_line(row: &DiffRow, body_width: usize) -> Line<'static> {
     let (gutter, gutter_fg, body_fg, dim) = match row.kind {
         DiffKind::Del => (g("-", "-"), theme::RED, theme::RED, false),
         DiffKind::Add => (g("+", "+"), theme::GREEN, theme::GREEN, false),
@@ -2979,7 +2989,6 @@ impl ChatComponent {
                         name: c.name.into(),
                         desc: c.desc.into(),
                         group: c.group,
-                        soon: c.soon,
                     },
                     score,
                 )
@@ -2997,7 +3006,6 @@ impl ChatComponent {
                                 name: c.name.clone(),
                                 desc: sanitize_line(&format!("{} · {}", c.description, c.source)),
                                 group: "project",
-                                soon: false,
                             },
                             score,
                         )
@@ -3007,7 +3015,6 @@ impl ChatComponent {
         if !q.is_empty() {
             matches.sort_by(|a, b| {
                 b.1.cmp(&a.1)
-                    .then_with(|| a.0.soon.cmp(&b.0.soon))
                     .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
                     .then_with(|| a.0.name.cmp(&b.0.name))
             });
@@ -3348,9 +3355,8 @@ impl ChatComponent {
     /// Execute a slash command by name, with any trailing `args` (empty for a
     /// palette pick; the tail of a typed `/name args` line otherwise). Clears
     /// the composer, then either mutates the transcript locally (`/clear`,
-    /// `/help`), emits an [`Action`], or — for a `soon` roadmap command —
-    /// surfaces an honest "not wired on this branch" hint. Pane focus rides
-    /// [`Action::Navigate`]; chat never reaches into the app's Focus/Center.
+    /// `/help`) or emits an [`Action`]. Pane focus rides [`Action::Navigate`];
+    /// chat never reaches into the app's Focus/Center.
     fn run_slash(&mut self, name: &str, args: &str) -> Option<Action> {
         if !slash::is_command(name)
             && self
@@ -3503,7 +3509,10 @@ impl ChatComponent {
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
             "/memory" => Some(Action::OpenMemory),
-            "/lsp" => Some(Action::OpenLsp),
+            "/context" => Some(Action::Inspect(Topic::Context)),
+            "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/rules" => Some(Action::Inspect(Topic::Rules)),
+            "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -3542,12 +3551,16 @@ impl ChatComponent {
                 "done" => Some(SessionGoalUpdate::Complete),
                 "clear" => Some(SessionGoalUpdate::Clear),
                 _ => {
-                    // The daemon may refuse it, so ↑ has to bring it back.
-                    self.history.push(&format!("{name} {args}"));
-                    self.reset_history_nav();
+                    self.keep_in_history(name, args);
                     Some(SessionGoalUpdate::Set { text: args.into() })
                 }
             })),
+            "/handoff" => {
+                if !args.is_empty() {
+                    self.keep_in_history(name, args);
+                }
+                Some(Action::Handoff(args.into()))
+            }
             "/copy" => match self.last_reply() {
                 Some(text) => Some(Action::CopyToClipboard(text)),
                 None => Some(Action::Status("nothing to copy yet".into())),
@@ -3575,18 +3588,14 @@ impl ChatComponent {
             "/terminal" => Some(Action::Navigate(Nav::Terminal)),
             "/settings" => Some(Action::OpenSettings),
             "/permissions" => Some(Action::OpenPermissions),
-            // Roadmap commands: present in the palette as a discoverability map,
-            // but honest that the backend isn't on this branch yet.
-            _ => {
-                let hint = slash::COMMANDS
-                    .iter()
-                    .find(|c| c.name == name)
-                    .filter(|c| c.soon)
-                    .map(|c| format!("{} — {} · not wired on this branch yet", c.name, c.desc))
-                    .unwrap_or_else(|| format!("unknown command: {name}"));
-                Some(Action::Status(hint))
-            }
+            _ => Some(Action::Status(format!("unknown command: {name}"))),
         }
+    }
+
+    /// The daemon may refuse a command, so ↑ has to bring its text back.
+    fn keep_in_history(&mut self, name: &str, args: &str) {
+        self.history.push(&format!("{name} {args}"));
+        self.reset_history_nav();
     }
 
     pub(crate) fn prepare_new_session(&mut self) {
@@ -3965,6 +3974,15 @@ impl ChatComponent {
         self.scroll_back = 0;
     }
 
+    /// Say where `/handoff` wrote to, where the path can be opened and copied.
+    pub(crate) fn push_handoff(&mut self, path: &str) {
+        self.turns.push(Turn::Notice(format!(
+            "# handover written\n\n[open it]({})\n\nIn a new chat, `/handoff` continues from it.",
+            sanitize_line(path)
+        )));
+        self.scroll_back = 0;
+    }
+
     /// Push the `/beam` handoff into the transcript: a scannable QR (inside a
     /// code fence so the markdown reflow can't mangle it) plus the URL in
     /// line, which the app has already copied to the clipboard. The QR is
@@ -4020,12 +4038,11 @@ impl ChatComponent {
     }
 
     /// Render the floating command palette just above the composer. On the bare
-    /// `/` the registry renders as breadcrumbed group SECTIONS (session /
-    /// workspace / chat / roadmap groups) with muted headers, like the file
-    /// tree's grouping; while filtering, rows are flat ranked matches carrying a
-    /// muted `group ›` breadcrumb so you still see where a command lives. The
-    /// selection rides on a `BG_HL` bed. Overlaid last so it sits on top of the
-    /// transcript.
+    /// `/` the registry renders as breadcrumbed group SECTIONS with muted
+    /// headers, like the file tree's grouping; while filtering, rows are flat
+    /// ranked matches carrying a muted `group ›` breadcrumb so you still see
+    /// where a command lives. The selection rides on a `BG_HL` bed. Overlaid
+    /// last so it sits on top of the transcript.
     fn draw_menu(&self, frame: &mut Frame, composer: Rect, matches: &[PaletteCommand]) {
         if matches.is_empty() {
             return;
@@ -4055,9 +4072,8 @@ impl ChatComponent {
 
         // Width fits the widest ACTUAL row, capped to the composer width. A
         // command row renders as ` {marker} ` (3) + breadcrumb (filtered mode)
-        // + `{:<11}` name + ` — ` (3) + desc + the soon badge; mirror that
-        // exactly or long descriptions clip mid-word.
-        const BADGE_W: usize = 7; // " · soon"
+        // + `{:<11}` name + ` — ` (3) + desc; mirror that exactly or long
+        // descriptions clip mid-word.
         let crumb_w = |c: &PaletteCommand| {
             if grouped {
                 0
@@ -4071,11 +4087,7 @@ impl ChatComponent {
             .map(|r| match r {
                 Row::Header(gname) => 2 + gname.chars().count(),
                 Row::Cmd(_, c) => {
-                    3 + crumb_w(c)
-                        + c.name.chars().count().max(11)
-                        + 3
-                        + c.desc.chars().count()
-                        + if c.soon { BADGE_W } else { 0 }
+                    3 + crumb_w(c) + c.name.chars().count().max(11) + 3 + c.desc.chars().count()
                 }
             })
             .max()
@@ -4141,14 +4153,7 @@ impl ChatComponent {
                 Row::Cmd(i, c) => {
                     let selected = *i == sel;
                     let bed = if selected { theme::BG_HL } else { theme::SLATE };
-                    // Live rows read bold in FG/CYAN; roadmap (soon) rows are
-                    // muted so the working commands stay visually dominant.
-                    let (name_fg, name_mod) = match (selected, c.soon) {
-                        (true, false) => (theme::CYAN, Modifier::BOLD),
-                        (true, true) => (theme::YELLOW, Modifier::empty()),
-                        (false, false) => (theme::FG, Modifier::BOLD),
-                        (false, true) => (theme::COMMENT, Modifier::empty()),
-                    };
+                    let name_fg = if selected { theme::CYAN } else { theme::FG };
                     let marker = if selected { g("❯", ">") } else { " " };
                     let mut spans = vec![Span::styled(
                         format!(" {marker} "),
@@ -4163,27 +4168,12 @@ impl ChatComponent {
                     }
                     spans.push(Span::styled(
                         format!("{:<11}", c.name),
-                        Style::default().fg(name_fg).add_modifier(name_mod),
+                        Style::default().fg(name_fg).add_modifier(Modifier::BOLD),
                     ));
                     spans.push(Span::styled(
                         format!(" {} {}", g("—", "-"), c.desc),
                         Style::default().fg(theme::COMMENT),
                     ));
-                    if c.soon {
-                        let left_w = 3
-                            + crumb_w(c)
-                            + c.name.chars().count().max(11)
-                            + 3
-                            + c.desc.chars().count();
-                        let target = inner.width as usize;
-                        if target > left_w + BADGE_W {
-                            spans.push(Span::raw(" ".repeat(target - left_w - BADGE_W)));
-                        }
-                        spans.push(Span::styled(
-                            format!(" {} soon", g("·", "-")),
-                            Style::default().fg(theme::YELLOW),
-                        ));
-                    }
                     frame.render_widget(
                         Paragraph::new(Line::from(spans)).style(Style::default().bg(bed)),
                         Rect::new(inner.x, inner.y + row_y, inner.width, 1),
@@ -5811,37 +5801,25 @@ impl Component for ChatComponent {
             }
             match turn {
                 Turn::User(s) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(g("❯ ", "> "), Style::default().fg(theme::CYAN)),
-                        Span::styled(
-                            sanitize_line(s),
-                            Style::default()
-                                .fg(theme::CYAN)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+                    let style = Style::default().fg(theme::CYAN);
+                    let mark = Span::styled(g("❯ ", "> "), style);
+                    lines.extend(typed_lines(mark, s, style.add_modifier(Modifier::BOLD)));
                 }
                 Turn::Queued(s) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(g("◌ ", "~ "), Style::default().fg(theme::COMMENT)),
-                        Span::styled(
-                            format!("{}  · queued", sanitize_line(s)),
-                            Style::default()
-                                .fg(theme::COMMENT)
-                                .add_modifier(Modifier::DIM),
-                        ),
-                    ]));
+                    let style = Style::default().fg(theme::COMMENT);
+                    let mark = Span::styled(g("◌ ", "~ "), style);
+                    let text = format!("{s}  · queued");
+                    lines.extend(typed_lines(mark, &text, style.add_modifier(Modifier::DIM)));
                 }
                 Turn::Steer { text, pending, .. } => {
-                    let mut label = format!("{}steering: {}", g("↳ ", "-> "), sanitize_line(text));
-                    if *pending {
-                        label.push_str("  · pending");
-                    }
                     let mut style = Style::default().fg(theme::COMMENT);
+                    let mut text = text.clone();
                     if *pending {
                         style = style.add_modifier(Modifier::DIM);
+                        text.push_str("  · pending");
                     }
-                    lines.push(Line::from(vec![Span::styled(label, style)]));
+                    let mark = format!("{}steering: ", g("↳ ", "-> "));
+                    lines.extend(typed_lines(Span::styled(mark, style), &text, style));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
@@ -7409,6 +7387,28 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_message_keeps_its_lines() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("fix this:\n\n\tpanic".into()));
+        chat.turns.push(Turn::Steer {
+            steer_id: "1".into(),
+            text: "first the test\nthen the code".into(),
+            pending: true,
+        });
+        chat.turns.push(Turn::Queued("commit it\npush it".into()));
+        let screen = render_chat_to_string(&mut chat, 60, 20);
+        let rows: Vec<&str> = screen.lines().map(str::trim).collect();
+        for shown in [
+            &["❯ fix this:", "", "panic"][..],
+            &["↳ steering: first the test", "then the code  · pending"],
+            &["◌ commit it", "push it  · queued"],
+        ] {
+            let found = rows.windows(shown.len()).any(|rows| rows == shown);
+            assert!(found, "{shown:?}\n{screen}");
+        }
+    }
+
+    #[test]
     fn sanitize_line_expands_tabs_and_drops_controls() {
         // Raw tabs make the terminal jump to ITS tab stops while ratatui
         // paints at its own cell math — the smeared-bleed bug John hit with
@@ -8180,6 +8180,52 @@ mod tests {
                 "{args:?}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_listed_command_does_something() {
+        for command in slash::COMMANDS {
+            let action = ChatComponent::default().run_slash(command.name, "");
+            if let Some(Action::Status(status)) = action {
+                assert!(!status.contains("unknown"), "{status}");
+                assert!(!status.contains("not wired"), "{status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handover_note_reaches_the_daemon_and_the_history() {
+        let mut chat = chat_with_hist(&["earlier prompt"]);
+        let typed = "/handoff Ship the parser\nthen its docs";
+        chat.input = typed.into();
+        let action = chat.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(&action, Some(Action::Handoff(note)) if note == "Ship the parser\nthen its docs"),
+            "{action:?}"
+        );
+        chat.handle_key(key(KeyCode::Up));
+        assert_eq!(chat.input, typed);
+
+        let entries = chat.history.len();
+        let action = chat.run_slash("/handoff", " ");
+        assert!(matches!(&action, Some(Action::Handoff(note)) if note.is_empty()));
+        assert_eq!(chat.history.len(), entries);
+    }
+
+    #[test]
+    fn a_written_handover_opens_on_a_click() {
+        let root = temp_workspace("handover").canonicalize().unwrap();
+        let path = root.join("docs/next.handoff.md");
+        std::fs::write(&path, "next").unwrap();
+        let mut chat = ChatComponent::default();
+        chat.set_mention_root(root.clone());
+        chat.push_handoff(path.to_str().unwrap());
+        let shown = render_chat_to_string(&mut chat, 200, 12);
+        assert!(shown.contains(path.to_str().unwrap()), "{shown}");
+        let hit = chat.link_hits.first().cloned().expect("visible link");
+        let action = click_at(&mut chat, hit.col_start, hit.row);
+        assert!(matches!(action, Some(Action::OpenFile(opened)) if opened == path));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The daemon refuses a goal while a turn runs and one that is too long.

@@ -38,6 +38,7 @@ mod workspace_binding;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::older::ReadBack;
 use crate::room_messages;
 use crate::rooms::{author_display_name, local_speaker_id, RoomMessage, Rooms};
 
@@ -62,8 +63,8 @@ use read_cursor::{
 };
 use room_list::RoomListRail;
 use threads::{
-    is_thread_open, partition_thread_messages, reply_count_for, should_show_thread_button,
-    show_transcript_empty, sync_thread_selection, thread_root_for, ThreadPanel,
+    is_thread_open, reply_counts, should_show_thread_button, show_transcript_empty, timeline_roots,
+    ThreadPanel,
 };
 use workspace_binding::DefaultFolderSection;
 
@@ -318,7 +319,8 @@ pub fn RoomsWorkspace(
             });
         }
     });
-    // An inbox pick asks for a thread; open it once its root has loaded.
+    // An inbox or search pick asks for a thread; open it once it is here. One
+    // from before the loaded rows is read by itself.
     Effect::new(move |_| {
         if let Some(root) = rooms.take_pending_thread_focus() {
             remember_right_focus(None);
@@ -326,8 +328,17 @@ pub fn RoomsWorkspace(
             search_open.set(false);
             files_open.set(false);
             selected_thread_root_seq.set(Some(root));
+        } else if let Some(root) = rooms.pending_focus_to_read() {
+            rooms.read_picked_thread(root);
         }
     });
+    let open_thread = Memo::new(move |_| {
+        selected_thread_root_seq
+            .get()
+            .map(|root| rooms.thread(root))
+            .unwrap_or_default()
+    });
+    let open_thread_root = Memo::new(move |_| open_thread.with(|rows| rows.first().cloned()));
     let thread_send_in_flight = RwSignal::new(false);
     let copied_invite_link = RwSignal::new(None::<String>);
     let invite_copy_error = RwSignal::new(None::<(String, String)>);
@@ -351,6 +362,9 @@ pub fn RoomsWorkspace(
     });
     let mobile_toggle_ref: NodeRef<leptos::html::Button> = NodeRef::new();
 
+    let roots = Memo::new(move |_| rooms.transcript.with(|rows| timeline_roots(rows)));
+    let reply_counts = Memo::new(move |_| rooms.transcript.with(|rows| reply_counts(rows)));
+
     // Root row the "new messages" divider sits above, from the baseline
     // `Rooms::open_room` locked for this room. Computed over the same visible
     // roots as the timeline so a hidden audit row cannot swallow the divider.
@@ -361,12 +375,7 @@ pub fn RoomsWorkspace(
             }
             _ => return None,
         };
-        let roots: Vec<RoomMessage> = partition_thread_messages(&rooms.transcript.get(), 0)
-            .roots
-            .into_iter()
-            .filter(|m| !room_messages::is_convene_audit(m))
-            .collect();
-        first_unread_root_seq(&roots, baseline, rooms.access.get().as_ref())
+        roots.with(|roots| first_unread_root_seq(roots, baseline, rooms.access.get().as_ref()))
     });
 
     // ── Mention autosuggest state (channel + thread composers) ──
@@ -387,8 +396,8 @@ pub fn RoomsWorkspace(
     let transcript_follow_pinned = RwSignal::new(true);
     let pending_read_advance = RwSignal::new(None::<ReadAdvanceRequest>);
     let refresh_handle = RwSignal::new(None::<IntervalHandle>);
-    Effect::new(move |prev: Option<usize>| {
-        let len = transcript.with(|t| room_messages::conversation_len(t));
+    Effect::new(move |prev: Option<Option<u64>>| {
+        let newest = transcript.with(|rows| room_messages::newest_conversation_seq(rows));
         let open_key = rooms.open_key.get();
         // Track the access projection. For a `Live` room the durable candidate
         // is `last_confirmed_global_sequence`, which routinely lands *after*
@@ -396,11 +405,11 @@ pub fn RoomsWorkspace(
         // reactively lets that arrival re-enter this pass and queue the read
         // advance the fill itself could not compute. A re-run cannot mark a
         // scrolled-up reader read or fake hydration: it is not a first fill
-        // (`prev_len > 0`), so it only queues through the `PinAndQueue` arm,
-        // which requires a measured, genuinely at-bottom transcript.
+        // (`prev_newest` is known), so it only queues through the `PinAndQueue`
+        // arm, which requires a measured, genuinely at-bottom transcript.
         let access = rooms.access.get();
-        let prev_len = prev.unwrap_or(0);
-        let first_fill = prev_len == 0;
+        let prev_newest = prev.flatten();
+        let first_fill = prev_newest.is_none();
         let el = list_ref.get();
         let metrics = el
             .as_ref()
@@ -408,7 +417,7 @@ pub fn RoomsWorkspace(
         // Untracked: the arms below write this signal, and tracking what the
         // pass writes would re-enter the pass.
         let follow_pinned = transcript_follow_pinned.get_untracked();
-        match transcript_pass_action(len, prev_len, el.is_some(), follow_pinned) {
+        match transcript_pass_action(newest, prev_newest, el.is_some(), follow_pinned) {
             TranscriptPassAction::Reset => {
                 // Generation reset / room switch: nothing below.
                 transcript_follow_pinned.set(true);
@@ -422,18 +431,21 @@ pub fn RoomsWorkspace(
                     request_animation_frame(move || el.set_scroll_top(el.scroll_height()));
                 }
                 new_below.set(false);
-                pending_read_advance.set(read_advance_request(
-                    open_key.as_deref(),
-                    rooms.generation_snapshot(),
-                    // A scrollable first fill defers to the `scroll` event the
-                    // pin above produces; a transcript that fits its measured
-                    // viewport never fires one and marks read here instead.
-                    transcript_read_hydrated(first_fill, scroll_height, client_height),
-                    follow_pinned,
-                    rooms.open_room.get().is_some(),
-                    &rooms.transcript.get_untracked(),
-                    access.as_ref(),
-                ));
+                let request = rooms.transcript.with_untracked(|rows| {
+                    read_advance_request(
+                        open_key.as_deref(),
+                        rooms.generation_snapshot(),
+                        // A scrollable first fill defers to the `scroll` event the
+                        // pin above produces; a transcript that fits its measured
+                        // viewport never fires one and marks read here instead.
+                        transcript_read_hydrated(first_fill, scroll_height, client_height),
+                        follow_pinned,
+                        rooms.open_room.with(Option::is_some),
+                        rows,
+                        access.as_ref(),
+                    )
+                });
+                pending_read_advance.set(request);
             }
             TranscriptPassAction::RaiseJump => {
                 new_below.set(true);
@@ -451,14 +463,19 @@ pub fn RoomsWorkspace(
         // spending the first fill on it would hand the *next* pass unearned
         // hydration (see `transcript_read_hydrated`).
         let viewport_measured = metrics.is_some_and(|(_, _, client_height)| client_height > 0);
-        if len == 0 {
-            0
-        } else if viewport_measured {
-            len
+        if viewport_measured {
+            newest
         } else {
-            prev_len
+            newest.and(prev_newest)
         }
     });
+
+    let read_back = ReadBack::new(
+        rooms.older,
+        list_ref,
+        transcript_follow_pinned,
+        move |before_insert| rooms.load_older(before_insert),
+    );
 
     Effect::new(move |_| {
         let Some(request) = pending_read_advance.get() else {
@@ -488,13 +505,15 @@ pub fn RoomsWorkspace(
             return;
         };
         let generation = rooms.generation_snapshot();
-        let Some(candidate_read_seq) = ready_read_target(
-            true,
-            true,
-            rooms.open_room.get_untracked().is_some(),
-            &rooms.transcript.get_untracked(),
-            rooms.access.get_untracked().as_ref(),
-        ) else {
+        let Some(candidate_read_seq) = rooms.transcript.with_untracked(|rows| {
+            ready_read_target(
+                true,
+                true,
+                rooms.open_room.with_untracked(Option::is_some),
+                rows,
+                rooms.access.get_untracked().as_ref(),
+            )
+        }) else {
             return;
         };
         let applied = applied_read_seq(
@@ -546,16 +565,12 @@ pub fn RoomsWorkspace(
         rooms.close_room();
     });
 
+    // A selected thread closes with its room, or when its root is not there.
     Effect::new(move |_| {
-        let next = sync_thread_selection(
-            selected_thread_root_seq.get(),
-            rooms.open_key.get().as_deref(),
-            &rooms.transcript.get(),
-        );
-        if next != selected_thread_root_seq.get_untracked() {
-            selected_thread_root_seq.set(next);
-        }
-        if next.is_none() {
+        if rooms.open_key.get().is_none() || open_thread_root.with(Option::is_none) {
+            if selected_thread_root_seq.get_untracked().is_some() {
+                selected_thread_root_seq.set(None);
+            }
             thread_composer.set(String::new());
             thread_send_in_flight.set(false);
             thread_last_sent_draft.set(String::new());
@@ -776,6 +791,20 @@ pub fn RoomsWorkspace(
         }
     });
 
+    // What the center header shows of the room. The message list is built under
+    // it, so a roster or access change that leaves these alone must not rebuild
+    // the list and lose the reader's place.
+    let center_head = Memo::new(move |_| {
+        rooms.open_room.with(|room| {
+            let room = room.as_ref()?;
+            Some((
+                room.name.clone(),
+                room.workspace_root.clone(),
+                rooms.joined_open(),
+            ))
+        })
+    });
+
     let on_send = Callback::new(move |()| do_send());
     let on_send_thread_reply = Callback::new(move |()| do_send_thread_reply());
 
@@ -882,8 +911,7 @@ pub fn RoomsWorkspace(
                 // picker is about to report to.
                 <AttachmentInput rooms=rooms state=attachments />
                 {move || {
-                    let open = rooms.open_room.get();
-                    match open {
+                    match center_head.get() {
                         None => {
                             // Keep an idle canvas quiet, but never hide the
                             // selected room's loading or failure status.
@@ -897,11 +925,7 @@ pub fn RoomsWorkspace(
                                 </div>
                             }.into_any()
                         }
-                        Some(ref room) => {
-                            let joined = rooms.joined_open();
-                            let room_name = room.name.clone();
-                            let workspace_root = room.workspace_root.clone();
-
+                        Some((room_name, workspace_root, joined)) => {
                             view! {
                                 // Header
                                 <div class="rooms-workspace__center-head">
@@ -923,7 +947,7 @@ pub fn RoomsWorkspace(
                                     </button>
                                     <span class="rooms-workspace__center-hash">"#"</span>
                                     <h1 class="rooms-workspace__center-title">
-                                        {room_name.clone()}
+                                        {room_name}
                                     </h1>
                                     {workspace_root.map(|root| view! {
                                         <span
@@ -1065,29 +1089,27 @@ pub fn RoomsWorkspace(
                                                 new_below.set(false);
                                                 queue_bottom_read_advance();
                                             }
+                                            read_back.if_near_top();
                                         }
                                     }
                                 >
+                                    {read_back.button()}
                                     <For
                                         // Pair each root with its predecessor so
                                         // density decisions (grouping, gap headers,
-                                        // day separators) are derived per row. The
-                                        // transcript is append-only under one
-                                        // generation, so a cached keyed child never
-                                        // sees its predecessor change; generation
-                                        // reset rebuilds the whole list.
-                                        each=move || {
-                                            let roots: Vec<RoomMessage> = partition_thread_messages(&rooms.transcript.get(), 0)
-                                                .roots
-                                                .into_iter()
-                                                .filter(|m| !room_messages::is_convene_audit(m))
-                                                .collect();
+                                        // day separators) are derived per row, and
+                                        // key it by both: rows read back give the
+                                        // first loaded one a predecessor, which is
+                                        // the only row that has to be rebuilt.
+                                        each=move || roots.with(|roots| {
                                             std::iter::once(None)
                                                 .chain(roots.iter().cloned().map(Some))
-                                                .zip(roots.clone())
+                                                .zip(roots.iter().cloned())
                                                 .collect::<Vec<_>>()
+                                        })
+                                        key=|(prev, m): &(Option<RoomMessage>, RoomMessage)| {
+                                            (prev.as_ref().map(|prev| prev.seq), m.seq)
                                         }
-                                        key=|(_, m): &(Option<RoomMessage>, RoomMessage)| m.seq
                                         children=move |(prev, m): (Option<RoomMessage>, RoomMessage)| {
                                             let is_system = room_messages::is_compact_system_row(&m);
                                             let full_ts = m.created_at.clone();
@@ -1169,7 +1191,9 @@ pub fn RoomsWorkspace(
                                                         </div>
                                                         {move || {
                                                             if should_show_thread_button(&m) {
-                                                                let reply_count = move || reply_count_for(&rooms.transcript.get(), root_seq);
+                                                                let reply_count = move || {
+                                                                    reply_counts.with(|counts| counts.get(&root_seq).copied().unwrap_or(0))
+                                                                };
                                                                 let thread_label = move || {
                                                                     let count = reply_count();
                                                                     if count > 0 {
@@ -1224,7 +1248,7 @@ pub fn RoomsWorkspace(
                                                                     >
                                                                         {move || thread_label()}
                                                                     </button>
-                                                                    <InvokeMenu rooms=rooms message_seq=root_seq />
+                                                                    <InvokeMenu rooms=rooms message=m.clone() />
                                                                     </div>
                                                                 }.into_any()
                                                             } else {
@@ -1250,9 +1274,11 @@ pub fn RoomsWorkspace(
                                         }
                                     />
                                     {move || {
-                                        let roots = partition_thread_messages(&rooms.transcript.get(), 0).roots;
-                                        let roots_empty = roots.is_empty();
-                                        if show_transcript_empty(rooms.transcript_tail_is_live(), roots_empty) {
+                                        if show_transcript_empty(
+                                            rooms.transcript_tail_is_live(),
+                                            roots.with(Vec::is_empty),
+                                            rooms.older.get(),
+                                        ) {
                                             view! {
                                                 <div class="rooms-workspace__empty">
                                                     {move || rooms.open_room.get().map(|r| format!("#{}", r.name))}
@@ -1365,11 +1391,12 @@ pub fn RoomsWorkspace(
                 <ConsentSheet rooms=rooms />
                 <div class="rooms-workspace__right-list">
                     {move || {
-                        if let Some(root) = thread_root_for(&rooms.transcript.get(), selected_thread_root_seq.get()) {
+                        if let Some(root) = open_thread_root.get() {
                             view! {
                                 <ThreadPanel
                                     rooms=rooms
                                     root=root
+                                    thread=open_thread
                                     member_ids=member_ids
                                     thread_composer=thread_composer
                                     thread_send_in_flight=thread_send_in_flight

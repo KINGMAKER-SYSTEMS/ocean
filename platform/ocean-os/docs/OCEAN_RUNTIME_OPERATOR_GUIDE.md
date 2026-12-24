@@ -332,7 +332,7 @@ Each stream attempt inside a model round's retry loop is bounded by a per-attemp
 5. Built-in default (`crates/ocean-runtime/src/types.rs`): **`1800` seconds** (`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`) for HTTP provider rounds, or **`7200` seconds** (`AgentConfig::DEFAULT_NATIVE_TURN_TIMEOUT_SECS`) for delegated `native-cli` turns.
 
 - **Per-attempt, not whole-round:** the timeout wraps each individual stream attempt inside the agent loop's round-retry loop (`crates/ocean-runtime/src/agent_loop.rs`). An HTTP attempt that hits the configured ceiling (with no native tool activity observed and no interrupted-round replay used yet) can be replayed once with a fresh ceiling budget after `500` ms, so a single model round can outlast the configured ceiling. For `native-cli`, replay is also skipped if any stream delta was already emitted.
-- **Zero values in `ocean.toml` do not stop startup:** setting any `[provider_round_timeout_secs]` key to `0` causes `DaemonConfig::load` to reject the entire `ocean.toml`, but startup still succeeds — `AgentRuntime::with_config_dir` falls back to default config and `build_capability_registry` logs an error and runs with built-in tools only, silently dropping all `ocean.toml` timeout overrides, hooks, and MCP/offshore configuration.
+- **A `0` is not in effect:** that key is left out and shown under `settings_problems`; the other keys, and the rest of the file, still count. See [Mistakes in `ocean.toml`](#mistakes-in-oceantoml).
 
 ```toml
 # <config_dir>/ocean.toml
@@ -342,6 +342,40 @@ glm = 1800
 ```
 
 Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+
+### Mistakes in `ocean.toml`
+
+One mistake switches off one thing. The daemon reads every section on its own,
+and every entry of a list or of a table with free names (`mcp.server`, `hooks`,
+`project_compatibility`, `project_mcp`, `delete_guard`, `roles`,
+`provider_round_timeout_secs`, `provider_retry`) on its own. What it cannot use
+is left out, logged, and listed in `/health`:
+
+```bash
+curl -s http://127.0.0.1:4780/health | jq .settings_problems
+# [{"section":"mcp.server","line":12,"reason":"wrong type, expected a string","refuses_turns":false}]
+```
+
+The list is from the last start and never quotes the file. `[]` means that
+everything is in effect.
+
+- A broken section is off, not back at its default. A broken `[browser]` means
+  no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
+  so a mistake cannot send work or text somewhere else.
+- Two servers with one `name`, or two grants for one `root`, are both left out.
+- A file that is not TOML: the daemon uses the last good copy, which it keeps in
+  Ocean's state folder under `settings/`, but not that copy's
+  `[[project_compatibility]]` and `[[project_mcp]]` entries. Without a copy none
+  of the settings are in effect.
+- `on_failure = "block"` on a hook says that no turn may run without it. This
+  version has no hook that can enforce that, so such an entry refuses every turn
+  with `policy_hook_broken` and the reason, before any model or tool runs. The
+  turn is saved as failed. The same holds for one with a
+  misspelled event, and for a file that is not TOML and has an `on_failure` that
+  the last good copy does not have. Correct the file and restart the daemon.
+
+`TurnEnd` and `Notification` hooks are read again each time they are needed, so
+a change to them counts without a restart. [Hooks](HOOKS.md) describes them.
 
 ### Browser backend
 
@@ -380,10 +414,11 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-Two additional SQLite databases live alongside sessions and the config dir:
+Three SQLite databases live alongside sessions in the config dir:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
+- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy: leave it out of backups if you like, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
 
 ### Federated-room Bedrock bridge
 
@@ -586,6 +621,7 @@ curl -fsS http://127.0.0.1:4780/ready | jq -e '.ok == true' >/dev/null
 | Check | Endpoint | What "pass" means |
 |---|---|---|
 | launchd `KeepAlive` (restart-on-death) | `GET /health` | process is alive |
+| The daemon's own watchdog (restart-on-hang) | `/health`, asked inside the process | the daemon still answers |
 | External readiness / monitoring probe (page on dead provider) | `GET /ready` + assert body `ok:true` | can actually run a turn |
 
 **Tradeoff and recommendation:**
@@ -609,6 +645,26 @@ so only restart when intended, not to clear a transient `/ready` blip):
 ```bash
 launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 ```
+
+### A daemon that hangs
+
+A daemon that runs on but no longer answers does not exit, so its supervisor
+does not restart it. The daemon therefore asks itself `/health` every 30
+seconds. After four misses in a row it writes down what each of its threads is
+doing, logs an error and exits with code 75, and its supervisor starts it again.
+The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
+
+A round does not count if the computer slept, or if its load is above 8 per
+processor core. The daemon ends itself at most three times an hour, and only if
+launchd or systemd confirms that it runs this process and starts it again
+(`KeepAlive`, `Restart=always` or `Restart=on-failure`). If not, it runs on and
+logs the reason.
+
+The daemon asks itself inside its own process, so it does not notice when it can
+no longer accept connections. Look for `accept error` in the log then.
+
+`OCEAN_WATCHDOG=off` turns this off, and so does `OCEAN_UNSUPERVISED=1`. A daemon
+that checks itself logs `watchdog started` when it starts.
 
 ### Graceful shutdown
 
@@ -637,6 +693,8 @@ unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
 resumes those of them that were sent with `on_restart: "resume"`, once. The others
 do not run again. See
 [When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
+`TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
+plugins and browsers.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -809,7 +867,7 @@ local_model = "kokoro"     # optional; default "tts-1"
 
 If that server is down, the reply is sent to xAI instead. To keep reply text on
 your own machines, add `providers = ["local"]`. `GET /health` shows the order under
-`tts`. Phone calls still speak through xAI.
+`tts`. When the table has a mistake, nobody speaks until it is corrected. Phone calls still speak through xAI.
 
 ## HTTP API quick reference
 
@@ -842,7 +900,7 @@ POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled 
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
 GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
-GET    /v1/agent/sessions                 list agent sessions
+GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it)
 GET    /v1/agent/sessions/{id}            agent session detail
 GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
 PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
@@ -850,6 +908,8 @@ PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (c
                                           (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
                                           403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
+GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>)
+GET    /v1/agent/handoff                  newest handover in the workspace of ?cwd=<folder>, checked against its files (null when none)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
 
@@ -919,7 +979,7 @@ GET    /v1/rooms/connection                            operator-owned first team
 PUT    /v1/rooms/connection                            set the first team-service origin {origin} once; refuses already-configured/existing federation; requires X-Ocean-Operator; activates at restart
 GET    /v1/rooms/persistent               list persistent rooms (each room carries additive owner-local "muted")
 POST   /v1/rooms/persistent               create a room { key, name, trigger_policy?, workspace_root? }
-GET    /v1/rooms/persistent/{key}         room + transcript
+GET    /v1/rooms/persistent/{key}         room + one page of its transcript (query as for /transcript)
 PATCH  /v1/rooms/persistent/{key}         update mutable metadata { name?, trigger_policy?, workspace_root? }; an absent field is unchanged, trigger_policy: null clears the policy, an unknown field is a 400 invalid_request; 200 { room }, 404 unknown/closed room. workspace_root binds or REBINDS the room's workspace after creation, on the same canonicalization and the same 400 invalid_workspace_root create answers — workspace_root: null (or a blank string, matching create) unbinds. Absent is unchanged rather than a clear precisely because an unbound room's agent turns all fail closed with 503 workspace_unavailable, so a plain rename must never silently switch a room's agents off. A policy enabling on_ci_failure is refused exactly as create refuses it (400 trigger_policy_unwired, nothing written)
 POST   /v1/rooms/persistent/{key}/close  soft-close; flush final marker and cancel this Room’s active turns
 GET    /v1/rooms/persistent/{key}/agents  read bindings; no operator key required
@@ -953,12 +1013,12 @@ GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slo
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
 POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is always authored by the daemon owner (author_id ignored)
 GET    /v1/rooms/persistent/{key}/board                   project the room transcript into a card board
-GET    /v1/rooms/persistent/{key}/transcript              read transcript (?after_seq=N&limit=M)
+GET    /v1/rooms/persistent/{key}/transcript              read one page, oldest row first (?limit=M): ?after_seq=N for the rows after N, ?before_seq=N for the newest ones before N, ?tail=true for the newest of all; next_seq / prev_seq lead on and back; ?thread=N reads the thread that starts at row N
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown
 POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
-GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+has_more (?after_seq=N&limit=M)
+GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+prev_seq+has_more (query as for /transcript)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames
 POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny, by_person?}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now, or needs_person
@@ -980,10 +1040,13 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
 # Sessions (legacy view)
-GET    /v1/sessions                       list sessions
-GET    /v1/sessions/{id}                  session detail / transcript
+GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
+GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
+POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
+                                          (403 once a room has used the session, 409 with nothing to hand over)
 
 # Folder-as-agent definitions
 GET    /v1/agents                         list discoverable agent folders
@@ -1491,6 +1554,29 @@ Foreground daemon logs go to stderr/stdout through `tracing_subscriber`. Use `RU
 (cd "$HOME" && RUST_LOG=ocean_daemon=debug "$OCEAN_DAEMON_BIN")
 ```
 
+On macOS and Linux, if the output goes to a file, as it does under launchd, the
+daemon keeps a log of its own instead: `daemon.log` in `~/.local/state/ocean/logs`,
+or in `$XDG_STATE_HOME/ocean/logs` if that variable is set. Only its owner can
+read it. At 20 MB it starts over and keeps five full files, `daemon.log.1` (the
+newest) to `daemon.log.5`.
+
+The file that the daemon was given then holds one line that says where the log is.
+If its name ends in `.log`, its newest 20 MB move to the new log first and the rest
+is deleted. Any other file keeps its text. With `OCEAN_UNSUPERVISED=1` the daemon
+goes on writing to the file it was given, without a limit, and only makes it
+private.
+
+The daemon starts its own log when its settings are read and its address is free.
+**If it does not start, the reason is in the file it was given**, under launchd
+`/private/tmp/ocean-daemon.log`.
+
+Daemons with different config folders but the same state folder share this log and
+the limit of three restarts an hour. Give each its own `XDG_STATE_HOME` to
+separate them.
+
+Each finished turn leaves one line, `agent turn finished` or `agent turn failed`,
+with its ids, model rounds, duration and tokens.
+
 If running under a user service, inspect the relevant journal unit, for example:
 
 ```bash
@@ -1533,6 +1619,9 @@ Current caveat: streaming is improving, but some assistant output may still arri
 
 ### Daemon will not start
 
+- Read the reason in the file that the daemon was given for its output. Under
+  launchd: `tail -n 50 /private/tmp/ocean-daemon.log`. Its own log does not have
+  it yet.
 - Check for an existing process on `127.0.0.1:4780`.
 - Try a different bind with `OCEAN_BIND=127.0.0.1:4781`.
 - Confirm the repo builds: `cargo check --all-targets`.

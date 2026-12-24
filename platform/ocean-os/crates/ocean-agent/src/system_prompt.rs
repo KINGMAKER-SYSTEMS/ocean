@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{DaemonConfig, ProjectCompatibility, ProjectSource},
+    config::{ProjectCompatibility, ProjectSource},
     project_instruction::{InstructionFile, ProjectInstructions},
 };
 
@@ -31,29 +31,23 @@ pub(crate) enum PromptMemoryContext {
     Room,
 }
 
-/// Build a turn prompt using the operator config captured by this runtime.
-/// Read it afresh so removing an entry takes effect on the next turn, even
-/// for an existing session. A failed load leaves only native instructions.
+/// Build a turn prompt, and count its bytes that come from instruction files.
 pub(super) fn build_turn_system_prompt(
     cwd: &str,
     client_text: Option<&str>,
     config_dir: &Path,
     memory: PromptMemoryContext,
     route: &RuntimeState,
-) -> String {
-    let config = DaemonConfig::load(config_dir).unwrap_or_else(|error| {
-        tracing::warn!(%error, "project compatibility unavailable");
-        DaemonConfig::default()
-    });
+) -> (String, usize) {
     let memory_db = match &memory {
         PromptMemoryContext::Operator(path) => Some(path.as_path()),
         _ => None,
     };
-    let mut prompt = assemble_system_prompt(
+    let (mut prompt, rules) = assemble_system_prompt(
         Some(cwd),
         client_text,
         memory_db,
-        &config.project_compatibility,
+        &project_grants(config_dir),
         Some(&serving_route_line(route)),
     );
     match memory {
@@ -64,7 +58,32 @@ pub(super) fn build_turn_system_prompt(
         )),
         PromptMemoryContext::None | PromptMemoryContext::Operator(_) => {}
     }
-    prompt
+    (prompt, rules)
+}
+
+/// The instruction files a turn in `cwd` loads, in the order of the prompt.
+pub(super) fn rules_files(
+    cwd: &Path,
+    client_type: Option<&str>,
+    config_dir: &Path,
+) -> anyhow::Result<Vec<RulesFile>> {
+    let project = project_instructions(cwd, &project_grants(config_dir))?;
+    Ok(project
+        .into_iter()
+        .chain(client_text::load_file(client_type, config_dir))
+        .map(|instructions| instructions.file)
+        .collect())
+}
+
+/// Read the operator config captured by this runtime afresh, so removing an
+/// entry takes effect on the next turn, even for an existing session. A failed
+/// load leaves only native instructions.
+fn project_grants(config_dir: &Path) -> Vec<ProjectCompatibility> {
+    let settings = Settings::load(config_dir);
+    for problem in settings.project_problems() {
+        tracing::warn!(%problem, "a project setting is not in effect");
+    }
+    settings.config.project_compatibility
 }
 
 pub(crate) fn append_turn_model_context(
@@ -181,7 +200,7 @@ fn assemble_system_prompt(
     memory_db: Option<&Path>,
     grants: &[ProjectCompatibility],
     serving_route: Option<&str>,
-) -> String {
+) -> (String, usize) {
     let explicit_cwd = cwd.filter(|dir| !dir.is_empty()).map(Path::new);
     let project = explicit_cwd
         .map(|dir| load_project_prompt(dir, grants))
@@ -209,7 +228,7 @@ fn assemble_system_prompt(
         prompt.push_str(text);
         prompt.push('\n');
     }
-    prompt
+    (prompt, project.len())
 }
 
 fn append_memory_context(prompt: &mut String, memory_db: &Path) {
@@ -305,6 +324,12 @@ fn environment_block(cwd: &Path) -> String {
     block
 }
 
+/// An instruction file, and what it adds to the prompt.
+pub(super) struct Instructions {
+    pub(super) file: RulesFile,
+    pub(super) text: String,
+}
+
 /// Per-file byte budget for one project instruction file. An oversized
 /// AGENTS.md/CLAUDE.md is clipped with an explicit marker instead of riding
 /// into EVERY turn's system prompt whole — pre-cap, one bloated instruction
@@ -316,47 +341,89 @@ const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 64 * 1024;
 const MAX_PROJECT_PROMPT_TOTAL_BYTES: usize = 192 * 1024;
 
 fn load_project_prompt(start: &Path, grants: &[ProjectCompatibility]) -> String {
-    let workspace = match ProjectInstructions::resolve(start, grants) {
-        Ok(workspace) => workspace,
+    match project_instructions(start, grants) {
+        Ok(files) => files.into_iter().map(|file| file.text).collect(),
         Err(error) => {
             tracing::warn!(cwd = ?start, error = %format_args!("{error:#}"), "project instruction workspace unavailable");
-            return String::new();
-        }
-    };
-    let mut out = String::new();
-    let mut total = 0;
-    for dir in workspace.directories() {
-        let instruction = select_project_instruction(&workspace, dir).and_then(|selected| {
-            let Some(file) = selected else {
-                return Ok(None);
-            };
-            let path = file.path.clone();
-            let (body, truncated) = file.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
-            Ok(Some((path, body, truncated)))
-        });
-        let (path, mut body, truncated) = match instruction {
-            Ok(Some(instruction)) => instruction,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(error = %format_args!("{error:#}"), "project instruction skipped");
-                continue;
-            }
-        };
-        if truncated {
-            body.push_str("\n[instruction file truncated to fit the prompt budget]");
-        }
-        if body.is_empty() {
-            continue;
-        }
-        out.push_str(&format!("\n\n----- {} -----\n", path.display()));
-        if total + body.len() > MAX_PROJECT_PROMPT_TOTAL_BYTES {
-            out.push_str("[skipped: project-instruction budget exhausted]");
-        } else {
-            total += body.len();
-            out.push_str(&body);
+            String::new()
         }
     }
-    out
+}
+
+/// The instructions of each folder from `start` up to its workspace root. A
+/// folder whose file cannot be used is listed with the reason.
+fn project_instructions(
+    start: &Path,
+    grants: &[ProjectCompatibility],
+) -> anyhow::Result<Vec<Instructions>> {
+    let workspace = ProjectInstructions::resolve(start, grants)?;
+    let mut budget = MAX_PROJECT_PROMPT_TOTAL_BYTES;
+    let mut found = Vec::new();
+    for dir in workspace.directories() {
+        match load_project_instruction(&workspace, dir, budget) {
+            Ok(Some(instructions)) => {
+                budget -= instructions.file.loaded_bytes as usize;
+                found.push(instructions);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "project instruction skipped");
+                found.push(Instructions {
+                    file: RulesFile {
+                        path: dir.display().to_string(),
+                        bytes: 0,
+                        loaded_bytes: 0,
+                        problem: Some(format!("{error:#}")),
+                    },
+                    text: String::new(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn load_project_instruction(
+    workspace: &ProjectInstructions<'_>,
+    dir: &Path,
+    budget: usize,
+) -> anyhow::Result<Option<Instructions>> {
+    let Some(opened) = select_project_instruction(workspace, dir)? else {
+        return Ok(None);
+    };
+    let path = opened.path.display().to_string();
+    let bytes = opened.size()?;
+    let (mut body, truncated) = opened.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
+    let mut file = RulesFile {
+        path,
+        bytes,
+        loaded_bytes: body.len() as u64,
+        problem: None,
+    };
+    if truncated {
+        body.push_str("\n[instruction file truncated to fit the prompt budget]");
+        file.problem = Some(format!(
+            "only the first {} KiB are loaded",
+            MAX_PROJECT_PROMPT_FILE_BYTES / 1024
+        ));
+    }
+    if body.is_empty() {
+        file.problem = Some("the file is empty".into());
+        return Ok(Some(Instructions {
+            file,
+            text: String::new(),
+        }));
+    }
+    if body.len() > budget {
+        body = "[skipped: project-instruction budget exhausted]".into();
+        file.loaded_bytes = 0;
+        file.problem = Some(format!(
+            "the files above use up the {} KiB for instructions",
+            MAX_PROJECT_PROMPT_TOTAL_BYTES / 1024
+        ));
+    }
+    let text = format!("\n\n----- {} -----\n{body}", file.path);
+    Ok(Some(Instructions { file, text }))
 }
 
 fn select_project_instruction(
@@ -473,6 +540,7 @@ mod tests {
                 PromptMemoryContext::None,
                 route,
             )
+            .0
         };
         let old = "qwen4-uncensored:35b-a3b-q4km";
         let prompt = prompt_for(&prompt_route(ProviderId::OpenAiCompatible, old));
@@ -506,12 +574,12 @@ mod tests {
     }
 
     fn build_system_prompt_from(cwd: Option<&str>, memory_db: Option<&Path>) -> String {
-        assemble_system_prompt(cwd, None, memory_db, &[], None)
+        assemble_system_prompt(cwd, None, memory_db, &[], None).0
     }
 
     #[test]
     fn a_client_text_is_the_last_section_of_the_prompt() {
-        let prompt_with = |text| assemble_system_prompt(None, text, None, &[], None);
+        let prompt_with = |text| assemble_system_prompt(None, text, None, &[], None).0;
         let without = prompt_with(None);
         assert!(!without.contains("## Current client"));
         assert_eq!(
@@ -560,6 +628,70 @@ mod tests {
         );
     }
 
+    /// `/rules` lists what the prompt loads, in the prompt's order, and says why
+    /// a file is not in it whole.
+    #[test]
+    fn rules_files_match_the_prompt() {
+        let root = TempDir::new().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let dirs = ["", "a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/e"].map(|dir| root.join(dir));
+        std::fs::create_dir_all(&dirs[5]).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let full = "R".repeat(super::MAX_PROJECT_PROMPT_FILE_BYTES);
+        for (dir, text) in [
+            (5, " nearest \n".to_string()),
+            (4, "\n".into()),
+            (3, format!("{full}more")),
+            (1, full.clone()),
+            (0, full),
+        ] {
+            std::fs::write(dirs[dir].join("AGENTS.md"), text).unwrap();
+        }
+        std::fs::create_dir(dirs[2].join("AGENTS.md")).unwrap();
+
+        let files = super::project_instructions(&dirs[5], &[]).unwrap();
+        let prompt = super::load_project_prompt(&dirs[5], &[]);
+        let limit = super::MAX_PROJECT_PROMPT_FILE_BYTES as u64;
+        let listed: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let file = &file.file;
+                let path = Path::new(&file.path).strip_prefix(&root).unwrap();
+                (path.to_str().unwrap(), file.bytes, file.loaded_bytes)
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a/b/c/d/e/AGENTS.md", 10, 7),
+                ("a/b/c/d/AGENTS.md", 1, 0),
+                ("a/b/c/AGENTS.md", limit + 4, limit),
+                ("a/b", 0, 0),
+                ("a/AGENTS.md", limit, limit),
+                ("AGENTS.md", limit, 0),
+            ]
+        );
+        let problems: Vec<_> = files.iter().map(|file| file.file.problem.clone()).collect();
+        assert_eq!(problems[0], None);
+        assert_eq!(problems[1].as_deref(), Some("the file is empty"));
+        assert_eq!(
+            problems[2].as_deref(),
+            Some("only the first 64 KiB are loaded")
+        );
+        assert!(problems[3].as_ref().unwrap().starts_with("Ocean AGENTS.md"));
+        assert_eq!(problems[4], None);
+        assert_eq!(
+            problems[5].as_deref(),
+            Some("the files above use up the 192 KiB for instructions")
+        );
+
+        let mut read = 0;
+        for file in files.iter().filter(|file| file.file.loaded_bytes > 0) {
+            let header = format!("----- {} -----", file.file.path);
+            read += prompt[read..].find(&header).expect("in the same order");
+        }
+    }
+
     fn project_config(root: &Path, sources: &str) -> String {
         format!(
             "[[project_compatibility]]\nroot = {:?}\nsources = {sources}\n",
@@ -596,7 +728,7 @@ mod tests {
     #[test]
     fn project_instruction_native_precedence_and_per_directory_fallback() {
         use super::{
-            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
+            load_project_prompt, select_project_instruction, ProjectInstructions, Settings,
         };
         use std::fs;
 
@@ -628,9 +760,7 @@ mod tests {
 
         let config_path = config.path().join("ocean.toml");
         fs::write(&config_path, settings).unwrap();
-        let grants = DaemonConfig::load(config.path())
-            .unwrap()
-            .project_compatibility;
+        let grants = Settings::load(config.path()).config.project_compatibility;
         let resolver = ProjectInstructions::resolve(&nested, &grants).unwrap();
         let error = select_project_instruction(&resolver, &nested)
             .err()
@@ -659,9 +789,7 @@ mod tests {
         );
 
         fs::write(&config_path, project_config(&root, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(config.path())
-            .unwrap()
-            .project_compatibility;
+        let grants = Settings::load(config.path()).config.project_compatibility;
         let prompt = load_project_prompt(&nested, &grants);
         assert!(prompt.contains("Claude fallback"));
         assert!(!prompt.contains("Codex fallback"));
@@ -699,6 +827,7 @@ mod tests {
                 PromptMemoryContext::None,
                 &prompt_route(ProviderId::Fake, "fake-ok"),
             )
+            .0
         };
 
         assert!(prompt_at(&root.join("modules")).contains("outer compatibility"));
@@ -724,7 +853,7 @@ mod tests {
 
     #[test]
     fn project_instruction_linked_worktree_requires_its_own_grant() {
-        use super::{load_project_prompt, DaemonConfig};
+        use super::{load_project_prompt, Settings};
         use std::{fs, process::Command};
 
         let sandbox = TempDir::new().unwrap();
@@ -772,28 +901,26 @@ mod tests {
         let main = project_config(&root, r#"["claude"]"#);
         let path = sandbox.join("ocean.toml");
         fs::write(&path, &main).unwrap();
-        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        let grants = Settings::load(sandbox).config.project_compatibility;
         assert!(load_project_prompt(&root, &grants).contains("main fallback"));
         assert!(load_project_prompt(&worktree, &grants).is_empty());
 
         fs::write(&path, main + &project_config(&worktree, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        let grants = Settings::load(sandbox).config.project_compatibility;
         assert!(load_project_prompt(&worktree, &grants).contains("linked fallback"));
     }
 
     #[test]
     fn project_instruction_config_rejects_malformed_and_duplicate_entries() {
-        use super::DaemonConfig;
+        use super::Settings;
         use std::fs;
 
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let path = root.join("ocean.toml");
         let valid = project_config(&root, r#"["codex"]"#);
-        assert!(DaemonConfig::load(&root)
-            .unwrap()
-            .project_compatibility
-            .is_empty());
+        fs::write(&path, &valid).unwrap();
+        assert_eq!(Settings::load(&root).config.project_compatibility.len(), 1);
         let cases = [
             (
                 project_config(Path::new("relative"), r#"["codex"]"#),
@@ -801,23 +928,24 @@ mod tests {
             ),
             (
                 project_config(&root.join("missing"), r#"["codex"]"#),
-                "resolve",
+                "cannot be resolved",
             ),
             (project_config(&path, r#"["codex"]"#), "canonical directory"),
-            (project_config(&root, "[]"), "nonempty"),
-            (project_config(&root, r#"["pi"]"#), "unknown variant"),
-            (project_config(&root, r#""codex""#), "invalid type"),
-            (format!("{valid}unknown = true\n"), "unknown field"),
-            (project_config(&root, r#"["codex", "codex"]"#), "duplicate"),
-            (valid.repeat(2), "duplicate"),
+            (project_config(&root, "[]"), "must not be empty"),
+            (project_config(&root, r#"["pi"]"#), "unknown value"),
+            (project_config(&root, r#""codex""#), "wrong type"),
+            (format!("{valid}unknown = true\n"), "unknown setting"),
+            (project_config(&root, r#"["codex", "codex"]"#), "twice"),
+            (valid.repeat(2), "another entry has this `root`"),
         ];
-        for (settings, expected) in cases {
-            fs::write(&path, settings).unwrap();
-            let error = format!("{:#}", DaemonConfig::load(&root).unwrap_err());
-            assert!(
-                error.contains(expected),
-                "expected {expected:?}, got {error}"
-            );
+        for (text, expected) in cases {
+            fs::write(&path, text).unwrap();
+            let settings = Settings::load(&root);
+            assert!(settings.config.project_compatibility.is_empty());
+            for problem in &settings.problems {
+                assert!(problem.reason.contains(expected), "{expected:?}: {problem}");
+            }
+            assert!(!settings.problems.is_empty(), "{expected:?}");
         }
     }
 
@@ -825,8 +953,8 @@ mod tests {
     #[test]
     fn project_instruction_canonical_cwd_alias_and_outside_links() {
         use super::{
-            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
-            ProjectSource,
+            load_project_prompt, select_project_instruction, ProjectInstructions, ProjectSource,
+            Settings,
         };
         use std::{fs, os::unix::fs::symlink};
 
@@ -844,11 +972,11 @@ mod tests {
 
         let settings = base.join("ocean.toml");
         fs::write(&settings, project_config(&alias, r#"["claude"]"#)).unwrap();
-        assert!(
-            format!("{:#}", DaemonConfig::load(&base).unwrap_err()).contains("canonical directory")
-        );
+        assert!(Settings::load(&base).problems[0]
+            .reason
+            .contains("canonical directory"));
         fs::write(&settings, project_config(&root, r#"["claude"]"#)).unwrap();
-        let grants = DaemonConfig::load(&base).unwrap().project_compatibility;
+        let grants = Settings::load(&base).config.project_compatibility;
         assert!(load_project_prompt(&alias, &grants).contains("authorized body"));
 
         let leaf = root.join("CLAUDE.md");

@@ -30,6 +30,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use ocean_agent::Settings;
 use ocean_longhouse::LonghouseMode;
 use ocean_runtime::tools::delete_guard::{self, GuardConfig, GuardState};
 
@@ -474,17 +475,32 @@ fn warn_partial_features() {
     }
 }
 
+/// Read `ocean.toml` for this daemon, and log what of it is not in effect.
+pub fn load_settings(config_dir: &Path) -> Settings {
+    let state_dir = crate::device_actions::state_dir();
+    let settings = Settings::load_at_start(config_dir, state_dir.as_deref());
+    for problem in &settings.problems {
+        tracing::error!(%problem, "a setting in ocean.toml is not in effect");
+    }
+    if let Some(refusal) = settings.refusal() {
+        tracing::error!("{refusal}");
+    }
+    settings
+}
+
 /// Protect the bash tool of every session in this process. The guard logs when
 /// it becomes active or broken; this logs what the operator chose or got wrong.
-pub fn install_delete_guard(config_dir: &Path, revision: &str) {
-    let section = ocean_agent::DeleteGuardSection::load(config_dir);
+pub fn install_delete_guard(settings: &Settings, config_dir: &Path, revision: &str) {
     // Without its own path or a state folder the guard reports `broken`.
     let program = env::current_exe().unwrap_or_default();
     let state = crate::device_actions::state_dir().unwrap_or_default();
     let mut config = GuardConfig::from_env(program, revision, state, config_dir.to_path_buf());
-    config.protect = section.protect;
-    config.keep_children = section.keep_children;
-    config.problems = section.problems;
+    config.protect = settings.config.delete_guard.protect.clone();
+    config.keep_children = settings.config.delete_guard.keep_children.clone();
+    config.problems = settings
+        .delete_guard_problems()
+        .map(ToString::to_string)
+        .collect();
     let status = delete_guard::install(config).status();
     if status.state == GuardState::Off {
         tracing::warn!("delete guard is off; shell commands can delete protected folders");
@@ -813,6 +829,15 @@ fn configured_providers() -> Vec<&'static str> {
 // refuse to bind and exit cleanly. `OCEAN_UNSUPERVISED=1` is the explicit
 // escape hatch for deliberately supervisor-free runs (dev boxes, tests).
 
+/// True for a daemon that somebody started without a supervisor on purpose.
+#[cfg(unix)]
+pub fn unsupervised() -> bool {
+    matches!(
+        env::var("OCEAN_UNSUPERVISED").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
 /// The launchd job label whose ownership of the port this guard enforces.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LAUNCHD_LABEL: &str = "dev.risingtides.ocean-daemon";
@@ -870,6 +895,14 @@ pub fn parse_launchd_pid(output: &str) -> Option<u32> {
 /// platforms have no launchd; the guard is a no-op there.
 #[cfg(target_os = "macos")]
 pub fn probe_launchd_job(label: &str) -> LaunchdJob {
+    print_launchd_job(label).map(|job| parse_launchd_pid(&job))
+}
+
+/// What `launchctl print` says about that job. `None` when there is no such
+/// job, and when launchd cannot be asked: a broken launchctl must not brick a
+/// dev box; the installer still owns prod.
+#[cfg(target_os = "macos")]
+pub fn print_launchd_job(label: &str) -> Option<String> {
     let uid = std::process::Command::new("id")
         .arg("-u")
         .output()
@@ -880,21 +913,16 @@ pub fn probe_launchd_job(label: &str) -> LaunchdJob {
                 .trim()
                 .parse::<u32>()
                 .ok()
-        });
-    // No uid → cannot address the GUI domain → fail open like a probe failure.
-    let uid = uid?;
-    let output = std::process::Command::new("launchctl")
+        })?;
+    let printed = std::process::Command::new("launchctl")
         .arg("print")
         .arg(format!("gui/{uid}/{label}"))
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            Some(parse_launchd_pid(&String::from_utf8_lossy(&out.stdout)))
-        }
-        // Nonzero exit = no such job; probe failure = fail open (a broken
-        // launchctl must not brick a dev box; the installer still owns prod).
-        _ => None,
-    }
+        .output()
+        .ok()?;
+    printed
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&printed.stdout).into_owned())
 }
 
 #[cfg(test)]

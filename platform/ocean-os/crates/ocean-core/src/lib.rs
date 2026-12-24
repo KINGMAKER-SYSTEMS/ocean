@@ -8,9 +8,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub mod clients;
+mod inspect;
 mod permission;
 pub mod speech;
 
+pub use inspect::*;
 pub use permission::{permission_details, PermissionDetail};
 
 /// Stable identifier for a streamed event.
@@ -598,8 +600,9 @@ pub struct ImageMeta {
 ///
 /// A `user` entry with neither `text` nor `images` is a note the runtime gave
 /// the model inside a running turn. It keeps its place in
-/// [`SessionDetail::transcript`], where an entry's index is its message's index,
-/// but it is not a prompt: clients show nothing for it and begin no turn at it.
+/// [`SessionDetail::transcript`], where an entry's index is its message's index
+/// unless the read was bounded, but it is not a prompt: clients show nothing for
+/// it and begin no turn at it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTranscriptEntry {
     pub role: String,
@@ -798,6 +801,10 @@ pub struct SessionDetail {
     /// Provider model rounds executed during the most recent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_model_rounds: Option<u32>,
+    /// Null until a model Ocean calls itself has answered. An older daemon
+    /// leaves it out.
+    #[serde(default)]
+    pub context: Option<ContextBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.
@@ -825,11 +832,23 @@ pub struct SessionDetail {
     /// turn id clients saw in `turn_started`/`turn_finished`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finished_requests: Vec<RequestId>,
+    /// For a bounded read (`?limit=`): the message `transcript` begins with.
+    /// What comes before it is read with `?before=` this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_start: Option<TranscriptCursor>,
+    /// Whether the session holds messages before `transcript_start`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_older: bool,
     #[serde(default)]
     pub transcript: Vec<SessionTranscriptEntry>,
     #[serde(default)]
     pub tool_context: Vec<SessionToolContext>,
+    /// For a bounded read: the calls that rendered the components still on
+    /// screen from before `transcript_start`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<SessionToolContext>,
     /// Raw persisted messages for clients that need provider-specific detail.
+    /// A bounded read leaves them out.
     #[serde(default)]
     pub messages: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,6 +876,39 @@ pub struct SessionDetail {
     /// rebound is always reflected without rewriting session files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<ProjectRef>,
+}
+
+/// Names one message of a session's transcript.
+///
+/// An ordinary session keeps only its newest messages, so a row number alone
+/// comes to mean another message once a turn was saved. The message's own time
+/// finds it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TranscriptCursor {
+    pub row: usize,
+    pub timestamp: i64,
+}
+
+impl From<TranscriptCursor> for String {
+    fn from(cursor: TranscriptCursor) -> Self {
+        format!("{}-{}", cursor.row, cursor.timestamp)
+    }
+}
+
+impl TryFrom<String> for TranscriptCursor {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.split_once('-')
+            .and_then(|(row, timestamp)| {
+                Some(Self {
+                    row: row.parse().ok()?,
+                    timestamp: timestamp.parse().ok()?,
+                })
+            })
+            .ok_or("not a transcript cursor")
+    }
 }
 
 /// A lightweight reference to the [`Project`] a session belongs to: just the

@@ -18,6 +18,7 @@ use tracing::{instrument, Instrument};
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
+use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
@@ -1255,6 +1256,23 @@ pub async fn run_agent_with_history(
                             }
                             latest_context_tokens = message.usage.total_tokens;
                             local_trim.observe(request_estimate, &message.usage);
+                            // A native CLI builds its own request around the
+                            // one it is given, and its usage sums several.
+                            if config.model.api != "native-cli" {
+                                emit(
+                                    &events,
+                                    AgentEvent::RequestMeasured {
+                                        session_id: sid.clone(),
+                                        request: RequestMeasure::of(
+                                            &ctx,
+                                            &config.model,
+                                            &tool_defs,
+                                            provider_history.len(),
+                                            message.usage.clone(),
+                                        ),
+                                    },
+                                );
+                            }
                             final_message = Some(message);
                             break;
                         }
@@ -4322,6 +4340,86 @@ mod tests {
             1,
             "final text round is one assistant checkpoint"
         );
+    }
+
+    #[tokio::test]
+    async fn each_answered_request_is_measured_before_its_checkpoint() {
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(Arc::new(TerminalDoneProvider {
+                calls: AtomicUsize::default(),
+                first_total_tokens: 100,
+                second_total_tokens: 140,
+            }))
+            .with_max_turns(4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent(&cfg, user("use a tool then answer"), Some(tx))
+            .await
+            .expect("run should finish");
+
+        let mut order = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::RequestMeasured { request, .. } => order.push(Some(request)),
+                AgentEvent::TurnCheckpoint { .. } => order.push(None),
+                _ => {}
+            }
+        }
+        let [Some(first), None, Some(second), None] = order.as_slice() else {
+            panic!("one measure before each checkpoint, got {order:?}");
+        };
+        assert_eq!(
+            (first.usage.total_tokens, second.usage.total_tokens),
+            (100, 140)
+        );
+        assert_eq!((first.messages_sent, second.messages_sent), (1, 3));
+        assert_eq!(first.messages.conversation, "use a tool then answer".len());
+        assert_eq!(second.messages.conversation, first.messages.conversation);
+        assert_eq!(first.messages.tool_use, 0);
+        assert!(
+            second.messages.tool_use > "missing_tool".len(),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_measure_says_how_much_history_was_left_out() {
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        model.context_window = 8_000;
+        model.max_tokens = 1_000;
+        let cfg = AgentConfig::new(model, "test")
+            .with_provider(Arc::new(TimedNativeProvider(vec![(0, native_done())])));
+        let history = (0..40)
+            .map(|_| Message::user_text("x".repeat(2_000)))
+            .collect();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_agent_with_history(&cfg, history, Some(tx))
+            .await
+            .expect("run should finish");
+        let request = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                AgentEvent::RequestMeasured { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("the request is measured");
+        assert_eq!(request.messages_total, 40);
+        assert!((1..20).contains(&request.messages_sent), "{request:?}");
+        assert_eq!(
+            request.messages.conversation,
+            request.messages_sent * 2_000,
+            "only what was sent counts"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_native_cli_request_is_not_measured() {
+        for native in [true, false] {
+            let (result, events) = timed_native(vec![(0, native_done())], None, native).await;
+            result.expect("run should finish");
+            let measured = events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::RequestMeasured { .. }));
+            assert_eq!(measured, !native);
+        }
     }
 
     struct TimedNativeProvider(Vec<(u64, AssistantMessageEvent)>);

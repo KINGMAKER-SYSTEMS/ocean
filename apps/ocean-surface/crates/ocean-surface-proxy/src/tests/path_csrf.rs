@@ -549,6 +549,12 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
             "/v1/agent/sessions?limit=20&cursor=a%2Fb",
             false,
         ),
+        (
+            "GET",
+            "/v1/sessions/s1?limit=200&before=12-1700",
+            "/v1/sessions/s1?limit=200&before=12-1700",
+            false,
+        ),
     ];
     for transport in ["oneshot", "tcp"] {
         for (method, sent, received, keyed) in cases {
