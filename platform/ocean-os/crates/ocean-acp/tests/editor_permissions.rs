@@ -211,6 +211,7 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
         OceanEvent::PermissionDecision {
             allowed: false,
             reason: Some("nobody answered in ten minutes".into()),
+            device: None,
         },
     );
     let closed = editor.receive().await;
