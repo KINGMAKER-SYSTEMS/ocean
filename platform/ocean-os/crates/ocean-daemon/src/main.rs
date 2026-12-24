@@ -2,7 +2,6 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     env,
-    hash::{Hash, Hasher},
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -738,20 +737,6 @@ fn evict_overflow<K, V, FTerm, FAt>(
     }
 }
 
-/// Stable hash of a tool call's args for permission deduplication. Serializes
-/// the `Value` to canonical JSON (serde_json sorts object keys deterministically
-/// for a given `Value` shape) and hashes the bytes, so equal args produce equal
-/// keys within one turn. Falls back to hashing the `Debug` form if serialization
-/// ever fails (it won't for a `serde_json::Value`).
-fn permission_args_hash(args: &Value) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match serde_json::to_vec(args) {
-        Ok(bytes) => bytes.hash(&mut hasher),
-        Err(_) => format!("{args:?}").hash(&mut hasher),
-    }
-    hasher.finish()
-}
-
 #[derive(Clone)]
 struct LifecyclePermissionContext {
     dispatcher: Arc<LifecycleDispatcher>,
@@ -769,14 +754,6 @@ struct DaemonPermissionPolicy {
     permissions: PermissionRegistry,
     requests: RequestRegistry,
     cancel: CancellationToken,
-    /// Dedupe map for identical (tool, args) pairs within this turn's scope.
-    /// A `DaemonPermissionPolicy` instance is built once per turn in
-    /// `build_prompt_control`, so a per-instance cache is per-turn. When the
-    /// agent re-issues an identical tool+args call (e.g. retrying after a
-    /// failure) we reuse the original `PermissionId` instead of minting a new
-    /// one, so the same approval doesn't surface twice in the UI. Keyed on the
-    /// tool name plus a stable hash of the canonical args JSON.
-    seen_permissions: Arc<Mutex<HashMap<(String, u64), PermissionId>>>,
     /// The tools that need no more questions in this run.
     always_allowed: Arc<AlwaysAllowed>,
     /// Per-turn permission secret (OCEAN-185, P0). Copied from the submitting
@@ -3626,7 +3603,6 @@ fn build_prompt_control_inner(
         permissions: state.permissions.clone(),
         requests: state.requests.clone(),
         cancel: cancel.clone(),
-        seen_permissions: Arc::new(Mutex::new(HashMap::new())),
         always_allowed: Arc::new(AlwaysAllowed::new(state.devices.clone())),
         decision_token,
         lifecycle,
@@ -3685,23 +3661,10 @@ impl DaemonPermissionPolicy {
         args: &Value,
         person_required: bool,
     ) -> AgentPermissionDecision {
-        // OCEAN-21: within one turn, an identical tool+args combination must map
-        // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
-        // agent retrying after a failure) otherwise mints a fresh id and shows a
-        // duplicate approval in the UI. Reuse the original id for identical
-        // tool+args; only the first occurrence allocates a new one. A call that
-        // needs a person always gets a new id, so an Allow for an earlier
-        // question cannot meet a later one.
-        let dedupe_key = (tool_name.to_string(), permission_args_hash(args));
-        let permission_id = if person_required {
-            PermissionId::new_v4()
-        } else {
-            let mut seen = self
-                .seen_permissions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *seen.entry(dedupe_key).or_insert_with(PermissionId::new_v4)
-        };
+        // Never the id of an earlier question, not even for the same call again:
+        // a late answer to that one must not count here, and a screen that has
+        // shown it as answered would not ask.
+        let permission_id = PermissionId::new_v4();
         let reason = format!("permission required for {tool_name}");
         let status = PermissionStatus {
             permission_id,
@@ -16942,49 +16905,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn permission_args_hash_is_stable_for_equal_args() {
-        let a = json!({"path": "src/lib.rs", "content": "x"});
-        let b = json!({"path": "src/lib.rs", "content": "x"});
-        assert_eq!(permission_args_hash(&a), permission_args_hash(&b));
-    }
-
-    #[test]
-    fn permission_args_hash_differs_for_different_args() {
-        let a = json!({"path": "src/lib.rs"});
-        let b = json!({"path": "src/main.rs"});
-        assert_ne!(permission_args_hash(&a), permission_args_hash(&b));
-    }
-
-    // OCEAN-21: identical (tool, args) within one turn must reuse the same
-    // PermissionId; a different tool or different args must get a distinct one.
-    // This exercises the same dedupe map / keying used in
-    // `DaemonPermissionPolicy::check`.
-    #[test]
-    fn permission_dedupe_reuses_id_for_identical_tool_and_args() {
-        let seen: Arc<Mutex<HashMap<(String, u64), PermissionId>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        let mint = |tool: &str, args: &Value| -> PermissionId {
-            let key = (tool.to_string(), permission_args_hash(args));
-            let mut guard = seen.lock().unwrap();
-            *guard.entry(key).or_insert_with(PermissionId::new_v4)
-        };
-
-        let args = json!({"path": "src/lib.rs"});
-        let first = mint("write", &args);
-        let retry = mint("write", &json!({"path": "src/lib.rs"}));
-        assert_eq!(first, retry, "retrying identical tool+args reuses the id");
-
-        let other_args = mint("write", &json!({"path": "src/main.rs"}));
-        assert_ne!(first, other_args, "different args mint a new id");
-
-        let other_tool = mint("edit", &args);
-        assert_ne!(first, other_tool, "different tool mints a new id");
-
-        assert_eq!(seen.lock().unwrap().len(), 3, "three distinct keys cached");
-    }
-
     // ---- Persistent Rooms (OCEAN-65) ---------------------------------------
 
     #[test]
@@ -18213,7 +18133,6 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             requests: Arc::new(RwLock::new(HashMap::new())),
             cancel: CancellationToken::new(),
-            seen_permissions: Arc::new(Mutex::new(HashMap::new())),
             always_allowed: Arc::new(AlwaysAllowed::new(Arc::new(devices::Devices::new(
                 std::path::Path::new("/nowhere"),
                 EventBus::new(1),
