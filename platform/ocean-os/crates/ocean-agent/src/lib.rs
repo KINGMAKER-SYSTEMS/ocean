@@ -6345,8 +6345,13 @@ async fn approve_sandboxed_native_cli(
     if !control.permission.should_check("native_cli", &args, true) {
         return Ok(());
     }
+    let cancel = control.cancel.as_ref();
     match control.permission.check("native_cli", &args).await {
         PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        // A cancel answers the open question with a refusal.
+        PermissionDecision::Deny { .. } if cancel.is_some_and(|cancel| cancel.is_cancelled()) => {
+            Err(AgentError::Cancelled.into())
+        }
         PermissionDecision::Deny { reason } => {
             anyhow::bail!("native_cli_permission_denied: {reason}")
         }
@@ -15835,10 +15840,7 @@ done
         for status in [400, 404, 422, 429, 500, 503] {
             assert_eq!(auth_rejection_status(&provider_refusal_error(status)), None);
         }
-        for error in [
-            AgentError::Timeout { secs: 300 },
-            AgentError::Provider(ocean_protocol::Error::Cancelled),
-        ] {
+        for error in [AgentError::Timeout { secs: 300 }, AgentError::Cancelled] {
             assert_eq!(auth_rejection_status(&anyhow::Error::new(error)), None);
         }
         assert_eq!(
@@ -17764,6 +17766,13 @@ mod native_cli_tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = deny.clone().with_cancel(token);
+        let error = approve_sandboxed_native_cli(&model(), &cancelled, "/tmp")
+            .await
+            .unwrap_err();
+        assert_eq!(prompt_error_status(&error), (1, "cancelled"));
         // Skip-all never asks (its `check` panics), and unsandboxed routes are not asked here.
         let skip = PromptControl::new(Arc::new(SkipAll));
         approve_sandboxed_native_cli(&model(), &skip, "/tmp")

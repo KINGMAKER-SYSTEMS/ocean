@@ -1160,10 +1160,6 @@ pub async fn run_agent_with_history(
                     };
                     let ev = match ev {
                         Ok(ev) => ev,
-                        // The provider maps a cancel-token trip to `Error::Cancelled`;
-                        // normalize it to the agent-level `Cancelled` so callers see a
-                        // single cancellation type regardless of where it tripped.
-                        Err(ocean_protocol::Error::Cancelled) => return Err(AgentError::Cancelled),
                         Err(ocean_protocol::Error::Http(ref e))
                             if e.is_timeout() && !e.is_connect() =>
                         {
@@ -2134,6 +2130,8 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
     match config.permission.check("native_cli", &args).await {
         PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        // A cancel answers the open question with a refusal.
+        PermissionDecision::Deny { .. } if is_cancelled(config) => Err(AgentError::Cancelled),
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
@@ -3327,6 +3325,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        let token = CancellationToken::new();
+        token.cancel();
+        denied.stream_options.cancel = Some(token);
+        let cancelled = approve_native_relaunch(&denied, 2).await;
+        assert!(matches!(cancelled, Err(AgentError::Cancelled)));
 
         // Non-native rounds are never gated here.
         let plain = AgentConfig::new(
@@ -5001,6 +5004,31 @@ mod tests {
             matches!(err, AgentError::Cancelled),
             "expected AgentError::Cancelled, got {err:?}"
         );
+    }
+
+    /// The token can trip while a provider prepares its request. The provider
+    /// then reports the cancel itself, before the loop looks at the token again.
+    #[tokio::test]
+    async fn a_cancel_inside_the_provider_is_a_cancelled_run() {
+        struct CancelledWhileOpening;
+        #[async_trait]
+        impl Provider for CancelledWhileOpening {
+            async fn stream(
+                &self,
+                _model: &Model,
+                _context: &Context,
+                options: &StreamOptions,
+            ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+                options.cancel.as_ref().unwrap().cancel();
+                Err(ocean_protocol::Error::Cancelled)
+            }
+        }
+        let mut cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(Arc::new(CancelledWhileOpening));
+        cfg.stream_options.cancel = Some(CancellationToken::new());
+
+        let err = run_agent(&cfg, user("hello"), None).await.err();
+        assert!(matches!(err, Some(AgentError::Cancelled)), "{err:?}");
     }
 
     /// Events the loop emits before the first provider round (UserMessage,
