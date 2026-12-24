@@ -237,20 +237,6 @@ pub(crate) struct LedgerUsage {
     pub(crate) last: Option<DateTime<Utc>>,
 }
 
-/// Prefer the existing Ocean state locations. If neither is available, use
-/// the daemon's persistent config directory, including Windows USERPROFILE.
-pub(crate) fn state_dir() -> Option<PathBuf> {
-    let absolute_dir = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    absolute_dir("XDG_STATE_HOME")
-        .map(|dir| dir.join("ocean"))
-        .or_else(|| absolute_dir("HOME").map(|dir| dir.join(".local/state/ocean")))
-        .or_else(|| ocean_providers::default_config_dir().filter(|dir| dir.is_absolute()))
-}
-
 /// Keeps a successful reservation active until its outcome has been recorded,
 /// including when the tool future is dropped.
 struct InFlightReservation {
@@ -1040,7 +1026,7 @@ pub(crate) fn admitted_device_tool(
         caller: Caller::Room(Arc::new(admission.clone())),
         registry: admission.device_registry.clone(),
         grants: admission.device_action_grants.clone(),
-        state_dir: state_dir(),
+        state_dir: ocean_providers::default_state_dir(),
         ssh_program: SSH.into(),
     })
 }
@@ -1079,7 +1065,16 @@ pub(crate) async fn owner_action(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     let ssh = SSH.into();
-    owner_action_with(state, &device, &action, &headers, &body, state_dir(), ssh).await
+    owner_action_with(
+        state,
+        &device,
+        &action,
+        &headers,
+        &body,
+        ocean_providers::default_state_dir(),
+        ssh,
+    )
+    .await
 }
 
 async fn owner_action_with(

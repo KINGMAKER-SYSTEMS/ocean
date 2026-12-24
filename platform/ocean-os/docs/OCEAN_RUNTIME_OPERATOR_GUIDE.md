@@ -19,8 +19,8 @@ Current crates in the operator path:
 
 - `ocean-daemon` — local HTTP daemon, default bind `127.0.0.1:4780`.
 - `ocean-agent` — in-process prompt/runtime facade used by the daemon.
-- `ocean-cli` — command named `ocean-rs`; thin CLI client.
-- `ocean-tui` — ratatui chat/session/files/editor/graph/terminal workbench.
+- `ocean-tui` — the program `ocean`: ratatui chat/session/files/editor/graph/terminal workbench, and the commands of `ocean-cli`.
+- `ocean-cli` — the commands of `ocean`; also builds `ocean-rs`, a second name for them without the terminal.
 - `ocean-core` — shared protocol types for health, prompts, requests, permissions, sessions, and events.
 
 ## Startup
@@ -119,13 +119,13 @@ applying a structural edit, and the room tools that stop, answer, land or pause
 AgentsWorld work. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
-  full card of the web client, the room card, `ocean-rs prompt` and the question
+  full card of the web client, the room card, `ocean prompt` and the question
   in your editor.
 - An Allow is for this one call. The same call asks again, and there is no
   "allow for the session".
-- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
-  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
-  denies it at once.
+- `skip_all`, `ocean prompt --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal,
+  `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
 
 In the terminal, `Ctrl-Y` first moves through a card that is longer than the
@@ -274,6 +274,7 @@ The same `OCEAN_`-prefixed-first precedence holds for the other providers:
 - Anthropic: `OCEAN_ANTHROPIC_API_KEY` → `ANTHROPIC_API_KEY`
 - MiniMax: `OCEAN_MINIMAX_API_KEY` → `MINIMAX_API_KEY`
 - Kimi / Moonshot: `OCEAN_MOONSHOT_API_KEY` → `MOONSHOT_API_KEY` → `KIMI_API_KEY`
+- Kimi Code plan: `OCEAN_KIMI_CODING_KEY` → `KIMI_CODING_API_KEY`. Ocean uses Kimi's address for China. With an account from elsewhere, set `OCEAN_KIMI_CODING_BASE_URL=https://api.kimi.ai/coding`.
 - Google / Gemini: `OCEAN_GOOGLE_API_KEY` → `GOOGLE_API_KEY` → `GEMINI_API_KEY`
 - OpenAI Codex: no env API key — uses the OAuth token from the `openai-codex` block of the auth file
 
@@ -356,17 +357,18 @@ curl -s http://127.0.0.1:4780/health | jq .settings_problems
 # [{"section":"mcp.server","line":12,"reason":"wrong type, expected a string","refuses_turns":false}]
 ```
 
-The list is from the last start and never quotes the file. `[]` means that
-everything is in effect.
+The list never quotes the file. It is from the last start, except that problems
+with `mcp.server` are those the last turn found. `[]` means that everything is in
+effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
   so a mistake cannot send work or text somewhere else.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
-- A file that is not TOML: the daemon uses the last good copy, which it keeps in
-  Ocean's state folder under `settings/`, but not that copy's
-  `[[project_compatibility]]` and `[[project_mcp]]` entries. Without a copy none
-  of the settings are in effect.
+- A file that is not TOML when the daemon starts: it uses the last good copy, but
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  Without a copy none of the settings are in effect. The daemon renews the copy at
+  each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that no turn may run without it. This
   version has no hook that can enforce that, so such an entry refuses every turn
   with `policy_hook_broken` and the reason, before any model or tool runs. The
@@ -374,8 +376,9 @@ everything is in effect.
   misspelled event, and for a file that is not TOML and has an `on_failure` that
   the last good copy does not have. Correct the file and restart the daemon.
 
-`TurnEnd` and `Notification` hooks are read again each time they are needed, so
-a change to them counts without a restart. [Hooks](HOOKS.md) describes them.
+`TurnEnd` and `Notification` hooks and `[[mcp.server]]` entries are read again
+each time they are needed, so a change to them counts without a restart.
+[Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
 
@@ -403,6 +406,29 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
 
+### Tool servers (MCP)
+
+Each `[[mcp.server]]` entry in `<config_dir>/ocean.toml` connects one server; its tools appear as `mcp__<name>__<tool>`.
+
+```toml
+[[mcp.server]]
+name = "tracker"                                  # ASCII letters, digits and "-"
+url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
+headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
+# env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# timeout_secs = 1800                             # one call; default 600
+# tools = ["get_*"]                               # offer only these
+# deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
+# enabled = false
+```
+
+- Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run. `settings_problems` in `/health` and in the list of servers says what is wrong and in which line, and a refused server with a usable name is listed as `down`.
+- Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
+- A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
+- A changed `ocean.toml` counts from the next turn. A changed entry for the same server keeps its tools until the server lists them anew. While the file is not TOML, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
+- `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_problems":[{"section","line","reason","refuses_turns"}]}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`. A `reason` never holds a command or the path of an address.
+
 ### Session/config directory
 
 `ocean-agent` chooses its config directory from:
@@ -414,11 +440,16 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-Three SQLite databases live alongside sessions in the config dir:
+Five SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy: leave it out of backups if you like, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+- `memory.sqlite` — what agents remember.
+- `observatory.db` — the recorded events behind the Observatory.
+- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+
+The daemon copies all of this except `session-index.db` every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -526,15 +557,23 @@ not authorize runtime migration or open profile/resource writes and previews.
 cargo run -p ocean-cli -- --help
 ```
 
-The binary command name is `ocean-rs` and supports:
+`ocean` and `ocean-rs` support:
 
 ```text
-ocean-rs health
-ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
-ocean-rs sessions
-ocean-rs extension list [--project-id UUID]
-ocean-rs extension status ID
+ocean doctor [--json]
+ocean restore [<copy>] [--use]
+ocean health
+ocean prompt [--yolo] [--max-turns N] <prompt...>
+ocean sessions
+ocean extension list [--project-id UUID]
+ocean extension status ID
+ocean hooks add tell-me
+ocean hooks remove <name>
 ```
+
+See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
 
@@ -590,6 +629,9 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `problems` lists what needs you as short codes, such as `copy-failed`; see
+  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
+  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
@@ -1107,6 +1149,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 
 # Debug adapter snapshots
 POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required
@@ -1574,7 +1617,8 @@ is deleted. Any other file keeps its text. With `OCEAN_UNSUPERVISED=1` the daemo
 goes on writing to the file it was given, without a limit, and only makes it
 private.
 
-The daemon starts its own log when its settings are read and its address is free.
+The daemon starts its own log when its address is free and it may use its data:
+not in the middle of a restore, and not on a database from a newer Ocean.
 **If it does not start, the reason is in the file it was given**, under launchd
 `/private/tmp/ocean-daemon.log`.
 
@@ -1715,7 +1759,7 @@ This guide was checked against:
 
 - `README.md`
 - `docs/ARCHITECTURE.md`
-- `crates/ocean-cli/src/main.rs`
+- `crates/ocean-cli/src/lib.rs`
 - `crates/ocean-daemon/src/main.rs`
 - `crates/ocean-agent/src/lib.rs`
 - `crates/ocean-core/src/lib.rs`

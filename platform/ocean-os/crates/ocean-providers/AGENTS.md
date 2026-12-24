@@ -9,6 +9,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
+- `src/models.rs` owns the table of model names and facts, and
+  `src/model_list.rs` the reading of a provider's own model list.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
 - `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
   It fingerprints credentials with SHA-256 and uses auth-file custody for
@@ -91,7 +93,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   A probe's result stands for 60 s per provider, executable and HOME
   (`STATUS_FRESH_FOR`): the catalog asks several times per `/v1/models`, and
   `grok models` can take seconds where it reaches xAI. Signing in or out
-  through the CLI shows within that window.
+  through the CLI shows within that window. A probe that gives no answer in
+  time keeps the last status, because a busy machine says nothing about a login.
   Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
   `grok-4.6` and `grok-4.5`; Cursor and Antigravity advertise their CLI-owned `auto` models.
   Bare `auto` selects Cursor. Use `antigravity/auto` for Antigravity.
@@ -105,6 +108,12 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   first ready model per provider. Preserve fallback order and local-only
   routing for failed local and mesh models.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
+  The same holds for an `openai-compatible` server on the operator's own
+  network (`own_network_url`): a loopback, private, link-local or tailnet
+  address, a host name without a dot, or a name under `.localhost`, `.local`,
+  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `is_local_route` is the one
+  test for it: `ocean-protocol` uses it for the first-token wait, the context
+  probe and printed tool calls, and `ocean-runtime` for its trim.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
   routes to integer context budgets above their reserved output. Missing or invalid
@@ -114,7 +123,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   ignored.
 - `LocalModelState::endpoint` is additive catalog metadata: the daemon assigns
   the mesh peer name or `local` for non-mesh routes alongside serving state.
-- Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. A qualified `openai-compatible/<id>` route, and a bare id under an ambient `openai-compatible` pin, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
+- Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. An id that goes to the `openai-compatible` endpoint, qualified or bare, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
@@ -123,46 +132,95 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   served tags keep their original qualified selection ids.
 - Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
   spellings without treating model names or size segments as quantizations.
-- Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
-- Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K2.8 Preview and K2.7
-  Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1 Pro.
-  K3 and K3-256K remain routable for pinned sessions ahead of their 2026-12-18
-  retirement. The models use the subscription endpoint and its own catalog.
+- `NAMED_MODELS` in `src/models.rs` is the only list of hosted models known by
+  name, and `model_facts` the only answer to what a model can do: context window,
+  reply length, thinking levels, pictures, prompt caching and price. The menu, the
+  resolver, session pins, fallbacks, the encoders in `ocean-protocol` and the
+  daemon's picker read it, so a new model is one new row. Do not add a test on a
+  model id anywhere else for one of these facts.
+- Names match whatever their case and whether they are written with spaces, dots,
+  dashes or underscores, and an id with a release date
+  (`claude-haiku-4-5-20251001`) has the facts of the model without it. When a
+  provider shuts a model down, move its id into `replacing` of the model that the
+  provider names as its successor, so sessions and settings that hold it keep
+  running. `ModelSelection::took_the_place_of` reports it, and an `exact_model`
+  turn is then refused. Where the provider itself still answers the id with a newer
+  model, make it an alias. A model that only leaves the menu loses its label and
+  stays in the table. An id that is not in the table goes to its provider as
+  written, except on xAI, whose list is complete, and on Kimi Code, which answers a
+  wrong id with an older model instead of an error. `model_id_at` is the one rule
+  for this: the resolver and `catalog_model` both ask it, so a session pinned to
+  such an id keeps its provider.
+- An id without a row counts as a newer model than this build: it gets what the
+  newest models of its provider share, and no price. Where the provider's own list
+  is free to read, that list goes over it: `ListedModel::read` understands the
+  entries of the Claude, Gemini, DeepSeek and Kimi APIs, OpenRouter, Vercel's AI
+  Gateway, Groq, Mistral, vLLM, llama.cpp and the Codex CLI. `ocean-protocol`
+  asks for a turn, and the daemon's discovery for the picker.
+- Take every fact of a row from the provider's own page, whose address stands at
+  its provider in the table. The reply length is what the provider grants when a
+  request names none, not its ceiling: the agent loop keeps that much of the
+  window free. A wrong yes on pictures is the worse mistake, because the model then
+  refuses every later request of the chat; one that takes none gets a text note
+  instead.
+- `ModelFacts::thinking` lists a level only when choosing it changes the request.
+  `off` is there only where the model can stop thinking, and an empty list means
+  that a request cannot steer it (Kimi K2.6, K2.7 Code Highspeed, GPT-4o), which
+  clients render as no effort control. `ThinkingLevels::nearest` picks the level to
+  request when the chosen one is missing. Change a row together with the encoder:
+  `cargo test --locked -p ocean-protocol --lib every_offered_effort` builds a
+  request for each level and requires them all to differ.
+- `Price` is the API's list price in US dollars per million tokens, also on a plan,
+  which does not bill by token. No known price is `None`, never zero.
+  `every_named_model_has_a_price_unless_there_is_none` names the rows without one.
+- A blank operator setting (`OCEAN_PROVIDER`, a base URL) counts as unset.
+- Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K3.2 Flash, K2.8 Preview
+  and K2.7 Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1
+  Pro. K3 and K3-256K, which Kimi lists as retiring soon, are off the menu. The
+  models use the subscription endpoint and its own catalog. Kimi gives one
+  address for China, the default here, and one for the rest of the world, which
+  `OCEAN_KIMI_CODING_BASE_URL` can set.
+- The GLM menu holds GLM 5.4, 5.3 and 5.3 Flash, the only models of the Coding
+  Plan, whose address is the default. Z.AI refuses a call to another model there
+  or charges the account for it. The older ids still run by name, for an
+  operator who sets `OCEAN_GLM_BASE_URL` to the metered API.
 - Preserve forward model/catalog routes and feature credential isolation.
-- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added with its cleaned display name, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
-- Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
-  and GPT-6.1 Terra use 500K context / 128K output. Other explicit Codex ids
-  use the 400K / 128K fallback with a provider pin. GPT-6.3 Astra, GPT-6.2
-  Astra, GPT-Reserve and Codex Auto Review use 272K / 128K under their bare
-  and picker ids.
+- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug that `NAMED_MODELS` does not hold is added with its cleaned display name, hidden entries included. Its `context_window` and `supported_reasoning_levels` are the model's facts, for the picker and for the request. Named ids keep their row. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
+- A Codex plan gives GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra a 500K window
+  and every other model 272K, with 128K for the reply. The same models have
+  1,050,000 on the OpenAI API.
 - The Codex menu includes GPT-6.3 Astra, GPT-6.2 Sol/Astra, GPT-6.1
-  Sol/Terra, GPT-6 Sol/Luna/Astra, GPT-5.6 Sol/Terra/Luna, GPT-Reserve and
+  Sol/Terra, GPT-6 Sol/Luna/Astra, GPT-5.6 Luna, GPT-Reserve and
   Codex Auto Review. GPT-6.3 Astra was verified on Codex CLI 0.177.3 with a
   ChatGPT account; the four December additions were verified on 0.169.0. Each
   offers Low through Max in Ocean (the catalog's `ultra` and `persistent`
   efforts are beyond `ThinkingLevel::Max`). GPT-6.3 Sol/Terra/Luna do not exist
-  on Codex and must not be added. GPT-5.5 left the menu 2026-11-13 after live
-  Codex requests started returning 400. It stays routable.
-- Claude Opus aliases track 5.5, Fable aliases track 5.2 and Haiku aliases
-  track 5.5 (all 1M/128K); explicit older
-  ids remain routable for pinned sessions. Explicit Anthropic/Claude Code
-  Fable 5.2/5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5 routes retain the same
-  1M/128K limits as the catalog. Sonnet aliases track 5.5.
+  on Codex and must not be added.
+- GPT-5.6 Sol/Terra, GPT-5.5, GPT-5.4, GPT-5.4 mini and GPT-5.3-Codex-Spark left
+  OpenAI's plans. Without a provider or under `openai-codex` these names run the
+  replacement that OpenAI names, or GPT-6.2 Sol for Spark, which has none. The
+  API still has the others: `openai/<id>` keeps the model itself.
+- Claude Opus and Sonnet aliases track 5.6, Fable aliases 5.2 and Haiku aliases
+  5.5; explicit older ids remain routable for pinned sessions. The older
+  `claude-code-<model>` names mean the same models. Every Claude model has a 1M
+  window and a 128K reply except Haiku 4.5, with 200K and 64K.
 - Catalog refreshes record how each new id was verified. 2026-11-13: Claude,
   Codex/OpenAI and GLM ids are live-verified with real turns; DeepSeek
   `deepseek-flash`, MiniMax M3/M3.1 Flash, Kimi K3.1 Pro and the Gemini 4 /
   3.8 Flash ids are docs-verified only (the local keys were revoked or absent).
-- The Google API-key menu lists Gemini 4 Neon, Hydrogen, Carbon and Gemini 3.8
-  Flash in that order. The 2026-12-11 Generative Language API check reported
-  Neon and Carbon in the model list and confirmed inference for Hydrogen and
-  3.8 Flash. Neon uses Hydrogen's 1M context and 8,192-token output cap.
-  The bare `gemini` alias and default Google fallback use Hydrogen.
-  Argon stays resolver-only for existing pins after Google stopped serving it
-  to new users.
-- Explicit OpenAI API-key GPT-6/5.6 routes retain API auth and published
-  1,050,000/128,000 limits. `openai_uses_responses` is the shared exact-model
-  selection predicate for runtime construction and history replay; bare ids
-  keep their existing Codex OAuth routing.
+  2026-12-23: MiniMax M4 and M4 Highspeed, Kimi K3.2 Flash, the Helium id, and
+  all limits, effort lists, picture support and successors of retired models are
+  docs-verified only.
+- The Google API-key menu lists Gemini 4 Neon, Hydrogen, Carbon, Gemini Helium
+  and Gemini 3.8 Flash in that order. The 2026-12-11 Generative Language API
+  check reported Neon and Carbon in the model list and confirmed inference for
+  Hydrogen and 3.8 Flash. Helium's published model code is `gemini-helium`; it
+  is docs-verified only. The bare `gemini` alias and default Google fallback
+  use Hydrogen. Google answers requests for Argon with Carbon since 2026-12-15.
+- `openai/<id>` routes retain API auth; bare ids keep their existing Codex OAuth
+  routing. `openai_uses_responses` is the shared selection predicate for runtime
+  construction and history replay. It reads the generation from the id: GPT-5 and
+  later use the Responses API, so a new model needs no entry.
 - `openai-chatgpt` is a distinct ChatGPT-plan OAuth route to the public
   Responses API. It reads only the `openai-chatgpt` auth block and never falls
   back to Codex CLI credentials, the `openai` API key, or Codex request headers.
@@ -176,14 +234,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   selections override ambient `OCEAN_PROVIDER`; bare ids retain prior routing.
   `catalog_model` validates membership without credentials. Readiness is resolved
   per auth route and never inherits a global provider pin.
-- `model_effort_levels` lists a level only when choosing it changes the request
-  the encoder builds. Levels the encoder folds into another are omitted, `off`
-  appears only where thinking can be turned off, and a route whose encoder
-  sends no effort parameter (MiniMax, Kimi K2.x/K3.1, GPT-4o, Gemini) has an
-  empty list, which clients render as no effort control. Change
-  it with the encoder.
-- Readiness catalog responses include additive model-specific `effort_levels`;
-  advertise max only where Ocean's encoder supports the provider vocabulary.
+- Readiness catalog responses include additive model-specific `effort_levels`.
 - Every public catalog id resolves back to the same wire id and provider.
 - The xAI chat catalog exposes `xai/<wire-id>` in both picker lists so bare
   Grok CLI ids retain their existing route. Readiness and voice share the

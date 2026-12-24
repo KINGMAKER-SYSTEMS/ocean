@@ -1346,6 +1346,24 @@ pub struct ModelEntry {
     pub group: String,
     #[serde(default)]
     pub local: Option<LocalState>,
+    /// Only on hosted models. Older daemons omit it.
+    #[serde(default)]
+    pub facts: Option<HostedFacts>,
+}
+
+/// What the picker shows of the daemon's facts about a hosted model.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HostedFacts {
+    pub context_window: u64,
+    #[serde(default)]
+    pub price: Option<Price>,
+}
+
+/// US dollars per million tokens on the provider's API.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -1372,6 +1390,9 @@ pub struct LocalState {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// What a gateway lists.
+    #[serde(default)]
+    pub price: Option<Price>,
 }
 
 /// One heading of the daemon's `picker`: the models of one provider (or all
@@ -1396,24 +1417,7 @@ impl ModelEntry {
     /// route. Canonical names only — the catalog never emits the slash
     /// command's aliases.
     pub fn offers_thinking_level(&self, level: ThinkingLevel) -> bool {
-        self.effort_levels
-            .iter()
-            .any(|l| catalog_thinking_level(l) == Some(level))
-    }
-}
-
-/// Parse one canonical catalog effort name. Unknown names (forward-compat
-/// additions) map to `None` and are skipped by callers rather than guessed.
-pub fn catalog_thinking_level(s: &str) -> Option<ThinkingLevel> {
-    match s {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
+        self.effort_levels.iter().any(|name| name == level.as_str())
     }
 }
 
@@ -1563,10 +1567,12 @@ pub fn model_routes_match(a: &str, b: &str) -> bool {
     if bare_id_names_local_route(a, b) || bare_id_names_local_route(b, a) {
         return true;
     }
-    if a.contains('/') && b.contains('/') {
-        return false;
-    }
-    model_route_id(a, None) == model_route_id(b, None)
+    // The daemon answers a pin on an alias or a retired id with the model it means.
+    let selected = |id: &str| {
+        ocean_providers::catalog_model(id)
+            .map_or_else(|| id.to_owned(), |m| format!("{}/{}", m.provider, m.id))
+    };
+    selected(a) == selected(b)
 }
 
 /// Whether `route` is the qualified local route of the bare id `bare`. The
@@ -2999,6 +3005,19 @@ pub(crate) mod tests {
             "openai-codex/gpt-6-astra"
         ));
         assert!(!model_routes_match("gpt-6-astra", "openai/gpt-6-astra"));
+        for (requested, saved, same) in [
+            (
+                "openai-codex/gpt-5.6-terra",
+                "openai-codex/gpt-6.1-terra",
+                true,
+            ),
+            ("deepseek/deepseek-chat", "deepseek/deepseek-flash", true),
+            ("openai/gpt-5.6-terra", "openai/gpt-6.1-terra", false),
+            ("openai/gpt-6.1-terra", "openai-codex/gpt-6.1-terra", false),
+        ] {
+            let found = model_routes_match(requested, saved);
+            assert_eq!(found, same, "{requested} {saved}");
+        }
         // A bare local id and the qualified local route the daemon pins it as
         // are one selection; a mesh route keeps its peer in the id.
         for (bare, route) in [
@@ -3636,24 +3655,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn catalog_thinking_level_maps_known_names_and_skips_unknown() {
-        for (name, level) in [
-            ("off", ThinkingLevel::Off),
-            ("minimal", ThinkingLevel::Minimal),
-            ("low", ThinkingLevel::Low),
-            ("medium", ThinkingLevel::Medium),
-            ("high", ThinkingLevel::High),
-            ("xhigh", ThinkingLevel::Xhigh),
-            ("max", ThinkingLevel::Max),
-        ] {
-            assert_eq!(catalog_thinking_level(name), Some(level), "{name}");
-        }
-        for unknown in ["", "ultra", "HIGH", "High", " high", "x-high", "none"] {
-            assert_eq!(catalog_thinking_level(unknown), None, "{unknown:?}");
-        }
-    }
-
-    #[test]
     fn ok_or_payload_error_accepts_ok_true() {
         assert_eq!(
             ok_or_payload_error(&serde_json::json!({ "ok": true })),
@@ -4189,15 +4190,7 @@ pub(crate) mod tests {
     fn offers_thinking_level_is_false_for_every_level_when_catalog_is_empty() {
         let model = model_with_levels(&[]);
 
-        for level in [
-            ThinkingLevel::Off,
-            ThinkingLevel::Minimal,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-            ThinkingLevel::Xhigh,
-            ThinkingLevel::Max,
-        ] {
+        for level in ThinkingLevel::ALL {
             assert!(!model.offers_thinking_level(level), "{level:?}");
         }
     }

@@ -16,9 +16,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `git rev-parse HEAD`, then `unknown`) and optional `OCEAN_RELEASE_VERSION`.
   `ocean --version` reports the release or `dev` plus the short revision.
   Tagged GitHub release builds embed the npm package version by default.
-- `main.rs` hands a command, such as `ocean hooks add tell-me`, to
-  `ocean_cli::run`; without one the terminal opens. New commands belong in
-  `ocean-cli`.
+- `main.rs` hands a known command, such as `ocean doctor`, to `ocean_cli::run`;
+  without one the terminal opens. New commands belong in `ocean-cli`.
 - `shell/installed_update.rs` checks the local installation at startup and
   hourly, off the input loop. Native installs compare the revision-named
   artifact and its installation timestamp. npm installs compare the local
@@ -72,7 +71,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - `/models` uses optional daemon picker metadata for local load state, cold
   model size, and context capacity. Within the Local group, loaded entries
   lead and known contexts below 32K go last, with labels ordering each tier.
-  Legacy entries can omit the metadata. In the picker, `l` preloads a cold
+  Legacy entries can omit the metadata. The footer names the context window and
+  the API's price of the highlighted model, from the daemon's `facts` or, for a
+  gateway's model, from `local`.
+  In the picker, `l` preloads a cold
   Ollama route through the authenticated local daemon, including Ollama mesh
   peers with known load state. The footer asks before potentially evicting
   models reported loaded on the same endpoint. Accepted loads refresh the

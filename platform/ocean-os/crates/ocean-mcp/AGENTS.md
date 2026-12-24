@@ -7,16 +7,78 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 ## Ownership
 
 - The library owns MCP client transports and the runtime capability adapter.
-- `src/provider/brave_search.rs` adapts the configured `brave_web_search` tool
+- `src/servers.rs` holds the configured servers, their connections and their
+  states as one capability provider. `src/tool.rs` is one of their tools,
+  `src/project.rs` the server of a project for one turn.
+- `src/servers/brave_search.rs` adapts the configured `brave_web_search` tool
   to bounded search hits and classifies errors without forwarding diagnostics.
   HTTP connections selected as search recipients refuse redirects. Other MCP
-  connections use their existing redirect policy.
+  connections follow them only within the configured origin, and never when the
+  address or a header holds a login.
+- `src/result.rs` maps a `tools/call` result onto Ocean's content model.
 - `src/bin/ocean_mcp.rs` owns the `ocean-mcp serve` stdio bridge and read-only
   `doctor` command. `src/bin/ocean_mcp/tests.rs` checks its daemon projections.
 - `fake_server` is a test fixture, not the user-facing server.
 
 ## Local Contracts
 
+- Each configured server has one task that connects, lists and reconnects after
+  1 second, doubling to 5 minutes. Nothing else opens a connection, and nothing
+  waits for one except a turn while a server starts for the first time: 10
+  seconds (`wait_for_start`; `tools` itself never waits), or until the first
+  attempt has ended if its agent names a tool of that server
+  (`wait_for_server_of`). A named tool of a server that never listed any is
+  missing, not unknown (`may_still_list`).
+- A server that is down keeps its tools, with the same text in the same order.
+  Tools are sorted by server and name, since a server may list them differently
+  after a restart. A call to a server that is down says why it did not run. An
+  entry that changes but means the same server (`McpServerConfig::target`) keeps
+  the tools it still allows until the server lists them anew.
+- A tool holds its server, not a connection. Each call runs once, on the
+  connection there is at that moment (`servers::send`). A connection that is given up lives on
+  until the calls that use it end, and the task of a changed or removed entry
+  until the turns that still have its tools end.
+- A lost program is noticed when its output ends, a lost HTTP server when it
+  turns a call away; listing the tools then shows whether it is really gone. A
+  timeout or a JSON-RPC error is no loss.
+- Errors reach the model, the transcript and the status route. They never hold a
+  command or the path, query or login of an address, which may be a key; the name
+  of the entry says which server it is. A redirect names at most the origin, and
+  what a server wrote about a refused request loses the words of our address and
+  headers.
+- `ocean.toml` is read and its entries are checked in ocean-agent, with
+  `McpServerConfig::check`, which quotes nothing of the entry.
+  `McpServers::apply` takes the entries that passed and the names of those that
+  did not; a refused one is down with the reason and keeps the tools it had.
+  `headers` may hold only `${NAME}` with a word before it. A server program gets
+  `BASIC_ENV` and the variables in its `env`.
+- A server program's stdin has a writer task of its own, so a server that is
+  busy and does not read cannot keep its answers from being taken.
+- An answer has an id and a `result` or an `error`. A server numbers its own
+  requests as it likes, also with the number of a call of ours. Reply to `ping`;
+  refuse every other server request with -32601 and name it in the results of
+  the calls that ran meanwhile. A server's words stand inside a sentence of
+  Ocean's only through `result::token`.
+- The handshake accepts protocol versions 2025-06-18, 2025-03-26 and 2024-11-05,
+  and names any other in the error. The oldest stays because common servers that
+  run as a program speak nothing newer. Version 2025-03-26 may send several
+  messages as one array.
+- A tool call waits `timeout_secs` of its server, else the general tool limit;
+  handshake and lists wait 30 seconds. `execute_timeout` adds 5 seconds, so that
+  the call itself reports the time limit. A caller that stops waiting, at its
+  limit or because the turn was stopped, sends `notifications/cancelled`. Only
+  a request that was sent is cancelled, and `initialize` never is.
+- After the handshake every HTTP request carries `MCP-Protocol-Version` and the
+  session id. A 404 to a request with a session id means the server did not run
+  it. The server's task then opens one new session for all callers, as a new
+  `McpClient` that nobody sees before its handshake has ended, and the request is
+  sent once more over that. Nothing else is ever sent twice.
+- A server with `tools.listChanged` gets one GET stream, opened after the
+  handshake and reopened after 1 second, doubling to 5 minutes. A 405 or any
+  other refusal ends it.
+- Structured data becomes JSON text unless a text block already holds it. Links
+  and embedded text are text. Audio and embedded files go to
+  `AgentToolResult.files`. All text counts toward the cap of one call.
 - The bridge uses only a numeric loopback HTTP daemon origin, without redirects,
   proxy inheritance, credentials, operator headers or automatic mutation retries.
   It does not start a daemon, configure a host or install itself.
@@ -48,17 +110,16 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   notification acknowledgement.
 - HTTP sends submit tracked background POSTs so a silent server or open SSE
   stream cannot block the client I/O loop. Bound connection establishment to
-  10 seconds and each POST to the client's request timeout (30 seconds by
-  default); route request POST errors only to their matching id, and abort
-  outstanding POSTs on transport close/drop. Never retry.
+  10 seconds and each POST to its caller's time limit. A POST error, or a reply
+  that ends without the answer, goes only to the caller of that request, as a
+  typed error beside the message stream, so no server can imitate one. Abort
+  outstanding POSTs on transport close/drop, and a POST whose caller is gone.
 - The required initialized notification awaits HTTP POST acceptance/error through
   a completion acknowledgement owned by the tracked POST, without blocking the
   client I/O loop. Completion uses the same per-POST deadline. Other unacknowledged
   notification failures remain logged. Synchronous transports acknowledge their
   send result and preserve returned errors.
 - Dropping the last client or transport aborts pending HTTP acknowledgements.
-  Cancelling an initialize caller while retaining its client does not abort the
-  individual POST; the existing per-POST deadline still bounds that work.
 - Direct prompt execution is unavailable through MCP: omit `ocean_prompt` from
   discovery and refuse direct calls before any daemon request. Reintroducing it
   requires bounded submitter-owned permission decisions, cancellation and outcome
@@ -84,10 +145,15 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 ## Verification
 
+- `cargo test --locked -p ocean-mcp --test http_session` runs the HTTP client
+  against a fake server: sessions, version header, event stream, stopped calls,
+  server questions, broken replies, redirects, logins, and slow, lost, refused
+  and changed servers. `--test mcp_e2e` does the same
+  for a server program (`fake_server`).
 - `cargo test -p ocean-mcp --test web_search_connect` checks that disabled web search servers are skipped and cross-origin redirects are not followed.
 - `cargo test --locked -p ocean-mcp client::tests` covers raw tool result preservation, request parameters, and expired deadlines using loopback HTTP.
 - `cargo test -p ocean-mcp --test jsonrpc_wire` checks outgoing JSON, error formatting and response ID mismatches.
-- `cargo test -p ocean-mcp provider::` includes direct project connection coverage for pre-cancelled and missing-command launches.
+- `cargo test -p ocean-mcp project::` covers pre-cancelled and missing-command project launches.
 
 - `cargo test --locked -p ocean-mcp`
 - `cargo clippy --locked -p ocean-mcp --all-targets -- -D warnings`

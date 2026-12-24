@@ -2,7 +2,7 @@
 //! the runtime's [`CapabilityProvider`] seam, so **agents** (not just the
 //! operator over HTTP) can convene councils and read the board as tools.
 //!
-//! Mirrors `ocean-mcp`'s `McpProvider` and `ocean-plugin`'s `PluginProvider`:
+//! Mirrors `ocean-mcp`'s `McpServers` and `ocean-plugin`'s `PluginProvider`:
 //! this crate already owns the engine/registry, depends *up* on `ocean-runtime`
 //! for the trait, and exposes its ops as namespaced [`AgentTool`]s. Nothing in
 //! `ocean-runtime` depends back on this crate, so there is no cycle.

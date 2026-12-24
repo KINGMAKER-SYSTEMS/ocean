@@ -1,6 +1,8 @@
-//! Read the serving context for a native local route without starting a model.
+//! Read what a local server serves: the context of the model and whether it
+//! takes images. [`crate::model_list`] asks for a turn.
 
-use crate::Model;
+use crate::{providers::openai, Model};
+use ocean_providers::{token_count, ListedModel};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::Value;
 use std::{sync::OnceLock, time::Duration};
@@ -8,44 +10,83 @@ use std::{sync::OnceLock, time::Duration};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
-/// What a local backend says about the model it serves.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BackendServing {
+/// How far to go to learn the context window of a local model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLookup {
+    /// The operator has set it, so ask only what also answers for pictures.
+    Known,
+    /// Ask the server, which answers at once.
+    Ask,
+    /// As [`Self::Ask`], and load the model where Ollama knows the window only
+    /// then. That can take minutes.
+    Load,
+}
+
+/// Ask a local backend what it serves.
+pub(crate) async fn backend_serving(
+    model: &Model,
+    api_key: Option<&str>,
+    window: WindowLookup,
+) -> ListedModel {
+    let mut images = None;
+    let listed = probe(model, api_key, window, &mut images)
+        .await
+        .unwrap_or_default();
+    ListedModel {
+        images: images.or(listed.images),
+        ..listed
+    }
+}
+
+/// The client that asks servers about their models. A redirect could take the
+/// request to another server, so it follows none.
+pub(crate) fn metadata_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(PROBE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The address of a server, or `None` when it holds more than an address.
+pub(crate) fn server_url(base_url: &str) -> Option<Url> {
+    let url = Url::parse(base_url).ok()?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then_some(url)
+}
+
+/// `request` with the key of the route, if it has one.
+pub(crate) fn with_key(request: RequestBuilder, api_key: Option<&str>) -> RequestBuilder {
+    match api_key {
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+}
+
+async fn probe(
+    model: &Model,
+    api_key: Option<&str>,
+    window: WindowLookup,
+    images: &mut Option<bool>,
+) -> Option<ListedModel> {
     /// The serving context. Training context metadata alone does not describe
     /// the loaded runner.
-    pub context_window: Option<u32>,
-    /// Whether the model takes images; `None` when the backend did not say.
-    pub vision: Option<bool>,
-}
-
-/// Ask the selected route's backend what it serves. With `window_known` the
-/// context is already configured, so only the request that also answers for
-/// images is sent.
-pub async fn backend_serving(model: &Model, window_known: bool) -> BackendServing {
-    let mut vision = None;
-    let context_window = probe(model, window_known, &mut vision).await;
-    BackendServing {
-        context_window,
-        vision,
+    fn serves(context_window: u32) -> ListedModel {
+        ListedModel {
+            context_window: Some(context_window),
+            ..Default::default()
+        }
     }
-}
-
-async fn probe(model: &Model, window_known: bool, vision: &mut Option<bool>) -> Option<u32> {
-    // A mesh peer is read like Ollama first, the server most peers run; a
-    // server without Ollama's endpoints answers them with an error and is read
-    // from its `/v1/models` listing instead.
-    if !matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh") {
-        return None;
-    }
-    let mut root = Url::parse(&model.base_url).ok()?;
-    if !matches!(root.scheme(), "http" | "https")
-        || !root.username().is_empty()
-        || root.password().is_some()
-        || root.query().is_some()
-        || root.fragment().is_some()
-    {
-        return None;
-    }
+    let mut root = server_url(&model.base_url)?;
     // The listing is read where discovery reads it, `{base_url}/models`, so the
     // picker and the session see one answer whatever the route's base path.
     let mut listing_url = root.clone();
@@ -54,64 +95,63 @@ async fn probe(model: &Model, window_known: bool, vision: &mut Option<bool>) -> 
     let path = path.strip_suffix("/v1").unwrap_or(path);
     root.set_path(&format!("{path}/"));
 
-    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .timeout(PROBE_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .ok()
-        })
-        .as_ref()?;
+    let client = metadata_client()?;
+    let get = |url: Url| with_key(client.get(url), api_key);
+    let post = |url: Url, body: &Value| with_key(client.post(url).json(body), api_key);
+    // A server that does not answer at all (an offline peer) is not asked for
+    // its listing, which would cost every turn another timeout.
     if model.provider == "llama-cpp" {
-        let props = metadata(llama_cpp_props(client, root.join("props").ok()?, &model.id)).await?;
-        *vision = Some(llama_cpp_vision(&props));
-        return llama_cpp_context(&props);
-    }
-
-    if let Some(info) = metadata(
-        client
-            .post(root.join("api/show").ok()?)
-            .json(&serde_json::json!({ "model": model.id })),
-    )
-    .await
-    {
-        *vision = ollama_vision(&info);
-        if let Some(window) = configured_ollama_context(&info) {
-            return Some(window);
+        let props = llama_cpp_props(client, root.join("props").ok()?, &model.id);
+        let answer = with_key(props, api_key).send().await.ok()?;
+        if let Some(props) = json_body(answer, MAX_METADATA_BYTES).await {
+            *images = Some(llama_cpp_vision(&props));
+            return llama_cpp_context(&props).map(serves);
+        }
+    } else {
+        // A mesh peer or an OpenAI-compatible server is read like Ollama, the
+        // server most of them run.
+        let request = serde_json::json!({ "model": model.id });
+        let info = metadata(post(root.join("api/show").ok()?, &request)).await;
+        if let Some(info) = &info {
+            *images = ollama_vision(info);
+            if let Some(window) = configured_ollama_context(info) {
+                return Some(serves(window));
+            }
+        }
+        if window == WindowLookup::Known {
+            return None;
+        }
+        let running = root.join("api/ps").ok()?;
+        let answer = get(running.clone()).send().await.ok()?;
+        if let Some(ps) = json_body(answer, MAX_METADATA_BYTES).await {
+            if let Some(window) = loaded_ollama_context(&ps, &model.id) {
+                return Some(serves(window));
+            }
+            let here = info.is_some_and(|info| !runs_in_ollamas_cloud(&info));
+            if window == WindowLookup::Load && here && is_idle_in_ollama(&ps, &model.id) {
+                // Ollama picks the context while it loads the model, by the
+                // memory it finds. The request that follows would wait for the
+                // same load. It names no `keep_alive`, which would stay in
+                // force for the requests after it.
+                let _turn = openai::take_turn(&model.provider, &model.base_url, &model.id, None)
+                    .await
+                    .ok()?;
+                let load = post(root.join("api/generate").ok()?, &request);
+                metadata(load.timeout(openai::local_first_token_window())).await?;
+                let ps = metadata(get(running)).await?;
+                return loaded_ollama_context(&ps, &model.id).map(serves);
+            }
         }
     }
-    if window_known {
-        return None;
-    }
-    // A server that does not answer at all (an offline peer) is asked nothing
-    // more, so the probe costs such a route no more time than before.
-    let ps = client.get(root.join("api/ps").ok()?).send().await.ok()?;
-    if let Some(ps) = json_body(ps).await {
-        if let Some(window) = loaded_ollama_context(&ps, &model.id) {
-            return Some(window);
-        }
-    }
-    // A server that answered without an Ollama endpoint (vLLM, or an MLX server
-    // that follows it) still lists the context it serves.
-    let listing = metadata(client.get(listing_url)).await?;
-    listing["data"]
+    // A server without these endpoints (vLLM, or an MLX server that follows it)
+    // still lists the context it serves, and a llama.cpp router the one that it
+    // will load an idle model with.
+    let listing = metadata(get(listing_url)).await?;
+    let entry = listing["data"]
         .as_array()?
         .iter()
-        .find(|entry| entry["id"].as_str() == Some(model.id.as_str()))
-        .and_then(listed_context)
-}
-
-/// The serving context one entry of an OpenAI-style `/v1/models` listing
-/// reports: `context_window`, `context_length`, vLLM's `max_model_len` (the
-/// longest sequence it serves) or `num_ctx`, first found. Discovery labels a
-/// route with the same value, so the picker and a session agree.
-pub fn listed_context(entry: &Value) -> Option<u32> {
-    token_count(&entry["context_window"])
-        .or_else(|| token_count(&entry["context_length"]))
-        .or_else(|| token_count(&entry["max_model_len"]))
-        .or_else(|| token_count(&entry["num_ctx"]))
+        .find(|entry| entry["id"].as_str() == Some(model.id.as_str()))?;
+    Some(ListedModel::read(entry))
 }
 
 pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder {
@@ -154,9 +194,25 @@ pub fn served_ollama_quantization(info: &Value) -> Option<String> {
     )
 }
 
+/// Whether `/api/show` describes a model that Ollama runs in its cloud: the
+/// weights are not here, so it names no format for them.
+fn runs_in_ollamas_cloud(info: &Value) -> bool {
+    info["details"]["format"] == ""
+}
+
+/// The context an Ollama model has whether or not it is loaded: the one that
+/// the server or the model's settings fix, or in Ollama's cloud the model's own.
 pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     if let Some(window) = token_count(&info["serving_context_length"]) {
         return Some(window);
+    }
+    let model_info = &info["model_info"];
+    let native_limit = model_info["general.architecture"]
+        .as_str()
+        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
+        .and_then(token_count);
+    if runs_in_ollamas_cloud(info) {
+        return native_limit;
     }
 
     let value = info["parameters"].as_str()?.lines().find_map(|line| {
@@ -168,26 +224,21 @@ pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     let number = value.trim().parse::<f64>().ok()?;
     let window = (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
         .then_some(number as u32)?;
-    let model_info = &info["model_info"];
-    let native_limit = model_info["general.architecture"]
-        .as_str()
-        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
-        .and_then(token_count);
     // Older Ollama versions expose the raw model parameter without clamping.
     Some(native_limit.map_or(window, |limit| limit.min(window)))
 }
 
 pub async fn metadata(request: RequestBuilder) -> Option<Value> {
-    json_body(request.send().await.ok()?).await
+    json_body(request.send().await.ok()?, MAX_METADATA_BYTES).await
 }
 
-/// A response's JSON body; `None` for an error status, a body over
-/// [`MAX_METADATA_BYTES`] or one that is not JSON.
-async fn json_body(response: reqwest::Response) -> Option<Value> {
+/// A response's JSON body; `None` for an error status, a body over `limit`
+/// bytes or one that is not JSON.
+pub(crate) async fn json_body(response: reqwest::Response, limit: usize) -> Option<Value> {
     let mut response = response.error_for_status().ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return None;
         }
         bytes.extend_from_slice(&chunk);
@@ -195,15 +246,19 @@ async fn json_body(response: reqwest::Response) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub fn token_count(value: &Value) -> Option<u32> {
-    u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
-}
-
 fn loaded_ollama_context(ps: &Value, wire_id: &str) -> Option<u32> {
     ollama_running_models(ps)?
         .iter()
         .filter(|entry| ollama_runner_matches(entry, wire_id))
         .find_map(ollama_runner_context)
+}
+
+fn is_idle_in_ollama(ps: &Value, wire_id: &str) -> bool {
+    ollama_running_models(ps).is_some_and(|running| {
+        !running
+            .iter()
+            .any(|entry| ollama_runner_matches(entry, wire_id))
+    })
 }
 
 pub fn ollama_running_models(ps: &Value) -> Option<&[Value]> {
@@ -253,7 +308,7 @@ pub fn canonical_ollama_name(wire_id: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -359,10 +414,11 @@ mod tests {
             2_048,
         );
         assert_eq!(
-            backend_serving(&model, false).await,
-            BackendServing {
+            backend_serving(&model, None, WindowLookup::Ask).await,
+            ListedModel {
                 context_window: Some(32_768),
-                vision: Some(true),
+                images: Some(true),
+                ..Default::default()
             }
         );
         server.await.unwrap();
@@ -372,48 +428,67 @@ mod tests {
     const HANG_UP: &str = "hang up";
 
     /// A local HTTP server that answers each connection's one request from a
-    /// fixed table (anything else is a JSON 404) and records the requests.
-    struct Fixture {
-        address: std::net::SocketAddr,
+    /// table (anything else is a JSON 404) and records the requests. A route
+    /// that the table holds twice gives its answers in turn, and an address for
+    /// an answer redirects there.
+    pub(crate) struct Fixture {
+        pub(crate) address: std::net::SocketAddr,
         requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// The credential of each request, in lower case.
+        credentials: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
     impl Fixture {
-        async fn serve(routes: Vec<(&'static str, String)>) -> Self {
+        pub(crate) async fn serve(mut routes: Vec<(&'static str, String)>) -> Self {
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let log = requests.clone();
+            let credentials = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (log, seen) = (requests.clone(), credentials.clone());
             let server = tokio::spawn(async move {
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut socket = BufReader::new(socket);
                     let (mut request, mut length) = (String::new(), 0);
+                    let mut credential = String::new();
                     loop {
                         let mut line = String::new();
                         if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
                             break;
                         }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
+                        let header = line.trim_end().to_ascii_lowercase();
+                        if let Some(value) = header.strip_prefix("content-length:") {
                             length = value.trim().parse().unwrap();
+                        }
+                        if ["authorization:", "x-api-key:", "x-goog-api-key:"]
+                            .iter()
+                            .any(|name| header.starts_with(name))
+                        {
+                            credential = header;
                         }
                         if request.is_empty() {
                             request = line.rsplit_once(' ').unwrap().0.to_owned();
                         }
                     }
                     socket.read_exact(&mut vec![0; length]).await.unwrap();
-                    let (status, body) = routes.iter().find(|(route, _)| *route == request).map_or(
-                        ("404 Not Found", r#"{"detail":"Not Found"}"#),
-                        |(_, body)| ("200 OK", body.as_str()),
-                    );
+                    let mut answers = (0..routes.len()).filter(|&index| routes[index].0 == request);
+                    let (status, body) = match (answers.next(), answers.next()) {
+                        (Some(index), Some(_)) => ("200 OK", routes.remove(index).1),
+                        (Some(index), None) => ("200 OK", routes[index].1.clone()),
+                        (None, _) => ("404 Not Found", r#"{"detail":"Not Found"}"#.into()),
+                    };
                     log.lock().unwrap().push(request);
+                    seen.lock().unwrap().push(credential);
                     if body == HANG_UP {
                         continue;
                     }
+                    let status = if body.starts_with("http://") {
+                        format!("302 Found\r\nLocation: {body}")
+                    } else {
+                        status.into()
+                    };
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -428,6 +503,7 @@ mod tests {
             Self {
                 address,
                 requests,
+                credentials,
                 server,
             }
         }
@@ -437,7 +513,8 @@ mod tests {
         }
 
         async fn context_window_at(&self, path: &str, provider: &str, id: &str) -> Option<u32> {
-            self.serving(path, provider, id, false).await.context_window
+            let serving = self.serving(path, provider, id, WindowLookup::Load);
+            serving.await.context_window
         }
 
         async fn serving(
@@ -445,15 +522,19 @@ mod tests {
             path: &str,
             provider: &str,
             id: &str,
-            window_known: bool,
-        ) -> BackendServing {
+            window: WindowLookup,
+        ) -> ListedModel {
             let base = format!("http://{}{path}", self.address);
             let model = Model::openai_compat(provider, id, base, 16_384, 2_048);
-            backend_serving(&model, window_known).await
+            backend_serving(&model, None, window).await
         }
 
-        fn take_requests(&self) -> Vec<String> {
+        pub(crate) fn take_requests(&self) -> Vec<String> {
             std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+
+        pub(crate) fn take_credentials(&self) -> Vec<String> {
+            std::mem::take(&mut *self.credentials.lock().unwrap())
         }
     }
 
@@ -479,6 +560,7 @@ mod tests {
         for (provider, id, expected) in [
             ("mesh", "qwen:35b", Some(1_048_576)),
             ("ollama", "qwen:35b", Some(1_048_576)),
+            ("openai-compatible", "qwen:35b", Some(1_048_576)),
             ("mesh", "lm", Some(131_072)),
             ("mesh", "both", Some(65_536)),
             ("mesh", "ctx", Some(8_192)),
@@ -500,12 +582,6 @@ mod tests {
                 "{provider}/{id}"
             );
         }
-        // Not the probe's own business: hosted routes and a broken listing.
-        assert_eq!(
-            server.context_window("openai-compatible", "qwen:35b").await,
-            None
-        );
-        assert!(server.take_requests().is_empty());
         let broken = Fixture::serve(vec![("GET /v1/models", "{\"data\":".into())]).await;
         assert_eq!(broken.context_window("mesh", "qwen:35b").await, None);
     }
@@ -612,6 +688,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_ollama_model_is_loaded_to_learn_its_window() {
+        const COLD: [&str; 4] = [
+            "POST /api/show",
+            "GET /api/ps",
+            "POST /api/generate",
+            "GET /api/ps",
+        ];
+        const NOT_LOADED: [&str; 3] = ["POST /api/show", "GET /api/ps", "GET /v1/models"];
+        let show = || {
+            let body = r#"{"details":{"format":"gguf"}}"#;
+            ("POST /api/show", body.to_owned())
+        };
+        let cloud = |info: Value| {
+            let body = json!({"details": {"format": ""}, "model_info": info});
+            ("POST /api/show", body.to_string())
+        };
+        let running = |models: Value| ("GET /api/ps", json!({ "models": models }).to_string());
+        let load = || {
+            let body = r#"{"done":true,"done_reason":"load"}"#;
+            ("POST /api/generate", body.to_owned())
+        };
+        let ready = || running(json!([{"name": "m:latest", "context_length": 4_096}]));
+        let other = json!([{"name": "other", "context_length": 32_768}]);
+        for (routes, window, requests) in [
+            (
+                vec![show(), running(json!([])), load(), ready()],
+                Some(4_096),
+                &COLD[..],
+            ),
+            (
+                vec![show(), running(other), load(), ready()],
+                Some(4_096),
+                &COLD[..],
+            ),
+            // The turn's own request will say why the model does not load.
+            (vec![show(), running(json!([]))], None, &COLD[..3]),
+            // Loaded, by a server that does not say with which window.
+            (
+                vec![show(), running(json!([{"name": "m"}])), load()],
+                None,
+                &NOT_LOADED[..],
+            ),
+            // The server does not have the model.
+            (vec![running(json!([])), load()], None, &NOT_LOADED[..]),
+            // Ollama's cloud has nothing to load, and serves the whole window.
+            (
+                vec![
+                    cloud(
+                        json!({"general.architecture": "gptoss", "gptoss.context_length": 131_072}),
+                    ),
+                    running(json!([])),
+                    load(),
+                ],
+                Some(131_072),
+                &COLD[..1],
+            ),
+            (
+                vec![cloud(json!({})), running(json!([])), load()],
+                None,
+                &NOT_LOADED[..],
+            ),
+        ] {
+            let case = format!("{routes:?}");
+            let server = Fixture::serve(routes).await;
+            assert_eq!(server.context_window("ollama", "m").await, window, "{case}");
+            assert_eq!(server.take_requests(), requests, "{case}");
+        }
+
+        let configured = Fixture::serve(vec![show(), running(json!([])), load()]).await;
+        let known = configured.serving("/v1", "ollama", "m", WindowLookup::Known);
+        known.await;
+        assert_eq!(configured.take_requests(), COLD[..1]);
+        let asked = configured.serving("/v1", "ollama", "m", WindowLookup::Ask);
+        assert_eq!(asked.await.context_window, None);
+        assert_eq!(configured.take_requests(), NOT_LOADED);
+    }
+
+    /// Loading a model can push another one out of memory, so it waits in the
+    /// same line as the requests to that server.
+    #[tokio::test]
+    async fn a_load_waits_its_turn() {
+        let server = Fixture::serve(vec![
+            ("POST /api/show", r#"{"details":{"format":"gguf"}}"#.into()),
+            ("GET /api/ps", r#"{"models":[]}"#.into()),
+            ("POST /api/generate", r#"{"done":true}"#.into()),
+        ])
+        .await;
+        let base = format!("http://{}/v1", server.address);
+        let turn = openai::take_turn("ollama", &base, "m", None).await;
+        let mut probe = std::pin::pin!(server.context_window("ollama", "m"));
+        let in_line = async {
+            while server.requests.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            _ = &mut probe => panic!("the load did not wait"),
+            () = in_line => {}
+        }
+        assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
+        drop(turn.unwrap());
+        probe.await;
+        assert_eq!(server.take_requests()[0], "POST /api/generate");
+    }
+
+    #[tokio::test]
+    async fn a_llama_cpp_router_lists_the_window_of_an_idle_model() {
+        const PROPS: &str = "GET /props?model=m&autoload=false";
+        let listing = json!({"data": [{
+            "id": "m",
+            "status": {"value": "unloaded"},
+            "context_length": 131_072,
+            "architecture": {"input_modalities": ["text", "image"]}
+        }]})
+        .to_string();
+        let router = Fixture::serve(vec![("GET /v1/models", listing.clone())]).await;
+        assert_eq!(
+            router
+                .serving("/v1", "llama-cpp", "m", WindowLookup::Load)
+                .await,
+            ListedModel {
+                context_window: Some(131_072),
+                images: Some(true),
+                ..Default::default()
+            }
+        );
+        assert_eq!(router.take_requests(), [PROPS, "GET /v1/models"]);
+
+        let offline = Fixture::serve(vec![(PROPS, HANG_UP.into()), ("GET /v1/models", listing)]);
+        let offline = offline.await;
+        assert_eq!(offline.context_window("llama-cpp", "m").await, None);
+        assert_eq!(offline.take_requests(), [PROPS]);
+    }
+
+    #[tokio::test]
     async fn the_show_answer_also_says_whether_the_model_takes_images() {
         let show = |capabilities| json!({"capabilities": capabilities}).to_string();
         for (body, vision) in [
@@ -623,28 +835,35 @@ mod tests {
             let ps = json!({"models": [{"name": "m", "context_length": 32_768}]}).to_string();
             let server = Fixture::serve(vec![("POST /api/show", body), ("GET /api/ps", ps)]).await;
             for provider in ["ollama", "mesh"] {
-                let expected = BackendServing {
+                let expected = ListedModel {
                     context_window: Some(32_768),
-                    vision,
+                    images: vision,
+                    ..Default::default()
                 };
-                assert_eq!(server.serving("/v1", provider, "m", false).await, expected);
+                let asked = server.serving("/v1", provider, "m", WindowLookup::Ask);
+                assert_eq!(asked.await, expected);
                 // Same requests as before the image question was added.
                 assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
                 // With the window configured, one request is enough.
-                let known = server.serving("/v1", provider, "m", true).await;
-                assert_eq!(known.vision, vision);
+                let known = server.serving("/v1", provider, "m", WindowLookup::Known);
+                assert_eq!(known.await.images, vision);
                 assert_eq!(server.take_requests(), ["POST /api/show"]);
             }
         }
         let silent = Fixture::serve(vec![("POST /api/show", HANG_UP.into())]).await;
         assert_eq!(
-            silent.serving("/v1", "ollama", "m", false).await,
-            BackendServing::default()
+            silent
+                .serving("/v1", "ollama", "m", WindowLookup::Load)
+                .await,
+            ListedModel::default()
         );
         let broken = Fixture::serve(vec![("GET /props?model=m&autoload=false", "<html>".into())]);
         assert_eq!(
-            broken.await.serving("/v1", "llama-cpp", "m", false).await,
-            BackendServing::default()
+            broken
+                .await
+                .serving("/v1", "llama-cpp", "m", WindowLookup::Load)
+                .await,
+            ListedModel::default()
         );
     }
 
@@ -664,33 +883,6 @@ mod tests {
         ] {
             assert_eq!(llama_cpp_vision(&props), vision, "{props}");
         }
-    }
-
-    #[test]
-    fn listed_context_uses_the_first_valid_window_in_priority_order() {
-        let mut entry = json!({
-            "context_window": 32768,
-            "context_length": 16384,
-            "max_model_len": 8192,
-            "num_ctx": 4096
-        });
-        assert_eq!(listed_context(&entry), Some(32_768));
-        entry["context_window"] = json!(0);
-        assert_eq!(listed_context(&entry), Some(16_384));
-        entry["context_length"] = json!("16384");
-        assert_eq!(listed_context(&entry), Some(8192));
-        entry["max_model_len"] = json!(0);
-        assert_eq!(listed_context(&entry), Some(4096));
-    }
-
-    #[test]
-    fn token_count_accepts_only_positive_u32_integers() {
-        assert_eq!(token_count(&json!(0)), None);
-        assert_eq!(token_count(&json!(-1)), None);
-        assert_eq!(token_count(&json!(1.5)), None);
-        assert_eq!(token_count(&json!(4_294_967_296u64)), None);
-        assert_eq!(token_count(&json!(u32::MAX)), Some(u32::MAX));
-        assert_eq!(token_count(&json!(8192)), Some(8192));
     }
 
     #[test]

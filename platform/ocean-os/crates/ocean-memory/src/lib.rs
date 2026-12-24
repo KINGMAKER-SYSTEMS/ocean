@@ -413,6 +413,10 @@ pub trait MemoryStore {
 // SQLite-backed store
 // ===========================================================================
 
+/// `user_version` of a memory database. Raise it only when an older Ocean cannot
+/// read the data: that Ocean then refuses to start.
+pub const SCHEMA_VERSION: i64 = 1;
+
 /// SQLite-backed memory store. One [`Connection`] held directly; the caller
 /// wraps it in a `Mutex` (same as `ocean_store::SqliteRoomStore`).
 pub struct SqliteMemoryStore {
@@ -775,6 +779,10 @@ impl SqliteMemoryStore {
                 PRIMARY KEY (partition, owner, id)
              );",
         )?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
     }
 }
@@ -2026,6 +2034,24 @@ mod tests {
                 .unwrap(),
             Some(room_row)
         );
+    }
+
+    #[test]
+    fn opening_gives_a_database_its_number_and_never_lowers_it() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        for (left_by_another_ocean, expected) in [
+            (0, SCHEMA_VERSION),
+            (SCHEMA_VERSION + 1, SCHEMA_VERSION + 1),
+        ] {
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.pragma_update(None, "user_version", left_by_another_ocean)
+                .unwrap();
+            drop(SqliteMemoryStore::open(tmp.path()).unwrap());
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, expected);
+        }
     }
 
     #[test]

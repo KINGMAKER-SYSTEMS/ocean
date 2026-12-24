@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ocean_mcp::provider::{BraveSearchError, McpProvider};
+use ocean_mcp::servers::BraveSearchError;
+use ocean_mcp::McpServers;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ const ATTEMPT_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) struct WebSearchProvider(Arc<WebSearchTool>);
 
 impl WebSearchProvider {
-    pub fn new(config: WebSearchConfig, mut servers: HashMap<String, Arc<McpProvider>>) -> Self {
+    pub fn new(config: WebSearchConfig, servers: Arc<McpServers>) -> Self {
         let recipients = config
             .providers
             .iter()
@@ -37,17 +37,10 @@ impl WebSearchProvider {
         let description = format!(
             "Search the public web. With permission, sends the query to these configured recipients in fallback order: {recipients}. Advances only on outage, rate limit, or a malformed response. Returns the serving provider and cited results."
         );
-        let targets = config
-            .providers
-            .into_iter()
-            .map(|config| SearchTarget {
-                server: servers.remove(&config.server),
-                config,
-            })
-            .collect();
         Self(Arc::new(WebSearchTool {
             description,
-            targets,
+            providers: config.providers,
+            servers,
         }))
     }
 }
@@ -63,14 +56,10 @@ impl CapabilityProvider for WebSearchProvider {
     }
 }
 
-struct SearchTarget {
-    config: SearchProviderConfig,
-    server: Option<Arc<McpProvider>>,
-}
-
 struct WebSearchTool {
     description: String,
-    targets: Vec<SearchTarget>,
+    providers: Vec<SearchProviderConfig>,
+    servers: Arc<McpServers>,
 }
 
 #[derive(Deserialize)]
@@ -132,21 +121,20 @@ impl AgentTool for WebSearchTool {
 
         let deadline = Instant::now() + SEARCH_BUDGET;
         let mut failures = Vec::new();
-        for target in &self.targets {
+        for provider in &self.providers {
             let now = Instant::now();
             if now >= deadline {
                 return Err("web_search deadline exceeded".into());
             }
             let attempt_deadline = deadline.min(now + ATTEMPT_BUDGET);
-            let outcome = match (&target.server, target.config.adapter) {
-                (Some(server), SearchAdapter::BraveMcp) => {
-                    server
-                        .brave_web_search(query, count, attempt_deadline)
+            let outcome = match provider.adapter {
+                SearchAdapter::BraveMcp => {
+                    self.servers
+                        .brave_web_search(&provider.server, query, count, attempt_deadline)
                         .await
                 }
-                (None, _) => Err(BraveSearchError::Rejected),
             };
-            let name = &target.config.name;
+            let name = &provider.name;
             let reason = match outcome {
                 Ok(results) => {
                     return bounded_output(SearchOutput {

@@ -15,7 +15,7 @@
 //! The current default is always kept, so the picker shows what is running.
 //! Hidden routes stay selectable by id; the picker only stops offering them.
 
-use ocean_providers::ModelRoute;
+use ocean_providers::{model_facts, ModelRoute};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -111,6 +111,10 @@ fn hidden(route: &ModelRoute, hide: &[String]) -> bool {
 pub(super) fn route_entry(route: &ModelRoute) -> Value {
     let mut entry = json!(route);
     entry["tier"] = json!(route.tier());
+    // What a local model can do depends on its server: see the row's `local`.
+    if !is_local(&route.provider) {
+        entry["facts"] = json!(model_facts(&route.provider, &route.model_id));
+    }
     entry
 }
 
@@ -285,6 +289,28 @@ mod tests {
                 vec![format!("{provider}/{model}")]
             ))
         );
+    }
+
+    #[test]
+    fn a_hosted_row_carries_the_facts_of_its_model() {
+        let row = |provider, model| route_entry(&route(provider, model, "", true));
+        assert_eq!(
+            row("claude-code", "claude-opus-5-6")["facts"],
+            json!({
+                "context_window": 1_000_000,
+                "max_output_tokens": 128_000,
+                "images": true,
+                "cache": "marked",
+                "price": {"input": 4.0, "cached_input": 0.2, "cache_write": 5.0, "output": 20.0}
+            })
+        );
+        assert_eq!(
+            row("deepseek", "deepseek-v9")["facts"]["price"],
+            json!(null)
+        );
+        for provider in LOCAL_PROVIDERS {
+            assert_eq!(row(provider, "any").get("facts"), None, "{provider}");
+        }
     }
 
     #[test]

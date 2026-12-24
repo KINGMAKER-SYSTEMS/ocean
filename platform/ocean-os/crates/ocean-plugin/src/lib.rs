@@ -35,7 +35,7 @@
 //! `ocean-runtime`'s `CapabilityProvider` seam, so a plugin's tools compose into
 //! the **same** `CapabilityRegistry` as the built-ins and the MCP tools — one
 //! unified tool surface, no special-casing in the agent loop. This mirrors how
-//! `ocean-mcp`'s `McpProvider` plugs an MCP server into that same seam.
+//! `ocean-mcp`'s `McpServers` plugs an MCP server into that same seam.
 //!
 //! It is gated behind the on-by-default `runtime` feature: disabling default
 //! features gives you the plain plugin transport with **no `ocean-runtime`
@@ -50,7 +50,7 @@
 //!    [`PluginTool`] as an `AgentTool` whose `execute` forwards to
 //!    [`Plugin::invoke_tool`]. Tools are namespaced `plugin__<name>__<tool>`.
 //! 4. **Register** the `PluginProvider`(s) in the runtime's `CapabilityRegistry`
-//!    alongside `BuiltinProvider` and any `McpProvider`s.
+//!    alongside `BuiltinProvider` and `McpServers`.
 //!
 //! Permission gating stays in the daemon's existing `PermissionPolicy` — plugin
 //! tools report `requires_permission() == true`, so **plugins never bypass the

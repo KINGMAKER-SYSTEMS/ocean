@@ -8,11 +8,18 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 chrono.workspace = true
+# Copies of the data (`snapshot`): gzipped files with their SHA-256, a lock, and
+# one tar file a day for a second disk.
+flate2 = "1"
+fs2.workspace = true
 ocean-core.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
