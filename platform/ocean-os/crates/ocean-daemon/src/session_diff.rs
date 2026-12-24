@@ -242,7 +242,7 @@ fn recorded(name: &str, edits: &FileEdits) -> DiffFile {
         file.patch.clear();
         TOO_LARGE.into()
     } else if gone > 0 {
-        format!("not compared by Git; {gone} of {count} edits can no longer be shown")
+        format!("not compared by Git; {gone} of {count} edits cannot be shown")
     } else {
         "not compared by Git, so each edit is shown as it was made".into()
     });

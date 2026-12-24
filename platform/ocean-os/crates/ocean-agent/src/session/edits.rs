@@ -3,7 +3,7 @@
 //! The rows that hold the edits are dropped or replaced as a session grows, so
 //! the record keeps the files by itself. The text of an edit is only in its row.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::*;
 
@@ -11,6 +11,8 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EditRecord {
     files: BTreeMap<String, u32>,
+    /// The folders they ran in, which their rows do not name.
+    folders: BTreeSet<String>,
     /// Rows had been dropped before the record began, and their edits with them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     incomplete: bool,
@@ -30,6 +32,7 @@ impl EditRecord {
     /// Adds the edits in `rows`, which were made in `cwd`.
     pub(crate) fn add(&mut self, rows: &[Message], cwd: &Path) {
         for (path, _) in edits_in(rows) {
+            self.folders.insert(cwd.to_string_lossy().into_owned());
             let file = cwd.join(path).to_string_lossy().into_owned();
             *self.files.entry(file).or_default() += 1;
         }
@@ -52,7 +55,8 @@ pub struct SessionWork {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileEdits {
     pub count: u32,
-    /// The newest of them as lines of a diff, as far as they are still stored.
+    /// The newest of them as lines of a diff, as far as they are still stored
+    /// and surely belong to this file.
     pub stored: Vec<String>,
 }
 
@@ -64,17 +68,15 @@ impl SessionWork {
         for (file, count) in &session.edits.files {
             edits.entry(settled(Path::new(file))).or_default().count += count;
         }
-        let cwd = folder.as_deref().unwrap_or(Path::new(""));
         for (path, lines) in edits_in(&session.messages) {
-            let here = settled(&cwd.join(&path));
-            let file = if edits.contains_key(&here) {
-                Some(here)
-            } else {
-                // The session has moved to another folder since.
-                edits.keys().find(|file| file.ends_with(&path)).cloned()
-            };
-            if let Some(edits) = file.and_then(|file| edits.get_mut(&file)) {
-                edits.stored.push(lines);
+            // A session that moved may have written this name in two folders.
+            let folders = session.edits.folders.iter();
+            let files: BTreeSet<_> = folders
+                .map(|folder| settled(&Path::new(folder).join(&path)))
+                .filter(|file| edits.contains_key(file))
+                .collect();
+            if let [file] = Vec::from_iter(files).as_slice() {
+                edits.entry(file.clone()).or_default().stored.push(lines);
             }
         }
         Self {
@@ -288,23 +290,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut session = session(&root);
-        for (cwd, path) in [(root.join("crates"), "src/a.rs"), (root.clone(), "b.rs")] {
+        for (cwd, path) in [
+            (root.join("crates"), "src/a.rs"),
+            (root.clone(), "b.rs"),
+            (root.join("crates"), "both.rs"),
+            (root.clone(), "both.rs"),
+        ] {
             let rows = write(path);
             session.edits.add(&rows, &cwd);
             session.messages.extend(rows);
         }
         let work = SessionWork::of(&session);
         let listed: Vec<_> = work.edits.into_iter().collect();
-        let edit = |path: &str| FileEdits {
+        let edit = |stored: &[&str]| FileEdits {
             count: 1,
-            stored: vec![format!("+{path}\n")],
+            stored: stored.iter().map(|path| format!("+{path}\n")).collect(),
         };
         assert_eq!(
             listed,
             [
-                (root.join("b.rs"), edit("b.rs")),
-                (root.join("crates/src/a.rs"), edit("src/a.rs")),
-            ]
+                (root.join("b.rs"), edit(&["b.rs"])),
+                (root.join("both.rs"), edit(&[])),
+                (root.join("crates/both.rs"), edit(&[])),
+                (root.join("crates/src/a.rs"), edit(&["src/a.rs"])),
+            ],
+            "nothing says which file the two texts of both.rs belong to"
         );
     }
 
@@ -319,16 +329,17 @@ mod tests {
         assert_eq!(read.edits.files, BTreeMap::from([("/work/a.rs".into(), 2)]));
         assert!(!read.edits.incomplete && !read.rows_dropped);
 
-        // Rows are gone: the notice of a compaction, a cut before an answer, and
-        // as many rows as a session keeps.
+        // Rows are gone: the notice of a compaction, a cut before an answer or a
+        // runtime note, and as many rows as a session kept.
         let mut compacted = session.clone();
         compacted.messages[0] = Message::user_text(COMPACTED_NOTICE);
         let mut cut = session.clone();
         cut.messages.remove(0);
         let mut full = session.clone();
-        full.messages
-            .resize(crate::MAX_SESSION_MESSAGES, Message::user_text("more"));
-        for session in [&compacted, &cut, &full] {
+        full.messages.resize(200, Message::user_text("more"));
+        let mut noted = session.clone();
+        noted.messages[0] = Message::runtime_note("3 more rounds.");
+        for session in [&compacted, &cut, &noted, &full] {
             let read = stored_before(session);
             assert!(read.edits.incomplete && read.rows_dropped);
         }

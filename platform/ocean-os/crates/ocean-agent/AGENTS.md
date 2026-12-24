@@ -281,7 +281,9 @@ transcripts by session id.
 - `Session.edits` (`src/session/edits.rs`) lists every file the session's edit
   tools wrote, by its whole path. A checkpoint adds to it before the row limit
   applies, so neither that limit nor a compaction can make an edit look like
-  somebody else's. `Session.rows_dropped` says that older rows are gone. A
+  somebody else's. It also keeps the folders they ran in, because a row names a
+  relative path without one: the text of an edit is shown for a file only when no
+  other file can be meant. `Session.rows_dropped` says that older rows are gone. A
   session stored without the two gets both from the rows it has left, and
   `/diff` then says that the record may have a gap.
 - `src/handoff.rs` writes the handover of a session into

@@ -385,7 +385,7 @@ async fn an_edit_whose_text_is_gone_is_still_the_sessions() {
     );
     assert_eq!(
         diff.files[0].note.as_deref(),
-        Some("not compared by Git; 2 of 3 edits can no longer be shown")
+        Some("not compared by Git; 2 of 3 edits cannot be shown")
     );
     assert_eq!(diff.notes, [""; 0], "the record has no gap");
 
