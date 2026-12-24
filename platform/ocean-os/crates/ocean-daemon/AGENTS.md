@@ -841,8 +841,12 @@ target.
   returning or publishing `SessionCreated`; unknown model ids fail 400 without
   creating a session. This is the first-turn pin path, not a create→PATCH pair.
 - Session create and session-config `PATCH` resolve the requested model through
-  `resolve_session_model`: the static catalog first, then, only on a miss, a
-  bare id through `ocean_providers::discovered_bare_model`. `GET /v1/models`
+  `resolve_session_model`: the static catalog first, then, on a miss or for a
+  qualified id without a row in the model table, the configured endpoints
+  through `ocean_providers::discovered_bare_model`. A server may list
+  `openai/<model>` as its own id; such a pin is a 400 naming the server's
+  qualified id, never a move to the hosted provider. The catalog's answer holds
+  when no endpoint lists the id. `GET /v1/models`
   lists a discovered model with a bare `id` (`<name>`, or `<name>@<peer>` on a
   mesh peer), so a client that sends it back is not refused. A bare id is
   pinned only as the local route `resolve_model_selection` already gives it in

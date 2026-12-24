@@ -9018,24 +9018,31 @@ impl SessionModelRejection {
 }
 
 /// The durable (wire model, provider) pair for a requested session model: a
-/// catalog id (legacy or provider-qualified), else a bare id that already
-/// routes to one of the daemon's configured local, OpenAI-compatible or mesh
-/// endpoints (`ocean_providers::discovered_bare_model`). `GET /v1/models`
-/// lists a discovered model's bare `id`, so the session endpoints accept that
-/// id back instead of refusing what the daemon listed. The static catalog
-/// always wins; the endpoints are consulted only on a miss.
+/// catalog id (legacy or provider-qualified), else an id that already routes to
+/// one of the daemon's configured local, OpenAI-compatible or mesh endpoints
+/// (`ocean_providers::discovered_bare_model`). `GET /v1/models` lists a
+/// discovered model's bare `id`, so the session endpoints accept that id back
+/// instead of refusing what the daemon listed.
+///
+/// The endpoints are consulted on a miss, and for a qualified id without a row
+/// in the model table: a server can list `openai/<model>` as its own id, and
+/// that model must not move to the hosted provider of the same name.
 async fn resolve_session_model(
     requested: &str,
 ) -> Result<ocean_providers::KnownModel, SessionModelRejection> {
-    if let Some(known) = ocean_providers::catalog_model(requested) {
-        return Ok(known);
+    let catalog = ocean_providers::catalog_model(requested);
+    if let Some(known) = catalog.as_ref().filter(|known| {
+        !requested.contains('/')
+            || ocean_providers::named_model_facts(&known.provider, &known.id).is_some()
+    }) {
+        return Ok(known.clone());
     }
     match model_catalog::discovered_bare_model(requested).await {
         ocean_providers::BareLocalModel::Route(known) => Ok(known),
         ocean_providers::BareLocalModel::NeedsQualifiedId(candidates) => {
             Err(SessionModelRejection::NeedsQualifiedId(candidates))
         }
-        ocean_providers::BareLocalModel::NotServed => Err(SessionModelRejection::Unknown),
+        ocean_providers::BareLocalModel::NotServed => catalog.ok_or(SessionModelRejection::Unknown),
     }
 }
 
@@ -19544,6 +19551,70 @@ esac
         let changed = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(changed.model, "mimo-v2.6:9b-nvfp4");
         assert_eq!(changed.provider, "openai-compatible");
+
+        // A server's own id can begin with the name of a hosted provider. The
+        // pin does not move that model to the provider; the reply names the id
+        // of the server's model, and the session stays as it was.
+        let codex = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(
+            codex.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-9-test"}]}"#,
+        )
+        .unwrap();
+        let tools: &[&str] = &["completion", "tools"];
+        let gateway = stub_endpoint(
+            &["openai/gpt-oss-20b", "gpt-9-test"],
+            Some(&[("openai/gpt-oss-20b", tools), ("gpt-9-test", tools)]),
+        )
+        .await;
+        for ambient in [None, Some("openai-compatible")] {
+            use_local_endpoint(&gateway.base_url);
+            if let Some(provider) = ambient {
+                std::env::set_var("OCEAN_PROVIDER", provider);
+            }
+            let qualified = "openai-compatible/openai/gpt-oss-20b";
+            let (status, rejected) = create("openai/gpt-oss-20b").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{ambient:?}");
+            assert_eq!(
+                rejected.error,
+                Some(format!(
+                    "model id needs its provider; pick one: {qualified}"
+                ))
+            );
+            let (status, raw) = session_config_http_request(
+                app.clone(),
+                Method::PATCH,
+                uri.clone(),
+                Some(json!({ "model": "openai/gpt-oss-20b" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(
+                session_config_response_json(&raw)["valid_models"],
+                json!([qualified])
+            );
+            let kept = state.runtime.session_detail(session_id).unwrap();
+            assert_eq!(kept.model, "mimo-v2.6:9b-nvfp4");
+            assert_eq!(kept.provider, "openai-compatible");
+
+            // The server's qualified id, a newer hosted model that it does not
+            // list, and a bare id on the menu keep their provider.
+            for (requested, provider, model) in [
+                (qualified, "openai-compatible", "openai/gpt-oss-20b"),
+                ("anthropic/claude-opus-7", "anthropic", "claude-opus-7"),
+                ("gpt-9-test", "openai-codex", "gpt-9-test"),
+            ] {
+                let (status, created) = create(requested).await;
+                assert_eq!(status, StatusCode::OK, "{requested}: {:?}", created.error);
+                let pinned = state
+                    .runtime
+                    .session_detail(core_sid(created.session_id))
+                    .unwrap();
+                assert_eq!(pinned.provider, provider, "{requested}");
+                assert_eq!(pinned.model, model, "{requested}");
+            }
+        }
 
         // The same endpoint as a mesh peer of a daemon with no local seat. A
         // bare wire id routes nowhere here, so it is not pinned on the peer

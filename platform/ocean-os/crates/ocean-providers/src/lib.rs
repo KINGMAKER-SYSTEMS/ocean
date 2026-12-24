@@ -970,8 +970,8 @@ pub enum BareLocalModel {
     NeedsQualifiedId(Vec<String>),
 }
 
-/// Resolve a bare model id that [`catalog_model`] does not know to the pair a
-/// session pin stores. `GET /v1/models` lists a discovered model with a bare
+/// Resolve a bare model id that [`catalog_model`] does not know, or a qualified
+/// one that has no [`named_model_facts`], to the pair a session pin stores. `GET /v1/models` lists a discovered model with a bare
 /// `id` (`<name>`, or `<name>@<peer>` on a mesh peer), so a client may send
 /// that id back.
 ///
