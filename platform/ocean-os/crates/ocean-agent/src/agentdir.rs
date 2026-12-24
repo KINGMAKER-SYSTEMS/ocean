@@ -223,12 +223,18 @@ impl SubprocessCapability {
     }
 
     /// Clients that may not read the agent's file see the name of a program.
-    /// `command` is one path, but some files have arguments in it, and those can
-    /// hold a key. So if `root` has no such program, only the first word counts.
+    /// `command` is one path, but some files have variables before it or arguments
+    /// after it, and those can hold a key. So if `root` has no such program, only
+    /// the first word that is not `NAME=value` counts.
     fn leave_arguments_out_of_name(&mut self, root: &Path) {
         let named = self.name.as_ref().is_some_and(|n| !n.trim().is_empty());
-        let mut words = self.command.split_whitespace();
-        let (Some(program), Some(_), false) = (words.next(), words.next(), named) else {
+        let sets_variable = |word: &&str| {
+            word.split_once('=')
+                .is_some_and(|(name, _)| !name.contains('/'))
+        };
+        let mut words = self.command.split_whitespace().skip_while(sets_variable);
+        let program = words.next().or_else(|| self.command.split('=').next());
+        let Some(program) = program.filter(|program| !named && *program != self.command) else {
             return;
         };
         let exists = ["", std::env::consts::EXE_SUFFIX]
@@ -442,7 +448,7 @@ fn misspelled_key(message: &str) -> Option<String> {
 /// The caller owns filesystem confinement and captures every file before this
 /// function runs; parsing never reopens a pathname. This lets authorization
 /// layers bind the exact bytes they hashed to the runtime profile they admit.
-/// The one look at the disk is whether an unnamed program with a space in its
+/// The one look at the disk is whether an unnamed program with a space or `=` in its
 /// path exists, which decides its name.
 pub fn resolve_snapshot(
     root: &Path,
@@ -1135,6 +1141,10 @@ mod tests {
             (elsewhere.to_str().unwrap(), "scrape"),
             ("My Tools/en rich", "en rich"),
             ("My Tools/scrape.py KEY", "My"),
+            ("TOKEN=abc ./serve", "serve"),
+            ("TOKEN=a/KEY.x PORT=1 ./serve KEY", "serve"),
+            ("./a=b/serve KEY", "serve"),
+            ("TOKEN=a/KEY.x", "TOKEN"),
         ] {
             let table = |name: &str| {
                 format!("[[subprocess_capability]]\n{name}command = {command:?}\n").into_bytes()
