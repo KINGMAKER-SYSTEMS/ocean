@@ -3648,6 +3648,7 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "eventsource-stream",
+ "flate2",
  "fs2",
  "futures",
  "getrandom 0.3.4",

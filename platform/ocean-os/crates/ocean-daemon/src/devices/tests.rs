@@ -688,7 +688,9 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     let _ = state.devices.knock("K7QF-2MXD", ANA, HERE, "iPhone");
     let knock = state.devices.knock(code, ANA, HERE, "iPhone").unwrap();
     let (_, waiting) = send(&app, &[OWNER], "GET /v1/devices", json!({})).await;
-    let access = json!({"on": false, "address": null, "sign_in": null, "problem": null});
+    let access = json!({
+        "on": false, "address": null, "sign_in": null, "web_app": null, "problem": null,
+    });
     assert_eq!(
         waiting,
         json!({
