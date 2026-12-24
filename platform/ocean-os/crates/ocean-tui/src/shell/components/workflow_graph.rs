@@ -106,7 +106,7 @@ impl Component for WorkflowGraphComponent {
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
         let state = self.state_label();
-        let body = panel::draw(frame, area, "FLOW", Some(&state), self.focused);
+        let body = panel::draw(frame, area, "WORKFLOW", Some(&state), self.focused);
         if body.width == 0 || body.height == 0 {
             return;
         }

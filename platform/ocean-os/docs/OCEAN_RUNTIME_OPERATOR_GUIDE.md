@@ -1264,6 +1264,12 @@ after a restart. A client sends it when a person opened the chat. The same chat
 appears again when something new happens, because that has another id. Treat an
 id as opaque.
 
+In the terminal, `/flow` shows both lists, with the sessions of Claude Code, Codex
+and Pi on this computer below them. Enter opens a chat, or goes on with the other
+program's session in the terminal pane, and `x` takes an entry off the list. A
+chat that was opened there counts as seen, but its question stays until somebody
+answers it.
+
 ### Permission decision
 
 When the daemon emits a permission request, post a decision to:

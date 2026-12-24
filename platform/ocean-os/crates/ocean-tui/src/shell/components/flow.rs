@@ -199,15 +199,17 @@ impl FlowComponent {
     /// should open for: the first turn that runs, or something new for a person.
     /// What already waited when this terminal started does not count.
     pub fn set_running(&mut self, answer: Result<RunningList, NoList>) -> bool {
+        let had_list = matches!(self.source, Source::Current | Source::Stale);
         let (list, source) = match answer {
             Ok(list) => (list, Source::Current),
             Err(NoList::Older) => (RunningList::default(), Source::Older),
-            Err(NoList::Unreachable) => (std::mem::take(&mut self.list), Source::Stale),
+            Err(NoList::Unreachable) if had_list => (std::mem::take(&mut self.list), Source::Stale),
+            Err(NoList::Unreachable) => return false,
         };
         let known = |entry: &NeedsYou| self.list.needs_you.iter().any(|old| old.id == entry.id);
         let news = source == Source::Current
             && (self.list.running.is_empty() && !list.running.is_empty()
-                || self.source != Source::Asking && !list.needs_you.iter().all(known));
+                || had_list && !list.needs_you.iter().all(known));
         self.list = list;
         self.source = source;
         self.keep_selection();
@@ -219,7 +221,7 @@ impl FlowComponent {
         match answer {
             Ok(list) => self.source != Source::Current || *list != self.list,
             Err(NoList::Older) => self.source != Source::Older,
-            Err(NoList::Unreachable) => self.source != Source::Stale,
+            Err(NoList::Unreachable) => self.source == Source::Current,
         }
     }
 
@@ -282,7 +284,7 @@ impl FlowComponent {
                 Source::Current => "nothing runs",
                 Source::Stale => "the daemon does not answer",
                 Source::Older => {
-                    "This daemon is older than the list of chats. Update Ocean and restart it."
+                    "This daemon is older and cannot list what runs. Update Ocean and restart it."
                 }
             }));
         }

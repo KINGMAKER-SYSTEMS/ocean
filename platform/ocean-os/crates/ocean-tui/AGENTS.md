@@ -138,7 +138,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   unreadable. A project switch refuses while an editor buffer is modified, so
   rerooting cannot silently discard unsaved work. The session rail deliberately
   stays on the launch project, and
-  the PTY is left alone because it may hold a live shell.
+  the PTY is left alone because it may hold a live shell. A shell that ends
+  leaves the terminal pane, and the last one closes it.
 - The `shell/` workbench is the sole TUI. Do not reintroduce `--legacy`, nested TUI session resume, Track-0 room tabs, the mesh parity subcommand, or room-scoped `AgentTurnRequest` fields.
 - Do not introduce agent/session logic into the TUI; session state lives in the daemon via `ocean-agent`.
 - The resume picker, the session rail and `--continue` find sessions through
@@ -242,7 +243,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - The render loop repaints only on real change. Input paints immediately;
   actions repaint unless `App::action_repaints` proves they change nothing on
-  screen (unchanged or stale Git status, host or factory polls). The tick
+  screen (unchanged or stale Git status, FLOW polls, Observatory events without
+  the graph). The tick
   (`App::on_tick`) repaints for PTY output, editor settling, notice expiry, a
   changed Files listing (`Tree::rescan` reports change), or FLOW rail text the
   clock moved (`clock_moved` compares listed rows and elapsed labels once a
@@ -348,7 +350,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
-  `Usage`, and daemon-wide `Workflow`; domain projections keep their real schemas
+  `Usage`, and daemon-wide `Flow`; domain projections keep their real schemas
   rather than flattening into one generic graph model. Incoming events may select
   a representation only while the rail is hidden and auto-reveal remains allowed;
   they never replace a visible operator selection. Explicit Files navigation
@@ -362,38 +364,49 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   clears on session switch, and labels retained history partial after an SSE gap.
   A todo may reveal an honestly empty Usage surface while awaiting the first
   measured turn; absence must not be backfilled with invented data.
-- An authoritative Observatory inactive→active execution transition may
-  auto-reveal the hidden Work Surface as the read-only `FLOW` graph unless the
-  operator explicitly closed the rail. The graph consumes the boot-bound summary
-  token, baselines from `/v1/observatory/snapshot`, resumes
-  `/v1/observatory/events` from that cursor, and rebaselines on
-  auth/reset/gap/instance or cursor discontinuity; it never derives execution
-  truth from chat cards or owns orchestration. Terminal nodes remain inspectable
-  until the operator deliberately changes representation. The compact rail
-  draws that projection as text (`flow_panel.rs`), never as the spatial graph:
-  an `AGENTS` list with one two-line row per execution (status glyph, label,
-  elapsed; then model alias and the running tool or the status in words),
-  children indented under their parent, live and newest work first, finished
-  rows dim and dropped ten minutes after their last activity unless something
-  under them is still listed. Model, tool and permission-wait come only from
-  live `ToolStarted`/`ToolFinished`/`PermissionWaiting`/`PermissionResolved`/
-  `ModelRerouted` events; a snapshot carries none of them, and Observatory
-  carries no tool arguments or round counts, so the rail never shows either.
-  Overlapping tool calls are tracked by correlation ID; the newest outstanding
-  call is displayed, while legacy events without an ID retain name-based
-  single-call behavior. Authoritative execution completion clears live tool and
-  permission state.
-  Below the list a `HOST` card shows load against cores, memory and swap of the
-  daemon's box from `GET /v1/host` (polled every 5 s; red when load exceeds
-  cores or under a tenth of memory is available), and an optional `FACTORY`
-  line shows AgentsWorld working / CI / queued / needs-you counts from
-  `GET <AGENTSWORLD_URL or http://127.0.0.1:4795>/api/v1/live` (every 30 s),
-  hidden whenever that read fails. With no executions the rail shows the host
-  and factory cards instead of a waiting notice. Enter expands the same
-  workflow projection into the center graph surface. The renderer keeps all
-  authoritative nodes in state, uses immutable execution-id placement, bounds
-  only the painted subset with an honest hidden count, and preserves the lower
-  session-component tray and operator rail width.
+- The `FLOW` rail (`components/flow.rs`) lists, by title, what `GET /v1/running`
+  answers: what needs a person, then what runs, and below them the sessions of
+  Claude Code, Codex and Pi from `GET /v1/host-sessions`. A chat that needs
+  somebody is listed there and not again among the running ones. Nothing is
+  derived here: which turn is silent or failed is the daemon's to say. The
+  selected row wraps to its whole text, the others are cut to two lines, and it
+  stays selected while the list changes. Text from the daemon goes through
+  `sanitize_line`.
+  - Enter, or a click on the selected row, opens the chat in its folder
+    (`Action::OpenChat`), or runs the other program's resume command in a new
+    shell in the terminal pane (`Action::ResumeProgram`). That shell lies in
+    front of an open one, which is back when it ends; never close or type into a
+    shell that somebody has open. `x` takes an entry off the list, `g` shows the
+    graph and `f` the files. `/flow` shows the rail.
+  - Opening a chat, from anywhere, marks its `failed` and `stuck` entries as seen
+    (`show_session`). A `question` stays until it is answered, because it would
+    be gone from every other screen too. Opening also asks for the permissions
+    that wait, through the global event stream, so that the card appears and no
+    newer event is undone.
+  - `shell/running.rs` asks every 5 s, other programs and AgentsWorld every 30 s.
+    A hidden rail asks only for `/v1/running`. Other programs are asked for only
+    from a daemon on this computer, because their commands run here. An older
+    daemon answers 404: the rail says so in one place, with no notice, and keeps
+    its other parts.
+  - A hidden rail opens by itself when the first turn starts to run or something
+    new needs a person, unless the operator closed it. It never replaces a rail
+    that is shown, and what already waited when the terminal started does not
+    open it.
+  - Below the list a `HOST` card shows load against cores, memory and swap of the
+    daemon's box from `GET /v1/host` (red when load exceeds cores or under a
+    tenth of memory is available), and an optional `FACTORY` line shows
+    AgentsWorld working / CI / queued / needs-you counts from
+    `GET <AGENTSWORLD_URL or http://127.0.0.1:4795>/api/v1/live`, hidden whenever
+    that read fails (`flow_panel.rs`). The cards give way to the list on a short
+    rail.
+- The `WORKFLOW` graph in the center (`Action::OpenWorkflowGraph`) is the
+  read-only Observatory projection, beside the rail and not part of it. It
+  consumes the boot-bound summary token, baselines from
+  `/v1/observatory/snapshot`, resumes `/v1/observatory/events` from that cursor,
+  and rebaselines on auth/reset/gap/instance or cursor discontinuity; it never
+  derives execution truth from chat cards or owns orchestration. The renderer
+  keeps all authoritative nodes in state, uses immutable execution-id placement
+  and bounds only the painted subset with an honest hidden count.
 - The lower right rail is a separate session-component tray, never part of
   `FileTreeComponent`. Its context meter uses a btop-inspired terminal grammar:
   a quiet empty bed, per-cell truecolor deep-aqua→cyan→amber→coral ramp, and a
@@ -770,6 +783,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
 - @-mention file index scan (gitignore, hidden files and directories excluded): `cargo test --locked -p ocean-tui mentions::`.
 - Kanban board replay, transcript-row clock choice (`BoardRow::from_message`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`.
+- FLOW rail, its polls and what Enter opens: `cargo test --locked -p ocean-tui flow`.
 - Workflow node activity across all execution phases: `cargo test -p ocean-tui workflow_node_is_active`.
 - Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.
 - `cargo build -p ocean-tui --release`

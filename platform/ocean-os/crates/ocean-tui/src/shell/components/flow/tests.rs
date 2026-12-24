@@ -48,7 +48,9 @@ fn drawn(flow: &mut FlowComponent, width: u16, height: u16) -> Vec<String> {
     let rows = buffer.content().chunks(width as usize);
     rows.map(|row| {
         let text: String = row.iter().map(|cell| cell.symbol()).collect();
-        text.trim_end().trim_start_matches([' ', '▎', '▏']).to_owned()
+        text.trim_end()
+            .trim_start_matches([' ', '▎', '▏'])
+            .to_owned()
     })
     .collect()
 }
@@ -172,6 +174,8 @@ fn only_work_that_starts_and_new_entries_open_a_hidden_rail() {
         list(json!({ "running": running, "needs_you": needs }))
     };
     let mut flow = FlowComponent::default();
+    // The daemon was still starting.
+    assert!(!flow.set_running(Err(NoList::Unreachable)));
     assert!(
         !flow.set_running(answer(vec![], vec![failed("a")])),
         "it waited before this terminal was there"
