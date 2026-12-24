@@ -915,8 +915,11 @@ unproven`. The CLI prints `unknown` for each unproven fact and exits 5, as it do
 for a lost or invalid answer; it never retries.
 
 Every mutation route, the trust preview included, needs the operator key in
-`X-Ocean-Operator` and has to arrive from a loopback address under a loopback
-name. This is checked before the path and the body are read. Reads need neither.
+`X-Ocean-Operator` and has to arrive from a loopback address, under a loopback
+`Host`, and without a `Forwarded`, `Via` or `X-Forwarded-*` header. This is checked
+before the path and the body are read. Reads need none of it. A front on the
+daemon's machine that forwards plain TCP, or that sends a loopback `Host` and none
+of these headers, looks like a local terminal; behind one only the key decides.
 
 | Operation | Daemon HTTP | `ocean-rs` CLI |
 | --- | --- | --- |
@@ -992,9 +995,12 @@ absent through all operations above.
 
 - Disable removes delivery eligibility and mints the new activation epoch before
   shutdown begins. HTTP 200 is returned only after reap; a bounded cleanup
-  failure uses the explicit committed-202 contract in §15. A project disable
-  that leaves another effective scope does not stop the shared service but
-  immediately removes that project's events and resets its replay epoch.
+  failure uses the explicit committed-202 contract in §15. A disable that leaves
+  another effective scope immediately removes the disabled scope's events and
+  mints a new activation epoch. The supervisor does this by restarting the shared
+  service, as for every change of scope: its shutdown reason is `reconfigure`, and
+  its restart history stays, so an open circuit stays open. Changing the scope of
+  a running process, which would spare the other scope that restart, is open.
 - Update/remove never operate on an active service. They do not detach or leave
   an invisible orphan.
 - Failed service startup does not roll back install/trust/enable state; status is

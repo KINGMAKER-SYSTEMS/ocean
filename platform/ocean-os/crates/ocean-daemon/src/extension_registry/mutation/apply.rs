@@ -5,8 +5,10 @@
 //!   that hangs up cannot end it between the commit and the supervisor, and
 //!   shutdown waits for it.
 //! - The writer is blocking file work, so it only runs on the blocking pool.
-//! - A finished commit is never answered as an error. HTTP 200 means that nothing
-//!   is left to do, 202 that the supervisor still has something to start or stop.
+//! - A finished commit is never answered as an error. HTTP 200 means that the
+//!   supervisor runs what the commit asks for, 202 that it still has something to
+//!   start or stop. Only the status route shows whether a started service became
+//!   healthy.
 
 use std::{collections::HashSet, future::Future, sync::Arc};
 
@@ -210,12 +212,16 @@ async fn change_scope(
         let runtime = Arc::clone(&state.runtime);
         let target = id.clone();
         let outcome = write(&state, &id, reset, move |writer| {
-            let projects = runtime
-                .list_projects()
-                .map_err(|_| Refusal::before("project_registry_unavailable"))?
-                .into_iter()
-                .map(|project| project.id)
-                .collect();
+            // An unreadable list must not block the global off switch.
+            let projects = match scope {
+                Scope::Global {} => HashSet::new(),
+                Scope::Project { .. } => runtime
+                    .list_projects()
+                    .map_err(|_| Refusal::before("project_registry_unavailable"))?
+                    .into_iter()
+                    .map(|project| project.id)
+                    .collect(),
+            };
             change(
                 writer,
                 &target,
@@ -226,6 +232,13 @@ async fn change_scope(
             .map_err(Refusal::from)
         })
         .await?;
+        let reset = reset.map(|reset| {
+            if outcome.effective {
+                ActivationReset::Narrowed
+            } else {
+                reset
+            }
+        });
         Ok(committed(&state, outcome, reset).await)
     })
     .await

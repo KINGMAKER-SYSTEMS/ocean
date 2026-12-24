@@ -296,11 +296,13 @@ fn presented_hosts(request: &Request) -> Option<Vec<&str>> {
         .collect()
 }
 
-/// Whether the request names nothing but this machine's loopback address. A
-/// front on this machine that relays for other machines keeps the name they used.
+/// Whether the request names this machine's loopback address and nothing else.
+/// The caller chooses the name, and a front on this machine may write its own, so
+/// this is no proof that the request was made here.
 pub(crate) fn addressed_to_loopback(request: &Request) -> bool {
     let loopback = AllowedHosts::default();
-    presented_hosts(request).is_some_and(|hosts| hosts.iter().all(|host| loopback.allows(host)))
+    presented_hosts(request)
+        .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|host| loopback.allows(host)))
 }
 
 #[cfg(test)]

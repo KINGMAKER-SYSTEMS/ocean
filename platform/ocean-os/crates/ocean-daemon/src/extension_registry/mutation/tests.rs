@@ -170,6 +170,21 @@ impl Daemon {
         self.send(change(&uri, &body)).await
     }
 
+    /// Creates a project and returns its id.
+    async fn project(&self, name: &str) -> Value {
+        let (status, created) = self.send(self.create_project(name)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        created["project"]["id"].clone()
+    }
+
+    fn create_project(&self, name: &str) -> Request {
+        let folder = self.fixture.config.path().join(name);
+        change(
+            "/v1/projects",
+            &json!({"name": name, "workspace_root": folder}),
+        )
+    }
+
     /// Installs, trusts and enables a package whose service runs, at the next
     /// three revisions.
     async fn activate(&self, id: &str) -> Service {
@@ -255,6 +270,13 @@ fn disable(id: &str, revision: u64) -> Request {
 
 fn globally(revision: u64) -> Value {
     json!({"expected_state_revision": revision, "scope": {"kind": "global"}})
+}
+
+/// Enables or disables the fixture package in one project.
+fn in_project(verb: &str, project: &Value, revision: u64) -> Request {
+    let scope = json!({"kind": "project", "project_id": project});
+    let body = json!({"expected_state_revision": revision, "scope": scope});
+    change(&format!("/v1/extensions/{ID}/{verb}"), &body)
 }
 
 /// The acknowledged grant of the fixture package's one service.
@@ -419,6 +441,7 @@ async fn a_change_has_to_come_from_the_daemons_own_machine() {
         &["ocean.example"][..],
         &["192.0.2.1:4780"],
         &["127.0.0.1:4780", "ocean.example"],
+        &[],
     ] {
         let refused = code(with(header::HOST, remote));
         assert_eq!(refused, Some("loopback_required"), "{remote:?}");
@@ -426,14 +449,27 @@ async fn a_change_has_to_come_from_the_daemons_own_machine() {
     let absolute = change(&format!("http://ocean.example{uri}"), &Value::Null);
     assert_eq!(code(absolute), Some("loopback_required"));
 
+    // A proxy on this machine comes from loopback too, and its caller chooses
+    // the Host. The marks that it adds give it away.
+    for (mark, value) in [
+        ("forwarded", "for=192.0.2.1"),
+        ("via", "1.1 front"),
+        ("x-forwarded-for", "192.0.2.1"),
+        ("x-forwarded-host", "127.0.0.1:4780"),
+        ("x-forwarded-proto", "https"),
+    ] {
+        let relayed = with(header::HeaderName::from_static(mark), &[value]);
+        assert_eq!(code(relayed), Some("loopback_required"), "{mark}");
+    }
+
     // A page in a browser on this machine is not a terminal.
     let cookie = with(header::COOKIE, &["session=1"]);
     assert_eq!(code(cookie), Some("ambient_credential_rejected"));
     let page = with(header::ORIGIN, &["https://ocean.example"]);
     assert_eq!(code(page), Some("foreign_origin_rejected"));
 
-    // A front on this machine relays under its own name, which the daemon may
-    // be told to answer to. That lets other machines read, and only read.
+    // The daemon may be told to answer to the name of such a front. That lets
+    // other machines read through it, and change nothing under that name.
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 4780));
     let hosts = AllowedHosts::new(bind, &[], vec!["ocean.example".to_owned()]);
     let front = crate::app_router(Default::default(), hosts, true);
@@ -768,7 +804,7 @@ async fn committed_202_is_authoritative_and_a_retry_conflicts_instead_of_recommi
 }
 
 #[tokio::test]
-async fn a_project_scope_needs_a_registered_project() {
+async fn only_a_project_scope_needs_the_project_list() {
     let daemon = Daemon::unsupervised().await;
     let path = daemon.fixture.package("noop", ID, "1.0.0");
     let installed = daemon.send(install(&path, 0)).await;
@@ -776,26 +812,21 @@ async fn a_project_scope_needs_a_registered_project() {
     let trusted = daemon.trust(ID, &installed["digest"], granted(), 1);
     assert_committed(trusted.await, 202, 2, UNFOLLOWED);
 
-    let project = Uuid::new_v4();
-    let enable = || {
-        let scope = json!({"kind": "project", "project_id": project});
-        let body = json!({"expected_state_revision": 2, "scope": scope});
-        change(&format!("/v1/extensions/{ID}/enable"), &body)
-    };
-    let unknown = daemon.send(enable()).await;
+    let project = json!(Uuid::new_v4());
+    let unknown = daemon.send(in_project("enable", &project, 2)).await;
     assert_refused(unknown, 404, "project_not_found", kept(2));
     let projects = daemon.fixture.config.path().join("projects.json");
     fs::write(&projects, "{malformed").unwrap();
-    let unreadable = daemon.send(enable()).await;
+    let unreadable = daemon.send(in_project("enable", &project, 2)).await;
     assert_refused(unreadable, 500, "project_registry_unavailable", UNREAD);
+    // A damaged list must not keep an extension running that is on everywhere.
+    assert_committed(daemon.send(enable(ID, 2)).await, 202, 3, UNFOLLOWED);
+    assert_committed(daemon.send(disable(ID, 3)).await, 202, 4, UNFOLLOWED);
     fs::remove_file(&projects).unwrap();
 
-    let registered = json!({
-        "id": project, "name": "Fixture", "workspace_root": "/", "created_ms": 0, "updated_ms": 0,
-    });
-    let registered = serde_json::from_value(registered).unwrap();
-    daemon.state.runtime.upsert_project(registered, 0).unwrap();
-    assert_committed(daemon.send(enable()).await, 202, 3, UNFOLLOWED);
+    let project = daemon.project("fixture").await;
+    let enabled = daemon.send(in_project("enable", &project, 4)).await;
+    assert_committed(enabled, 202, 5, UNFOLLOWED);
 }
 
 // Changes that wait for each other.
@@ -834,6 +865,29 @@ async fn a_held_install_leaves_reads_and_the_other_permits_free() {
 
     go_on.send(()).unwrap();
     assert_committed(held.await.unwrap(), 202, 1, UNFOLLOWED);
+}
+
+/// A change holds the registry while it checks packages and saves. The project
+/// waits for it, instead of failing after it was saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_can_be_created_while_a_change_holds_the_registry() {
+    let daemon = Daemon::start().await;
+    let service = daemon.activate(ID).await;
+    let (disabling, go_on) = daemon.hold(disable(ID, 3), CrashPoint::AfterJournal).await;
+    let creating = daemon.spawn(daemon.create_project("fixture"));
+    eventually("the supervisor wants to read the registry", || {
+        daemon.supervisor().snapshot(ID).reconciling
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!creating.is_finished());
+    go_on.send(()).unwrap();
+    let (status, created) = creating.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The pass for the project already stopped the service.
+    assert_committed(disabling.await.unwrap(), 200, 4, DONE);
+    assert!(!service.alive());
+    daemon.stop().await;
 }
 
 /// Hanging up is not a way to undo a change, or to keep its service running.
@@ -903,6 +957,42 @@ async fn http_lifecycle_reconciles_supervisor_and_disable_reaps_before_200() {
 
     daemon.stop().await;
     daemon.fixture.assert_no_canary_ran();
+}
+
+/// The service goes on for the other project. It is restarted for its new scope,
+/// and must not hear that it was disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_in_one_project_leaves_the_extension_on_in_the_other() {
+    let daemon = Daemon::start().await;
+    let (one, two) = (daemon.project("one").await, daemon.project("two").await);
+    let path = daemon.fixture.running_package("noop", ID);
+    let installed = daemon.send(install(&path, 0)).await;
+    let installed = assert_committed(installed, 200, 1, DONE);
+    let trusted = daemon.trust(ID, &installed["digest"], granted(), 1);
+    assert_committed(trusted.await, 200, 2, DONE);
+    let enabled = daemon.send(in_project("enable", &one, 2)).await;
+    assert_committed(enabled, 200, 3, DONE);
+    let enabled = daemon.send(in_project("enable", &two, 3)).await;
+    assert_committed(enabled, 200, 4, REAPED);
+    let both = daemon.service(ID).await;
+    let last_stop = || {
+        let data = daemon.fixture.root().join("state").join(ID).join("data");
+        let stops = fs::read_to_string(data.join("stops")).unwrap();
+        let last: Value = serde_json::from_str(stops.lines().last().unwrap()).unwrap();
+        last["reason"].clone()
+    };
+
+    let disabled = daemon.send(in_project("disable", &one, 4)).await;
+    let disabled = assert_committed(disabled, 200, 5, REAPED);
+    assert_eq!(disabled["effective"], true);
+    assert_eq!(last_stop(), "reconfigure");
+    assert_ne!(daemon.service(ID).await.epoch, both.epoch);
+
+    let disabled = daemon.send(in_project("disable", &two, 5)).await;
+    let disabled = assert_committed(disabled, 200, 6, REAPED);
+    assert_eq!(disabled["effective"], false);
+    assert_eq!(last_stop(), "disabled");
+    daemon.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

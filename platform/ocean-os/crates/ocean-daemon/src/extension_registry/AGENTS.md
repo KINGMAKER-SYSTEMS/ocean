@@ -32,10 +32,14 @@ digest and descriptor authority.
   The writer's source input is the bounded earlier A3a `7804b39f`; A4 and A5
   behavior is excluded.
 - Only a terminal on the daemon's own machine may change extensions. `authorize`
-  checks a loopback peer, loopback hosts, the operator key and the content type,
-  in that order, before anything reads the path or the body (at most 1 MiB).
-  Every change route and the trust preview go through it. Never add a change that
-  a browser, the web client or another machine can make.
+  checks a loopback peer, at least one `Host` and only loopback ones, that no
+  proxy left its mark (`Forwarded`, `Via`, `X-Forwarded-*`), the operator key and
+  the content type, in that order, before anything reads the path or the body (at
+  most 1 MiB). Every change route and the trust preview go through it. Never add a
+  change that a browser, the web client or another machine can make.
+- These checks cannot recognise a front on this machine that forwards plain TCP, or
+  that writes a loopback `Host` and leaves no mark. Behind one only the operator key
+  decides. Say so wherever the rule is described; never call the `Host` a proof.
 - An answer states proven facts only. `null` means unproven and never becomes
   `false` or 0; an unproven commit, or a commit at an unproven revision, is 503.
   Codes and texts are closed: a new writer code needs its row in `describe`, and
@@ -43,7 +47,10 @@ digest and descriptor authority.
 - After a commit the supervisor reconciles that revision before the answer goes
   out. A refusal is followed the same way when it shows a revision that no pass
   has read, because the writer first finishes what an earlier change left behind.
-  The answer stays the refusal.
+  The answer stays the refusal. A disable that leaves another scope on is a
+  `Narrowed` reset, not a `Disabled` one.
+- Only a project scope reads the project list. The global scope, above all the
+  global disable, has to work while `projects.json` is damaged.
 - A change is a task in `AppState::extension_changes` that its handler only waits
   for, and the writer runs on the blocking pool. Once shutdown begins, a change is
   refused up to its commit point, which is its journal or the first publication

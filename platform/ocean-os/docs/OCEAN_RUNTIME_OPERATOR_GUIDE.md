@@ -579,7 +579,8 @@ before exiting, in two stages, instead of dropping it mid-stream:
 
 Extension services are stopped between the two stages. A new extension change is
 refused from the signal on; one that is already being saved finishes, and the
-daemon waits up to 10s for it while it stops the services.
+daemon waits up to 10s for it while it stops the services. A service that does not
+stop holds up the rest of the shutdown for about 15s at most.
 
 The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
@@ -618,11 +619,19 @@ curl http://127.0.0.1:4780/v1/sessions
 ### Changing extensions
 
 Only a terminal on the daemon's own machine can install, trust, enable or disable
-an extension. A change has to reach the daemon at its loopback address and carry
-the key from `operator.key`. The web client, other machines, and a front that
-relays under its own name, such as `tailscale serve`, are refused. A daemon that
-listens only on another address therefore takes no changes. There is no
-`ocean-rs` command for changes yet, and no way to update or remove an extension.
+an extension. A change has to reach the daemon at its loopback address, name that
+address in `Host`, and carry the key from `operator.key`. The web client and other
+machines are refused. So is a front on this machine that keeps the name its caller
+used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header; an HTTPS
+`tailscale serve` does. A daemon that listens only on another address therefore
+takes no changes. There is no `ocean-rs` command for changes yet, and no way to
+update or remove an extension.
+
+The daemon cannot tell a front from a local terminal when it forwards plain TCP,
+such as `socat`, or when it sends a loopback `Host` and none of those headers, such
+as nginx without further settings. Behind one of these only the operator key keeps
+other machines out. Do not put one before a daemon whose operator key other
+machines have, such as a [login hub](OPERATIONS.md#login-hub).
 
 ```bash
 KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
@@ -652,12 +661,17 @@ Each change names the `state_revision` it expects, from the previous answer or
 from `GET /v1/extensions`. After any other change it is refused with
 `state_revision_conflict`. The answer says what became of it:
 
-- `200`: it is saved and done. A service that you disabled is gone.
+- `200`: it is saved, and a service that you disabled is gone. After an enable or a
+  confirmed trust the service was only handed over to be started:
+  `GET /v1/extensions/{id}/status` shows whether it became healthy.
 - `202`: it is saved, but a service still has to start or stop. Do not send it
   again; `GET /v1/extensions/{id}/status` shows the rest.
-- An error: `mutation.committed` is `false` if nothing was saved, and `true` if
-  the change was saved but not finished (`registry_recovery_required`); the next
-  change or start of the daemon finishes it. `null` means that this is not known,
+- An error: `mutation.committed` is `false` if nothing was saved, and `true` if a
+  change was saved but not finished (`registry_recovery_required`). That can be an
+  earlier change, because the daemon finishes that one first: the change that you
+  just sent may then not be saved. The next change or start of the daemon tries
+  again. If the same error comes back, the registry files in
+  `~/.config/ocean-rs/extensions` need repair. `null` means that this is not known,
   also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
 
 ### TUI steering client

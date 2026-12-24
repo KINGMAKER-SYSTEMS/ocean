@@ -5,9 +5,13 @@
 //! the supervisor.
 //!
 //! Only a terminal on the daemon's own machine may change extensions. A request
-//! has to come over loopback, under a loopback name, and carry the operator
-//! key. That is checked before its path or body is looked at, so a refused
-//! caller learns nothing about either.
+//! has to come over loopback, under a loopback name and without the marks of a
+//! proxy, and carry the operator key. That is checked before its path or body is
+//! looked at, so a refused caller learns nothing about either.
+//!
+//! A front on this machine that forwards plain TCP, or that writes a loopback
+//! `Host` and leaves no mark, looks like a local terminal. Behind one of those
+//! only the operator key keeps other machines out.
 //!
 //! An answer states proven facts only: `null` means unproven, never "no" or 0.
 //! Codes are closed and their texts are fixed, so no answer carries a path, a
@@ -17,7 +21,7 @@ use std::net::SocketAddr;
 
 use axum::{
     extract::{ConnectInfo, Request},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -195,7 +199,7 @@ fn authorize(state: &AppState, request: &Request) -> Result<(), Refusal> {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
-    if !local_peer || !host_guard::addressed_to_loopback(request) {
+    if !local_peer || !host_guard::addressed_to_loopback(request) || relayed(request.headers()) {
         return Err(Refusal::before("loopback_required"));
     }
     state
@@ -212,6 +216,15 @@ fn authorize(state: &AppState, request: &Request) -> Result<(), Refusal> {
         return Err(Refusal::before("unsupported_media_type"));
     }
     Ok(())
+}
+
+/// Whether a proxy says that it passes the request on for somebody else.
+fn relayed(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        *name == header::FORWARDED
+            || *name == header::VIA
+            || name.as_str().starts_with("x-forwarded-")
+    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
