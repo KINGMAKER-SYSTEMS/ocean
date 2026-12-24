@@ -64,6 +64,16 @@ pub struct DaemonConfig {
     pub project_mcp: Vec<ProjectMcpApproval>,
     /// More folders for the bash tool's delete guard to protect.
     pub delete_guard: DeleteGuardSection,
+    /// `None` → the copies of the data stay on one disk.
+    pub copies: Option<CopiesSection>,
+}
+
+/// The `[copies]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiesSection {
+    /// The folder on another disk that gets the newest copy once a day.
+    pub second_disk: PathBuf,
 }
 
 /// The `[delete_guard]` table. Both lists can only add protection.

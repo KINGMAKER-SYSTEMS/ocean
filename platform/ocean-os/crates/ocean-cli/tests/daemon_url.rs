@@ -27,6 +27,8 @@ fn check_url(suffix: &str, via_env: bool, args: &[&str], expected: &[&str], body
                     Err(err) => panic!("accept: {err}"),
                 }
             };
+            // On macOS the connection takes this setting over from the listener.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

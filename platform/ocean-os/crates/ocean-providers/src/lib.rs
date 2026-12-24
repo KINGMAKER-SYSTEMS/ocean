@@ -4307,6 +4307,20 @@ pub fn default_config_dir() -> Option<PathBuf> {
     )
 }
 
+/// Ocean's state folder: the ledgers, the copies of the data and what a restore
+/// replaced. Without a home it is the config folder.
+pub fn default_state_dir() -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_STATE_HOME")
+        .map(|path| path.join("ocean"))
+        .or_else(|| absolute("HOME").map(|path| path.join(".local/state/ocean")))
+        .or_else(|| default_config_dir().filter(|path| path.is_absolute()))
+}
+
 fn config_dir_with(
     ocean: Option<&std::ffi::OsStr>,
     xdg: Option<&std::ffi::OsStr>,

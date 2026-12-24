@@ -234,7 +234,7 @@ The canonical `app_router` currently registers 181 explicit method/path pairs, 6
 ## Clients
 
 - `ocean-tui` is the active Ratatui coding cockpit. It steers the daemon and can render bounded render-protocol component projections; it is not another runtime. A shell-owned session component tray below Files derives run-local todo state only from successful correlated tool events, clears across turns/sessions, and marks incomplete projections when SSE gaps prevent trustworthy reconstruction.
-- `ocean-cli` builds the `ocean-rs` one-shot/control client.
+- `ocean-cli` holds the one-shot commands of `ocean`, such as `prompt`, `restore` and `doctor`, and builds `ocean-rs`, the same commands without the terminal.
 - `ocean-acp` maps editor sessions and permission requests to daemon contracts.
 - `ocean-heartbeat` is an external scheduler CLI that calls the daemon; it is
   not in-daemon scheduling authority.

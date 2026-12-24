@@ -276,6 +276,10 @@ fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|e| EscrowError::Encode(format!("bad uuid '{s}': {e}")))
 }
 
+/// `user_version` of a title database. Raise it only when an older Ocean cannot
+/// read the data: that Ocean then refuses to start.
+pub const SCHEMA_VERSION: i64 = 1;
+
 /// The persisted, daemon-owned **Title Registry** — authority at rest (§2.3).
 ///
 /// Issues, holds, and reclaims role-capability titles across turns. The crucial
@@ -342,6 +346,13 @@ impl SqliteTitleRegistry {
             CREATE INDEX IF NOT EXISTS idx_escrow_topic ON escrow_stakes(topic_id, state);
             "#,
         )?;
+        let version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
     }
 
@@ -1446,6 +1457,25 @@ mod tests {
         reg.migrate().unwrap();
         reg.migrate().unwrap();
         assert!(reg.lookup(p.title_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn opening_gives_a_database_its_number_and_never_lowers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("titles.db");
+        for (left_by_another_ocean, expected) in [
+            (0, SCHEMA_VERSION),
+            (SCHEMA_VERSION + 1, SCHEMA_VERSION + 1),
+        ] {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", left_by_another_ocean)
+                .unwrap();
+            drop(SqliteTitleRegistry::open(&path).unwrap());
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, expected);
+        }
     }
 
     // ---- SqliteTitleRegistry::release, asserted directly ---------------------
