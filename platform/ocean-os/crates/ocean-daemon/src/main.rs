@@ -6381,6 +6381,8 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        agent_name,
+                        agent_strict,
                         exact_model,
                         origin,
                     )

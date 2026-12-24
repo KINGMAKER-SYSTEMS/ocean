@@ -2710,29 +2710,9 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Persist a first admission under the caller's reserved session identity.
-    /// The dispatch path supplies the model route once provider selection runs.
-    pub fn record_new_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: &str,
-        client_type: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_new_provenanced_turn_started_with_lease(
-            lease,
-            request_id,
-            prompt,
-            cwd,
-            client_type,
-            None,
-            None,
-        )
-    }
-
-    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
-    /// exact-model turn and the marker origin.
+    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// turn of a session, which it creates under the caller's reserved id. The
+    /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
@@ -2741,6 +2721,8 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
@@ -2755,9 +2737,9 @@ impl AgentRuntime {
             session,
             request_id,
             prompt,
-            None,
-            None,
-            false,
+            Some(cwd.to_owned()),
+            agent,
+            agent_strict,
             exact_model,
             origin,
         )?;
@@ -4947,9 +4929,9 @@ pub struct PromptControl {
     pub model_id: Option<String>,
     /// Per-turn tool allowlist (folder-as-agent). When `Some` and non-empty, the
     /// turn's toolset is narrowed to tools whose `name()` is in the list — a
-    /// named agent's declared `agent.toml` `tools`/`capabilities`. `None` (every
-    /// non-folder turn) leaves the full registry toolset in force. A name no
-    /// tool source of the turn provides refuses the turn; it never widens.
+    /// named agent's declared `agent.toml` `tools`. `None` (every non-folder
+    /// turn) leaves the full registry toolset in force. A name no tool source of
+    /// the turn provides refuses the turn; it never widens.
     pub tool_allowlist: Option<Vec<String>>,
     /// Optional exact tool ceiling captured by daemon strict named-agent admission.
     /// Unlike the legacy allowlist, empty or zero-match policies fail closed.

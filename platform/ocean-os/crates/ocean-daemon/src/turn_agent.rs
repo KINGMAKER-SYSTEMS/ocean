@@ -115,6 +115,7 @@ mod tests {
             canonical_test_workspace, capture_sent_tools, isolated_room_fixture_state,
             process_env_guard_async, write_agent_fixture, TestEnvRestore, WritesOnce,
         },
+        turn_continuation::continue_after_restart,
         AppState,
     };
     use axum::body::Body;
@@ -137,6 +138,15 @@ mod tests {
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
+    /// A daemon on these files, and the tools each of its turns offers.
+    fn daemon(dir: &tempfile::TempDir) -> (AppState, Arc<Mutex<Vec<Vec<String>>>>) {
+        let mut state = isolated_room_fixture_state(dir);
+        let offered = capture_sent_tools(&mut state);
+        let model = ocean_runtime::FAKE_TOOL_MODEL;
+        state.runtime.set_model(model).unwrap();
+        (state, offered)
+    }
+
     impl Fixture {
         async fn new(agents: &[(&str, &str)]) -> Self {
             let guard = process_env_guard_async().await;
@@ -150,10 +160,7 @@ mod tests {
                 "OCEAN_YOLO",
             ]);
             let dir = tempfile::tempdir().unwrap();
-            let mut state = isolated_room_fixture_state(&dir);
-            let offered = capture_sent_tools(&mut state);
-            let model = ocean_runtime::FAKE_TOOL_MODEL;
-            state.runtime.set_model(model).unwrap();
+            let (state, offered) = daemon(&dir);
             std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
             let root = dir.path().join("agents");
             std::env::set_var("OCEAN_AGENTS_DIR", &root);
@@ -199,6 +206,24 @@ mod tests {
             let (status, answer) = self.post(TURNS, json!({ "agent": agent })).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
             answer
+        }
+
+        /// Let the model write a file once instead, before the first turn.
+        fn model_writes(&mut self, file: &std::path::Path) {
+            Arc::get_mut(&mut self.state.runtime)
+                .expect("runtime not yet shared")
+                .set_test_turn_provider(Arc::new(WritesOnce(file.into())));
+        }
+
+        async fn asks_for_permission(&self) {
+            let permissions = &self.state.permissions;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while permissions.read().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the write waits for a permission");
         }
 
         async fn ended(&self, turn: &Value) {
@@ -303,9 +328,7 @@ mod tests {
         let mut fixture =
             Fixture::new(&[("careful", "yolo = false"), ("eager", "yolo = true")]).await;
         let file = fixture.dir.path().join("written.txt");
-        Arc::get_mut(&mut fixture.state.runtime)
-            .expect("runtime not yet shared")
-            .set_test_turn_provider(Arc::new(WritesOnce(file.clone())));
+        fixture.model_writes(&file);
         for (agent, asks) in [
             (None, false),
             (Some("eager"), false),
@@ -313,14 +336,7 @@ mod tests {
         ] {
             let turn = fixture.start(agent).await;
             if asks {
-                let permissions = &fixture.state.permissions;
-                tokio::time::timeout(Duration::from_secs(20), async {
-                    while permissions.read().await.is_empty() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("the write waits for a permission");
+                fixture.asks_for_permission().await;
                 let turn_id = turn["turn_id"].as_str().unwrap();
                 let cancel = format!("/v1/requests/{turn_id}/cancel");
                 assert_eq!(fixture.post(&cancel, json!({})).await.0, StatusCode::OK);
@@ -328,6 +344,46 @@ mod tests {
             fixture.ended(&turn).await;
             assert_eq!(file.exists(), !asks, "{agent:?}");
             let _ = std::fs::remove_file(&file);
+        }
+    }
+
+    /// The daemon stops while the first turn of a chat waits for a permission.
+    #[tokio::test]
+    async fn a_first_turn_goes_on_as_its_agent_after_a_restart_or_not_at_all() {
+        for removed in [false, true] {
+            let config = "tools = ['write']\nyolo = false";
+            let mut fixture = Fixture::new(&[("writer", config)]).await;
+            fixture.model_writes(&fixture.dir.path().join("written.txt"));
+            let fields = json!({"agent": "writer", "require_named_agent": true});
+            let (status, turn) = fixture.post(TURNS, fields).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+            fixture.asks_for_permission().await;
+            if removed {
+                std::fs::remove_dir_all(fixture.dir.path().join("agents/writer")).unwrap();
+            }
+
+            (fixture.state, fixture.offered) = daemon(&fixture.dir);
+            let runtime = fixture.state.runtime.clone();
+            assert!(runtime.interrupt_unfinished_turns().is_empty());
+            let owed = runtime.pending_continuations();
+            assert_eq!(owed.len(), 1);
+            continue_after_restart(fixture.state.clone(), owed).await;
+            fixture.ended(&turn).await;
+
+            let session = serde_json::from_value(turn["session_id"].clone()).unwrap();
+            let saved = runtime.session_detail(session).unwrap();
+            let offered = fixture.offered.lock().unwrap().clone();
+            if removed {
+                assert!(offered.is_empty(), "no model call");
+                assert_eq!(
+                    saved.last_turn_error.unwrap(),
+                    "not continued after the daemon restart: named_agent_unavailable: \
+                     no agent \"writer\" under agents root; installed agents: none"
+                );
+            } else {
+                assert_eq!(offered, [["write"]]);
+                assert!(saved.durable_turn.unwrap().agent_strict);
+            }
         }
     }
 }
