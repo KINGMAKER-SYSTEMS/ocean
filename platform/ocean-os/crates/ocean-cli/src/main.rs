@@ -180,6 +180,8 @@ enum Cmd {
         #[command(subcommand)]
         subcmd: AgentsCmd,
     },
+    #[command(flatten)]
+    Shared(ocean_cli::Command),
 }
 
 /// Resolve an onboarding value: use the supplied one (trimmed), else prompt for
@@ -615,6 +617,7 @@ async fn main() -> anyhow::Result<()> {
     let base = cli.url.trim_end_matches('/');
     let client = reqwest::Client::new();
     match cli.cmd {
+        Cmd::Shared(command) => ocean_cli::run(command)?,
         Cmd::Health => {
             let res: HealthResponse = client
                 .get(format!("{base}/health"))

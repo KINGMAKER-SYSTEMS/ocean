@@ -5,18 +5,15 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use ocean_agent::{
-    AgentRuntime, HistorySearchCapacityError, HistorySearchHit, MAX_HISTORY_SEARCH_QUERY_CHARS,
-    MAX_HISTORY_SEARCH_STORE_BYTES,
-};
+use ocean_agent::{AgentRuntime, HistorySearchHit, MAX_HISTORY_SEARCH_QUERY_CHARS};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::AppState;
 
-/// A typeahead client can supersede a request before its blocking filesystem
-/// scan notices. Bound concurrent scans globally so abandoned/parallel queries
-/// cannot flood Tokio's blocking pool or multiply full-store I/O without limit.
+/// A typeahead client can supersede a request before its blocking scan notices.
+/// Bound concurrent scans globally so abandoned/parallel queries cannot flood
+/// Tokio's blocking pool.
 const MAX_CONCURRENT_HISTORY_SEARCHES: usize = 2;
 static HISTORY_SEARCH_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY_SEARCHES)));
@@ -38,8 +35,8 @@ pub(super) struct HistorySearchResponse {
 }
 
 /// `GET /v1/agent/history/search` searches only ocean-agent's persisted,
-/// display-ready transcript projection. The blocking file scan runs off the
-/// async executor and cannot invoke a provider or embedding service.
+/// display-ready transcript projection. The blocking scan runs off the async
+/// executor and cannot invoke a provider or embedding service.
 pub(super) async fn history_search(
     State(state): State<AppState>,
     Query(params): Query<HistorySearchQuery>,
@@ -77,19 +74,16 @@ pub(super) async fn history_search(
 
     let runtime: Arc<AgentRuntime> = state.runtime.clone();
     let search_query = query.clone();
-    match tokio::task::spawn_blocking(move || {
+    let searched = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         runtime.search_history(&search_query, params.limit)
     })
     .await
-    {
-        Ok(Ok(hits)) => response(StatusCode::OK, query, hits, None),
-        Ok(Err(error)) => {
-            tracing::warn!(error = %error, "history transcript search failed");
-            search_error_response(query, &error)
-        }
+    .unwrap_or_else(|error| Err(error.into()));
+    match searched {
+        Ok(hits) => response(StatusCode::OK, query, hits, None),
         Err(error) => {
-            tracing::warn!(error = %error, "history transcript search task failed");
+            tracing::warn!(error = %error, "history transcript search failed");
             response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 query,
@@ -97,30 +91,6 @@ pub(super) async fn history_search(
                 Some("transcript history could not be searched".into()),
             )
         }
-    }
-}
-
-fn search_error_response(
-    query: String,
-    error: &anyhow::Error,
-) -> (StatusCode, Json<HistorySearchResponse>) {
-    if error.downcast_ref::<HistorySearchCapacityError>().is_some() {
-        response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            query,
-            Vec::new(),
-            Some(format!(
-                "transcript history exceeds the {} MiB search capacity",
-                MAX_HISTORY_SEARCH_STORE_BYTES / (1024 * 1024)
-            )),
-        )
-    } else {
-        response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            query,
-            Vec::new(),
-            Some("transcript history could not be searched".into()),
-        )
     }
 }
 
@@ -139,28 +109,4 @@ fn response(
             error,
         }),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capacity_errors_map_to_an_explicit_service_response() {
-        let error: anyhow::Error = HistorySearchCapacityError {
-            observed_bytes: MAX_HISTORY_SEARCH_STORE_BYTES + 1,
-            max_bytes: MAX_HISTORY_SEARCH_STORE_BYTES,
-        }
-        .into();
-        let (status, Json(body)) = search_error_response("ocean".into(), &error);
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!body.ok);
-        assert_eq!(body.query, "ocean");
-        assert!(body.hits.is_empty());
-        assert!(body
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("64 MiB search capacity"));
-    }
 }

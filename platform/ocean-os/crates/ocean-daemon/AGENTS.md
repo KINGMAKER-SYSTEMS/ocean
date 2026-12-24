@@ -401,13 +401,18 @@ target.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
+- `startup::load_settings` reads `ocean.toml` once at the start, and later code
+  takes the values from `runtime.settings()`. Only project grants and approvals,
+  and the `TurnEnd` and `Notification` hooks, are read again. `/health` lists what is
+  not in effect as `settings_problems`. Verify with
+  `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
   `mv`, `find` and `rsync`. Nothing may run before that call, and a process
   started under one of those names or from a guard folder, also through a link,
   must never become a daemon.
-  `startup::install_delete_guard` installs the guard before
-  `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
+  `startup::install_delete_guard` installs the guard before the runtime is
+  built; `/health` reports `delete_guard` without paths.
   Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
   macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
   command uses a new temporary `HOME` and first checks that it is not the
@@ -920,7 +925,37 @@ target.
   session pin > global; an explicitly named unresolved role stops at global,
   and `TurnStarted` announces the model passed to execution before any separately
   announced provider reroute.
-- `GET /v1/agent/history/search` is a bounded adapter over ocean-agent's persisted display-transcript search (default 20, clamp 1..50); it performs no provider or embedding calls, allows at most two concurrent scans, and returns a capacity response before deserialization when raw session files exceed the 64 MiB request budget.
+- `GET /v1/agent/history/search` is a bounded adapter over ocean-agent's persisted display-transcript search (default 20, clamp 1..50); it performs no provider or embedding calls and allows at most two concurrent scans.
+- `GET /v1/sessions` and `GET /v1/agent/sessions` page one list, which
+  ocean-agent keeps in its session index. `under=<folder>` scopes either to the
+  sessions that ran in a folder or beneath it, compared by path component. A page
+  whose `cursor` names a session of the list continues the list its first page was
+  cut from; every other page looks through the store for changed files first.
+  `GET /v1/sessions/{id}` returns the whole record, raw messages included, unless
+  the query names a window: `limit` for the newest messages, `before` a cursor for
+  the ones before it, `from` a cursor to read a window again from where it began.
+  A windowed answer leaves `messages` empty and adds `transcript_start`,
+  `has_older` and `components` (what is still on screen but was drawn earlier).
+  An unreadable cursor is a 400. Session files are read on the blocking pool.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon session_detail_http`
+  and `cargo test --locked -p ocean-daemon --bin ocean-daemon session_lists_can_be_scoped`.
+- `session_inspect.rs` serves `GET /v1/agent/rules`, `GET /v1/sessions/{id}/diff`,
+  `POST /v1/sessions/{id}/handoff` and `GET /v1/agent/handoff` (the newest one of
+  a workspace, or null). They need no session lease and never change the session.
+  A refused handover is a 403 for a room session and a 409 otherwise.
+- `session_diff.rs` compares a session's folder with the commit the session
+  started at, or with the one that commit shares with `HEAD` once the session has
+  moved to another branch. The session record (`AgentRuntime::session_work`) says
+  which files its edit tools wrote, also when the messages with those edits are
+  gone; of the others, those last written before the session are left out and
+  counted. Where Git cannot compare, the edits that are still stored are shown,
+  with the number of those that are not. It only reads:
+  Git runs without optional locks, external diffs, text conversion or a file
+  monitor, for at most ten seconds in all. A file whose name may hold credentials
+  is listed without its content, and whatever a size limit leaves out is said in
+  the answer. Verify both with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_inspect` and
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_diff`.
 - Subagent roles, dispatch, lifecycle, and orchestration are extension-owned. Do not add daemon-native `task`/`spawn_worker`/fleet machinery. The daemon may expose generic permission-gated turn, cancellation, capability-provider, and extension event/tool seams; current `/v1/subagents/spec` and folder-agent subagent metadata remain compatibility surfaces until a separately approved extension migration.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
@@ -988,8 +1023,9 @@ target.
   message body is unchanged; confirmed federation dispatch retains its existing
   admission rules (#688).
 - `GET /v1/rooms/persistent/{key}/events` is the open, non-call persistent-room merged SSE tail: it bootstraps full `room_access` and JS-safe decimal-string `room_read_cursor` projections without `event.id`, preserves id-bearing `room_message` replay via `Last-Event-ID` (numeric or 400; wins over `after_seq`), then tails three post-commit wake buses (`RoomAccessWakeBus`, `RoomReadCursorWakeBus`, `RoomWakeBus`). Wake hints are payload-free; relevant and lagged hints reread SQLite. Cursor tails use the daemon Local principal or the credential-owned federated human principal, suppress unsupported/transient projections rather than emitting false clears, and deduplicate the unified `{room_id,read_seq}` wire body. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404, `call:` rooms return the typed unsupported rejection, and the stream uses the shared 3-second keepalive plus shutdown wrapper. Every non-call production transcript writer must publish only after its allocating transaction commits. Tail tasks must select downstream `tx.closed()` so disconnected clients release state and wake receivers without a new hint. A tail that observes its room closed runs one final durable catch-up before ending, so a close committing between a page read and the openness check still delivers its marker.
+- Every read of a room's transcript (`GET /v1/rooms/persistent/{key}`, `/transcript`, `/snapshot`) takes one `TranscriptQuery`: rows after `after_seq`, the newest rows before `before_seq`, the newest of all with `tail=true`, or one `thread` by its root. Rows are always ascending; `next_seq` leads on after the page and `prev_seq` before it, each `null` at its end. Two of them that contradict each other are a 400, never a silent choice. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon a_room_opens_at_its_newest_rows`.
 - Room access and read-cursor tails discard other rooms' hints before locking the store. Same-room wakes and broadcast lag use `is_open` to check room openness without loading the roster or transcript. Closing a room publishes an access wake that reaches both tails.
-- Room wire fixtures: `tests/fixtures/room-wire/*.json` are the daemon's own answers on the room routes the Surface decodes (`GET /v1/me`, create, join, the open response with its transcript page and `has_more`/`next_seq`, the 404 body, both halves of a transcript page pair, both rooms-list pages with `read_states`/`next_cursor`/`muted`, read-cursor GET and PATCH, attachment upload and list, agent settings, agent bindings, invite mint and redeem against the disposable Bedrock, every `RoomAccessState` projection, and the merged `/events` tail grouped by event name with one `room_agent_run` frame per `RoomAgentRunState`). `persistent_rooms::tests::wire_fixtures::room_wire_fixtures_match_the_daemon_serializers` drives the real `room_routes()` router over a disposable store, rewrites only the run's clock readings under the timestamp keys and the one server-minted attachment id, and fails when a committed file differs from the live serialization or nothing generates a committed file any more. Regenerate with `OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test -p ocean-daemon room_wire_fixtures` (never by hand) and land a wire change together with the regenerated files and a green `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`, whose production decoders read these files; a field the Surface never decodes may still change without a Surface change. This replaces the hand-vendored snapshots of legacy ocean-surface#225/#233.
+- Room wire fixtures: `tests/fixtures/room-wire/*.json` are the daemon's own answers on the room routes the Surface decodes (`GET /v1/me`, create, join, the open response, whole and at its newest rows, the 404 body, both pages of a forward transcript read, the page before the newest rows, one thread, both rooms-list pages with `read_states`/`next_cursor`/`muted`, read-cursor GET and PATCH, attachment upload and list, agent settings, agent bindings, invite mint and redeem against the disposable Bedrock, every `RoomAccessState` projection, and the merged `/events` tail grouped by event name with one `room_agent_run` frame per `RoomAgentRunState`). `persistent_rooms::tests::wire_fixtures::room_wire_fixtures_match_the_daemon_serializers` drives the real `room_routes()` router over a disposable store, rewrites only the run's clock readings under the timestamp keys and the one server-minted attachment id, and fails when a committed file differs from the live serialization or nothing generates a committed file any more. Regenerate with `OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test -p ocean-daemon room_wire_fixtures` (never by hand) and land a wire change together with the regenerated files and a green `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`, whose production decoders read these files; a field the Surface never decodes may still change without a Surface change. This replaces the hand-vendored snapshots of legacy ocean-surface#225/#233.
 - Room agent work cards (team-platform P3): `room_agent_runs.rs` owns `RunTracker`, which `spawn_room_agent_turn` starts in `Queued` after admission, the session lease and request registration and before it spawns the turn task, so the card is durable before the start returns `Ok` (a resumed answer settles its parked run `Done` on that `Ok`, and restart recovery reads the card as the successor; a task aborted before it settles fails the card through the turn finalizer), folds the turn's own runtime events from its `PromptControl` event sink into (`TurnStart`/deltas/`ToolExecutionEnd` → `Thinking`, `ToolExecutionStart` → `RunningTool{label}` + tool count + written paths; room turns have no product SSE bridge onto the agent bus), drains that watcher before the terminal write, and ends `Done{summary, reply_seq}`, `Failed{reason}`, or `Cancelled` — the card projects the request's authoritative terminal state, so a request the registry settled `Cancelled` (owner cancel, including a late success the cancel won) while its admission is still current ends `Cancelled`; an admission that lost authority ends `Failed{room_request_authority_changed}`. Each change is an ocean-store `put_room_agent_run_from_turn` followed by a room access wake: the turn's write never rewrites a run another writer already closed (the tracker adopts that row and stops) and always keeps the stored answer claim, so a late progress line or finish from an asking turn cannot reopen a claimed or settled answer; the merged room SSE tail runs a fourth subscriber on `RoomAccessWakeBus` that emits recent runs on connect and every changed run as a `room_agent_run` frame (dedup by full projection). `GET /v1/rooms/persistent/{key}/runs` lists the last 50. `RunTracker::start` stamps the card's `request_id` with the request `spawn_room_agent_turn` registered for the turn (the id the invoke response returns and `POST /v1/requests/{id}/cancel` accepts; auto-convene, thread-reply and federated dispatch turns carry their own registered id) — never a fresh id and never the decision token; both projections carry it, and rows stored before the field decode it as absent. Startup marks every non-terminal run `Failed` (restart interruption). Runs are owner-local and never cross federation; tool args, outputs, and diffs stay in the agent session, except the details of a call that needs a person, while it waits.
 - Room model selection uses a routable admission-snapshot override, otherwise the admitted package model, then the runtime's existing global fallback. Check overrides with the runtime resolver, not picker membership or provider readiness; explicit per-turn `model_id` keeps priority and no global selection is changed.
 - Run admission and `room_ask` parking propagate work-card store failures. No successor is admitted before its card commits; a failed park returns a tool error without ending the turn or retaining an in-memory parked state. The already-posted question remains in the append-only transcript. Progress-only projections remain best-effort.
@@ -1007,8 +1043,26 @@ target.
   logs with turn, request and session correlation. The one-shot SSE error frame
   and an `ok=false` summary alone are insufficient postmortem evidence. Never log
   prompt, response, tool output, credentials, or authorization material.
+  `turn_log.rs` writes this line for every turn that has a result, whichever
+  route started it. A turn whose task panicked leaves a warning with the same
+  code instead. A voice answer that runs out of time leaves only the warning of
+  its call.
+- `daemon_log.rs` owns the output of a daemon that writes to a file:
+  `<state_dir>/logs/daemon.log`, for the owner only, 20 MB and five full files.
+  Full files are copied and then emptied, never renamed, because child processes
+  keep writing to the same open file. Of the files the daemon was given, only one
+  named `*.log` may be emptied. Under `OCEAN_UNSUPERVISED` the given file becomes
+  private and stays in use.
+- `watchdog.rs` ends a hanging daemon with code 75. Every doubt must keep the
+  daemon running: no answer yet, a computer that slept or is overloaded, a
+  supervisor that does not confirm this process and its restart, three restarts
+  within an hour, or a report that cannot be saved. `/health` must never wait
+  without a limit or panic, because a missing answer now ends the daemon.
+  Verify all three with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
+  and `cargo test --locked -p ocean-daemon --test daemon_log`.
 - Build provenance must follow normal branch commits and linked worktrees: `build.rs` watches Git `HEAD`, its resolved symbolic branch ref, and `packed-refs`; `/health` and `/ready` must report the exact main-built revision after deployment.
-- `AgentEvent::TurnCheckpoint` is an internal persistence signal consumed by `ocean-agent`; daemon bridges must filter it rather than exposing transcript deltas on SSE.
+- `AgentEvent::TurnCheckpoint` and `RequestMeasured` are internal persistence signals consumed by `ocean-agent`; daemon bridges must filter them rather than exposing transcript deltas or the make-up of a prompt on SSE.
 - `POST /v1/agent/sessions/{id}/steer` accepts `text` and an optional UUID
   `expected_turn_id` from the turn ACK or events (MP07). `agent_turn` registers
   that ID with its inbox before spawn and closes the inbox before `TurnFinished`.

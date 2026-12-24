@@ -6,7 +6,8 @@
 //! Everything derives from the `turns` signal so streaming deltas reflect
 //! live. Turns are keyed by index for stable DOM; within a turn the block
 //! list is rebuilt on each change (cheap for chat-sized content, and avoids
-//! stale snapshots that would freeze streaming text).
+//! stale snapshots that would freeze streaming text). A long session's older
+//! turns stand in front of them, one signal per page read back.
 //!
 //! LiveActivity — a pure reducer-driven row at transcript tail (outside the
 //! turn For loop) replaces the heavy SoundingsThinking WebGL plate and the
@@ -19,6 +20,7 @@ use crate::components::ComponentView;
 use crate::daemon::Daemon;
 use crate::icons::WaveBadge;
 use crate::model::{Block, Role, ToolStatus};
+use crate::older::{OlderRows, ReadBack};
 
 /// A single live-activity descriptor from the reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,12 +345,7 @@ fn tool_run_failed_count(turns: &[crate::model::Turn], anchor: usize) -> usize {
 #[component]
 pub fn Transcript(daemon: Daemon) -> impl IntoView {
     let turns = daemon.turns;
-    // Project turns into top-level rows: normal turns render one-to-one, but a
-    // run of consecutive tool-only assistant turns collapses into a single
-    // `ToolRun` (see [`top_rows`]). Re-derived on every turns mutation; the `For`
-    // below keys rows by their anchor turn index (stable under append), so new
-    // turns append and existing rows mutate in place without re-keying mid-stream.
-    let rows = move || turns.with(|t| top_rows(t));
+    let older = daemon.older_turns;
 
     // Auto-scroll: keep the viewport pinned to the latest output as turns
     // append and streaming deltas grow existing turns — but only when the user
@@ -365,6 +362,11 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
     // Generous enough to survive a streaming delta landing between frames.
     const STICK_THRESHOLD: f64 = 80.0;
 
+    let daemon_for_older = daemon.clone();
+    let read_back = ReadBack::new(older.rows, container, pinned, move |before_insert| {
+        daemon_for_older.load_older_turns(before_insert)
+    });
+
     let on_scroll = move |_| {
         if let Some(el) = container.get() {
             let el: &web_sys::Element = el.as_ref();
@@ -375,6 +377,7 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
             if now_pinned {
                 new_below.set(false);
             }
+            read_back.if_near_top();
         }
     };
 
@@ -411,7 +414,11 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
     // project) `turns` is empty, so without this the main pane would be a
     // blank scroll container. Keep the empty rail quiet; the composer remains
     // the primary affordance and creates a session only on the first message.
-    let is_empty = move || turns.with(Vec::is_empty);
+    let is_empty = move || {
+        turns.with(Vec::is_empty)
+            && older.pages.with(Vec::is_empty)
+            && older.rows.get() == OlderRows::None
+    };
 
     // Focused permission: true iff daemon.session_id matches active AND
     // pending_permissions contains an entry for that session.
@@ -443,6 +450,7 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
         scroll_to_bottom(container);
     };
     let daemon_for_queue = daemon.clone();
+    let daemon_for_pages = daemon.clone();
 
     view! {
         <div class="transcript" node_ref=container on:scroll=on_scroll>
@@ -454,45 +462,15 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
                     <h1 class="transcript__landing-title">"Ocean"</h1>
                 </div>
             </Show>
+            {read_back.button()}
             <For
-                each=rows
-                key=|row| match row {
-                    // Distinct tag per kind so a Turn and a ToolRun anchored at
-                    // the same index never collide; both keys are stable under
-                    // append (turns never reorder, a growing run keeps its anchor).
-                    TopRow::Turn(i) => (0u8, *i),
-                    TopRow::ToolRun(anchor) => (1u8, *anchor),
-                }
-                children=move |row| {
-                    let daemon = daemon.clone();
-                    // Snapshot streaming at creation: rows that mount while
-                    // live-streaming get `is-new` so CSS can run a one-shot
-                    // materialize entry. Hydrated history (session load) mounts
-                    // with streaming=false — no class, no page-load choreography.
-                    let is_new = daemon.streaming.get_untracked();
-                    match row {
-                        TopRow::Turn(idx) => view! {
-                            <TurnView idx=idx turns=turns daemon=daemon is_new=is_new />
-                        }
-                        .into_any(),
-                        // A merged run of tool-only turns. Wrap it in the same
-                        // turn / assistant / body scaffold a lone tool-only turn
-                        // uses so it shares the transcript's 18px rhythm and the
-                        // de-bubbled assistant rail — the disclosure inside just
-                        // spans several turns' worth of calls.
-                        TopRow::ToolRun(anchor) => view! {
-                            <div class="turn" class:is-new=move || is_new>
-                                <div class="turn--assistant">
-                                    <div class="turn__body">
-                                        <MergedToolGroup anchor=anchor turns=turns daemon=daemon />
-                                    </div>
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
-                    }
+                each=move || older.pages.get()
+                key=|page| page.start.clone()
+                children=move |page| view! {
+                    <TurnRows turns=page.turns.into() daemon=daemon_for_pages.clone() detached=true />
                 }
             />
+            <TurnRows turns=turns daemon=daemon />
             // Live activity row: pure reducer-driven, one row at transcript
             // tail, outside the turn loop. Replaces SoundingsThinking + per-turn
             // ocean-status-row.
@@ -516,6 +494,63 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
     }
 }
 
+/// The rows of one stretch of turns: the live end of the session, or a page of
+/// older ones (`detached`, see [`AssistantTurn`]).
+#[component]
+fn TurnRows(
+    turns: RwSignal<Vec<crate::model::Turn>>,
+    daemon: Daemon,
+    #[prop(optional)] detached: bool,
+) -> impl IntoView {
+    // Project turns into top-level rows: normal turns render one-to-one, but a
+    // run of consecutive tool-only assistant turns collapses into a single
+    // `ToolRun` (see [`top_rows`]). Re-derived on every turns mutation; the `For`
+    // below keys rows by their anchor turn index (stable under append), so new
+    // turns append and existing rows mutate in place without re-keying mid-stream.
+    let rows = move || turns.with(|t| top_rows(t));
+    view! {
+        <For
+            each=rows
+            key=|row| match row {
+                // Distinct tag per kind so a Turn and a ToolRun anchored at
+                // the same index never collide; both keys are stable under
+                // append (turns never reorder, a growing run keeps its anchor).
+                TopRow::Turn(i) => (0u8, *i),
+                TopRow::ToolRun(anchor) => (1u8, *anchor),
+            }
+            children=move |row| {
+                let daemon = daemon.clone();
+                // Snapshot streaming at creation: rows that mount while
+                // live-streaming get `is-new` so CSS can run a one-shot
+                // materialize entry. Hydrated history (session load) mounts
+                // with streaming=false — no class, no page-load choreography.
+                let is_new = !detached && daemon.streaming.get_untracked();
+                match row {
+                    TopRow::Turn(idx) => view! {
+                        <TurnView idx=idx turns=turns daemon=daemon is_new=is_new detached=detached />
+                    }
+                    .into_any(),
+                    // A merged run of tool-only turns. Wrap it in the same
+                    // turn / assistant / body scaffold a lone tool-only turn
+                    // uses so it shares the transcript's 18px rhythm and the
+                    // de-bubbled assistant rail — the disclosure inside just
+                    // spans several turns' worth of calls.
+                    TopRow::ToolRun(anchor) => view! {
+                        <div class="turn" class:is-new=move || is_new>
+                            <div class="turn--assistant">
+                                <div class="turn__body">
+                                    <MergedToolGroup anchor=anchor turns=turns daemon=daemon />
+                                </div>
+                            </div>
+                        </div>
+                    }
+                    .into_any(),
+                }
+            }
+        />
+    }
+}
+
 /// Jump the transcript scroll container to its bottom. Deferred a frame so
 /// just-appended DOM has laid out, then settled one more frame to absorb late
 /// layout (images, fonts) that grows `scroll_height` after the first jump.
@@ -536,6 +571,7 @@ fn TurnView(
     turns: RwSignal<Vec<crate::model::Turn>>,
     daemon: Daemon,
     is_new: bool,
+    detached: bool,
 ) -> impl IntoView {
     // Role is stable for the life of a turn, so read it once reactively to
     // pick the layout, then let the body derive from the signal.
@@ -545,7 +581,7 @@ fn TurnView(
         <div class="turn" class:is-new=move || is_new>
             {move || match role() {
                 Some(Role::User) => view! { <UserTurn idx=idx turns=turns /> }.into_any(),
-                Some(Role::Assistant) => view! { <AssistantTurn idx=idx turns=turns daemon=daemon.clone() /> }.into_any(),
+                Some(Role::Assistant) => view! { <AssistantTurn idx=idx turns=turns daemon=daemon.clone() detached=detached /> }.into_any(),
                 None => ().into_any(),
             }}
         </div>
@@ -647,8 +683,9 @@ fn UserTurn(idx: usize, turns: RwSignal<Vec<crate::model::Turn>>) -> impl IntoVi
     }
 }
 
-/// One assistant turn. `detached` renders a turn outside the live session
-/// transcript (room work cards), so the global streaming flag never applies.
+/// One assistant turn. `detached` renders a turn that is not part of the live end
+/// of the session (older pages, room work cards), so the global streaming flag
+/// never applies.
 #[component]
 pub(crate) fn AssistantTurn(
     idx: usize,

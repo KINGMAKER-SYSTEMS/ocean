@@ -32,7 +32,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::Engine;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -228,7 +228,7 @@ fn load_or_create_session_secret(path: &FsPath) -> anyhow::Result<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|e| anyhow::anyhow!("OS randomness required for session secret: {e}"))?;
-    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let secret = URL_SAFE_NO_PAD.encode(bytes);
     match create_session_secret_file(path) {
         Ok(mut file) => {
             file.write_all(secret.as_bytes())?;
@@ -256,7 +256,7 @@ fn derive_session_token(
         digest.update(b"\0pass\0");
         digest.update(pass.as_bytes());
     }
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize()))
+    Ok(URL_SAFE_NO_PAD.encode(digest.finalize()))
 }
 
 /// Read the daemon-minted observer token without following symlinks. The
@@ -1508,25 +1508,32 @@ async fn proxy_sessions_post(State(state): State<Arc<AppState>>, body: Bytes) ->
 }
 
 /// Reverse-proxy GET /v1/agent/sessions to the local daemon.
-async fn proxy_sessions(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/agent/sessions", req.uri().query()) else {
-        return upstream_path_rewritten();
+///
+/// An open sessions panel reads the whole list every two seconds. Each page
+/// therefore carries a tag of its content: the browser sends the tag of the copy
+/// it holds, and a page that did not change is answered without its body.
+async fn proxy_sessions(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (status, page) = match get_json(&state, "/v1/agent/sessions", req.uri().query()).await {
+        Ok(answer) => answer,
+        Err(response) => return response,
     };
-    match state.http_json.get(url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
+    if status != StatusCode::OK {
+        return json_response(status, page);
+    }
+    let tag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(Sha256::digest(&page)));
+    let keep = [
+        (header::ETAG, tag.clone()),
+        (header::CACHE_CONTROL, "private, no-cache".into()),
+    ];
+    let held = req.headers().get(header::IF_NONE_MATCH);
+    // A CDN that compresses the page marks its tag as weak: `W/"…"`.
+    let unchanged = held
+        .and_then(|tags| tags.to_str().ok())
+        .is_some_and(|tags| tags.contains(&tag));
+    if unchanged {
+        (StatusCode::NOT_MODIFIED, keep).into_response()
+    } else {
+        (keep, json_response(status, page)).into_response()
     }
 }
 
@@ -1537,11 +1544,12 @@ async fn proxy_sessions(State(state): State<Arc<AppState>>, req: Request) -> imp
 async fn proxy_session_detail(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
 ) -> impl IntoResponse {
     let Some(path) = daemon_path_with_segment("/v1/sessions/", &id, "") else {
         return invalid_path();
     };
-    proxy_get_json(&state, &path, None).await
+    proxy_get_json(&state, &path, req.uri().query()).await
 }
 
 async fn proxy_agent_session_detail(
@@ -1557,25 +1565,29 @@ async fn proxy_agent_session_detail(
 /// JSON GET passthrough helper for small daemon endpoints. `query` is the
 /// caller's raw query string, forwarded verbatim after the approved path.
 async fn proxy_get_json(state: &AppState, path: &str, query: Option<&str>) -> Response {
-    let Some(url) = upstream_url(&state.daemon_url, path, query) else {
-        return upstream_path_rewritten();
-    };
-    match state.http_json.get(url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
+    match get_json(state, path, query).await {
+        Ok((status, body)) => json_response(status, body),
+        Err(response) => response,
     }
+}
+
+/// The daemon's answer to a JSON GET, or what to tell the browser without one.
+#[allow(clippy::result_large_err)]
+async fn get_json(
+    state: &AppState,
+    path: &str,
+    query: Option<&str>,
+) -> Result<(StatusCode, Bytes), Response> {
+    let url = upstream_url(&state.daemon_url, path, query).ok_or_else(upstream_path_rewritten)?;
+    let resp =
+        state.http_json.get(url).send().await.map_err(|err| {
+            (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response()
+        })?;
+    Ok((resp.status(), read_daemon_body(resp).await?))
+}
+
+fn json_response(status: StatusCode, body: Bytes) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// JSON POST passthrough helper for small daemon endpoints.
@@ -2823,6 +2835,9 @@ mod tests {
     // flag (`cookie_value`, `first_forwarded_value`, `request_is_https`):
     // direct unit tests over built HeaderMaps, no router.
     mod session_cookie_headers;
+
+    // The tag that spares an open sessions panel an unchanged list.
+    mod session_list;
 
     // The pause after repeated failed sign-ins, and one session per login.
     mod sign_in_pause;

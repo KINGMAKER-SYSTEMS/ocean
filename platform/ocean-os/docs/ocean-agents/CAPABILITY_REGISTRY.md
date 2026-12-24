@@ -25,7 +25,7 @@ ocean-runtime  (capability.rs)  ── defines the seam: CapabilityProvider, Cap
 ocean-mcp      ── implements CapabilityProvider for MCP servers (transport, jsonrpc, client, config, provider)
       ▲
       │
-ocean-agent    (config.rs)      ── loads ocean.toml, assembles the registry, holds it on AgentRuntime
+ocean-agent    (settings.rs)    ── loads ocean.toml, assembles the registry, holds it on AgentRuntime
       ▲
       │
 ocean-daemon                    ── AgentRuntime::from_env()?.with_extensions().await
@@ -104,12 +104,12 @@ impl CapabilityRegistry {
   startup or a turn. `connect` returns `Err` only for an unusable *config*
   (stdio with no command).
 
-## Config (`ocean-agent::config` → `<config_dir>/ocean.toml`)
+## Config (`ocean-agent::settings` → `<config_dir>/ocean.toml`)
 
 First real daemon-level config (the daemon previously read only `OCEAN_BIND`).
-**Optional**: absent/empty → built-ins only (zero behaviour change). Malformed →
-logged as an error, daemon continues with built-ins (the agent shouldn't die
-over a bad MCP entry). The `[[mcp.server]]` array is its first content; see
+**Optional**: absent/empty → built-ins only (zero behaviour change). An entry
+that cannot be used is left out and reported in the log and `/health`; the
+others still load. The `[[mcp.server]]` array is its first content; see
 `docs/ocean.toml.example`.
 
 **Secrets are referenced by env-var name only.** A server lists
@@ -121,8 +121,8 @@ and injects the value into the child. The manifest never holds a secret;
 "missing env var" warning), and the daemon logs only the *count* of `tools.env`
 keys loaded.
 
-**Server names are validated at load.** `DaemonConfig::validate` rejects
-duplicate names and names containing `__` or non-`[A-Za-z0-9-]` chars — both
+**Server names are validated at load.** `Settings::load` leaves out every server
+with a duplicate name or a name containing `__` or non-`[A-Za-z0-9-]` chars — both
 would make the `mcp__<name>__<tool>` namespace ambiguous and silently drop
 tools. Surfaced at load (actionable) instead of as a confusing runtime warning.
 
@@ -164,7 +164,7 @@ agree with the dispatch map. Don't re-add dedup inside `run_agent`.
 | `ocean-runtime/src/capability.rs` | **new** — trait, registry, `BuiltinProvider`, `SessionContext`, tests |
 | `ocean-runtime/src/lib.rs` | `pub mod capability;` + re-exports |
 | `ocean-mcp/` | **new crate** — `jsonrpc`, `transport`, `client`, `config`, `provider` + e2e test w/ a live fake server |
-| `ocean-agent/src/config.rs` | **new** — `DaemonConfig` from `ocean.toml`, `[[mcp.server]]` |
+| `ocean-agent/src/settings.rs` | the only reader of `ocean.toml`, incl. `[[mcp.server]]`; `config.rs` has the types of its sections |
 | `ocean-agent/src/lib.rs` | `AgentRuntime` holds `Arc<CapabilityRegistry>`; `from_env` = built-ins, `with_extensions().await` connects MCP; `run_prompt` calls `tools_for_session` |
 | `ocean-daemon/src/main.rs` | `from_env()?.with_extensions().await` (also collapsed a latent double-construction) |
 | `Cargo.toml` (workspace) | add `ocean-mcp` member + `toml` dep |

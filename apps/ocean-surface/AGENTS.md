@@ -221,14 +221,14 @@ Native surface direction:
   no ready indicators. Ordinary connected model/effort controls remain unchanged.
   Successful startup refreshes model/project state and reconnects the focused
   session with a fresh authoritative projection on the replacement SSE generation.
-  Retire prior sync polling without switching focus or clearing the unsent draft;
-  an old restoration/recovery reply must not replace the new projection. Full
-  session reads claim a separate projection epoch before fetching; only the
-  latest read may commit or trigger caller retry/status/poll cleanup, even within
+  It neither switches focus nor clears the unsent draft, and an old
+  restoration/recovery reply must not replace the new projection. Session
+  reads claim a separate projection epoch before fetching; only the
+  latest read may commit or trigger caller retry/status cleanup, even within
   one SSE generation without a new activity frame. Permission-only reconciliation
   retains its independent epoch and cannot retire a transcript read. Every admitted
   session metadata, transcript, tool or pinned-component mutation advances the
-  activity fence before changing snapshot-owned state; wrong-session and suppressed
+  activity fence before changing snapshot-owned state; wrong-session
   frames do not. Admitted steering deliveries bypass the ordinary reducer and must
   advance the same fence immediately before appending their user transcript row;
   pending steer removal does not permit an older snapshot to erase delivery.
@@ -262,9 +262,12 @@ Native surface direction:
   Home/profile also owns native daemon logs. Verify native launch with
   `cargo test --lib daemon_` from `crates/ocean-tauri`.
   A native-process `OCEAN_DAEMON_LOG` may select an absolute log file for
-  diagnostics; no webview argument controls that path. Isolated startup
-  acceptance keeps config, auth, Claude fallback and logs in disposable paths
-  while preserving the operating-system home and the live daemon.
+  diagnostics; no webview argument controls that path. On macOS and Linux the
+  daemon leaves that file for its own log in the state folder once it has
+  started. Isolated startup acceptance keeps config, auth, Claude fallback and
+  logs in disposable paths while preserving the operating-system home and the
+  live daemon, so it also sets `OCEAN_UNSUPERVISED=1`, which keeps the daemon on
+  the selected file.
 - Explicit app Quit reaps only its owned daemon before exit, releasing the
   bundled executable for updates. Committed exit closes process admission under
   the child lock so queued starts/restarts cannot orphan a replacement. Closing
@@ -547,6 +550,13 @@ Web surface session UI:
   sections by daemon `session_kind` and `session_group`, collapsed unless
   active, and count hidden non-chat sessions. Without a kind, only move
   sessions whose cwd contains the path components `factory/worktrees`.
+  A list can hold thousands of sessions and is drawn again whenever its newest
+  one changes, so `session_rows` draws the newest hundred and as many again each
+  time the reader asks; do not draw a whole list.
+- The panel polls the whole list every two seconds. The proxy tags each page of
+  `GET /v1/agent/sessions` with a hash of its content and answers `304` to a
+  browser that holds it, so an unchanged list costs no transfer. The client does
+  nothing for it: the page rides on the browser's own cache.
 - Opening the sessions panel refreshes both the session list and project
   catalog. Project-section render identity includes the visible label so a
   daemon-side project rename cannot leave stale client chrome behind.
@@ -607,11 +617,25 @@ Web surface session UI:
   quiet zero-height sticky `↓ latest` affordance returns and re-pins, and a
   session switch always re-pins so the new transcript opens at its latest
   turn. Do not re-add unconditional scroll-to-bottom on stream deltas.
-- Session switches and reconnects commit the daemon's complete persisted
-  transcript immediately, including while a turn is live, while preserving the
+- Session switches and reconnects commit the daemon's persisted messages
+  immediately, including while a turn is live, while preserving the
   daemon-owned running/Stop projection and continuing the scoped SSE tail.
   Never quarantine a live session behind client-side detail polling,
   `detail syncing…`, or a manual refresh control.
+- Sessions and rooms open at their newest messages; no read asks for a whole
+  one. Older messages load a page at a time when the reader comes within a
+  screen of the top, or from the row that says there are more. `older.rs` is
+  that mechanism for both: it decides when a page is due, holds the reader's
+  place while rows land above it, and shows progress and the retry. A
+  session's pages are in `daemon/session_pages.rs`, in front of the live
+  window in `Daemon.turns`. They are named by the daemon's `transcript_start`,
+  an opaque cursor: row numbers move in a session that drops old messages. A
+  reconnect reads `from` the message the window began with, which keeps the
+  pages in front of it; if the daemon begins elsewhere, they are dropped. A live
+  component frame reaches those pages too. Clear a transcript only through
+  `Daemon::clear_transcript`. Verify with
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui older` and
+  `cargo test --locked -p ocean-surface-ui --test room_history_follow`.
 - Snapshot hydration reconciles pending steering rows and the Stop target by
   identity (#148). SSE is a live tail, so `steering_delivered` /
   `turn_finished` frames missed in a gap never re-arrive: the projection
@@ -648,9 +672,11 @@ Web surface session UI:
   not reconstruct historical token usage.
 - Every complete session-list request—thin daemon spawner or A1 panel
   poll—claims the same daemon-owned generation ticket. Only the latest claimant
-  may replace `session_list`; panel-local generation/open guards still protect
-  lifecycle writes and cleanup. Pagination cursors are RFC 3986-encoded as one
-  query-component value before daemon requests.
+  may replace `session_list`, and only with a different list; a failed request
+  keeps the list and says so in `session_list_state`, so an empty panel never
+  passes a load or a failure off as "no sessions". Panel-local generation/open
+  guards still protect lifecycle writes and cleanup. Pagination cursors are
+  RFC 3986-encoded as one query-component value before daemon requests.
 - A project-section `+ new session` always passes an explicit cwd: catalogue
   `workspace_root` first, otherwise the section's newest concrete session root,
   and the action stays absent when neither root exists. It must never inherit
@@ -709,31 +735,27 @@ ships today and are updated slice by slice.
 - A selected room without a loaded record renders its existing loading or failure
   status in the center pane with a polite status announcement. An unselected
   canvas stays empty; rendering adds no requests or automatic retries.
-- Room transcripts hydrate once, then tail only the room-scoped SSE endpoint
+- A room opens with one read of its newest rows
+  (`GET /v1/rooms/persistent/{key}?tail=true&limit=`), then tails only the
+  room-scoped SSE endpoint
   `GET /v1/rooms/persistent/{key}/events` with sequence resume. Subscribe to
   both `room_message` and `room_access` immediately: messages alone advance the
   room sequence cursor; access projections replace state without a sequence.
   Do not restore transcript polling or consume the global agent-event stream.
   The tail is the sole forward-ingest path: join, leave, agent add and post
   responses never re-read `/transcript` (`tests/room_history_follow.rs`).
-- The open response serves the OLDEST rows capped at the daemon's
-  `MAX_TRANSCRIPT_LIMIT` with `has_more` / `next_seq` (OCEAN-249). `open_room`
-  follows `/transcript?after_seq=&limit=` pages (`rooms::OpenCatchUp`) until
-  the daemon reports no more rows, then publishes the whole transcript once
-  and starts the tail from its real frontier, so a long room opens on its
-  newest, contiguous rows with follow pinned, one read advance, and the unread
-  divider computed over the full history. This bounded one-time catch-up on
-  open is explicitly not transcript polling: it runs once per open, stops at
-  the first exhausted page, a non-advancing page, or 50 pages, is cancelled by
-  the room generation on switch, and is the only production `/transcript`
-  reader. Do not add "load older" or any backward paging here (the rail's
-  forward room-list paging is a separate user control; see the room-list
-  paging bullet below); a failed page lands the open on the rows held and the
-  tail's durable replay delivers the rest in order.
+- `Rooms.transcript` holds a room's newest rows without a gap, and
+  `Rooms.older` says whether earlier ones remain. `/transcript` has two
+  readers. `load_older` puts the page `before_seq` the first loaded row in
+  front of it. `read_picked_thread` reads one thread by itself, when an inbox
+  item or a search hit names a root older than the loaded rows. Neither
+  advances the tail's cursor, and both are cancelled by the room generation on
+  switch. Read `Rooms::thread` for a thread's rows; it joins the two.
 - Room live-follow consumes scroll intent captured by the transcript's own
   scroll events (`transcript_follow_pinned`), not post-render geometry, so a
   tall append still follows a pinned reader and never yanks a scrolled one.
-  Only the pin and the "New messages" jump write `scroll_top`.
+  Only the pin and the "New messages" jump move the reader; `older.rs` writes
+  `scroll_top` to keep one in place.
 - Decoded room-tail frames mutate state only after one shared generation+room
   admission check. Opening and closing a room share one synchronous reset path
   so stale transcript, access, and tail state cannot leak across room identity.
@@ -774,8 +796,8 @@ ships today and are updated slice by slice.
   `room_access`); the daemon replays recent runs on connect, so the surface
   never polls `/runs`. `room_work_card.rs` renders one card per run under the
   message whose thread root convened it. Steps load only when opened, from the
-  owner's agent session (`daemon::fetch_session_turns`, sliced by the
-  `[#seq] ... «— mention` prompt marker) and render through the
+  owner's agent session (`daemon::fetch_run_turns` reads it back a page at a
+  time until `run_turns` finds the run's prompt) and render through the
   own `AssistantTurn` (`detached`). Card colors come only from
   tokens (`styles/rooms-cards.css`). Live projections retain the daemon's 50 most
   recent runs, ordered by start time and run id. Card-step fetches publish
@@ -1164,9 +1186,10 @@ ships today and are updated slice by slice.
   `rooms_workspace/attachments.rs`, decodes every file in
   `platform/ocean-os/crates/ocean-daemon/tests/fixtures/room-wire/` with the
   production decoders — `OwnerIdentity`, `RoomMutateResponse` (create, join),
-  `RoomGetResponse` (room, transcript, `has_more`/`next_seq`, `access`),
-  `RoomErrorResponse`, `RoomTranscriptPageResponse` (both halves of the cursor
-  pair), `RoomsListResponse` (both pages: `read_states`, `next_cursor`,
+  `RoomGetResponse` (room, transcript, `prev_seq`, `access`, whole and opened
+  at its newest rows), `RoomErrorResponse`, `RoomTranscriptPageResponse` (both
+  pages of a forward read, the page before the newest rows, one thread),
+  `RoomsListResponse` (both pages: `read_states`, `next_cursor`,
   `muted`), `ReadCursorPatchEnvelope` through `parse_patch_read_cursor_response`,
   `RoomAgentSettingsEnvelope`, `parse_agent_bindings`, `RoomInvite`,
   `RedeemInviteResponse`, `RoomAccessProjection` for all five states,

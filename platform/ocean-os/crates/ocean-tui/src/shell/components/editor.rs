@@ -669,7 +669,7 @@ fn sanitized_line_with_cursor(s: &str, char_col: usize) -> (String, usize) {
 
 /// Character ranges for terminal-cell soft wrapping. Prefer the last whitespace
 /// before the edge, but hard-wrap a single oversized token so it can never clip.
-fn wrap_ranges(s: &str, width: usize) -> Vec<(usize, usize)> {
+pub(crate) fn wrap_ranges(s: &str, width: usize) -> Vec<(usize, usize)> {
     let chars: Vec<char> = s.chars().collect();
     if chars.is_empty() {
         return vec![(0, 0)];
