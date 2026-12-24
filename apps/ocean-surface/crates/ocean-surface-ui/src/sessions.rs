@@ -18,11 +18,13 @@
 
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::daemon::{is_path_prefix, Daemon, ProjectInfo, SessionRunState, SessionSummary};
+use crate::daemon::{
+    is_path_prefix, Daemon, ProjectInfo, SessionListState, SessionRunState, SessionSummary,
+};
 use futures_util::future::{abortable, AbortHandle};
 
 // ---------------------------------------------------------------------------
@@ -806,6 +808,7 @@ fn poll_release_in_flight(current_gen: u64, my_gen: u64, in_flight: bool) -> boo
 #[component]
 pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     let session_list = daemon.session_list;
+    let list_state = daemon.session_list_state;
     let projects = daemon.projects;
     let current_id = daemon.session_id;
     let daemon = StoredValue::new(daemon);
@@ -852,103 +855,65 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     // Just assign; no clone needed.
     let stop_for_effect = stop_polling;
 
+    // One poll of the complete list. Only the fetch itself is wrapped in
+    // abortable(); an aborted one belongs to a cycle that has ended.
+    let poll = move |my_gen: u64| {
+        // Skip if a prior poll is still running or gen changed.
+        if poll_should_skip(
+            poll_gen.get_untracked(),
+            my_gen,
+            poll_in_flight.get_untracked(),
+        ) {
+            return;
+        }
+        poll_in_flight.set(true);
+        let d = daemon.get_value();
+        let fetch_ticket = d.claim_session_fetch_ticket();
+        let d_fetch = d.clone();
+        let (fetch, handle) = abortable(async move { d_fetch.fetch_all_sessions().await });
+        poll_fetch_abort.set(Some(handle));
+        spawn_local(async move {
+            if let Ok(outcome) = fetch.await {
+                if poll_guard_write(poll_gen.get_untracked(), my_gen, open.get_untracked()) {
+                    d.store_sessions_if_current(fetch_ticket, outcome);
+                }
+            }
+            // ONE captured-gen ownership guard after every outcome.
+            if poll_release_in_flight(
+                poll_gen.get_untracked(),
+                my_gen,
+                poll_in_flight.get_untracked(),
+            ) {
+                poll_in_flight.set(false);
+            }
+        });
+    };
+
     // Initial fetch + open/close lifecycle.
     Effect::new(move |_| {
-        let d = daemon.get_value();
         if open.get() {
             // Stop any prior cycle (singleton).
             stop_for_effect();
 
             // Seed project catalogue.
-            d.fetch_projects();
+            daemon.get_value().fetch_projects();
 
             // Fresh generation: any prior in-flight writes become stale.
             poll_gen.update(|g| *g += 1);
             let my_gen = poll_gen.get_untracked();
-
-            // ── Immediate abortable fetch ──
-            // Only the fetch itself is wrapped in abortable(). The outer
-            // spawn_local matches all outcomes, then calls ONE unified
-            // poll_release_in_flight guard after the match.
-            poll_in_flight.set(true);
-            let fetch_ticket = d.claim_session_fetch_ticket();
-            let d_immediate = d.clone();
-            let d_commit = d.clone();
-            let (immediate_fut, immediate_handle) =
-                abortable(async move { d_immediate.fetch_all_sessions().await });
-            poll_fetch_abort.set(Some(immediate_handle));
-            spawn_local(async move {
-                let outcome = immediate_fut.await;
-                match outcome {
-                    Ok(Ok(fresh)) => {
-                        if poll_guard_write(poll_gen.get_untracked(), my_gen, open.get_untracked())
-                        {
-                            let _ = d_commit.store_sessions_if_current(fetch_ticket, fresh);
-                        }
-                    }
-                    Ok(Err(e)) => log::warn!("sessions poll error: {e}"),
-                    Err(_aborted) => { /* no-op: fetch never ran */ }
-                }
-                // ONE captured-gen ownership guard after every outcome.
-                // Passes the actual in_flight value, not a literal.
-                if poll_release_in_flight(
-                    poll_gen.get_untracked(),
-                    my_gen,
-                    poll_in_flight.get_untracked(),
-                ) {
-                    poll_in_flight.set(false);
-                }
-            });
+            poll(my_gen);
 
             // ── 2-second Interval tick rail ──
             // Uses leptos::helpers::set_interval_with_handle. IntervalHandle
             // is a Copy i32 wrapper — store directly in RwSignal. No raw
             // Closure/i32/forget.
-            let d_tick = d.clone();
             match set_interval_with_handle(
                 move || {
                     // Skip if handle was cleared (stop_polling ran).
                     if poll_interval.get_untracked().is_none() {
                         return;
                     }
-                    // Skip if a prior tick is still running or gen changed.
-                    if poll_should_skip(
-                        poll_gen.get_untracked(),
-                        my_gen,
-                        poll_in_flight.get_untracked(),
-                    ) {
-                        return;
-                    }
-                    poll_in_flight.set(true);
-                    let fetch_ticket = d_tick.claim_session_fetch_ticket();
-                    let d_fetch = d_tick.clone();
-                    let d_commit = d_tick.clone();
-                    let (tick_fut, tick_handle) =
-                        abortable(async move { d_fetch.fetch_all_sessions().await });
-                    poll_fetch_abort.set(Some(tick_handle));
-                    spawn_local(async move {
-                        let outcome = tick_fut.await;
-                        match outcome {
-                            Ok(Ok(fresh)) => {
-                                if poll_guard_write(
-                                    poll_gen.get_untracked(),
-                                    my_gen,
-                                    open.get_untracked(),
-                                ) {
-                                    let _ = d_commit.store_sessions_if_current(fetch_ticket, fresh);
-                                }
-                            }
-                            Ok(Err(e)) => log::warn!("sessions poll error: {e}"),
-                            Err(_aborted) => { /* no-op */ }
-                        }
-                        if poll_release_in_flight(
-                            poll_gen.get_untracked(),
-                            my_gen,
-                            poll_in_flight.get_untracked(),
-                        ) {
-                            poll_in_flight.set(false);
-                        }
-                    });
+                    poll(my_gen);
                 },
                 std::time::Duration::from_secs(2),
             ) {
@@ -977,6 +942,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     let priming_state: RwSignal<CollapsePrimingState> =
         RwSignal::new(CollapsePrimingState::default());
     let priming_prev_open: RwSignal<bool> = RwSignal::new(false);
+    let drawn = RwSignal::new(DrawnRows::default());
     Effect::new(move |_| {
         let is_open = open.get();
         // Detect a close→reopen transition and start a fresh priming generation.
@@ -984,6 +950,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         priming_prev_open.set(is_open);
         if is_open && !was_open {
             priming_state.set(CollapsePrimingState::default());
+            drawn.set(DrawnRows::default());
         }
         if !is_open {
             return;
@@ -1302,74 +1269,32 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                     // ── Expanded body ───────────────────────
                                     <Show when=move || !is_collapsed(&show_key)>
                                         <div class="sessions-group__body" id=body_id.clone()>
-                                            {if worktrees.is_some() || main_group.is_some() {
-                                                let mut out: Vec<_> = Vec::new();
-                                                // Main-root group first.
-                                                if let Some(mg) = main_group.clone() {
-                                                    let rows = mg.sessions.clone();
-                                                    let count = rows.len();
-                                                    let root_label = mg.root.split('/').next_back()
-                                                        .filter(|s| !s.is_empty())
-                                                        .unwrap_or("main")
-                                                        .to_string();
-                                                    let branch_label = mg.branch.clone().filter(|b| !b.is_empty());
-                                                    let has_branch = branch_label.is_some();
-                                                    let branch_text = branch_label.unwrap_or_default();
-                                                    out.push(view! {
-                                                        <div class="worktree-group worktree-group--main">
-                                                            <div class="worktree-group__head">
-                                                                <span class="worktree-group__root">{root_label}</span>
-                                                                {if has_branch {
-                                                                    view! { <span class="worktree-group__branch"><crate::icons::GitBranch />{branch_text}</span> }.into_any()
-                                                                } else {
-                                                                    view! { <span class="worktree-group__branch worktree-group__branch--hidden"></span> }.into_any()
-                                                                }}
-                                                                <span class="worktree-group__count">{count}</span>
-                                                            </div>
-                                                            {rows.into_iter().map(|s| session_row(s, daemon, open, current_id, false, None).into_any()).collect::<Vec<_>>()}
+                                            // The main checkout first, then the worktrees.
+                                            {main_group.iter().chain(worktrees.iter().flatten()).cloned().map(|group| {
+                                                let list = (skey.clone(), group.root.clone());
+                                                let count = group.sessions.len();
+                                                let name = group.root.rsplit('/').next().filter(|s| !s.is_empty());
+                                                let name = name.unwrap_or(&group.root).to_string();
+                                                let branch = group.branch.filter(|branch| !branch.is_empty());
+                                                view! {
+                                                    <div class="worktree-group">
+                                                        <div class="worktree-group__head">
+                                                            <span class="worktree-group__root">{name}</span>
+                                                            {branch.map(|branch| view! {
+                                                                <span class="worktree-group__branch"><crate::icons::GitBranch />{branch}</span>
+                                                            })}
+                                                            <span class="worktree-group__count">{count}</span>
                                                         </div>
-                                                    }.into_any());
+                                                        {session_rows(list, group.sessions, drawn, move |s| session_row(s, daemon, open, current_id, false, None).into_any())}
+                                                    </div>
                                                 }
-                                                // Worktree sub-groups.
-                                                if let Some(wts) = worktrees.clone() {
-                                                    out.extend(wts.into_iter().map(|wt: WorktreeGroup| {
-                                                        let rows = wt.sessions.clone();
-                                                        let count = rows.len();
-                                                        let root_label = wt.root.split('/').next_back()
-                                                            .filter(|s| !s.is_empty())
-                                                            .unwrap_or("worktree")
-                                                            .to_string();
-                                                        let branch_label = wt.branch.clone().filter(|b| !b.is_empty());
-                                                        let has_branch = branch_label.is_some();
-                                                        let branch_text = branch_label.unwrap_or_default();
-                                                        view! {
-                                                            <div class="worktree-group">
-                                                                <div class="worktree-group__head">
-                                                                    <span class="worktree-group__root">{root_label}</span>
-                                                                    {if has_branch {
-                                                                        view! { <span class="worktree-group__branch"><crate::icons::GitBranch />{branch_text}</span> }.into_any()
-                                                                    } else {
-                                                                        view! { <span class="worktree-group__branch worktree-group__branch--hidden"></span> }.into_any()
-                                                                    }}
-                                                                    <span class="worktree-group__count">
-                                                                        {count}
-                                                                    </span>
-                                                                </div>
-                                                                {rows.into_iter().map(|s| session_row(s, daemon, open, current_id, false, None).into_any()).collect::<Vec<_>>()}
-                                                            </div>
-                                                        }.into_any()
-                                                    }));
-                                                }
-                                                // True strays below groups.
-                                                out.extend(flattened.clone().into_iter()
-                                                    .map(|s| session_row(s, daemon, open, current_id, true, Some(s_label.clone())).into_any()));
-                                                out
-                                            } else {
-                                                // Flat list.
-                                                flattened.clone().into_iter()
-                                                    .map(|s| session_row(s, daemon, open, current_id, true, if s_is_project { Some(s_label.clone()) } else { None }).into_any())
-                                                    .collect::<Vec<_>>()
-                                            }}
+                                            }).collect::<Vec<_>>()}
+                                            // Then the sessions that belong to no checkout.
+                                            {
+                                                let list = (skey.clone(), String::new());
+                                                let label = s_is_project.then(|| s_label.clone());
+                                                session_rows(list, flattened.clone(), drawn, move |s| session_row(s, daemon, open, current_id, true, label.clone()).into_any())
+                                            }
                                         </div>
                                     </Show>
                                 </div>
@@ -1380,7 +1305,13 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
 
                 <Show when=is_empty>
                     <div class="sessions-panel__empty">
-                        "No sessions yet — start a chat or create a project."
+                        {move || match list_state.get() {
+                            SessionListState::Loading => "Loading sessions…",
+                            SessionListState::Failed => "Sessions did not load. Trying again…",
+                            SessionListState::Loaded => {
+                                "No sessions yet — start a chat or create a project."
+                            }
+                        }}
                     </div>
                 </Show>
 
@@ -1536,6 +1467,57 @@ fn dot_label(state: &str) -> &'static str {
         "recent" => "Recent activity",
         _ => "Idle",
     }
+}
+
+/// How many rows a list draws until its reader asks for more.
+const FIRST_ROWS: usize = 100;
+
+/// How far each list of the panel is drawn, by the key of its section and, for a
+/// checkout within a project, its root.
+#[derive(Default)]
+struct DrawnRows(HashMap<(String, String), usize>);
+
+impl DrawnRows {
+    fn of(&self, list: &(String, String)) -> usize {
+        self.0.get(list).copied().unwrap_or(FIRST_ROWS)
+    }
+
+    /// As many again, so that the end of a long list is only a few steps away.
+    fn more(&mut self, list: &(String, String)) {
+        let drawn = self.of(list);
+        self.0.insert(list.clone(), drawn * 2);
+    }
+}
+
+/// The rows of one list, newest first. It can hold thousands of sessions, and
+/// each change of the newest one draws the list again, so only the rows that
+/// were asked for are drawn.
+fn session_rows(
+    list: (String, String),
+    sessions: Vec<SessionSummary>,
+    drawn: RwSignal<DrawnRows>,
+    row: impl Fn(SessionSummary) -> AnyView + Clone + Send + Sync + 'static,
+) -> AnyView {
+    let total = sessions.len();
+    let list = StoredValue::new(list);
+    let count = Memo::new(move |_| list.with_value(|list| drawn.with(|drawn| drawn.of(list))));
+    view! {
+        <For
+            each=move || 0..count.get().min(total)
+            key=|index| *index
+            children=move |index| row(sessions[index].clone())
+        />
+        <Show when=move || count.get() < total>
+            <button
+                class="sessions-group__more"
+                type="button"
+                on:click=move |_| drawn.update(|drawn| list.with_value(|list| drawn.more(list)))
+            >
+                "Show more"
+            </button>
+        </Show>
+    }
+    .into_any()
 }
 
 /// One session row rendered in the panel. Extracted to avoid closure-in-view
@@ -1719,6 +1701,19 @@ mod tests {
 
     use super::*;
     use crate::daemon::{OwningProjectRef, WorktreeInfo};
+
+    #[test]
+    fn a_long_list_is_drawn_a_part_at_a_time() {
+        let list = |section: &str, root: &str| (section.to_string(), root.to_string());
+        let mut drawn = DrawnRows::default();
+        assert_eq!(drawn.of(&list("a", "")), 100);
+        drawn.more(&list("a", ""));
+        drawn.more(&list("a", ""));
+        assert_eq!(drawn.of(&list("a", "")), 400);
+        // Every other list stays as it is, the same project's checkouts too.
+        assert_eq!(drawn.of(&list("a", "/w/a")), 100);
+        assert_eq!(drawn.of(&list("b", "")), 100);
+    }
 
     fn project(id: &str, name: &str, workspace_root: &str) -> ProjectInfo {
         ProjectInfo {

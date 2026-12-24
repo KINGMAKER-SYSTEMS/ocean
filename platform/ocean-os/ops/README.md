@@ -813,7 +813,7 @@ on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 | Working directory | neutral directory outside any git repo (`$HOME` by default; override with `OCEAN_DAEMON_CWD`) |
 | Bind address | `127.0.0.1:4780` (binary default; env `OCEAN_BIND` to override) |
 | Env | `OCEAN_YOLO=1` (matches the prior hand-launch) |
-| Logs (stdout+stderr) | `/private/tmp/ocean-daemon.log` |
+| Logs (stdout+stderr) | `~/.local/state/ocean/logs/daemon.log`. launchd opens `/private/tmp/ocean-daemon.log`; the daemon moves its output from there when it starts. |
 
 > The daemon must **never run from the repository root**. Turns carry their own
 > cwd, and the startup guard rejects a repository cwd so an unbound fallback
@@ -840,7 +840,9 @@ on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 > crash, reboot — brings the daemon straight back. `ThrottleInterval=10` bounds a
 > crash loop (a startup-panicking bad binary respawns at most every 10s instead
 > of pinning a core). The health endpoint is for *you* to check liveness
-> (`curl http://127.0.0.1:4780/health`), not for launchd.
+> (`curl http://127.0.0.1:4780/health`), not for launchd. A daemon that hangs
+> without exiting ends itself, so that launchd starts a new one: see
+> "A daemon that hangs" in `docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md`.
 
 ### Install / enable supervision
 
@@ -1125,7 +1127,10 @@ curl -fsS http://127.0.0.1:4780/health && echo
 launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 
 # Tail logs:
-tail -f /private/tmp/ocean-daemon.log
+tail -f ~/.local/state/ocean/logs/daemon.log
+
+# If the daemon does not start, its reason is here:
+tail -n 50 /private/tmp/ocean-daemon.log
 ```
 
 > A `kickstart -k` **drops whatever turn is in flight**. Persisted sessions remain

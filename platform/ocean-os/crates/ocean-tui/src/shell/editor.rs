@@ -5,6 +5,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// "812 B", "11.3 KiB" or "2.0 MiB".
+pub(crate) fn size_label(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub struct EditorTab {
     pub path: PathBuf,
     pub lines: Vec<String>,
@@ -157,16 +168,9 @@ impl EditorTab {
 
     /// Formatted file size string.
     pub fn file_size(&self) -> Option<String> {
-        std::fs::metadata(&self.path).ok().map(|m| {
-            let bytes = m.len();
-            if bytes < 1024 {
-                format!("{bytes} B")
-            } else if bytes < 1024 * 1024 {
-                format!("{:.1} KiB", bytes as f64 / 1024.0)
-            } else {
-                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-            }
-        })
+        std::fs::metadata(&self.path)
+            .ok()
+            .map(|m| size_label(m.len()))
     }
 
     /// Human-readable relative time since last modification.

@@ -17,6 +17,7 @@ pub mod error;
 pub mod fake_tool_provider;
 pub mod progress;
 mod repeat_guard;
+mod request_measure;
 mod round_retry;
 mod step_warnings;
 mod tool_hints;
@@ -38,6 +39,7 @@ pub use fake_tool_provider::{
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
 pub use progress::ToolProgress;
+pub use request_measure::{MessageSizes, RequestMeasure, BYTES_PER_TOKEN};
 pub use tool_hints::closest_names;
 pub use types::{
     tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult, AllowAllPolicy, Concurrency,
