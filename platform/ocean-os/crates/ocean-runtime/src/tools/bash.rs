@@ -261,10 +261,29 @@ struct ProcessTreeGuard {
     leader: Option<i32>,
 }
 
-/// The leaders of the commands that turns wait for at this moment. `None` once
-/// [`kill_running_commands`] was called.
+/// The commands that turns wait for at this moment.
 #[cfg(unix)]
-static RUNNING: Mutex<Option<Vec<i32>>> = Mutex::new(Some(Vec::new()));
+struct Running {
+    leaders: Vec<i32>,
+    /// How many are being started and have no leader here yet.
+    starting: usize,
+    /// Whether [`kill_running_commands`] was called.
+    ending: bool,
+}
+
+/// Never hold this while a command starts: that hangs in a folder on a disk that
+/// does not answer, and every other command would hang with it.
+#[cfg(unix)]
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    leaders: Vec::new(),
+    starting: 0,
+    ending: false,
+});
+
+/// How long [`kill_running_commands`] waits for commands that are being started.
+/// One that takes longer has not run anything yet.
+#[cfg(unix)]
+const START_LIMIT: Duration = Duration::from_secs(1);
 
 /// Kill every command that a turn waits for. This is for a daemon that is about
 /// to end without dropping its turns: the next one takes them for interrupted,
@@ -276,11 +295,18 @@ static RUNNING: Mutex<Option<Vec<i32>>> = Mutex::new(Some(Vec::new()));
 pub fn kill_running_commands() {
     #[cfg(unix)]
     {
-        let running = lock(&RUNNING).take();
-        for leader in running.into_iter().flatten() {
-            drop(ProcessTreeGuard {
-                leader: Some(leader),
-            });
+        lock(&RUNNING).ending = true;
+        let begin = std::time::Instant::now();
+        loop {
+            let (leaders, starting) = {
+                let mut running = lock(&RUNNING);
+                (std::mem::take(&mut running.leaders), running.starting)
+            };
+            kill_commands(leaders);
+            if starting == 0 || begin.elapsed() > START_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -288,7 +314,7 @@ pub fn kill_running_commands() {
 /// Never returns once [`kill_running_commands`] was called.
 async fn stay_if_the_process_ends() {
     #[cfg(unix)]
-    if lock(&RUNNING).is_none() {
+    if lock(&RUNNING).ending {
         std::future::pending::<()>().await;
     }
 }
@@ -303,15 +329,19 @@ impl ProcessTreeGuard {
         #[cfg(unix)]
         {
             lead_session(command);
-            // Held until the command is on the list, or `kill_running_commands`
-            // would miss one that starts at the same moment.
+            {
+                let mut running = lock(&RUNNING);
+                if running.ending {
+                    return Err(std::io::Error::other("the daemon is ending"));
+                }
+                running.starting += 1;
+            }
+            let child = command.spawn();
             let mut running = lock(&RUNNING);
-            let Some(running) = running.as_mut() else {
-                return Err(std::io::Error::other("the daemon is ending"));
-            };
-            let child = command.spawn()?;
+            running.starting -= 1;
+            let child = child?;
             let leader = child.id().and_then(|pid| i32::try_from(pid).ok());
-            running.extend(leader);
+            running.leaders.extend(leader);
             Ok((child, Self { leader }))
         }
     }
@@ -319,9 +349,7 @@ impl ProcessTreeGuard {
     fn disarm(&mut self) {
         #[cfg(unix)]
         if let Some(leader) = self.leader.take() {
-            if let Some(running) = lock(&RUNNING).as_mut() {
-                running.retain(|running| *running != leader);
-            }
+            lock(&RUNNING).leaders.retain(|other| *other != leader);
         }
     }
 
@@ -386,7 +414,10 @@ impl ProcessTreeGuard {
             let filters = async {
                 let mut pause = Duration::from_millis(10);
                 let mut spared = Vec::new();
-                while self.kill_once(Some(&mut spared)) {
+                while self
+                    .leader
+                    .is_some_and(|leader| kill_once(leader, Some(&mut spared)))
+                {
                     sleep(pause).await;
                     pause *= 2;
                 }
@@ -401,61 +432,64 @@ impl ProcessTreeGuard {
         self.kill();
     }
 
-    /// Kill every process of the command. This blocks the thread until they are
-    /// gone: mostly a few milliseconds, and at most about 0.1 seconds.
+    /// Kill every process of the command, as [`kill_commands`] does.
     fn kill(&self) {
         #[cfg(unix)]
-        for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
-            std::thread::sleep(Duration::from_millis(pause));
-            if !self.kill_once(None) {
-                break;
-            }
-        }
+        kill_commands(self.leader.into_iter().collect());
     }
+}
 
-    /// Kill the processes that the command has at this moment. Returns whether
-    /// there were any. If so, look again: a process can start another one until it
-    /// has really ended.
-    ///
-    /// With a list of `spared` processes, pipe filters are added to it and live.
-    /// A filter stays one: when its input has ended, GNU awk opens another.
-    ///
-    /// This must be SIGKILL, and a parent comes before its children: a shell that
-    /// outlives its child, or that handles a signal, goes on with the next
-    /// command. So does `awk` with `system`, so a filter that has a child is no
-    /// filter.
-    #[cfg(unix)]
-    fn kill_once(&self, spared: Option<&mut Vec<i32>>) -> bool {
-        let Some(leader) = self.leader else {
-            return false;
-        };
-        let members = members(leader);
-        let spared = spared.map(|spared| {
-            let filters = members.iter().filter(|member| member.filter);
-            spared.extend(filters.map(|member| member.pid));
-            spared.as_slice()
-        });
-        let spared = spared.unwrap_or_default();
-        let has_child = |pid| members.iter().any(|member| member.parent == pid);
-        let mut targets: Vec<i32> = members
-            .iter()
-            .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
-            .map(|member| member.pid)
-            .collect();
-        if targets.len() == members.len() {
-            // The whole group also has what was started since `members` looked,
-            // and is all there is where the system does not list processes.
-            targets.push(-leader);
+/// Kill every process of the commands with these leaders. This blocks the thread
+/// until they are gone: mostly a few milliseconds, and at most about 0.1 seconds.
+#[cfg(unix)]
+fn kill_commands(mut leaders: Vec<i32>) {
+    for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
+        std::thread::sleep(Duration::from_millis(pause));
+        leaders.retain(|leader| kill_once(*leader, None));
+        if leaders.is_empty() {
+            break;
         }
-        for target in targets {
-            // SAFETY: this call only takes numbers. An id does not belong to
-            // another process yet, because the system gives them out in turn.
-            unsafe {
-                libc::kill(target, libc::SIGKILL);
-            }
-        }
-        !members.is_empty()
     }
+}
+
+/// Kill the processes that the command of `leader` has at this moment. Returns
+/// whether there were any. If so, look again: a process can start another one
+/// until it has really ended.
+///
+/// With a list of `spared` processes, pipe filters are added to it and live. A
+/// filter stays one: when its input has ended, GNU awk opens another.
+///
+/// This must be SIGKILL, and a parent comes before its children: a shell that
+/// outlives its child, or that handles a signal, goes on with the next command.
+/// So does `awk` with `system`, so a filter that has a child is no filter.
+#[cfg(unix)]
+fn kill_once(leader: i32, spared: Option<&mut Vec<i32>>) -> bool {
+    let members = members(leader);
+    let spared = spared.map(|spared| {
+        let filters = members.iter().filter(|member| member.filter);
+        spared.extend(filters.map(|member| member.pid));
+        spared.as_slice()
+    });
+    let spared = spared.unwrap_or_default();
+    let has_child = |pid| members.iter().any(|member| member.parent == pid);
+    let mut targets: Vec<i32> = members
+        .iter()
+        .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
+        .map(|member| member.pid)
+        .collect();
+    if targets.len() == members.len() {
+        // The whole group also has what was started since `members` looked, and
+        // is all there is where the system does not list processes.
+        targets.push(-leader);
+    }
+    for target in targets {
+        // SAFETY: this call only takes numbers. An id does not belong to another
+        // process yet, because the system gives them out in turn.
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+    !members.is_empty()
 }
 
 impl Drop for ProcessTreeGuard {
@@ -835,6 +869,14 @@ impl AgentTool for BashTool {
         })
     }
     async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        let result = self.run_guarded(id, &args).await;
+        stay_if_the_process_ends().await;
+        result
+    }
+}
+
+impl BashTool {
+    async fn run_guarded(&self, id: &str, args: &Value) -> Result<AgentToolResult, String> {
         let launch = match self.guard() {
             Some(guard) => {
                 guard
@@ -843,16 +885,13 @@ impl AgentTool for BashTool {
             }
             None => None,
         };
-        let result = self.run(launch.as_ref(), &args).await;
-        stay_if_the_process_ends().await;
+        let result = self.run(launch.as_ref(), args).await;
         match launch {
             Some(launch) => launch.finish(result),
             None => result,
         }
     }
-}
 
-impl BashTool {
     async fn run(&self, launch: Option<&Launch>, args: &Value) -> Result<AgentToolResult, String> {
         let timeout_ms = args
             .get("timeout_ms")
@@ -1478,6 +1517,62 @@ mod tests {
         let (result, ()) = tokio::join!(call, busy);
         let result = result.unwrap();
         assert_eq!(result.content[0].as_text(), Some("now\nlate\n\n[exit 0]"));
+    }
+
+    /// As in a folder on a disk that does not answer. The test runs again as a
+    /// process of its own, which ends as a daemon does that must not wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_hangs_holds_up_no_other_command_and_not_the_end() {
+        const CHILD: &str = "OCEAN_BASH_HANGING_START";
+        if std::env::var_os(CHILD).is_none() {
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("tools::bash::tests::a_start_that_hangs_holds_up_no_other_command_and_not_the_end")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert_eq!(ended.code(), Some(75));
+            return;
+        }
+
+        use std::os::fd::AsRawFd as _;
+        // Reading ends when this process does.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let pipe = (reader.as_raw_fd(), writer.as_raw_fd());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(async move {
+                let mut command = Command::new("true");
+                // SAFETY: these calls are allowed between fork and exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        let mut byte = 0_u8;
+                        libc::close(pipe.1);
+                        libc::read(pipe.0, (&raw mut byte).cast(), 1);
+                        Ok(())
+                    });
+                }
+                let _ = ProcessTreeGuard::start(&mut command);
+            });
+            while lock(&RUNNING).starting == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            let others = (0..8).map(|_| async {
+                let command = json!({ "command": "echo hi" });
+                BashTool::new().execute("", command).await.unwrap()
+            });
+            let others = timeout(Duration::from_secs(60), futures::future::join_all(others));
+            assert_eq!(others.await.unwrap().len(), 8);
+        });
+        let begin = std::time::Instant::now();
+        kill_running_commands();
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        std::process::exit(75);
     }
 
     /// The thread is busy here from the first look at the shell until its limit.

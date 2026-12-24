@@ -183,6 +183,12 @@ fn file_name(h: &Handoff) -> String {
     )
 }
 
+/// Whether `path` has the name of a handoff, wherever it lies.
+pub fn is_handoff(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with(".handoff.md"))
+}
+
 /// Default handoff directory for a repo: `<repo_root>/.ocean/handoffs`.
 pub fn default_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(".ocean").join("handoffs")
@@ -227,10 +233,7 @@ fn read_all(dir: &Path) -> Result<Vec<(PathBuf, Handoff)>> {
     let mut handoffs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().ends_with(".handoff.md"))
-        {
+        if !is_handoff(&path) {
             continue;
         }
         let text = fs::read_to_string(&path)?;
@@ -323,6 +326,8 @@ The narrative.
         let name = file_name(&h);
         assert!(!name.contains(['/', '\\']));
         assert_eq!(name, "..-x__topic-sub__000000000042-sess-1.handoff.md");
+        assert!(is_handoff(&Path::new("/a").join(name)));
+        assert!(!is_handoff(Path::new("/a/handoff.md")));
     }
 
     #[test]
