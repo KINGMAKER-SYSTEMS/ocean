@@ -681,7 +681,7 @@ target.
   carry it into Agent for direct turns and admitted persistent Room turns.
 - Session behavior lives in `ocean-agent`; route changes must not create a separate session model.
 - `extension_lifecycle.rs` is the metadata-only Stage A lifecycle authority: it owns deterministic source adaptation, synchronous registered-project classification, globally ordered non-blocking publication, bounded correlation, request-scoped exactly-once terminal authority, cleanup, and boot-local count/byte retention. `main.rs` wires only the nine ratified authoritative producers; `session_stopped` remains schema-only. This boundary must not gain process launch, transport, registry mutation, routes, persistence, Observatory coupling, or content-bearing fields.
-- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, routes, CLI or live supervision. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
+- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; startup recovery and the change routes are its only callers. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling, for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns the writer, the change routes and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
 - `GET /v1/extensions` and `GET /v1/extensions/{id}/status` are credential-free
   reads that start and probe nothing. List reads one coherent generation and
   names its `state_revision`; status reads only the supervisor's in-memory
@@ -689,6 +689,16 @@ target.
   by package. Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
+- `POST /v1/extensions/install` and `POST /v1/extensions/{id}/trust`, `/enable`
+  and `/disable` are the only routes that change extensions, and only a terminal
+  on this machine may use them: they need the operator key, a loopback peer, a
+  loopback `Host` and no mark of a relaying proxy. A plain TCP forward leaves none,
+  so behind one only the key decides. `main` serves the router with
+  `into_make_service_with_connect_info` for that; without a known peer they
+  refuse. After a commit the answer waits for the supervisor: 200 when its
+  services are as committed, otherwise 202. `AppState::extension_changes` tracks
+  every change. A client that hangs up does not end one, and
+  `stop_extension_host` waits up to 10 s for them while it stops the services.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve
   the frozen digest encoding, descriptor traversal, and byte/count/depth limits.
   The Unix small-stack regression isolates its worker in a bounded subprocess:
@@ -703,7 +713,33 @@ target.
   Issue #44 owns this two-file reader/devlog repair and synthetic type/replacement
   fixtures. That entry admission repair preserves digest/schema/lock/platform
   behavior and adds no registry writer, marker creation, journal or routes.
-- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
+- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, any other recorded package reset except a disable that leaves another scope on, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
+- One task runs every supervisor pass from one queue, for project and registry
+  changes alike. A pass reports the registry revision it read, also when nothing
+  is enabled there, and replaces only services whose own descriptor or package
+  generation changed: a change to one package never restarts another.
+  `reconcile_registry` brings the services to a committed revision and answers
+  for one package. It records that package's reset (disable, trust, update or
+  remove) before it queues, so disable and enable without a pass in between
+  still end the old activation. The change routes call it after every commit, and
+  after a refusal that shows a registry which no pass has read yet.
+- Every wait of the supervisor has a limit, so no service and no change can block
+  it for good. A pass waits up to `RECONCILE_TIMEOUT` for a registry that a change
+  holds, and up to `STOP_TIMEOUT` for a service that it asked to stop. A service
+  that takes longer stays owned, makes its package incomplete, and is not waited
+  for again. Services listen to a child of the supervisor's cancellation, so a
+  shutdown reaches them while a pass waits; `shutdown` waits up to
+  `SUPERVISOR_SHUTDOWN_TIMEOUT` for the supervisor.
+- `spawn_service` must not use `pre_exec` on macOS. With it, std forks and waits on
+  a status pipe that a service started at the same moment can inherit, and that
+  start then blocks its thread for the other service's whole life.
+- A service owns its package from its spawn until its `CleanupProof` is
+  `Proven`. A task that died, or a cleanup that never succeeds, keeps the package
+  refused for update and remove until the daemon restarts. A pass counts from
+  before its registry read until it ends. The registry writer reads both facts
+  as one `ServiceActivity` snapshot while it holds the exclusive lock, and
+  refuses a running pass with `reconciliation_in_progress`; a package that is
+  stopped then stays stopped until the writer is done.
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
@@ -1512,7 +1548,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `tests/model_load/mesh.rs` — mesh-peer routes, `/api/tags` probe and
   post-probe status and shared local/peer root conflict fixtures → `src/model_load.rs`.
 
-- `src/extension_registry/` — internal A3a local registry transactions, recovery, retention and in-file synthetic fixtures → `src/extension_registry/AGENTS.md`
+- `src/extension_registry/` — everything that changes extensions: the registry transactions, recovery and retention, the change routes, and their fixtures → `src/extension_registry/AGENTS.md`
 - `tests/windows-portability/` — isolated source-inclusion cross-build for the actual Windows registry reader and unsupported supervisor → `tests/windows-portability/AGENTS.md`
 
 - `tests/fixtures/bedrock-room-events/{room-event-actions.json,vendored-from.json}`
