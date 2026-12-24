@@ -24,6 +24,7 @@ use ocean_runtime::capability::{
 };
 use ocean_runtime::tools::read::{MAX_ARTIFACT_RANGE_BYTES, MAX_ARTIFACT_READ_BYTES};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
+use ocean_runtime::ToolFile;
 use serde_json::{json, Value};
 
 fn body(r: &AgentToolResult) -> String {
@@ -795,6 +796,71 @@ async fn registered_text_byte_ranges_survive_restart_and_reconstruct_exactly() {
             "[continue with byte_offset={MAX_ARTIFACT_RANGE_BYTES}]\n"
         )));
     } // Every registry, provider, tool and store handle drops before recreation.
+}
+
+/// Returns two files, beside text of the given length.
+struct FileTool {
+    text: String,
+}
+#[async_trait]
+impl AgentTool for FileTool {
+    fn name(&self) -> &str {
+        "export"
+    }
+    fn description(&self) -> &str {
+        "export"
+    }
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        let file = |name: &str, bytes: &[u8]| ToolFile {
+            name: name.into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: bytes.to_vec(),
+        };
+        Ok(AgentToolResult {
+            files: vec![file("a.bin", b"\0\xff\xfe"), file("b.csv", b"x,y\n1,2\n")],
+            ..AgentToolResult::text(self.text.clone())
+        })
+    }
+}
+#[async_trait]
+impl CapabilityProvider for FileTool {
+    fn id(&self) -> &str {
+        "export"
+    }
+    async fn tools(&self, _ctx: &SessionContext) -> Vec<Arc<dyn AgentTool>> {
+        vec![Arc::new(FileTool {
+            text: self.text.clone(),
+        })]
+    }
+}
+
+#[tokio::test]
+async fn files_beside_a_result_can_be_read_at_the_address_it_names() {
+    // With short text, and with text that is spilled itself.
+    for text in [
+        "exported".to_string(),
+        "line\n".repeat(SPILL_THRESHOLD_BYTES),
+    ] {
+        let registry = CapabilityRegistry::new(vec![
+            Arc::new(BuiltinProvider::default()),
+            Arc::new(FileTool { text }),
+        ]);
+        let ctx = spill_ctx("files");
+        let export = tool_named(&registry, &ctx, "export").await;
+        let result = export.execute("export", json!({})).await.unwrap();
+        assert!(result.files.is_empty());
+        let notice = result.content.last().unwrap().as_text().unwrap();
+        let read = tool_named(&registry, &ctx, "read").await;
+        let expected = [("a.bin", &b"\0\xff\xfe"[..]), ("b.csv", b"x,y\n1,2\n")];
+        assert_eq!(notice.lines().count(), expected.len(), "{notice}");
+        for (line, (name, bytes)) in notice.lines().zip(expected) {
+            assert!(line.contains(name), "{line}");
+            assert_eq!(read_bytes(&read, &spill_path(line)).await, bytes);
+        }
+    }
 }
 
 #[tokio::test]

@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use ocean_protocol::{Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool};
 use serde_json::Value;
 
+use crate::tool_files::ToolFile;
+
 /// Process-wide monotonic id for committed file mutations. Every
 /// [`ToolSideEffect::FileMutation`] carries the value it minted, so a consumer
 /// can tell whether a result it computed for a path still describes the newest
@@ -153,6 +155,9 @@ pub struct AgentToolResult {
     /// The agent loop emits these onto the event bus during
     /// `ToolExecutionEnd` handling.
     pub side_effects: Vec<ToolSideEffect>,
+    /// Files the tool returned beside its content. The registry's spill wrapper
+    /// keeps them as session artifacts and names each address in the content.
+    pub files: Vec<ToolFile>,
     /// Runtime-owned bounded-output metadata (TH02). `None` for an untouched
     /// result. The loop folds it into the live `ToolExecutionEnd.details` under
     /// `meta` and appends its footer to the transcript copy; it is never part
@@ -172,11 +177,7 @@ impl AgentToolResult {
     pub fn text(s: impl Into<String>) -> Self {
         Self {
             content: vec![Content::text(s)],
-            details: Value::Null,
-            terminate: false,
-            side_effects: Vec::new(),
-            output: None,
-            bounded_by_producer: false,
+            ..Default::default()
         }
     }
 
@@ -349,6 +350,18 @@ impl PermissionPolicy for AllowAllPolicy {
     }
 }
 
+/// The limit on one tool call when nothing sets another:
+/// `OCEAN_TOOL_TIMEOUT_SECS`, or 600 seconds.
+pub fn default_tool_timeout() -> std::time::Duration {
+    let raw = std::env::var("OCEAN_TOOL_TIMEOUT_SECS").ok();
+    std::time::Duration::from_secs(
+        raw.as_deref()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(600),
+    )
+}
+
 /// Tool execution trait — analog of `AgentTool.execute` in TS.
 ///
 /// `Any` lets the runtime recognize its own built-in tools (the minimizer M2
@@ -382,13 +395,7 @@ pub trait AgentTool: Send + Sync + Any {
     }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
-        let raw = std::env::var("OCEAN_TOOL_TIMEOUT_SECS").ok();
-        std::time::Duration::from_secs(
-            raw.as_deref()
-                .and_then(|value| value.trim().parse().ok())
-                .filter(|seconds| *seconds > 0)
-                .unwrap_or(600),
-        )
+        default_tool_timeout()
     }
 
     async fn execute(&self, tool_call_id: &str, args: Value) -> Result<AgentToolResult, String>;
@@ -1134,9 +1141,7 @@ mod tests {
             content: vec![Content::text("plain body")],
             details: serde_json::json!({"probe": 1}),
             terminate: true,
-            side_effects: Vec::new(),
-            output: None,
-            bounded_by_producer: false,
+            ..Default::default()
         };
         let wrapped = ToolExecutionResult::plain(raw.clone());
 
