@@ -377,10 +377,25 @@ pub fn resolve(root: &Path, name: &str) -> Result<AgentDef, ResolveError> {
 /// Parse one `agent.toml`. The error is a single line, because callers put it in
 /// a refusal: the line number, what is wrong and, for a misspelled key, the
 /// known key closest to it.
+/// The parser quotes a value that does not fit. An agent file can hold a key for
+/// one of the agent's programs, and this error reaches clients that may not read
+/// the file, so it only says what was expected.
+fn wrong_value(message: &str) -> Option<String> {
+    ["invalid type: ", "invalid value: ", "unknown variant "]
+        .iter()
+        .any(|start| message.starts_with(start))
+        .then(|| match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("wrong value, expected {expected}"),
+            None => "wrong value".to_string(),
+        })
+}
+
 fn parse_config(name: &str, raw: &str) -> Result<AgentConfig, ResolveError> {
     toml::from_str(raw).map_err(|error| {
         let message = error.message();
-        let mut text = misspelled_key(message).unwrap_or_else(|| message.replace('\n', ", "));
+        let mut text = misspelled_key(message)
+            .or_else(|| wrong_value(message))
+            .unwrap_or_else(|| message.replace('\n', ", "));
         if let Some(span) = error.span() {
             let before = raw.bytes().take(span.start);
             let line = 1 + before.filter(|byte| *byte == b'\n').count();
@@ -1134,6 +1149,18 @@ mod tests {
             !text.contains('\n') && !text.contains("placeholder"),
             "{text}"
         );
+        for (line, wanted) in [
+            ("env = \"TOKEN=placeholder\"", "wrong value, expected a map"),
+            (
+                "args = \"placeholder, expected a map\"",
+                "wrong value, expected a sequence",
+            ),
+            ("env = { TOKEN = 31337 }", "wrong value, expected a string"),
+        ] {
+            let raw = format!("[[subprocess_capability]]\ncommand = './serve'\n{line}\n");
+            let text = parse_config("bot", &raw).unwrap_err().to_string();
+            assert_eq!(text, format!("agent \"bot\" agent.toml: line 3: {wanted}"));
+        }
     }
 
     #[test]

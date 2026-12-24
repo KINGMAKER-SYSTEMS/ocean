@@ -30,7 +30,7 @@ Ocean OS is the Cargo workspace at `platform/ocean-os/` (Rust pin `1.97.0` in
 | Built and tested by CI | `ocean-daemon`, `ocean-tui` | `cargo build` plus their full test suites in `Build Ocean`. |
 | Built by CI | `ocean-cli`, `ocean-acp`, `ocean-mcp`, and their transitive dependencies | Includes `ocean-core`, `ocean-protocol`, `ocean-runtime`, `ocean-providers`, `ocean-store`, `ocean-longhouse`, `ocean-call` and the rest of the default members. |
 | Other default members | `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
-| Standalone, not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `ocean-hands`, `xtask` | Compile under workspace commands only. Name them with `-p`. |
+| Not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `ocean-hands`, `xtask` | The first four are built through `ocean-runtime`. Name them with `-p` to run their own tests. |
 
 Surface is the workspace at `apps/ocean-surface/`:
 
