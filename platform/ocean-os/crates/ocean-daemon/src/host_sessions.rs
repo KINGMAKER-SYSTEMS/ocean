@@ -2,9 +2,10 @@
 //! computer this daemon runs on, for a client that lists them next to Ocean's.
 //!
 //! Read-only, from the session files those programs write under `HOME`. A
-//! session's folder is the `cwd` recorded in its file, because the names of the
-//! folders around it cannot be turned back into a path. Codex compresses the
-//! sessions it has not touched for about a week; those are not listed.
+//! session's folder is the one it was last moved to, else the first `cwd`, both
+//! as recorded in its file, because the names of the folders around the file
+//! cannot be turned back into a path. Codex compresses the sessions it has not
+//! touched for about a week; those are not listed.
 //!
 //! A title holds a person's own words. It goes into the answer and nowhere
 //! else: no log line, no error and no Observatory row, and no type here that
@@ -40,9 +41,9 @@ const MAX_SESSIONS: usize = 500;
 const ACTIVE_WINDOW: Duration = Duration::from_secs(90);
 /// How far into a session file its folder and first words are looked for.
 const HEAD_BYTES: u64 = 1024 * 1024;
-/// How much of each end of a session file is searched for the session's name,
-/// which is written when it is given and, by Claude Code, again and again.
-const NAME_BYTES: u64 = 64 * 1024;
+/// How much of each end of a session file is searched for the session's name and
+/// the folder it was moved to. Claude Code writes both again and again.
+const END_BYTES: u64 = 64 * 1024;
 /// The longest line that is read whole. A pasted picture is part of its line.
 const LINE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 70;
@@ -223,11 +224,12 @@ fn read_facts(file: &SessionFile) -> Option<Facts> {
         Program::Codex | Program::Pi => None,
     };
     let mut folder = None;
+    let mut moved_to = None;
     let mut words = None;
     // The last name from each source, in the order in which they count.
     let mut names = [None, None, None];
     let mut read = 0;
-    while read < NAME_BYTES || (read < HEAD_BYTES && (folder.is_none() || words.is_none())) {
+    while read < END_BYTES || (read < HEAD_BYTES && (folder.is_none() || words.is_none())) {
         let Some((length, entry)) = next_entry(&mut lines, LINE_BYTES) else {
             break;
         };
@@ -237,7 +239,7 @@ fn read_facts(file: &SessionFile) -> Option<Facts> {
             Program::Claude | Program::Pi => (&entry, &entry["message"]),
         };
         if let (None, Some(cwd)) = (&folder, facts["cwd"].as_str()) {
-            if is_agentsworld_folder(cwd) || is_unattended(facts) {
+            if is_unattended(facts) {
                 return None;
             }
             folder = Some(cwd.to_owned());
@@ -246,18 +248,20 @@ fn read_facts(file: &SessionFile) -> Option<Facts> {
         if words.is_none() {
             words = typed_words(&entry, message);
         }
-        note_name(&entry, &mut names);
+        note_change(&entry, &mut names, &mut moved_to);
     }
     // The other end of the file. A line cut at its start is not JSON.
-    let tail = read.max(file.size.saturating_sub(NAME_BYTES));
+    let tail = read.max(file.size.saturating_sub(END_BYTES));
     lines.seek(SeekFrom::Start(tail)).ok()?;
-    let mut lines = lines.take(NAME_BYTES);
-    while let Some((_, entry)) = next_entry(&mut lines, NAME_BYTES) {
-        note_name(&entry, &mut names);
+    let mut lines = lines.take(END_BYTES);
+    while let Some((_, entry)) = next_entry(&mut lines, END_BYTES) {
+        note_change(&entry, &mut names, &mut moved_to);
     }
     Some(Facts {
         id: id.filter(|id| is_plain_id(id))?,
-        folder: folder?,
+        folder: moved_to
+            .or(folder)
+            .filter(|folder| !is_agentsworld_folder(folder))?,
         title: names.into_iter().flatten().next().or(words),
     })
 }
@@ -297,14 +301,21 @@ fn is_plain_id(id: &str) -> bool {
             .all(|each| each.is_ascii_alphanumeric() || each == '-' || each == '_')
 }
 
-/// Keep the name in an entry that Claude Code or Pi writes to name its session:
-/// the user's own first, then the program's, then its summary.
-fn note_name(entry: &Value, names: &mut [Option<String>; 3]) {
+/// Keep what an entry that Claude Code or Pi writes about its session changes:
+/// the name (the user's own first, then the program's, then its summary) or the
+/// folder.
+fn note_change(entry: &Value, names: &mut [Option<String>; 3], moved_to: &mut Option<String>) {
     let (source, name) = match entry["type"].as_str() {
         Some("custom-title") => (0, &entry["customTitle"]),
         Some("session_info") => (0, &entry["name"]),
         Some("ai-title") => (1, &entry["aiTitle"]),
         Some("summary") => (2, &entry["summary"]),
+        Some("relocated") => {
+            if let Some(folder) = entry["relocatedCwd"].as_str() {
+                *moved_to = Some(folder.to_owned());
+            }
+            return;
+        }
         _ => return,
     };
     if let Some(name) = name.as_str().and_then(tidy_title) {

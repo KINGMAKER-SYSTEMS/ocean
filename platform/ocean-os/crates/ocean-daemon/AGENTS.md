@@ -412,12 +412,15 @@ target.
   Codex and Pi sessions under the user's home folder, last changed first, at
   most 500 counted after filtering. Files are ordered by their own time, not by
   Codex's dated folders, because a continued session stays in its old folder.
-  The folder comes from the `cwd` in the file, never from a folder name. The
-  title is the user's last name for the session, else the program's, else the
-  first typed words. Claude Code and Pi append names as a session goes on, so
-  both ends of a file are searched for them. A file is read again only when its
-  size or time changed. AgentsWorld's folders, helper sessions and `claude -p`
-  runs are skipped, and so is a session whose id would need quoting in a shell.
+  The folder is the last `relocatedCwd` in the file, else its first `cwd`, and
+  never comes from a folder name: Claude Code moves a session's file along with
+  the session and opens it again only from the new folder or another worktree of
+  the same repository. The title is the user's last name for the session, else
+  the program's, else the first typed words. Names and moves are appended as a
+  session goes on, so both ends of a file are searched for them. A file is read
+  again only when its size or time changed. AgentsWorld's folders, helper
+  sessions and `claude -p` runs are skipped, and so is a session whose id would
+  need quoting in a shell.
   Codex compresses sessions after about a week (`.jsonl.zst`); those are not
   listed. Titles are private: keep them out of logs, errors and the
   Observatory, and do not derive `Debug` on a type that holds one. Only a

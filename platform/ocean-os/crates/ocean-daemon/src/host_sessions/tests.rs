@@ -252,7 +252,7 @@ fn a_title_is_the_given_name_or_the_first_typed_words() {
 fn a_name_is_found_at_both_ends_of_a_long_session() {
     let home = Home::new();
     let filler = json!({"type": "message", "message": {"role": "assistant",
-                        "content": "x".repeat(3 * NAME_BYTES as usize / 2)}});
+                        "content": "x".repeat(3 * END_BYTES as usize / 2)}});
     let name = |name| json!({"type": "session_info", "name": name});
     let title = |later: &[Value]| {
         let mut lines = vec![
@@ -268,6 +268,29 @@ fn a_name_is_found_at_both_ends_of_a_long_session() {
     };
     assert_eq!(title(&[]), "Old");
     assert_eq!(title(&[name("New"), json!({"type": "message"})]), "New");
+}
+
+/// Claude Code moves the file along to the new folder's project and no longer
+/// finds the session from the old one.
+#[test]
+fn a_moved_session_is_listed_in_the_folder_it_was_last_moved_to() {
+    let home = Home::new();
+    let folder = |later: &[Value]| {
+        let mut lines = vec![claude_says("/work/old place", json!("Hang the lamp"))];
+        lines.extend_from_slice(later);
+        home.write(".claude/projects/-work-new-place/c.jsonl", 0, &lines);
+        home.sessions().pop().map(|session| session.folder)
+    };
+    let moved = |to| json!({"type": "relocated", "relocatedCwd": to});
+    let filler = claude_says("/work/old place", json!("x".repeat(END_BYTES as usize)));
+
+    let moves = [moved("/work/hall"), moved("/work/new place")];
+    assert_eq!(folder(&moves).as_deref(), Some("/work/new place"));
+    // A later message from another folder does not move the session.
+    let far = [moved("/work/hall"), filler, moved("/work/new place")];
+    let far = [&far[..], &[claude_says("/work/shed", json!("Look"))]].concat();
+    assert_eq!(folder(&far).as_deref(), Some("/work/new place"));
+    assert_eq!(folder(&[moved("/home/ada/factory/scratch/usage")]), None);
 }
 
 /// Claude Code keeps a pasted picture and the folder on the same line.
