@@ -650,7 +650,7 @@ mod enrichment_tests {
 printf '%s %s\n' "$$" "$1" >> started || exit 1
 IFS= read -r mode < mode
 case "$mode" in
-hang) exec /bin/sleep 30 ;;
+hang) exec /bin/sleep 300 ;;
 large) exec /usr/bin/yes x ;;
 exact) printf 1234; exit 0 ;;
 esac
@@ -728,17 +728,39 @@ esac
         }
     }
 
+    /// Waits up to 30 seconds of real time, a tenth of what a hanging git takes to
+    /// end by itself. Tokio leaves its paused clock alone while a blocking task
+    /// runs, so however slow the machine is, no lookup uses up
+    /// `GIT_ENRICHMENT_TIMEOUT` meanwhile.
     async fn await_condition(mut condition: impl FnMut() -> bool) -> bool {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !condition() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let start = std::time::Instant::now();
+        while !condition() {
+            if start.elapsed() > Duration::from_secs(30) {
+                return false;
             }
-        })
-        .await
-        .is_ok()
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
+                .await
+                .unwrap();
+        }
+        true
     }
 
-    #[tokio::test]
+    /// Lets the paused clock run on only once `lookup` has started its git: it then
+    /// jumps to the end of the time limit.
+    async fn time_out<T>(fixture: &GitFixture, lookup: impl std::future::Future<Output = T>) -> T {
+        let before = fixture.started().len();
+        tokio::pin!(lookup);
+        tokio::select! {
+            _ = &mut lookup => panic!("the lookup ended before its git started"),
+            started = await_condition(|| fixture.started().len() > before) => assert!(started),
+        }
+        let start = tokio::time::Instant::now();
+        let result = lookup.await;
+        assert!(start.elapsed() < 2 * GIT_ENRICHMENT_TIMEOUT);
+        result
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn listing_cancellation_stops_running_and_queued_enrichment() {
         let _guard = crate::tests::process_env_guard_async().await;
         let fixture = GitFixture::new(&["hang"; 8]);
@@ -767,14 +789,17 @@ esac
             .all(|root| !root.join("started").exists()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn listing_keeps_project_order_and_additive_git_fields() {
         let _guard = crate::tests::process_env_guard_async().await;
         let fixture = GitFixture::new(&["normal"; 8]);
         let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
         std::env::set_var("PATH", fixture.root.path());
         let projects = fixture.projects();
-        let output = enrich_projects(&projects).await;
+        let listed = projects.clone();
+        let task = tokio::spawn(async move { enrich_projects(&listed).await });
+        assert!(await_condition(|| task.is_finished()).await);
+        let output = task.await.unwrap();
         assert_eq!(output.len(), projects.len());
         for (value, project) in output.iter().zip(projects) {
             assert_eq!(value["id"], project.id.to_string());
@@ -783,24 +808,25 @@ esac
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn git_timeouts_kill_children_for_every_lookup() {
         let _guard = crate::tests::process_env_guard_async().await;
         let fixture = GitFixture::new(&["hang"]);
         let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
         std::env::set_var("PATH", fixture.root.path());
         let root = &fixture.roots[0];
-        assert!(tokio::time::timeout(
+        let status = tokio::time::timeout(
             GIT_ENRICHMENT_TIMEOUT,
-            bounded_git_output(["status", "--porcelain"], root, GIT_DIRTY_MAX_BYTES)
-        )
-        .await
-        .is_err());
-        assert!(discover_project_worktrees(root.to_str().unwrap())
+            bounded_git_output(["status", "--porcelain"], root, GIT_DIRTY_MAX_BYTES),
+        );
+        assert!(time_out(&fixture, status).await.is_err());
+        let worktrees = discover_project_worktrees(root.to_str().unwrap());
+        assert!(time_out(&fixture, worktrees)
             .await
             .unwrap_err()
             .contains("timed out"));
-        assert!(canonical_git_common_dir(root)
+        let common_dir = canonical_git_common_dir(root);
+        assert!(time_out(&fixture, common_dir)
             .await
             .unwrap_err()
             .contains("timed out"));
@@ -815,7 +841,7 @@ esac
         let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
         std::env::set_var("PATH", fixture.root.path());
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             bounded_git_output(["status"], &fixture.roots[0], 4),
         )
         .await

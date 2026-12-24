@@ -3,7 +3,7 @@
 //!
 //! No mocked daemon and no mocked proxy:
 //! - Starts the REAL `ocean-daemon` binary (`CARGO_BIN_EXE_ocean-daemon`) with
-//!   a disposable state directory on an ephemeral loopback port.
+//!   a disposable state directory on a free loopback port.
 //! - Mounts the REAL `ocean-surface-proxy` production router
 //!   (`ocean_surface_proxy::build_contract_test_app`) on a real loopback TCP
 //!   listener in front of that daemon.
@@ -22,6 +22,8 @@
 //!    verbatim ahead of the live tail.
 //! 4. The product feed stays session-scoped and never uses `?all=1` (checked
 //!    both over the wire through the proxy and against the Surface UI source).
+
+mod loopback;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -530,13 +532,11 @@ async fn real_daemon_behind_real_surface_proxy_resumes_scoped_events_end_to_end(
     });
 
     // 2. Start the REAL `ocean-daemon` binary with a disposable state dir and
-    // ephemeral loopback port.
+    // free loopback port.
     let fixture = tempfile::tempdir().expect("daemon fixture tempdir");
     let root = fixture.path();
     std::fs::create_dir(root.join("config")).expect("create config dir");
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve daemon port");
-    let daemon_addr = reservation.local_addr().unwrap();
-    drop(reservation);
+    let daemon_addr = loopback::free_address();
 
     let member = format!("contract-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));

@@ -1,5 +1,7 @@
 //! Exercise `AgentTurnRequest::max_turns`, stop reason `"max_turns"`, and
 //! truthful model-round reporting against the real `ocean-daemon` binary.
+mod loopback;
+
 use axum::{
     body::Body,
     response::{IntoResponse, Response},
@@ -61,6 +63,9 @@ enum Mode {
     FinishEarly,
 }
 
+/// A turn of 105 rounds can take more than half a minute on a busy machine.
+const TURN_TIMEOUT: Duration = Duration::from_secs(120);
+
 async fn read_turn_finished_sse(
     client: &reqwest::Client,
     base: &str,
@@ -78,7 +83,7 @@ async fn read_turn_finished_sse(
         .unwrap();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(TURN_TIMEOUT, async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.unwrap();
             buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -152,9 +157,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     std::fs::create_dir(root.join("config")).unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = loopback::free_address();
     let member = format!("fixture-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
     command.env_clear();
@@ -193,7 +196,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
     let base = format!("http://{address}");
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(30))
+        .timeout(TURN_TIMEOUT)
         .build()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -342,9 +345,7 @@ async fn prompt_timeout_reports_completed_rounds() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     std::fs::create_dir(root.join("config")).unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = loopback::free_address();
     let member = format!("fixture-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
     command.env_clear();
