@@ -334,10 +334,15 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-Two additional SQLite databases live alongside sessions and the config dir:
+Four SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
+- `memory.sqlite` — what agents remember.
+- `observatory.db` — the recorded events behind the Observatory.
+
+The daemon copies all of this every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -509,6 +514,8 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `problems` lists what needs you as short codes, such as `copy-failed`; see
+  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 

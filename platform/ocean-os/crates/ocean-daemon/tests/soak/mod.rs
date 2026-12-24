@@ -861,6 +861,15 @@ struct DaemonSpec {
 
 impl DaemonSpec {
     fn spawn(&self) -> DaemonProcess {
+        let mut command = self.command();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        DaemonProcess(command.spawn().expect("spawn real ocean-daemon"))
+    }
+
+    fn command(&self) -> Command {
         let root = &self.root;
         let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
         command.env_clear();
@@ -869,38 +878,32 @@ impl DaemonSpec {
                 command.env(key, value);
             }
         }
-        DaemonProcess(
-            command
-                .env("HOME", root)
-                .env("USERPROFILE", root)
-                .env("XDG_CONFIG_HOME", root.join("xdg"))
-                .env("OCEAN_CONFIG_DIR", root.join("config"))
-                .env("OCEAN_AUTH_FILE", root.join("auth.json"))
-                .env("OCEAN_CODEX_AUTH_FILE", root.join("codex-auth.json"))
-                .env("CLAUDE_CONFIG_DIR", root.join("claude"))
-                .env("OCEAN_MEMBER_ID", &self.member)
-                .env("OCEAN_BIND", self.addr.to_string())
-                .env("OCEAN_UNSUPERVISED", "1")
-                .env("OCEAN_LONGHOUSE_MODE", "disabled")
-                .env("OCEAN_MODEL", "glm/glm-5.4")
-                // Never fall back to a real provider.
-                .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
-                .env("OCEAN_YOLO", "1")
-                .env("OCEAN_GLM_API_KEY", "fixture-key")
-                .env("OCEAN_GLM_BASE_URL", &self.provider_url)
-                .env("OCEAN_RETRY_MAX_ATTEMPTS", "3")
-                // A frozen stub must stay silent for the whole classify
-                // deadline, so the daemon's own stall alarms stay out of it.
-                .env("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", "600")
-                .env("OCEAN_PROVIDER_STALL_SECS", "600")
-                .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
-                .current_dir(root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn real ocean-daemon"),
-        )
+        command
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("OCEAN_CONFIG_DIR", root.join("config"))
+            .env("OCEAN_AUTH_FILE", root.join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.join("codex-auth.json"))
+            .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .env("OCEAN_MEMBER_ID", &self.member)
+            .env("OCEAN_BIND", self.addr.to_string())
+            .env("OCEAN_UNSUPERVISED", "1")
+            .env("OCEAN_LONGHOUSE_MODE", "disabled")
+            .env("OCEAN_MODEL", "glm/glm-5.4")
+            // Never fall back to a real provider.
+            .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
+            .env("OCEAN_YOLO", "1")
+            .env("OCEAN_GLM_API_KEY", "fixture-key")
+            .env("OCEAN_GLM_BASE_URL", &self.provider_url)
+            .env("OCEAN_RETRY_MAX_ATTEMPTS", "3")
+            // A frozen stub must stay silent for the whole classify
+            // deadline, so the daemon's own stall alarms stay out of it.
+            .env("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", "600")
+            .env("OCEAN_PROVIDER_STALL_SECS", "600")
+            .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+            .current_dir(root);
+        command
     }
 }
 
@@ -942,6 +945,22 @@ impl DaemonControl {
         let mut process = self.process.lock().unwrap();
         let _ = process.0.kill();
         let _ = process.0.wait();
+    }
+
+    /// `ocean-daemon --copy-now` beside this daemon; returns where the copy is.
+    pub fn copy_now(&self) -> PathBuf {
+        let output = self.spec.command().arg("--copy-now").output();
+        let output = output.expect("run ocean-daemon --copy-now");
+        assert!(output.status.success(), "{output:?}");
+        let copy = String::from_utf8(output.stdout).expect("the path is text");
+        PathBuf::from(copy.trim_end())
+    }
+
+    pub async fn health(&self) -> Value {
+        let request = self.client.get(format!("{}/health", self.base));
+        let response = request.timeout(Duration::from_secs(10)).send().await;
+        let health = response.expect("GET /health").json().await;
+        health.expect("health JSON")
     }
 
     /// Respawn on the same state dir and port, and wait until it serves.

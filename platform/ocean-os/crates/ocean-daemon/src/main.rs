@@ -104,6 +104,8 @@ mod bus;
 mod calls;
 /// HTTP fulfillment adapter for runtime-owned interactive component waits.
 mod component_interaction;
+/// Copies of chats, databases and agents, every 15 minutes and before an update.
+mod copies;
 /// Browser-origin trust policy and global CORS middleware construction.
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
@@ -1028,6 +1030,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // `--copy-now` copies the data, prints where the copy is and exits.
+    if copies::requested(env::args_os().skip(1)) {
+        return copies::copy_now();
+    }
+
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1154,6 +1161,7 @@ async fn main() -> anyhow::Result<()> {
     // Exclude other addresses/config aliases before runtime/store initialization.
     let session_config_dir = ocean_agent::config_dir_from_env();
     acquire_session_store_lock(&session_config_dir)?;
+    copies::refuse_newer_databases()?;
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1431,6 +1439,7 @@ async fn main() -> anyhow::Result<()> {
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
+    tokio::spawn(copies::run(state.shutdown.clone()));
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -2403,6 +2412,10 @@ struct HealthEnvelope {
     /// Additive, and free of paths because this route needs no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete_guard: Option<ocean_runtime::tools::delete_guard::GuardStatus>,
+    /// What needs the operator, as short codes. Additive, and free of paths like
+    /// `delete_guard`.
+    #[serde(default)]
+    problems: Vec<String>,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2501,6 +2514,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
+        problems: copies::problems(),
     })
 }
 

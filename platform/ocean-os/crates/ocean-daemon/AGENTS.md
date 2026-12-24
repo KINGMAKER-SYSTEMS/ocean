@@ -310,6 +310,13 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
+  `ocean_store::snapshot`. Its list in `open` is all that a restore brings back,
+  so a new file or database of the config folder belongs there unless it holds
+  logins or keys. `refuse_newer_databases` runs before anything is written.
+  `problems` in `/health` has short codes, never a path or a name. Verify with
+  `cargo test --locked -p ocean-daemon --test copies`, which restores a real
+  daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -1369,7 +1376,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   endpoint statuses, the file error envelope, capped reads, and the private
   credential names that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`).
+  (`is_private_path`), and the folders whose whole content is private, among
+  them the daemon's config and state folders.
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

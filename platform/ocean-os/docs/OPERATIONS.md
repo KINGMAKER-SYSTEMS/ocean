@@ -482,7 +482,101 @@ fail with `cannot execute binary file`.
   starts, or other machines.
 - It does not stop an agent that sets out to get around it. That needs a
   sandbox.
-- It does not replace backups.
+- It does not replace [copies](#copies).
+
+## Copies
+
+While the daemon runs, it copies Ocean's data every 15 minutes, so a mistake, a
+failed update or a damaged file costs little work. No setting is needed.
+`ocean-daemon --copy-now` makes a copy at once, for example before an update, and
+prints where it is. Run it with the same environment as the daemon, which may
+keep running.
+
+The copies are in `copies/<name of the config folder>-<code>` in Ocean's state
+folder, `$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`. The code stands for
+the path of the config folder, because several daemons can share a state folder.
+Only your account can read the copies.
+
+| Copied | Not copied |
+|---|---|
+| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `operator.key`, `*.pem` and `*.env` |
+| `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Extensions and their settings |
+| `observatory.db`, once a day and with `--copy-now` | The browser profile |
+| `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and the `.git` folder of an agent |
+
+The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
+that stands in a chat or in an agent's own text is copied with it.
+
+- All copies from the last 2 hours are kept, then the last one of each hour for
+  24 hours and the last one of each day for 14 days. What you delete in Ocean can
+  stay in the copies that long.
+- Without a change there is no new copy. `last-check` has the time of the last
+  round, and a line for everything that round could not read.
+- A copy is a folder of gzipped files under their usual names. `list.json.gz`
+  has the size and SHA-256 of what each one unpacks to. A file that did not
+  change is the same file on disk in several copies and takes no more space, so
+  never change anything inside a copy.
+- In a test with 770 MB of data, the first copy took 220 MB and all copies of two
+  weeks together 1.6 GB, almost half of that for `observatory.db`.
+
+### Put a copy back
+
+Stop the daemon first. Move the present folder away; do not delete it, and do not
+unpack a copy over it, because an old `rooms.db-wal` damages another `rooms.db`.
+
+```bash
+ls ~/.local/state/ocean/copies/*       # the highest number is the newest
+copy=~/.local/state/ocean/copies/ocean-rs-<code>/<number>-<time>
+mv ~/.config/ocean-rs ~/ocean-rs-before
+cp -Rp "$copy" ~/.config/ocean-rs
+gunzip -r ~/.config/ocean-rs
+```
+
+Then bring back what a copy leaves out, such as logins, extensions and
+`chrome-profile`, from `~/ocean-rs-before`, and start the daemon. When
+`OCEAN_DB_PATH`, `OCEAN_TITLES_DB_PATH` or `OCEAN_AGENTS_DIR` is set, move that
+item to its place; `room-attachments` belongs beside `rooms.db`.
+
+For a single file, `gunzip -c "$copy/ocean.toml.gz"` prints it.
+
+### Second disk
+
+The copies do not help when the disk itself breaks. To have the newest one on
+another disk as well, name a folder there in `<config_dir>/ocean.toml`, a separate
+one for each Ocean. No restart is needed.
+
+```toml
+[copies]
+second_disk = "/Volumes/Backup/ocean"
+```
+
+Once a day (UTC) the daemon writes `ocean-<date>.tar` there, with its SHA-256 in
+a file beside it, and keeps the newest 14. Until the next day begins, the disk may
+be disconnected. After `tar -xf`, the folder in the file is a copy like the
+others, except for one thing: such a disk may not protect its files, so the keys
+of shared rooms are not in it. After a restore those rooms are there but not
+connected, and need a new invitation. Everything else, such as your chats, can be
+read by whoever has the disk.
+
+On macOS and Linux the daemon refuses a folder on the disk of the system or of
+the data. That is how it notices that the second disk is not connected.
+
+### When a copy fails
+
+`problems` in `/health` then has a code, and the daemon log has the reason. The
+code disappears after the next round that works.
+
+| Code | Meaning |
+|---|---|
+| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
+| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the setting is wrong. |
+
+### Databases from a newer Ocean
+
+`rooms.db`, `memory.sqlite` and `titles.db` carry a version number. A daemon that
+finds a higher one than it knows names the file and does not start, because it
+could damage the data. Start the newer daemon again, or put back a copy from
+before the update.
 
 ## Project instructions
 
@@ -575,10 +669,12 @@ installer and `ops/README.md` are authoritative.
 
 ## Rooms and federation
 
-Rooms are daemon-local by default: a room, its transcript, roster, artifacts
-and attachments live in `rooms.db` beside the config dir (`OCEAN_CONFIG_DIR`,
-else `$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`; `OCEAN_DB_PATH`
-overrides the full path). Federation is what lets a room span daemons: invites,
+Rooms are daemon-local by default: a room, its transcript, roster and artifacts
+live in `rooms.db` in the config dir (`OCEAN_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`; `OCEAN_DB_PATH`
+overrides the full path). The files that people attach are in the folder
+`room-attachments` beside `rooms.db`, which has only their names and sizes.
+Federation is what lets a room span daemons: invites,
 the Bedrock room stream, and the container workspace lane.
 `OCEAN_FEDERATION_URL` enables transport for rooms that already hold a Bedrock
 credential; `OCEAN_FEDERATION_OWNER_TOKEN` separately lets this daemon bootstrap
@@ -877,3 +973,5 @@ hosted lanes.
 - If a turn is active, preserve it or wait for it to drain before deployment.
 - Roll back by rebuilding and deploying a reviewed known-good `main` revision;
   never mix binaries from an uncommitted checkout.
+- If data is lost or damaged, stop the daemon and [put a copy
+  back](#put-a-copy-back).
