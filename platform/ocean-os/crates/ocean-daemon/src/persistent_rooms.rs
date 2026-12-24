@@ -4014,7 +4014,8 @@ fn interrupted_room_result(
     }
 }
 
-fn interrupted_room_result_with_rounds(
+/// The end of a turn that its cancel token stopped.
+fn cancelled_room_result(
     runtime: &ocean_agent::AgentRuntime,
     lease: &ocean_agent::SessionOperationLease,
     request_id: Uuid,
@@ -4022,6 +4023,7 @@ fn interrupted_room_result_with_rounds(
     base_rounds: u32,
 ) -> ocean_core::PromptResponse {
     let mut result = interrupted_room_result(request_id, session_id);
+    result.stop_reason = "cancelled".into();
     result.model_rounds = runtime
         .session_model_rounds_with_lease(lease)
         .unwrap_or(base_rounds)
@@ -4535,7 +4537,7 @@ pub(super) async fn spawn_room_agent_turn(
             result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => Some(result),
         }
         .unwrap_or_else(|| {
-            interrupted_room_result_with_rounds(
+            cancelled_room_result(
                 &state.runtime,
                 &session_lease,
                 request_id,
@@ -12987,7 +12989,7 @@ env = { FIXTURE = "1" }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let detail = state.runtime.session_detail(session).unwrap();
-        assert_eq!(detail.last_turn_error.as_deref(), Some("interrupted"));
+        assert_eq!(detail.last_turn_error.as_deref(), Some("cancelled"));
         let marker = detail.durable_turn.unwrap();
         assert_eq!(marker.request_id, request_id);
         assert!(marker.finished_ms.is_some());
@@ -15864,16 +15866,10 @@ env = { FIXTURE = "1" }
         // so its finalizer still owns the current unfinished request.
         let mut durable =
             DurableTurnGuard::admit(&state.runtime, &lease, &req(request_id, "cancelled")).unwrap();
-        let res = interrupted_room_result_with_rounds(
-            &state.runtime,
-            &lease,
-            request_id,
-            session_id,
-            base,
-        );
+        let res = cancelled_room_result(&state.runtime, &lease, request_id, session_id, base);
         assert_eq!(
             (res.stop_reason.as_str(), res.model_rounds),
-            ("interrupted", 2)
+            ("cancelled", 2)
         );
         durable.finish(&lease, &res);
         let detail = state.runtime.session_detail(core_id).unwrap();
@@ -15883,7 +15879,7 @@ env = { FIXTURE = "1" }
                 detail.last_turn_model_rounds,
                 detail.last_turn_error.as_deref()
             ),
-            (3, Some(2), Some("interrupted"))
+            (3, Some(2), Some("cancelled"))
         );
     }
 
