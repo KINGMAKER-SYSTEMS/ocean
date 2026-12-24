@@ -113,7 +113,7 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
 - [ ] Add end-to-end retained-size and slow-client measurements before changing
       history/event architecture.
 - [ ] Continue process-tree portability work beyond the current Unix
-      process-group guarantee if non-Unix execution becomes supported.
+      session guarantee if non-Unix execution becomes supported.
 
 ## Structure
 

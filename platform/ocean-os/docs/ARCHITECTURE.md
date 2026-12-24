@@ -131,10 +131,13 @@ token so approvals cannot be replayed by an unrelated localhost observer.
 Trusted bypass modes are explicit operator choices; documentation and surfaces
 must never imply a silent allow.
 
-Unix shell commands run in a child-owned process group. Halt/timeout/drop kills
-the ordinary descendant tree before the direct child is reaped. Deliberately
-re-sessioned descendants and non-Unix tree termination are outside that
-contract.
+Each Unix shell command runs in a Unix session of its own, without a controlling
+terminal. Halt/timeout/drop kills the ordinary descendant tree before the direct
+child is reaped. Deliberately re-sessioned descendants and non-Unix tree
+termination are outside that contract. A background process that outlives its
+shell goes on when the call has returned. If it keeps the output open, the call
+returns one second after the shell has ended, and the daemon goes on reading that
+output into a log.
 
 ## Events and retention
 
