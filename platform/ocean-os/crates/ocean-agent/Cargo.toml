@@ -71,3 +71,4 @@ tracing-subscriber.workspace = true
 # Unique per test, dropped on scope exit — no shared process env, no save/restore
 # race under `cargo test`'s parallel threads.
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
