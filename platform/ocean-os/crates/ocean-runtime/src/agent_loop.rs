@@ -2571,38 +2571,57 @@ pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 /// `ToolExecutionEnd` event — only the copy retained in the model transcript is
 /// bounded.
 fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
-    content
-        .into_iter()
-        .map(|c| match c {
-            Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
-                // Truncate at the last char boundary at or before the cap.
-                let mut end = MAX_TOOL_RESULT_BYTES;
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let elided = text.len() - end;
-                let mut truncated = text[..end].to_string();
-                truncated.push_str(&format!(
-                    "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
-                ));
-                Content::Text { text: truncated }
+    let capped = content.into_iter().map(|c| match c {
+        Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
+            // Truncate at the last char boundary at or before the cap.
+            let mut end = MAX_TOOL_RESULT_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
             }
-            Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
-                // Drop the oversized payload from the transcript, leaving a clear
-                // marker. We don't try to re-encode/resize the image here — the
-                // goal is purely to bound the bytes the model re-sends each round.
-                let bytes = data.len();
-                Content::Text {
-                    text: format!(
-                        "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
+            let elided = text.len() - end;
+            let mut truncated = text[..end].to_string();
+            truncated.push_str(&format!(
+                "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
+            ));
+            Content::Text { text: truncated }
+        }
+        Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
+            // Drop the oversized payload from the transcript, leaving a clear
+            // marker. We don't try to re-encode/resize the image here — the
+            // goal is purely to bound the bytes the model re-sends each round.
+            let bytes = data.len();
+            Content::Text {
+                text: format!(
+                    "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
                          {MAX_TOOL_RESULT_IMAGE_BYTES}-byte tool-result image cap; \
                          full image shown in UI]"
-                    ),
-                }
+                ),
             }
-            other => other,
-        })
-        .collect()
+        }
+        other => other,
+    });
+    separate_texts(capped)
+}
+
+/// Put every text of a tool result on a line of its own: most requests hold them
+/// as one text, with nothing between them, and a link would run into the next
+/// word. A text that shows nothing is left out, because Anthropic refuses it.
+fn separate_texts(content: impl Iterator<Item = Content>) -> Vec<Content> {
+    let mut line_is_open = false;
+    let mut separated = Vec::new();
+    for mut part in content {
+        if let Content::Text { text } = &mut part {
+            if text.trim().is_empty() {
+                continue;
+            }
+            if line_is_open && !text.starts_with('\n') {
+                text.insert(0, '\n');
+            }
+            line_is_open = !text.ends_with('\n');
+        }
+        separated.push(part);
+    }
+    separated
 }
 
 /// Append a bounded result's model-visible continuation or recovery footer
@@ -5014,6 +5033,30 @@ mod tests {
         let small = "ok".to_string();
         let capped = cap_tool_content(vec![Content::text(small.clone())]);
         assert_eq!(capped[0].as_text(), Some(small.as_str()));
+    }
+
+    #[test]
+    fn every_text_of_a_tool_result_has_a_line_of_its_own() {
+        let image = |bytes| Content::Image {
+            data: "A".repeat(bytes),
+            mime_type: "image/png".into(),
+        };
+        let kept = cap_tool_content(vec![
+            Content::text("Saved to https://host/shot.png"),
+            image(MAX_TOOL_RESULT_IMAGE_BYTES + 1),
+            Content::text("[link] Report: https://host/r"),
+            Content::text(" \n"),
+            image(8),
+            Content::text("Done\n"),
+            Content::text("[file]"),
+        ]);
+        assert_eq!(kept.len(), 6, "all but the text that shows nothing");
+        let text: String = kept.iter().filter_map(Content::as_text).collect();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "Saved to https://host/shot.png");
+        assert!(lines[1].starts_with("[image omitted: "), "{text}");
+        let rest = ["[link] Report: https://host/r", "Done", "[file]"];
+        assert_eq!(lines[2..], rest);
     }
 
     #[test]
