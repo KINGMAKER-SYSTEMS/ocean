@@ -7,11 +7,14 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 ## Ownership
 
 - The library owns MCP client transports and the runtime capability adapter.
-- `src/provider/brave_search.rs` adapts the configured `brave_web_search` tool
+- `src/servers.rs` holds the configured servers, their connections and their
+  states as one capability provider. `src/tool.rs` is one of their tools,
+  `src/project.rs` the server of a project for one turn.
+- `src/servers/brave_search.rs` adapts the configured `brave_web_search` tool
   to bounded search hits and classifies errors without forwarding diagnostics.
   HTTP connections selected as search recipients refuse redirects. Other MCP
   connections follow them only within the configured origin, and never when the
-  address holds a login.
+  address or a header holds a login.
 - `src/result.rs` maps a `tools/call` result onto Ocean's content model.
 - `src/bin/ocean_mcp.rs` owns the `ocean-mcp serve` stdio bridge and read-only
   `doctor` command. `src/bin/ocean_mcp/tests.rs` checks its daemon projections.
@@ -19,6 +22,22 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 ## Local Contracts
 
+- Each configured server has one task that connects, lists and reconnects after 1
+  second, doubling to 5 minutes. Nothing else opens a connection, and nothing
+  waits for one except `McpServers::tools`, up to 5 seconds and only while a
+  server starts for the first time.
+- A server that is down keeps its tools, with the same text in the same order.
+  Tools are sorted by server and name, since a server may list them differently
+  after a restart. A call to a server that is down says why it did not run.
+- A tool holds its server, not a connection. Each call runs once, on the
+  connection there is at that moment. A connection that is given up lives on
+  until the calls and turns that use it end.
+- A lost program is noticed when its output ends, a lost HTTP server when it
+  turns a call away; listing the tools then shows whether it is really gone. A
+  timeout or a JSON-RPC error is no loss.
+- An entry that cannot work is refused by itself (`McpServerConfig::problem`),
+  without its values in the reason. `headers` may hold only `${NAME}` with a word
+  before it. A server program gets `BASIC_ENV` and the variables in its `env`.
 - A server program's stdin has a writer task of its own, so a server that is
   busy and does not read cannot keep its answers from being taken.
 - An answer has an id and a `result` or an `error`. A server numbers its own
@@ -111,12 +130,13 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 - `cargo test --locked -p ocean-mcp --test http_session` runs the HTTP client
   against a fake server: sessions, version header, event stream, stopped calls,
-  server questions, broken replies and redirects. `--test mcp_e2e` does the same
+  server questions, broken replies, redirects, logins, and slow, lost, refused
+  and changed servers. `--test mcp_e2e` does the same
   for a server program (`fake_server`).
 - `cargo test -p ocean-mcp --test web_search_connect` checks that disabled web search servers are skipped and cross-origin redirects are not followed.
 - `cargo test --locked -p ocean-mcp client::tests` covers raw tool result preservation, request parameters, and expired deadlines using loopback HTTP.
 - `cargo test -p ocean-mcp --test jsonrpc_wire` checks outgoing JSON, error formatting and response ID mismatches.
-- `cargo test -p ocean-mcp provider::` includes direct project connection coverage for pre-cancelled and missing-command launches.
+- `cargo test -p ocean-mcp project::` covers pre-cancelled and missing-command project launches.
 
 - `cargo test --locked -p ocean-mcp`
 - `cargo clippy --locked -p ocean-mcp --all-targets -- -D warnings`

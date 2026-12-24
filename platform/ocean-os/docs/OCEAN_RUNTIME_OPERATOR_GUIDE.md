@@ -323,6 +323,29 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
 
+### Tool servers (MCP)
+
+Each `[[mcp.server]]` entry in `<config_dir>/ocean.toml` connects one server; its tools appear as `mcp__<name>__<tool>`.
+
+```toml
+[[mcp.server]]
+name = "tracker"                                  # ASCII letters, digits and "-"
+url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
+headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
+# env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# timeout_secs = 1800                             # one call; default 600
+# tools = ["get_*"]                               # offer only these
+# deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
+# enabled = false
+```
+
+- Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run.
+- Servers connect side by side in the background. A turn waits up to 5 seconds for one that is still starting. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
+- A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
+- A changed `ocean.toml` counts from the next turn. While the file is not valid, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
+- `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_error"}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`.
+
 ### Session/config directory
 
 `ocean-agent` chooses its config directory from:
@@ -916,6 +939,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 
 # Debug adapter snapshots
 POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required

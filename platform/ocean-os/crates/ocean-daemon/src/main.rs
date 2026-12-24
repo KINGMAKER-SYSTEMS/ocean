@@ -219,6 +219,8 @@ mod room_tools;
 mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+/// Tool servers (MCP) and their states, read-only.
+mod tool_servers;
 mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
@@ -969,6 +971,7 @@ fn app_router(
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route(
             "/v1/settings/yolo",
@@ -2130,6 +2133,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/mcp/servers",
         "POST /v1/debug/{operation}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
@@ -2310,6 +2314,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/mcp/servers",
             "POST /v1/debug/{operation}",
             "GET /v1/settings/yolo",
             "POST /v1/settings/yolo",
@@ -34385,13 +34390,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 165 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads and the tool server list.
         assert_eq!(
             banner.len(),
-            164,
+            165,
             "route baseline changed; review the manifest"
         );
 

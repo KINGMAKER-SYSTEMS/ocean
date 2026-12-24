@@ -11,7 +11,7 @@
 //! load *dynamically* through one seam instead of being hardcoded into the agent.
 //! Adding a new tool source must never mean editing the agent loop or this crate
 //! — the `ocean-mcp` crate, for example, depends on `ocean-runtime` and registers
-//! an `McpProvider`; this crate never depends back on it.
+//! its `McpServers`; this crate never depends back on it.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -332,7 +332,7 @@ pub enum ProviderHealth {
 #[async_trait]
 pub trait CapabilityProvider: Send + Sync {
     /// Stable identifier for this provider, used in diagnostics and dedup
-    /// warnings (e.g. `"builtin"`, `"mcp:linear"`).
+    /// warnings (e.g. `"builtin"`, `"mcp"`).
     fn id(&self) -> &str;
 
     /// Tools this provider offers for the given session context.

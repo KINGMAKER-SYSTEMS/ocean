@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderValue};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
+use crate::backoff::Backoff;
 use crate::client::McpUnavailable;
 use crate::jsonrpc::{parse_frame, Incoming};
 
@@ -256,11 +257,44 @@ fn try_take_line(pending: &mut Vec<u8>) -> Option<Result<String>> {
     Some(String::from_utf8(line).context("MCP server sent invalid UTF-8"))
 }
 
+/// What a server program gets of the daemon's own environment, which holds
+/// secrets. It gets anything else only when its `env` names it.
+const BASIC_ENV: [&str; 28] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    // Windows.
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
 impl StdioTransport {
-    /// Spawn `command` with `args` and `env` (each `(name, value)` set on the
-    /// child only). The parent environment is inherited so the server can see
-    /// PATH etc.; the explicit `env` entries are the secrets resolved by name
-    /// from the daemon's process env — they are NOT logged here.
+    /// Spawn `command` with `args`, a basic environment and `env` (each
+    /// `(name, value)` set on the child only). The explicit `env` entries are the
+    /// secrets resolved by name — they are NOT logged here.
     pub fn spawn(command: &str, args: &[String], env: &[(String, String)]) -> Result<Self> {
         Self::spawn_with_scope(command, args, env, None)
     }
@@ -276,10 +310,17 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .env_clear()
             .kill_on_drop(true);
 
-        if let Some(root) = project {
-            cmd.current_dir(root).env_clear().stderr(Stdio::null());
+        match project {
+            Some(root) => {
+                cmd.current_dir(root).stderr(Stdio::null());
+            }
+            None => {
+                let basic = |name| Some((name, std::env::var_os(name)?));
+                cmd.envs(BASIC_ENV.into_iter().filter_map(basic));
+            }
         }
 
         let mut child = cmd
@@ -411,7 +452,8 @@ impl Transport for StdioTransport {
 /// ## Redirects
 ///
 /// Followed only within the configured origin, and never with a login in the
-/// address: arguments, the session id and the login are for that server alone.
+/// address or in a header: arguments, the session id and the login are for that
+/// server alone.
 ///
 /// ## Session id
 ///
@@ -449,12 +491,6 @@ struct Session {
 /// servers end it at once, and reading to the end keeps the connection usable.
 const ANSWERED_GRACE: Duration = Duration::from_secs(2);
 
-/// Waits between two attempts to open the GET stream: doubling, and starting
-/// over after a stream that held for a while.
-const LISTEN_RETRY_MIN: Duration = Duration::from_secs(1);
-const LISTEN_RETRY_MAX: Duration = Duration::from_secs(300);
-const LISTEN_STEADY: Duration = Duration::from_secs(30);
-
 impl HttpTransport {
     /// Construct a streamable-HTTP transport for `endpoint`. Validates the URL is
     /// non-empty and well-formed; a malformed/empty endpoint is a typed
@@ -464,12 +500,15 @@ impl HttpTransport {
     /// dead endpoint surfaces there as a POST error, which folds into the
     /// provider's unavailable path.
     pub async fn connect(endpoint: &str) -> Result<Self, McpTransportError> {
-        Self::connect_with_redirects(endpoint, true).await
+        Self::open(endpoint, HeaderMap::new(), true)
     }
 
-    pub(crate) async fn connect_with_redirects(
+    /// Connect with `headers` on every request. They hold a login, so then no
+    /// redirect is followed.
+    pub(crate) fn open(
         endpoint: &str,
-        allow_redirects: bool,
+        headers: HeaderMap,
+        follow_redirects: bool,
     ) -> Result<Self, McpTransportError> {
         let endpoint = endpoint.trim().to_string();
         if endpoint.is_empty() {
@@ -496,7 +535,11 @@ impl HttpTransport {
             .map_err(|e| failed(format!("endpoint is not a valid URL: {e}")))?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .redirect(redirect_policy(&url, allow_redirects))
+            .redirect(redirect_policy(
+                &url,
+                follow_redirects && headers.is_empty(),
+            ))
+            .default_headers(headers)
             .build()
             .map_err(|e| failed(format!("could not build HTTP client: {e}")))?;
 
@@ -631,6 +674,12 @@ pub(crate) fn http_failure_status(error: &anyhow::Error) -> Option<i64> {
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body()))
     .then_some(503)
+}
+
+/// Whether this failure says that the server is away or turns Ocean away, and
+/// not that it was slow or disliked one request.
+pub(crate) fn turned_away(error: &anyhow::Error) -> bool {
+    error.is::<reqwest::Error>() || http_failure_status(error).is_some()
 }
 
 impl HttpPoster {
@@ -792,7 +841,7 @@ impl HttpPoster {
     /// request then finds that out for itself.
     async fn listen(&self) {
         let mut last_event = None;
-        let mut wait = LISTEN_RETRY_MIN;
+        let mut backoff = Backoff::default();
         loop {
             let opened = Instant::now();
             match self.listen_once(&mut last_event).await {
@@ -802,11 +851,7 @@ impl HttpPoster {
                     tracing::debug!(error = %format!("{error:#}"), "MCP event stream broke off")
                 }
             }
-            if opened.elapsed() >= LISTEN_STEADY {
-                wait = LISTEN_RETRY_MIN;
-            }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(LISTEN_RETRY_MAX);
+            tokio::time::sleep(backoff.next(opened.elapsed())).await;
         }
     }
 

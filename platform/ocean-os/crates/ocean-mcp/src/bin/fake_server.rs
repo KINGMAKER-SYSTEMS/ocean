@@ -16,9 +16,12 @@
 //! - `ask` and `ping_back` put a request of the server's own to the client, under
 //!   the id of the call, and answer the call with what the client replied.
 //! - `hang` never answers; `cancelled` lists the requests the client gave up.
+//! - `exit` ends the program in the middle of the call.
+//! - `environment` lists the names of the variables the program was given.
 //! - `structured` returns `structuredContent` only, `clip` a sound file.
 //!
-//! The first argument, if any, is the protocol version to answer with.
+//! The first argument, if any, is the protocol version to answer with. If the
+//! variable `FAKE_SERVER_LOG` names a file, each tool call adds a line to it.
 //!
 //! Built as a test binary; the integration test resolves its path via
 //! `env!("CARGO_BIN_EXE_fake_server")` and spawns it as the MCP child.
@@ -41,6 +44,16 @@ fn main() {
 
     let version = std::env::args().nth(1);
     let version = version.as_deref().unwrap_or("2025-06-18");
+
+    let mut log = std::env::var_os("FAKE_SERVER_LOG")
+        .map(|path| {
+            std::fs::File::options()
+                .append(true)
+                .create(true)
+                .open(path)
+        })
+        .transpose()
+        .unwrap();
 
     // The call that waits for the client's reply to a request of ours.
     let mut asking = None;
@@ -68,6 +81,12 @@ fn main() {
         };
 
         let tool = msg["params"]["name"].as_str().unwrap_or("");
+        if let Some(log) = log.as_mut().filter(|_| !tool.is_empty()) {
+            writeln!(log, "{tool}").unwrap();
+        }
+        if tool == "exit" {
+            return;
+        }
         let ask = match tool {
             "ask" => Some("elicitation/create"),
             "ping_back" => Some("ping"),
@@ -150,6 +169,8 @@ fn main() {
                     "cancelled",
                     "structured",
                     "clip",
+                    "exit",
+                    "environment",
                 ] {
                     tools.push(serde_json::json!({
                         "name": name,
@@ -229,6 +250,15 @@ fn main() {
                         "content": [],
                         "structuredContent": { "requests": cancelled }
                     }),
+                    "environment" => {
+                        let names: Vec<_> = std::env::vars_os()
+                            .map(|(name, _)| name.to_string_lossy().into_owned())
+                            .collect();
+                        serde_json::json!({
+                            "content": [],
+                            "structuredContent": { "names": names }
+                        })
+                    }
                     "structured" => serde_json::json!({
                         "content": [],
                         "structuredContent": { "answer": 42 }

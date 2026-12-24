@@ -19,17 +19,22 @@
 //! - [`client`] — [`McpClient`](client::McpClient): lifecycle, discovery, calls
 //! - [`result`] — [`McpCallResult`](result::McpCallResult): what a call returned
 //! - [`config`] — [`McpServerConfig`](config::McpServerConfig) for `[[mcp.server]]`
-//! - [`provider`] — [`McpProvider`](provider::McpProvider): the registry adapter
+//! - [`servers`] — [`McpServers`](servers::McpServers): the configured servers,
+//!   their connections and their state, as one capability provider
+//! - [`project`] — a server that a project brings along, for one turn
 
+mod backoff;
 pub mod client;
 pub mod config;
 pub mod jsonrpc;
-pub mod provider;
+pub mod project;
 pub mod result;
+pub mod servers;
+mod tool;
 pub mod transport;
 
 pub use client::{McpClient, McpToolDef, PROTOCOL_VERSION};
 pub use config::{McpServerConfig, McpTransportKind};
-pub use provider::McpProvider;
 pub use result::McpCallResult;
+pub use servers::{McpServers, ServerStatus};
 pub use transport::{HttpTransport, McpTransportError, StdioTransport, Transport};

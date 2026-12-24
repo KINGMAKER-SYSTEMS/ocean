@@ -7,12 +7,13 @@
 //! mock HTTP MCP server, proving an `http`-typed config actually yields tools.
 
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use ocean_mcp::{McpClient, McpProvider, McpServerConfig, McpTransportKind, StdioTransport};
+use ocean_mcp::{McpClient, McpServerConfig, McpServers, McpTransportKind, StdioTransport};
 use ocean_protocol::Content;
 use ocean_runtime::capability::{
-    CapabilityProvider, CapabilityRegistry, ProviderHealth, SessionContext, SharedTool,
+    CapabilityProvider, CapabilityRegistry, SessionContext, SharedTool,
 };
 use ocean_runtime::BuiltinProvider;
 use serde_json::json;
@@ -25,24 +26,23 @@ fn fake_server_path() -> String {
 fn server_cfg() -> McpServerConfig {
     McpServerConfig {
         name: "fake".into(),
-        transport: McpTransportKind::Stdio,
         command: Some(fake_server_path()),
-        args: vec![],
-        env: vec![],
-        timeout_secs: None,
-        enabled: true,
+        ..Default::default()
     }
+}
+
+fn servers(cfg: &McpServerConfig) -> McpServers {
+    let servers = McpServers::new(|_| None);
+    servers.apply(vec![cfg.clone()]);
+    servers
 }
 
 #[tokio::test]
 async fn connects_lists_and_namespaces_tools() {
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .expect("connect should succeed (config is valid)");
-
-    assert_eq!(provider.health().await, ProviderHealth::Ready);
+    let provider = servers(&server_cfg());
 
     let tools = provider.tools(&SessionContext::default()).await;
+    assert_eq!(provider.status()[0].state, "ready");
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     assert!(
         names.contains(&"mcp__fake__echo"),
@@ -63,9 +63,7 @@ async fn connects_lists_and_namespaces_tools() {
 
 #[tokio::test]
 async fn calls_a_tool_and_gets_result() {
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&server_cfg());
     let tools = provider.tools(&SessionContext::default()).await;
     let echo = tools
         .iter()
@@ -82,9 +80,7 @@ async fn calls_a_tool_and_gets_result() {
 
 #[tokio::test]
 async fn tool_execution_error_surfaces_as_err() {
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&server_cfg());
     let tools = provider.tools(&SessionContext::default()).await;
     let boom = tools
         .iter()
@@ -100,21 +96,20 @@ async fn bad_command_is_non_fatal_and_contributes_no_tools() {
     let mut cfg = server_cfg();
     cfg.command = Some("this-binary-does-not-exist-ocean".into());
 
-    // connect must NOT error for a server-side/spawn failure.
-    let provider = McpProvider::connect(&cfg, |_| None, Duration::from_secs(5))
-        .await
-        .expect("a broken server must not fail the whole connect");
-    assert_eq!(provider.health().await, ProviderHealth::Unavailable);
+    let provider = servers(&cfg);
     assert!(provider.tools(&SessionContext::default()).await.is_empty());
+    let status = &provider.status()[0];
+    assert_eq!(status.state, "down");
+    let reason = status.reason.as_deref().unwrap();
+    assert!(reason.contains("could not be started"), "{reason}");
+    assert!(status.next_try_in_secs.is_some());
 }
 
 #[tokio::test]
 async fn image_result_reaches_caller_as_image_content() {
     // OCEAN-48: an MCP `image` result block must arrive as Content::Image, not a
     // dropped placeholder.
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&server_cfg());
     let tools = provider.tools(&SessionContext::default()).await;
     let shot = tools
         .iter()
@@ -143,9 +138,7 @@ async fn image_result_reaches_caller_as_image_content() {
 async fn list_changed_refreshes_cached_tools() {
     // OCEAN-32: after a tools/list_changed notification, the provider's cached
     // tool snapshot must pick up the server's new tool via background re-fetch.
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&server_cfg());
 
     let before = provider.tools(&SessionContext::default()).await;
     assert!(
@@ -184,9 +177,7 @@ async fn list_changed_refresh_retries_then_updates_when_relist_is_flaky() {
     // watcher must retry with bounded backoff and STILL end up with a fresh
     // snapshot — not get stranded on the stale tool table. `grow_flaky` announces
     // the change but fails the next two `tools/list` calls before succeeding.
-    let provider = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&server_cfg());
 
     let before = provider.tools(&SessionContext::default()).await;
     assert!(
@@ -203,10 +194,10 @@ async fn list_changed_refresh_retries_then_updates_when_relist_is_flaky() {
         .await
         .unwrap();
 
-    // First two re-list attempts fail; the watcher backs off (~200ms + ~400ms)
-    // and the third succeeds. Poll generously past that window.
+    // First two re-list attempts fail; the watcher waits 1 and 2 seconds and the
+    // third succeeds. Poll generously past that window.
     let mut found = false;
-    for _ in 0..100 {
+    for _ in 0..500 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let now = provider.tools(&SessionContext::default()).await;
         if now.iter().any(|t| t.name() == "mcp__fake__grown") {
@@ -224,9 +215,7 @@ async fn list_changed_refresh_retries_then_updates_when_relist_is_flaky() {
 async fn registry_merges_builtins_with_live_mcp_server() {
     // The real payoff: built-ins + a live MCP server, flattened through the
     // same registry, with MCP tools namespaced and built-ins intact.
-    let mcp = McpProvider::connect(&server_cfg(), |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let mcp = servers(&server_cfg());
     let registry = CapabilityRegistry::new(vec![Arc::new(BuiltinProvider::new()), Arc::new(mcp)]);
 
     let tools = registry.tools_for_session(&SessionContext::default()).await;
@@ -245,9 +234,7 @@ async fn registry_merges_builtins_with_live_mcp_server() {
 }
 
 async fn fake_tool(cfg: &McpServerConfig, name: &str) -> SharedTool {
-    let provider = McpProvider::connect(cfg, |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(cfg);
     let tools = provider.tools(&SessionContext::default()).await;
     let name = format!("mcp__fake__{name}");
     tools.into_iter().find(|tool| tool.name() == name).unwrap()
@@ -295,9 +282,7 @@ async fn structured_data_and_files_reach_the_caller() {
 async fn the_server_hears_of_a_call_that_was_stopped_or_ran_out_of_time() {
     let mut cfg = server_cfg();
     cfg.timeout_secs = NonZeroU32::new(1);
-    let provider = McpProvider::connect(&cfg, |_| None, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let provider = servers(&cfg);
     let tools = provider.tools(&SessionContext::default()).await;
     let find = |name: &str| tools.iter().find(|tool| tool.name() == name).unwrap();
     let hang = find("mcp__fake__hang");
@@ -332,10 +317,103 @@ async fn an_older_server_works_and_an_unknown_version_is_refused_by_name() {
     assert!(error.contains("2025-06-18, 2025-03-26"), "{error}");
 }
 
+fn described(tools: &[SharedTool]) -> Vec<String> {
+    let describe = |t: &SharedTool| format!("{} {} {}", t.name(), t.description(), t.parameters());
+    tools.iter().map(describe).collect()
+}
+
+async fn wait_for_state(servers: &McpServers, state: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while servers.status()[0].state != state {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never {state}: {servers:?}"));
+}
+
+#[tokio::test]
+async fn a_server_that_dies_keeps_its_tools_says_why_and_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    // While this is set the program ends as soon as it starts: its log file is
+    // a folder.
+    let broken = Arc::new(AtomicBool::new(false));
+    let path = {
+        let (dir, log, broken) = (dir.path().to_owned(), log.clone(), broken.clone());
+        move || {
+            if broken.load(SeqCst) {
+                dir.clone()
+            } else {
+                log.clone()
+            }
+        }
+    };
+    let servers = McpServers::new(move |name| {
+        (name == "FAKE_SERVER_LOG").then(|| path().display().to_string())
+    });
+    let mut cfg = server_cfg();
+    cfg.env = vec!["FAKE_SERVER_LOG".into()];
+    servers.apply(vec![cfg]);
+    let before = servers.tools(&SessionContext::default()).await;
+    let find = |name: &str| before.iter().find(|tool| tool.name() == name).unwrap();
+    let (exit, echo) = (find("mcp__fake__exit"), find("mcp__fake__echo"));
+
+    broken.store(true, SeqCst);
+    let error = exit.execute("call", json!({})).await.unwrap_err();
+    assert!(error.contains("closed the connection"), "{error}");
+    wait_for_state(&servers, "down").await;
+
+    let status = servers.status().remove(0);
+    let reason = status.reason.unwrap();
+    assert!(reason.contains("closed the connection"), "{reason}");
+    let while_down = servers.tools(&SessionContext::default()).await;
+    assert_eq!(described(&while_down), described(&before));
+    let error = echo.execute("call", json!({})).await.unwrap_err();
+    assert!(
+        error.starts_with("This call did not run: the tool server `fake` is down."),
+        "{error}"
+    );
+    assert!(error.contains("closed the connection"), "{error}");
+
+    broken.store(false, SeqCst);
+    wait_for_state(&servers, "ready").await;
+    // The tool a turn already holds works again.
+    let hello = json!({ "message": "hello" });
+    let result = echo.execute("call", hello).await.unwrap();
+    assert_eq!(result.content[0].as_text(), Some("echo: hello"));
+    let after = servers.tools(&SessionContext::default()).await;
+    assert_eq!(described(&after), described(&before));
+
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "exit\necho\n",
+        "no call ran twice, and the refused one never"
+    );
+}
+
+#[tokio::test]
+async fn a_server_program_gets_a_basic_environment_and_the_variables_it_names() {
+    // Cargo gives this test variables of its own, as the daemon has secrets.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let mut cfg = server_cfg();
+    cfg.env = vec!["NAMED".into(), "WITHOUT_VALUE".into()];
+    let servers = McpServers::new(|name| (name == "NAMED").then(|| "value".into()));
+    servers.apply(vec![cfg]);
+    let tools = servers.tools(&SessionContext::default()).await;
+    let environment = tools.iter().find(|t| t.name() == "mcp__fake__environment");
+    let names: serde_json::Value =
+        serde_json::from_str(&text_of(environment.unwrap()).await).unwrap();
+    let names = names["names"].as_array().unwrap();
+    assert!(names.contains(&json!("NAMED")) && names.contains(&json!("PATH")));
+    let foreign = |name: &&serde_json::Value| name.as_str().unwrap().starts_with("CARGO");
+    assert_eq!(names.iter().find(foreign), None);
+}
+
 /// OCEAN-166: an `http`-transport server must actually contribute its tools, not
-/// silently yield none. This drives `McpProvider::connect` against a mock
-/// streamable-HTTP MCP server (a raw TCP listener replying with `application/json`
-/// JSON-RPC) and asserts the provider comes up `Ready` with namespaced tools.
+/// silently yield none. This drives `McpServers` against a mock streamable-HTTP
+/// MCP server (a raw TCP listener replying with `application/json` JSON-RPC) and
+/// asserts the server comes up `ready` with namespaced tools.
 #[tokio::test]
 async fn http_transport_provider_yields_tools() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -412,23 +490,13 @@ async fn http_transport_provider_yields_tools() {
         name: "remote".into(),
         transport: McpTransportKind::Http,
         command: Some(format!("http://{addr}/mcp")),
-        args: vec![],
-        env: vec![],
-        timeout_secs: None,
-        enabled: true,
+        ..Default::default()
     };
 
-    let provider = McpProvider::connect(&cfg, |_| None, Duration::from_secs(10))
-        .await
-        .expect("http connect should succeed against a reachable endpoint");
-
-    assert_eq!(
-        provider.health().await,
-        ProviderHealth::Ready,
-        "an http server that lists tools must be Ready, not silently toolless"
-    );
+    let provider = servers(&cfg);
 
     let tools = provider.tools(&SessionContext::default()).await;
+    assert_eq!(provider.status()[0].state, "ready");
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     assert!(
         names.contains(&"mcp__remote__ping"),

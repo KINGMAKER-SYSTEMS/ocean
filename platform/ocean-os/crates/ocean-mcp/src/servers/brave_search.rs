@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
-use super::McpProvider;
+use super::{McpServers, State, Status};
 use crate::{client::McpUnavailable, jsonrpc::RpcError, transport::http_failure_status};
 
 const REMOTE_TOOL: &str = "brave_web_search";
@@ -29,20 +29,36 @@ pub struct BraveSearchHit {
     citation: SourceCitation,
 }
 
-impl McpProvider {
+impl McpServers {
+    /// Search with the server named `server`, waiting for it if it is still
+    /// starting. Never repeated: the query may have been sent.
     pub async fn brave_web_search(
         &self,
+        server: &str,
         query: &str,
         count: usize,
         deadline: Instant,
     ) -> Result<Vec<BraveSearchHit>, BraveSearchError> {
-        let client = timeout_at(deadline, self.tools.read())
-            .await
-            .map_err(|_| BraveSearchError::Unavailable)?
-            .iter()
-            .find(|tool| tool.remote_name == REMOTE_TOOL)
-            .map(|tool| tool.client.clone())
-            .ok_or(self.search_connection_error)?;
+        let mut state = self.state(server).ok_or(BraveSearchError::Rejected)?;
+        let client = {
+            let state = timeout_at(deadline, state.wait_for(State::is_settled))
+                .await
+                .map_err(|_| BraveSearchError::Unavailable)?
+                .map_err(|_| BraveSearchError::Unavailable)?;
+            match &state.status {
+                Status::Ready(client)
+                    if state
+                        .tools
+                        .iter()
+                        .any(|tool| tool.remote_name == REMOTE_TOOL) =>
+                {
+                    client.clone()
+                }
+                Status::Down { error, .. } => return Err(classify_mcp_error(error)),
+                Status::NeedsSignIn | Status::Off => return Err(BraveSearchError::Rejected),
+                Status::Starting | Status::Ready(_) => return Err(BraveSearchError::Unavailable),
+            }
+        };
         let response = client
             .call_raw_tool(
                 REMOTE_TOOL,
@@ -55,7 +71,7 @@ impl McpProvider {
     }
 }
 
-pub(super) fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
+fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
     if error.is::<McpUnavailable>() {
         return BraveSearchError::Unavailable;
     }

@@ -22,7 +22,7 @@ the single hardcoded seam. That call is now
 ocean-runtime  (capability.rs)  ── defines the seam: CapabilityProvider, CapabilityRegistry, BuiltinProvider
       ▲
       │ depends up (never down)
-ocean-mcp      ── implements CapabilityProvider for MCP servers (transport, jsonrpc, client, config, provider)
+ocean-mcp      ── implements CapabilityProvider for MCP servers (transport, jsonrpc, client, config, servers)
       ▲
       │
 ocean-agent    (config.rs)      ── loads ocean.toml, assembles the registry, holds it on AgentRuntime
@@ -44,7 +44,7 @@ pub struct SessionContext { pub cwd: PathBuf, pub session_id: Option<String> }
 
 #[async_trait]
 pub trait CapabilityProvider: Send + Sync {
-    fn id(&self) -> &str;                                   // "builtin", "mcp:linear"
+    fn id(&self) -> &str;                                   // "builtin", "mcp"
     async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool>;
     async fn health(&self) -> ProviderHealth { ProviderHealth::Ready }
 }
@@ -68,9 +68,9 @@ impl CapabilityRegistry {
   context type.
 - **Caching is the provider's job, not the registry's.** The registry is a pure
   flattener with no notion of invalidation. `tools()` must be cheap (runs once
-  per turn). Built-ins clone an `Arc` vec; an MCP provider caches its discovered
-  list at connect time and serves the snapshot — a turn never blocks on a live
-  handshake.
+  per turn). Built-ins clone an `Arc` vec; the MCP provider serves the last list
+  of each server. A turn waits for a handshake only while a server starts for
+  the first time, and at most 5 seconds.
 - **Snapshot per turn.** `tools_for_session` runs once at turn start; the owned
   `Vec` goes to `run_agent`. Tools are not live-mutable within a turn.
 - **Collisions: first-wins + `tracing::warn!`, never a hard error.** Built-ins
@@ -92,17 +92,17 @@ impl CapabilityRegistry {
   `nextCursor` pagination) → `tools/call`. Server-initiated notifications are
   logged and skipped. Per-request timeout (default 30s) so a hung server can't
   block forever.
-- **Each server → one `McpProvider`** (id `mcp:<name>`). Its tools are exposed
-  namespaced `mcp__<name>__<tool>`, each an `AgentTool` that forwards `execute`
-  to the live server through a `Mutex`-guarded `McpClient`. MCP tools
+- **One provider, `McpServers` (id `mcp`), for all servers**, sorted by name.
+  Tools are exposed namespaced `mcp__<name>__<tool>`, each an `AgentTool` that
+  forwards `execute` to the server's present connection. MCP tools
   `requires_permission() == true` (same gate as bash/write/edit). A tool result
   with `isError: true` becomes an `Err` so the model can react.
-- **Discovery: once, at startup, timed, non-fatal.** `McpProvider::connect`
-  spawns + handshakes + lists under a 10s overall deadline. A server that fails
-  to start, times out, or has missing secrets yields an empty provider
-  (`ProviderHealth::Unavailable`) and contributes no tools — it never wedges
-  startup or a turn. `connect` returns `Err` only for an unusable *config*
-  (stdio with no command).
+- **Each server has a task of its own** that connects (30 s limit), keeps the
+  tool list fresh and connects again after a loss: after 1 second, doubling to 5
+  minutes. So a slow or dead server holds up neither the daemon nor the others.
+- **A server that is down keeps its tools**, because the list is part of the
+  cached prompt. A call then gives the reason and does not run. A call that was
+  under way when the connection ended is never repeated.
 
 ## Config (`ocean-agent::config` → `<config_dir>/ocean.toml`)
 
@@ -121,10 +121,13 @@ and injects the value into the child. The manifest never holds a secret;
 "missing env var" warning), and the daemon logs only the *count* of `tools.env`
 keys loaded.
 
-**Server names are validated at load.** `DaemonConfig::validate` rejects
-duplicate names and names containing `__` or non-`[A-Za-z0-9-]` chars — both
-would make the `mcp__<name>__<tool>` namespace ambiguous and silently drop
-tools. Surfaced at load (actionable) instead of as a confusing runtime warning.
+**A bad entry is refused by itself.** Two servers with one name, and names
+containing `__` or non-`[A-Za-z0-9-]` chars, would make the
+`mcp__<name>__<tool>` namespace ambiguous. `McpServers` lists such a server as
+down with the reason; the other servers and settings are not affected.
+
+**Changes count from the next turn.** Each turn reads `ocean.toml` and applies
+the entries. A server whose entry is unchanged keeps its connection.
 
 ## Hardening (post-review)
 
@@ -134,7 +137,7 @@ all covered by tests:
 - **Bounded reads.** `StdioTransport::recv` caps a single message at 16 MB
   (`MAX_MESSAGE_BYTES`) so a buggy/hostile `npx` server can't OOM the daemon with
   one newline-less line. Over-cap → connection error, folded into the provider's
-  unavailable path.
+  reconnect path.
 - **Whole-request timeout.** `McpClient::request` uses an absolute `timeout_at`
   deadline, not a per-line timeout — a server dripping notifications under the
   per-line bound can no longer stall a call indefinitely. And `connect` no longer
@@ -163,7 +166,7 @@ agree with the dispatch map. Don't re-add dedup inside `run_agent`.
 |---|---|
 | `ocean-runtime/src/capability.rs` | **new** — trait, registry, `BuiltinProvider`, `SessionContext`, tests |
 | `ocean-runtime/src/lib.rs` | `pub mod capability;` + re-exports |
-| `ocean-mcp/` | **new crate** — `jsonrpc`, `transport`, `client`, `config`, `provider` + e2e test w/ a live fake server |
+| `ocean-mcp/` | **new crate** — `jsonrpc`, `transport`, `client`, `config`, `servers` + e2e test w/ a live fake server |
 | `ocean-agent/src/config.rs` | **new** — `DaemonConfig` from `ocean.toml`, `[[mcp.server]]` |
 | `ocean-agent/src/lib.rs` | `AgentRuntime` holds `Arc<CapabilityRegistry>`; `from_env` = built-ins, `with_extensions().await` connects MCP; `run_prompt` calls `tools_for_session` |
 | `ocean-daemon/src/main.rs` | `from_env()?.with_extensions().await` (also collapsed a latent double-construction) |

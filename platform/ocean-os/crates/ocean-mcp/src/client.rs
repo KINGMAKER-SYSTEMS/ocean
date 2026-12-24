@@ -54,12 +54,12 @@ use anyhow::{anyhow, Context, Result};
 use ocean_protocol::Content;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{error::Elapsed, sleep_until, timeout, timeout_at, Duration, Instant};
 
 use crate::jsonrpc::{parse_frame, Incoming, Notification, Request, JSONRPC_VERSION};
 use crate::result::{token, McpCallResult};
-use crate::transport::{SessionEnded, Transport};
+use crate::transport::{turned_away, SessionEnded, Transport};
 
 /// The MCP method a server sends to announce its tool list changed. Receiving
 /// this invalidates the provider's cached tool snapshot (OCEAN-32).
@@ -170,10 +170,12 @@ pub struct McpClient {
     /// can't make a caller wait forever. The spec requires senders to time out
     /// rather than hang.
     request_timeout: Duration,
-    /// Notified whenever a `tools/list_changed` notification is observed by the
-    /// I/O task. The provider waits on this to trigger a background re-fetch +
-    /// atomic swap of its cached tool list (OCEAN-32).
+    /// Notified when the tools should be listed again: the server announced a
+    /// change (OCEAN-32), has a new session, or turned a call away. Listing is
+    /// safe to do at any time, so it also shows whether the server is still there.
     tools_changed: Arc<Notify>,
+    /// Why the connection ended, once it has.
+    closed: watch::Receiver<Option<String>>,
     /// The name given to `initialize`, for opening another session.
     client_name: OnceLock<String>,
     /// How many times the session was replaced. A request that finds its session
@@ -194,6 +196,7 @@ impl McpClient {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let tools_changed = Arc::new(Notify::new());
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (tell_closed, closed) = watch::channel(None);
 
         // The I/O task owns the transport outright and is the *only* thing that
         // touches it — so reads and writes never interleave across callers.
@@ -202,6 +205,7 @@ impl McpClient {
             outbound_rx,
             pending.clone(),
             tools_changed.clone(),
+            tell_closed,
             stop,
         );
 
@@ -212,6 +216,7 @@ impl McpClient {
                 pending,
                 request_timeout: Duration::from_secs(30),
                 tools_changed,
+                closed,
                 client_name: OnceLock::new(),
                 session: AtomicU64::new(0),
                 renewal: tokio::sync::Mutex::new(()),
@@ -220,10 +225,25 @@ impl McpClient {
         )
     }
 
-    /// A handle that fires each time the server announces `tools/list_changed`.
-    /// The provider clones this and spawns a watcher that re-discovers tools.
+    /// A handle that fires each time the tools should be listed again.
     pub fn tools_changed_signal(&self) -> Arc<Notify> {
         self.tools_changed.clone()
+    }
+
+    /// Waits until the connection has ended, and says why it did.
+    pub(crate) async fn closed(&self) -> String {
+        let mut closed = self.closed.clone();
+        let reason = closed.wait_for(Option::is_some).await;
+        reason
+            .ok()
+            .and_then(|reason| reason.clone())
+            .unwrap_or_else(|| "the connection ended".into())
+    }
+
+    /// The handshake and the first tool list of a new connection.
+    pub(crate) async fn discover(&self) -> Result<Vec<McpToolDef>> {
+        self.initialize("ocean").await?;
+        self.list_tools().await
     }
 
     /// Override the limit on every request except tool calls, which bring their
@@ -387,6 +407,22 @@ impl McpClient {
     /// Like [`request`](Self::request) with a deadline of the caller's. Adds to
     /// `refused` what the server asked for meanwhile and did not get.
     async fn request_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+        refused: &mut Vec<String>,
+    ) -> Result<Value> {
+        let result = self
+            .request_in_session(method, params, deadline, refused)
+            .await;
+        if method != "tools/list" && result.as_ref().is_err_and(turned_away) {
+            self.tools_changed.notify_one();
+        }
+        result
+    }
+
+    async fn request_in_session(
         &self,
         method: &str,
         params: Option<Value>,
@@ -559,6 +595,7 @@ fn spawn_io_task(
     mut outbound: mpsc::UnboundedReceiver<Outgoing>,
     pending: Pending,
     tools_changed: Arc<Notify>,
+    closed: watch::Sender<Option<String>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
@@ -571,6 +608,7 @@ fn spawn_io_task(
         outbound.close();
         drop(outbound);
         fail_all_pending(&pending, &reason);
+        closed.send_replace(Some(reason));
         timeout(Duration::from_secs(1), transport.close())
             .await
             .context("MCP transport cleanup timed out")?

@@ -12,7 +12,7 @@
 //!
 //! Secrets are never stored here. Each server lists the *names* of the env vars
 //! it needs (`env = ["LINEAR_API_KEY"]`); the values are resolved from the
-//! daemon's process environment (loaded from `tools.env`) at spawn time.
+//! daemon's process environment, or else from `tools.env`, at spawn time.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -390,6 +390,18 @@ impl ProjectSource {
 }
 
 impl DaemonConfig {
+    /// The `[[mcp.server]]` entries, with those marked that receive searches. An
+    /// entry that cannot be used is refused by itself when it is started.
+    pub(crate) fn tool_servers(&self) -> Vec<McpServerConfig> {
+        let searches = self.web_search.iter().flat_map(|search| &search.providers);
+        let recipients: HashSet<_> = searches.map(|provider| provider.server.as_str()).collect();
+        let mut servers = self.mcp.server.clone();
+        for server in &mut servers {
+            server.web_search = recipients.contains(server.name.as_str());
+        }
+        servers
+    }
+
     /// Resolve a named role to its configured model alias. `None` when the role
     /// isn't present in `[roles]` (caller falls back to default model behavior).
     pub fn role_model(&self, role: &str) -> Option<&str> {
@@ -741,30 +753,6 @@ impl DaemonConfig {
             }
         }
         crate::project_mcp::validate_approvals(self)?;
-        let mut seen = HashSet::new();
-        for s in &self.mcp.server {
-            // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
-            // with the same name would collide and silently drop one's tools.
-            if !seen.insert(s.name.as_str()) {
-                anyhow::bail!("duplicate [[mcp.server]] name `{}`", s.name);
-            }
-            // The `__` separator and non-identifier chars would make the
-            // namespaced name ambiguous (e.g. a server `a__b` tool `c` vs server
-            // `a` tool `b__c` both render to `mcp__a__b__c`). Restrict names to a
-            // safe charset.
-            if s.name.is_empty()
-                || s.name.contains("__")
-                || !s
-                    .name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
-                anyhow::bail!(
-                    "invalid [[mcp.server]] name `{}`: use only ASCII letters, digits, and `-` (no `__`)",
-                    s.name
-                );
-            }
-        }
         if let Some(search) = &self.web_search {
             if !(1..=MAX_SEARCH_PROVIDERS).contains(&search.providers.len()) {
                 anyhow::bail!("[web_search] requires 1 to {MAX_SEARCH_PROVIDERS} providers");
@@ -779,12 +767,7 @@ impl DaemonConfig {
                     anyhow::bail!("[web_search] provider and server names must each be unique");
                 }
                 let usable = self.mcp.server.iter().any(|server| {
-                    server.name == provider.server
-                        && server.enabled
-                        && server
-                            .command
-                            .as_ref()
-                            .is_some_and(|cmd| !cmd.trim().is_empty())
+                    server.name == provider.server && server.enabled && server.problem().is_none()
                 });
                 if !usable {
                     anyhow::bail!("[web_search] provider `{}` requires an enabled, configured MCP server `{}`", provider.name, provider.server);

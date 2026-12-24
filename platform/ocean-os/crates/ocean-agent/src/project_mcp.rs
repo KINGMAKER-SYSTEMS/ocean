@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use ocean_mcp::{provider::ProjectConnection, McpProvider};
+use ocean_mcp::project::{connect_project, ProjectConnection};
 use ocean_runtime::SharedTool;
 use serde::{
     de::{MapAccess, Visitor},
@@ -189,16 +189,13 @@ fn launch(def: Definition, approval: &ProjectMcpApproval, source: &str) -> Resul
 fn validate_project<'a>(
     workspace: &ProjectInstructions<'_>,
     config: &'a DaemonConfig,
-    startup_native: &HashSet<String>,
 ) -> Result<Vec<&'a ProjectMcpApproval>> {
     let selected: Vec<_> = config
         .project_mcp
         .iter()
         .filter(|item| item.root == workspace.root && workspace.sources.contains(&item.source))
         .collect();
-    let native = |name: &str| {
-        startup_native.contains(name) || config.mcp.server.iter().any(|s| s.name == name)
-    };
+    let native = |name: &str| config.mcp.server.iter().any(|s| s.name == name);
     let mut names = HashSet::new();
     for (source, path, section) in [
         (ProjectSource::Codex, ".codex/config.toml", "mcp_servers"),
@@ -255,7 +252,6 @@ fn validate_project<'a>(
 pub(crate) async fn connect(
     config_dir: &Path,
     cwd: &Path,
-    startup_native: &HashSet<String>,
     cancel: &CancellationToken,
     control: &crate::PromptControl,
 ) -> Result<(Vec<SharedTool>, Vec<ProjectConnection>)> {
@@ -269,7 +265,7 @@ pub(crate) async fn connect(
     }
     let (mut tools, mut leases) = (Vec::new(), Vec::new());
     let workspace = ProjectInstructions::resolve(cwd, &config.project_compatibility)?;
-    let selected = validate_project(&workspace, &config, startup_native)?;
+    let selected = validate_project(&workspace, &config)?;
     let mut launches = Vec::new();
     let mut credentials = None;
     for item in selected {
@@ -314,7 +310,7 @@ pub(crate) async fn connect(
         if remaining.is_zero() || cancel.is_cancelled() {
             break;
         }
-        match McpProvider::connect_project(
+        match connect_project(
             &item.name,
             &item.command,
             &item.args,
@@ -546,10 +542,9 @@ done
         );
         let config_path = config.path().join("ocean.toml");
         fs::write(&config_path, &operator).unwrap();
-        let native = HashSet::new();
         let cancel = CancellationToken::new();
         let control = crate::PromptControl::new(std::sync::Arc::new(ocean_runtime::AllowAllPolicy));
-        let discover = |policy| connect(config.path(), &root, &native, &cancel, policy);
+        let discover = |policy| connect(config.path(), &root, &cancel, policy);
         let markers = ["codex", "open", "claude"].map(|name| root.join(format!("{name}.started")));
         let assert_never_started = || assert!(markers.iter().all(|path| !path.exists()));
 
@@ -601,7 +596,7 @@ done
                 .with_authorized_capabilities(vec!["mcp:other".into()]),
             control.clone().without_tools(),
         ] {
-            let result = connect(config.path(), &root, &native, &cancel, &policy).await;
+            let result = connect(config.path(), &root, &cancel, &policy).await;
             assert!(result.unwrap().0.is_empty());
         }
         assert_never_started();
@@ -611,7 +606,7 @@ done
             tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
             ["mcp__codex__echo", "mcp__open__echo", "mcp__claude__echo"]
         );
-        let unrelated = connect(config.path(), other.path(), &native, &cancel, &control).await;
+        let unrelated = connect(config.path(), other.path(), &cancel, &control).await;
         assert!(unrelated.unwrap().0.is_empty());
         for (marker, secret) in markers.into_iter().zip(["unset", "unset", "fixture"]) {
             let trace = fs::read_to_string(marker).unwrap();

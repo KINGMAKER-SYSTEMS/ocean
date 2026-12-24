@@ -47,6 +47,7 @@ doc = false
 
 [dev-dependencies]
 axum.workspace = true
+tempfile = "3"
 # Parses the [[mcp.server]] section in the config test; the daemon's real
 # loader (ocean-agent) carries the non-dev toml dependency.
 toml.workspace = true

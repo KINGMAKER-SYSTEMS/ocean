@@ -73,6 +73,11 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- `src/tool_servers.rs` starts the `[[mcp.server]]` entries in the background and
+  applies a changed `ocean.toml` at the start of each turn that may use tools. A
+  file that cannot be read changes nothing. The values the entries name come from
+  the process environment, or else from `tools.env`, read at every attempt to
+  connect. Verify with `cargo test --locked -p ocean-agent --lib tests::tool_servers::`.
 - `src/web_search.rs` registers one permission-gated search tool only when
   `[[web_search.providers]]` names one to three distinct configured MCP servers
   in operator order. It uses normal exact-name and Room admission. Admitting

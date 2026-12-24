@@ -1,9 +1,6 @@
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 
 use axum::{
@@ -11,21 +8,17 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     Router,
 };
-use ocean_mcp::{McpProvider, McpServerConfig, McpTransportKind};
+use ocean_mcp::{McpServerConfig, McpServers};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext};
 use tokio::net::TcpListener;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn http_config(url: String, enabled: bool) -> McpServerConfig {
     McpServerConfig {
         name: "search-fixture".into(),
-        transport: McpTransportKind::Http,
-        command: Some(url),
-        args: vec![],
-        env: vec![],
-        timeout_secs: None,
+        url: Some(url),
         enabled,
+        web_search: true,
+        ..Default::default()
     }
 }
 
@@ -52,16 +45,16 @@ async fn disabled_server_returns_no_tools_without_sending_a_request() {
     let (url, requests) = serve(|| StatusCode::BAD_REQUEST.into_response()).await;
     let cfg = http_config(url, false);
 
-    let provider = McpProvider::connect_for_web_search(&cfg, |_| None, CONNECT_TIMEOUT)
-        .await
-        .expect("a disabled server should return an empty provider");
+    let servers = McpServers::new(|_| None);
+    servers.apply(vec![cfg]);
 
-    assert!(provider.tools(&SessionContext::default()).await.is_empty());
+    assert!(servers.tools(&SessionContext::default()).await.is_empty());
     assert_eq!(
         requests.load(Ordering::Relaxed),
         0,
         "disabled endpoint was contacted"
     );
+    assert_eq!(servers.status()[0].state, "off");
 }
 
 #[tokio::test]
@@ -71,11 +64,10 @@ async fn cross_origin_redirect_returns_no_tools_without_contacting_target() {
         serve(move || Redirect::temporary(&target_url).into_response()).await;
     let cfg = http_config(url, true);
 
-    let provider = McpProvider::connect_for_web_search(&cfg, |_| None, CONNECT_TIMEOUT)
-        .await
-        .expect("a refused redirect should return an empty provider");
+    let servers = McpServers::new(|_| None);
+    servers.apply(vec![cfg]);
 
-    assert!(provider.tools(&SessionContext::default()).await.is_empty());
+    assert!(servers.tools(&SessionContext::default()).await.is_empty());
     assert_eq!(
         source_requests.load(Ordering::Relaxed),
         1,
