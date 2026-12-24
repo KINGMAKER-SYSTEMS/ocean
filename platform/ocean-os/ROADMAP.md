@@ -85,17 +85,21 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
       `OCEAN_COMMAND_MINIMIZATION=0`/`false`/`off`; off for `Web`/`Voice`/`Acp` unless explicitly
       opted in), keeping live events, checkpoints, and saved session history raw with turn-pinned
       `read artifact://<id>` recovery footers on minimized provider-only projections.
-- [x] Port the standalone shared walker mechanism as an independent M1 crate. It is
-      intentionally outside `default-members`; only the standalone typed-search crate consumes it,
-      and neither crate is wired into production runtime capabilities.
-- [x] Build the standalone typed-search M1 over the accepted walker with bounded typed output,
-      exact native path identity, strict candidate policy, fresh opened-handle validation, and
-      deterministic ordered commit. It remains outside `default-members` and unwired.
-- [ ] Adopt standalone typed search in live `grep`/`glob` only after explicit parity and security
-      review; do not bundle the M1 engine with runtime replacement. Runtime adoption must add
-      point-of-use descriptor/handle-relative confinement for adversarial roots, intermediate
-      renames, symlink/reparse swaps, cached candidates, and every supported OS; walker
-      `FollowLinks`/`same_file_system` and search leaf-open controls are not a sandbox.
+- [x] Port the shared walker mechanism as an independent M1 crate. It is intentionally outside
+      `default-members`; only the typed-search crate consumes it.
+- [x] Build the typed-search M1 over the accepted walker with bounded typed output, exact native
+      path identity, strict candidate policy, fresh opened-handle validation, and deterministic
+      ordered commit. It remains outside `default-members`.
+- [x] Connect typed search to `grep` behind `OCEAN_SEARCH_ENGINE=native`, off by default. It must
+      be no less strict than the grep it replaces; `ocean-runtime/tests/search_parity.rs` compares
+      the two and lists every accepted difference. Only `native` offers a file filter, context
+      lines, a search that ignores case, and output by file or count.
+- [ ] Decide from evaluation runs whether `native` becomes the default, and whether `glob` moves
+      to the same walker.
+- [ ] Authorize paths for all file tools at the point of use, with descriptor/handle-relative
+      confinement for adversarial roots, intermediate renames, symlink/reparse swaps, and every
+      supported OS. Walker `FollowLinks`/`same_file_system` and search leaf-open controls are not
+      a sandbox.
 - [ ] Finish messages and tasks between sessions: build what
       [`docs/SESSION_MESSAGES.md`](docs/SESSION_MESSAGES.md) marks `planned`, and move the routes and
       programs that it lists.

@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Standalone bounded typed byte and filesystem search for Ocean OS"
+description = "Bounded typed byte and filesystem search for Ocean OS"
 
 [lints.rust]
 warnings = "deny"

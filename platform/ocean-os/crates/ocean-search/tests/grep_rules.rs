@@ -6,7 +6,10 @@ use ocean_search::{
     PathOptions, PathOutput, PathSearchResult, PatternInterpretation, PatternMode, SearchError,
     SearchOptions,
 };
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use tempfile::TempDir;
 
 fn rust_lines(pattern: &str) -> SearchOptions {
@@ -52,6 +55,10 @@ fn rust_lines_finds_what_str_lines_and_regex_find() {
             "foo\\n?",
             "foo\\r?\\n?bar",
             "foo\\r(?mR:$)",
+            // A comment that nothing but the end of the pattern ends.
+            "(?x)foo # note",
+            "(?x)foo\\n? # note",
+            "(?x)# note",
         ] {
             let regex = regex::Regex::new(pattern).unwrap();
             let expected: Vec<_> = (1u64..)
@@ -177,8 +184,11 @@ fn without_the_node_modules_skip_only_ignore_rules_decide() {
 #[test]
 fn a_missing_root_is_an_error() {
     let temp = tree(&[]);
-    let result = search_path(&like_grep(temp.path().join("missing")));
-    assert!(matches!(result, Err(SearchError::Root { .. })));
+    // An empty path is not the current folder.
+    for root in [temp.path().join("missing"), PathBuf::new()] {
+        let result = search_path(&like_grep(root));
+        assert!(matches!(result, Err(SearchError::Root { .. })));
+    }
 }
 
 #[cfg(unix)]

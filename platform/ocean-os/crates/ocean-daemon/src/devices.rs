@@ -1,0 +1,254 @@
+//! The owner's connected devices: a saved list, the one way onto it, and the
+//! door they come through.
+//!
+//! The owner makes a one-time code. The device that sends it in gets a number
+//! to show, and the owner types that number on the computer with a yes. From
+//! then on the device's own secret lets it in, until it ends or is removed.
+
+mod door;
+mod joining;
+mod list;
+pub(crate) mod routes;
+mod tailnet;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, Utc};
+use ocean_core::{bounded_prose, DeviceChangeKind, EventEnvelope, OceanEvent};
+use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(crate) use self::{door::Door, tailnet::Tailscale};
+use self::{
+    joining::{Answer, Joining, Knock, Request},
+    list::{Device, List, MAX_NAME_CHARS},
+};
+use crate::{bus::EventBus, room_agent_authority::ApiError};
+
+/// How often a device with something open is looked up in the list again.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
+pub(crate) struct Devices {
+    list: List,
+    live: Mutex<Live>,
+    events: EventBus,
+}
+
+/// What a restart forgets.
+#[derive(Default)]
+struct Live {
+    joining: Joining,
+    /// One for each device that was here since the start.
+    connections: HashMap<String, CancellationToken>,
+}
+
+/// A connected device that makes a request.
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceCaller {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// Without it the device may only read and answer.
+    pub(crate) send: bool,
+    /// Cancelled when the device is removed, to end what it still has open.
+    pub(crate) connection: CancellationToken,
+}
+
+#[derive(Debug)]
+pub(crate) struct NotConnected;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Waiting,
+    Connected {
+        name: String,
+        send: bool,
+        /// The chat its code opens.
+        open: Option<Uuid>,
+    },
+    Refused,
+    /// The request ended, or Ocean restarted: a new code is needed.
+    Unknown,
+}
+
+impl Devices {
+    pub(crate) fn new(state_dir: &Path, events: EventBus) -> Self {
+        Self {
+            list: List::new(state_dir),
+            live: Mutex::default(),
+            events,
+        }
+    }
+
+    /// Use the code up for the device that sent it, which then waits for the
+    /// owner's yes. Its secret is good for nothing but [`Self::standing`] until
+    /// then.
+    pub(crate) fn knock(
+        &self,
+        code: &str,
+        sign_in: &str,
+        address: IpAddr,
+        label: &str,
+    ) -> Result<Knock, ApiError> {
+        let label = bounded_prose(label, MAX_NAME_CHARS);
+        let label = match label.trim() {
+            "" => "Phone",
+            label => label,
+        };
+        let mut live = self.live();
+        let knock = live
+            .joining
+            .knock(code, sign_in, address, label, Instant::now())?;
+        self.announce(DeviceChangeKind::Waiting, label, sign_in);
+        Ok(knock)
+    }
+
+    /// The answer to a device that asks whether it is in yet.
+    pub(crate) fn standing(&self, secret: &str, sign_in: &str) -> Standing {
+        let live = &mut *self.live();
+        let asked = live.joining.request_of(secret, sign_in, Instant::now());
+        if let Ok(caller) = self.caller(&mut live.connections, secret, sign_in) {
+            return Standing::Connected {
+                name: caller.name,
+                send: caller.send,
+                open: asked.and_then(|(_, open)| open),
+            };
+        }
+        match asked.map(|(request, _)| request.answer) {
+            Some(None) => Standing::Waiting,
+            Some(Some(Answer::Refused)) => Standing::Refused,
+            Some(Some(Answer::Connected)) | None => Standing::Unknown,
+        }
+    }
+
+    /// The connected device that has this secret and uses this sign-in.
+    pub(crate) fn check(&self, secret: &str, sign_in: &str) -> Result<DeviceCaller, NotConnected> {
+        self.caller(&mut self.live().connections, secret, sign_in)
+    }
+
+    fn caller(
+        &self,
+        connections: &mut HashMap<String, CancellationToken>,
+        secret: &str,
+        sign_in: &str,
+    ) -> Result<DeviceCaller, NotConnected> {
+        let device = self
+            .list
+            .check(secret, sign_in, Utc::now())
+            .ok_or(NotConnected)?;
+        let connection = connections.entry(device.id.clone()).or_default();
+        Ok(DeviceCaller {
+            id: device.id,
+            name: device.name,
+            send: device.send,
+            connection: connection.clone(),
+        })
+    }
+
+    /// Waits until the device is removed or its time is over. The token tells at
+    /// once what happens here; the list also tells what another Ocean did.
+    async fn gone(&self, caller: &DeviceCaller) {
+        let listed = || {
+            self.list
+                .connected(Utc::now())
+                .is_ok_and(|devices| devices.iter().any(|device| device.id == caller.id))
+        };
+        loop {
+            tokio::select! {
+                () = caller.connection.cancelled() => return,
+                () = tokio::time::sleep(LOOK_AGAIN) => if !listed() { return },
+            }
+        }
+    }
+
+    /// The chat that a code opens, for a device that is connected already.
+    fn opens(&self, code: &str) -> Option<Uuid> {
+        self.live().joining.opens(code, Instant::now())
+    }
+
+    fn make_code(&self, open: Option<Uuid>) -> Result<(String, DateTime<Utc>), ApiError> {
+        let mut live = self.live();
+        // A yes could not be saved in a list that cannot be read.
+        self.list.connected(Utc::now())?;
+        let code = live.joining.start(open, Instant::now());
+        Ok((code, Utc::now() + joining::LIFETIME))
+    }
+
+    fn cancel_code(&self) {
+        self.live().joining.cancel();
+    }
+
+    /// The connected devices and the one that waits for an answer.
+    fn overview(&self) -> Result<(Vec<Device>, Option<Request>), ApiError> {
+        let mut live = self.live();
+        let devices = self.list.connected(Utc::now())?;
+        Ok((devices, live.joining.waiting(Instant::now()).cloned()))
+    }
+
+    fn connect(&self, id: &str, number: u8, name: &str, send: bool) -> Result<Device, ApiError> {
+        let name = owner_name(name)?;
+        let mut live = self.live();
+        let device = live.joining.accept(id, number, Instant::now(), |request| {
+            self.list.add(request, name, send, Utc::now())
+        })?;
+        self.announce(DeviceChangeKind::Connected, &device.name, &device.sign_in);
+        Ok(device)
+    }
+
+    fn refuse(&self, id: &str) -> Result<(), ApiError> {
+        self.live().joining.refuse(id, Instant::now())
+    }
+
+    fn update(&self, id: &str, name: Option<&str>, send: Option<bool>) -> Result<Device, ApiError> {
+        let name = name.map(owner_name).transpose()?;
+        self.list.update(id, name, send, Utc::now())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), ApiError> {
+        let mut live = self.live();
+        let removed = self.list.remove(id, Utc::now());
+        if let Some(connection) = live.connections.remove(id) {
+            connection.cancel();
+        }
+        let device = removed?;
+        self.announce(DeviceChangeKind::Removed, &device.name, &device.sign_in);
+        Ok(())
+    }
+
+    /// Tell every open terminal and web page. Nothing writes this to a file.
+    fn announce(&self, what: DeviceChangeKind, name: &str, sign_in: &str) {
+        self.events
+            .emit(EventEnvelope::new(OceanEvent::DeviceChange {
+                what,
+                name: name.to_string(),
+                sign_in: sign_in.to_string(),
+            }));
+    }
+
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+fn owner_name(name: &str) -> Result<&str, ApiError> {
+    let name = name.trim();
+    let length = name.chars().count();
+    if length == 0 || length > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid_name"));
+    }
+    Ok(name)
+}
+
+fn sha256(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret))
+}

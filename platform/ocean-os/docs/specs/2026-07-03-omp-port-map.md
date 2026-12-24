@@ -33,8 +33,8 @@ live. New features then attach to a profile in one line.
 |---|---|---|
 | `ocean-hashline` (new) | file-hash anchors, patch dialects, snapshot store, recovery | `packages/hashline/` (TS→Rust reimplement) |
 | `ocean-ast` (new) | ast-grep-core wrapper, structural edits, `summarize_code` fold/unfold | `crates/pi-ast` (lift patterns) |
-| `ocean-walker` | implemented standalone/unwired parallel FS walker, bounded generation-safe TTL scan cache, exact native owned paths, and invalidation | `crates/pi-walker` |
-| `ocean-search` | implemented standalone/unwired bounded typed in-memory and trusted-root path search over `ocean-walker`; no runtime authorization/adoption | `crates/pi-natives/src/grep.rs` |
+| `ocean-walker` | implemented parallel FS walker, used only by `ocean-search`; bounded generation-safe TTL scan cache, exact native owned paths, and invalidation | `crates/pi-walker` |
+| `ocean-search` | implemented bounded typed in-memory and trusted-root path search over `ocean-walker`; optional engine behind runtime grep, no path authorization | `crates/pi-natives/src/grep.rs` |
 | `ocean-minimizer` | M1 standalone fixed filters over already-tokenized invocations; no TOML/config, artifact persistence/reference, footer, or runtime wiring | `crates/pi-shell/src/minimizer/` |
 | `ocean-iso` (new, later) | CoW worktree isolation (APFS clonefile) for subagents | `crates/pi-iso` |
 | `ocean-daemon` (extend) | harness profiles, tool harness (output-meta, artifacts, bm25 discovery, resolve protocol), TTSR, compaction, checkpoint/rewind | `packages/coding-agent/src/{tools,session}` |
@@ -260,24 +260,24 @@ MIT-compatible; carry LICENSE + pi-shell NOTICE. Git-dependency viable for the l
 crates (pi-shell needs fork-and-vendor because its `[patch.crates-io]` brush entries don't
 propagate through git deps).
 
-- **pi-walker** (~4,600 LOC) — **implemented as standalone `ocean-walker` M1, unwired.**
+- **pi-walker** (~4,600 LOC) — **implemented as `ocean-walker` M1.**
   Pure-Rust traversal engine with hand-rolled platform fast paths: `getdents64` (Linux),
   `getattrlistbulk` (macOS), `NtQueryDirectoryFile` (Windows). Builder API, per-level
   gitignore stack, heartbeat closures for cancellation, ranked top-N
   (`MtimeDescPathAsc`), streaming visitors with pruning. Cache: process-global bounded state
   keyed by absolute lexical `(root, options)`, 1s TTL, explicit fresh/hit provenance, and
   generation-linearized invalidation/publication. Owned entries preserve exact native relative
-  paths alongside lossy display/filter projections. Standalone `ocean-search` now consumes this
-  traversal contract; production glob/grep/context-ingest adoption remains separate pending
-  security and parity checkpoints.
-- **pi-natives grep mechanism — implemented as standalone `ocean-search` M1, unwired.**
+  paths alongside lossy display/filter projections. `ocean-search` consumes this traversal
+  contract; glob and context-ingest adoption remains separate.
+- **pi-natives grep mechanism — implemented as `ocean-search` M1, behind `OCEAN_SEARCH_ENGINE`.**
   Plain Rust typed content/count/files output over in-memory bytes or trusted file/directory roots,
   Rust linear-time regex/literal/attributed fallback, explicit multiline, strict OR globs, native
   type filters, exact native path identity, bounded open-once chunk reads, centralized NUL skips,
   hard oversized-file skips, finite allocation ceilings, cooperative heartbeat, and deterministic
   path-window commit. It deliberately excludes N-API/TypeScript, PCRE2, regex repair,
   auto-multiline, donor oversized-prefix search, cache use, and runtime policy. Its no-follow leaf
-  open is race hardening, not root/intermediate confinement; live adoption remains separately gated.
+  open is race hardening, not root/intermediate confinement. Runtime grep may use it behind
+  `OCEAN_SEARCH_ENGINE` and must be no less strict than the grep it replaces.
 - **pi-iso** (~3,500 LOC) — **lift as-is.** One trait (`probe/start/stop/diff`), backends:
   APFS `clonefile(2)` (whole-tree reflink, one syscall — the Mac path), btrfs/ZFS snapshots,
   Linux FICLONE reflink, overlayfs (+fuse fallback), Windows ProjFS/ReFS, and `rcopy`
@@ -412,9 +412,9 @@ summary exists to keep the backlog honest.
 | W0 — profile seam | **Reconciled partial** | `ocean-daemon::harness_profile` resolves per turn and exposes only the two effective gates carried into `PromptControl`: hashline edits and artifact spill. `acp-zed` is attributed explicitly with behavior equal to its prior CLI fallback. LSP/memory are documented as global; unwired stream-rule/rich-context/minimizer flags are gone. | New external surface classifications remain policy decisions (`surface-tauri` now shares the Web profile with the other Surface hosts). Future mechanisms join the seam only when they are actually wired. |
 | W1 — edit reliability | **Built** | `ocean-hashline`, session snapshots, `HashlineEditTool`, `NoopLoopGuard`, `SpillingTool`, and `artifact://` retrieval are live. | Output metadata is thinner than OMP's complete directional/range protocol, and the broader hashline dialect remains out of scope. |
 | W2 — TUI streaming | **Strong partial** | `shell/markdown.rs` implements prefix-freeze; `shell/diff.rs` has word-level inverse diffs; the composer has persisted history, Ctrl-R, a kill ring, mentions, and a fuzzy slash palette; tool drawers and a basic Kitty image viewer are live. | No append-only native-scrollback architecture, OMP theme-token/80-theme compatibility, full image protocol ladder/ImageBudget, or complete composer integration set. |
-| W3 — context economy | **Partial** | Artifact spill is live. `ocean-agent::compact_history` deterministically elides older tool bodies and `ocean-runtime::trim_to_context_window` provides the hard suffix bound. CT04 adds permission-gated checkpoint/rewind for eligible TUI/ACP turns with provider-only compaction for checkpoint-enabled sessions. `ocean-ast` implements structural summaries as a standalone crate. `ocean-minimizer` M1 implements fixed conservative filters as a standalone, dependency-free crate, and the reviewed M2 design freezes an explicit-Bash-argv, active-provider-only, turn-pinned-artifact boundary while raw events/checkpoints/session history remain authoritative. `ocean-walker` and `ocean-search` M1 implement standalone traversal and bounded typed trusted-root search without production wiring. | Minimizer M2 is not implemented or profile-wired. Live walker/search adoption remains pending and requires a separate path-authorization boundary. There is also no BM25 tool discovery, promote/prune/shake/summarize pipeline, protection matchers, live general AST-read wiring, or richer branch navigation. |
+| W3 — context economy | **Partial** | Artifact spill is live. `ocean-agent::compact_history` deterministically elides older tool bodies and `ocean-runtime::trim_to_context_window` provides the hard suffix bound. CT04 adds permission-gated checkpoint/rewind for eligible TUI/ACP turns with provider-only compaction for checkpoint-enabled sessions. `ocean-ast` implements structural summaries as a standalone crate. `ocean-minimizer` M1 implements fixed conservative filters as a standalone, dependency-free crate, and the reviewed M2 design freezes an explicit-Bash-argv, active-provider-only, turn-pinned-artifact boundary while raw events/checkpoints/session history remain authoritative. `ocean-walker` and `ocean-search` M1 implement traversal and bounded typed trusted-root search, which `grep` uses behind `OCEAN_SEARCH_ENGINE`. | Minimizer M2 is not implemented or profile-wired. The walker/search engine is off by default, and path authorization for all file tools is separate work. There is also no BM25 tool discovery, promote/prune/shake/summarize pipeline, protection matchers, live general AST-read wiring, or richer branch navigation. |
 | W4 — roles/catalog | **Partial** | Flat `[roles]`, per-turn model/advisor control, provider readiness, OAuth/API-key routing, retry, and cross-provider fallback are live. | No cycle-safe role aliases, thinking suffix grammar, per-role fallback, `tiny` role, path policy, configurable rich catalog, promotion target, or timed fallback cooldown/revert. |
-| W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The standalone `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are implemented but unwired; search supports explicit cross-line mode. | IDE07 adds single-file Tree-sitter queries on code-intelligence-enabled bound turns and permission-gated preview/apply on token-bound Surface turns. Live walker-backed grep/glob adoption, mtime-ranked search, generic preview/resolve, rename-file/code-actions/raw request, and mutation-counter write-through diagnostics are pending. |
+| W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are an optional engine behind it; search supports explicit cross-line mode. | IDE07 adds single-file Tree-sitter queries on code-intelligence-enabled bound turns and permission-gated preview/apply on token-bound Surface turns. Walker-backed grep by default and walker-backed glob, mtime-ranked search, generic preview/resolve, rename-file/code-actions/raw request, and mutation-counter write-through diagnostics are pending. |
 | W6 — rules/TTSR | **Absent** | The profile names `stream_rules`; no runtime engine is wired. | Typed rule capability taxonomy, `rule://`, three-tier delivery, abort/rewind/inject, and a builtin pack remain unimplemented. |
 | W7 — orchestration | **Superseded in core** | Session-scoped todo plus `retain`/`recall` are live Ocean-shaped mechanisms. | Tasks and messages between agents follow [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md); typed yields, joins, and graphs are extension-owned. CoW isolation, reflect/hindsight, and plan mode need separately approved extension-facing designs rather than the original core placement. |
 
@@ -431,7 +431,7 @@ as a separate W2 architecture gap.
   context, and minimization remain unwired as profile capabilities. The
   in-repo `acp-zed` emitter resolves explicitly with its existing gates.
 - `NoopLoopGuard` is wired into `hashline_edit`; it is no longer dead code.
-- Live runtime grep remains regex-first with literal fallback and does not consume the now-implemented standalone typed-search engine.
+- Live runtime grep remains regex-first with literal fallback. It consumes the typed-search engine only behind `OCEAN_SEARCH_ENGINE=native`.
 - `ocean-lsp` is a live capability provider rather than a dormant profile flag.
 - CT01 adds ID-and-revision `memory_edit` (update, invalidate, forget) to Ocean's
   SQLite `retain`/`recall` path. The runtime selects one registered project,
@@ -469,26 +469,23 @@ as a separate W2 architecture gap.
   provider request clones change, with exact artifacts pinned for that lifetime. No production gate
   or behavior is live yet.
 - `ocean-walker` M1 implements the pinned donor traversal, symlink, filtering, ordering, and
-  parallel/serial behavior as a standalone workspace crate, with bounded correctness fixes:
+  parallel/serial behavior as a workspace crate, with bounded correctness fixes:
   exact native owned-path identity, explicit fresh/cache provenance, post-scan cache age,
   absolute lexical cache/invalidation keys, generation-linearized publication/invalidation,
-  strict cache capacity, pre-return heartbeat checks, and explicit serial fallback if its capped
-  dedicated Rayon pool cannot be built. `FollowLinks` and `same_file_system` are snapshot
-  traversal-selection policies, not sandbox/root-confinement controls. The crate is outside
-  `default-members`, does not authorize untrusted roots, and has no production capability wiring.
-  Standalone `ocean-search` consumes it with cache disabled. Live adoption requires a separate
-  point-of-use descriptor/handle-relative
-  confinement gate for adversarial roots, rename/symlink/reparse swaps, cached candidates, and
-  every supported OS.
+  strict cache capacity, pre-return heartbeat checks, and a capped number of threads for each
+  parallel call, with serial fallback if none can be started. `FollowLinks` and `same_file_system`
+  are snapshot traversal-selection policies, not sandbox/root-confinement controls. The crate is
+  outside `default-members`. `ocean-search` consumes it with cache disabled. Runtime grep may use the
+  two behind `OCEAN_SEARCH_ENGINE` and must be no less strict than the grep it replaces. Path
+  authorization for all file tools is separate work.
 
 ### Next high-leverage sequence
 
 1. Implement the reviewed minimizer M2 design as a characterization-first checkpoint; do not imply that design acceptance enabled live minimization.
-2. Review and adopt the completed standalone typed-search M1 in live grep/glob only after a
-   separate parity and security checkpoint. Runtime adoption must provide point-of-use
-   descriptor/handle-relative confinement for adversarial roots, intermediate renames,
-   symlink/reparse swaps, cached candidates, and every supported OS; do not mistake traversal or
-   leaf-open selection for confinement.
+2. Decide from evaluation runs whether `OCEAN_SEARCH_ENGINE=native` becomes the default. Path
+   authorization for all file tools is separate work: point-of-use descriptor/handle-relative
+   confinement for adversarial roots, intermediate renames, symlink/reparse swaps, and every
+   supported OS. Do not mistake traversal or leaf-open selection for confinement.
 3. Tasks and messages between agents follow [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md). Treat every other W7 item as extension work; do
    not revive the superseded core task/spawn design.
 
@@ -514,9 +511,9 @@ harness mechanisms rather than adding hidden commands.
 2. **W2 — TUI streaming lock-in: strong partial.** Finish only the missing mechanisms that fit
    the current terminal workbench; do not replace it to imitate OMP.
 3. **W3 — context economy: partial.** The standalone minimizer M1 is built but unwired; M2 has
-   a reviewed active-provider-only integration design but no implementation. The standalone walker
-   and typed-search M1 crates are built but unwired; live grep/glob adoption remains a separate
-   authorization and parity checkpoint. CT04 supplies the operator checkpoint tools with
+   a reviewed active-provider-only integration design but no implementation. The walker and
+   typed-search M1 crates are an optional engine behind grep (`OCEAN_SEARCH_ENGINE`), off by
+   default. CT04 supplies the operator checkpoint tools with
    durable provenance. The richer automatic compaction pipeline is separate work.
 4. **W4 — roles v2 + models catalog: partial.** Current flat roles and provider catalog are stable
    compatibility surfaces; extend them additively rather than replacing them wholesale.

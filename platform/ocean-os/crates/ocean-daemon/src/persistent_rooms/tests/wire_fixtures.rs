@@ -37,6 +37,7 @@ use ocean_core::{
 use ocean_store::{AgentBindingStatus, AuthorizeAgentInput, MemoryScope};
 
 use super::*;
+use crate::device_actions::TEST_HOST_KEY;
 
 /// Where the fixtures live, beside the daemon's other golden files.
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/room-wire");
@@ -933,17 +934,21 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
     fixtures.insert("room_agent_preview_empty", empty);
     std::fs::write(
         tmp.path().join("devices.toml"),
-        r#"
+        format!(
+            r#"
 [devices.studio]
-ssh_alias = "private-studio-alias"
+host = "private-studio-host"
+user = "private-studio-user"
+host_key = "{TEST_HOST_KEY}"
 identity_file = "/private/keys/studio"
 [[devices.studio.actions]]
 name = "status"
-argv = ["private-status-command", "--requester", "{requester}"]
+argv = ["private-status-command", "--requester", "{{requester}}"]
 [[devices.studio.actions]]
 name = "restart"
-argv = ["private-restart-command", "--requester", "{requester}"]
-"#,
+argv = ["private-restart-command", "--requester", "{{requester}}"]
+"#
+        ),
     )
     .unwrap();
     let (status, axum::Json(body)) = preview(state.clone()).await;
@@ -965,11 +970,13 @@ argv = ["private-restart-command", "--requester", "{requester}"]
     for value in [&populated, &fixtures["room_agent_preview_devices"]] {
         let wire = value.to_string();
         for secret in [
-            "private-studio-alias",
+            "private-studio-host",
+            "private-studio-user",
+            TEST_HOST_KEY,
             "/private/keys/studio",
             "private-status-command",
             "private-restart-command",
-            "ssh_alias",
+            "host_key",
             "identity_file",
             "argv",
         ] {
