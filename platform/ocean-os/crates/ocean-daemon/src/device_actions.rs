@@ -1,21 +1,25 @@
-//! Device actions: one guarded path from a room agent to a named device.
+//! Device actions: one guarded path from a room agent, or from the owner, to a
+//! named device.
 //!
-//! A device is an ssh alias (reached over Tailscale) with its own dedicated,
-//! restricted key. On the device that key is pinned in `authorized_keys` to a
-//! forced-command gate that allows only that device's fixed commands, so this
-//! side never sends a free-form shell: every attempt becomes one fixed argv
-//! built from a declared action and validated arguments.
+//! A device is a machine with its own dedicated, restricted ssh key. On the
+//! device that key is pinned in `authorized_keys` to a forced-command gate that
+//! allows only that device's fixed commands, so this side never sends a
+//! free-form shell: every attempt becomes one fixed argv built from a declared
+//! action and validated arguments. Before the first action, and daily, Ocean
+//! checks that the device does hold the key to a gate.
 //!
 //! The registry is `devices.toml` in the Ocean config dir. A grant is
 //! `device:<device>:<action>` and travels on the ordinary room capability
 //! grant lane: off by default, listed by the room preview, and re-checked on
-//! every call against the live binding. The requester is always the binding's
-//! agent member id; the model cannot name one.
+//! every call against the live binding. The device is told the package name of
+//! the bound agent, or `owner`; the model cannot name a requester. Of what the
+//! device answers, only the fields that the action declares are passed on.
 //!
-//! Every attempt, allowed or refused, appends to the room transcript and to an
-//! append-only `device-actions.jsonl` under the Ocean state dir. A device
-//! command failure is reported once and never retried: the command may have
-//! taken effect, and a second run could double a write.
+//! Every attempt, allowed or refused, appends to an append-only
+//! `device-actions.jsonl` under the Ocean state dir, and an agent's attempt
+//! also to the room transcript. A device command failure is reported once and
+//! never retried: the command may have taken effect, and a second run could
+//! double a write.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,26 +27,33 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use axum::{
+    body::Bytes,
+    extract::{Path as UrlPath, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use ocean_core::{RoomMessageKind, RoomParticipantKind};
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 
-use crate::room_agent_authority::RoomAgentAdmission;
+use crate::room_agent_authority::{ApiError, MapOnly, RoomAgentAdmission};
 use crate::AppState;
 
 use super::{
-    registry::{DeviceActionSpec, DeviceRegistry, DEVICE_GRANT_PREFIX},
-    ssh::{self, SshError, SshOutput},
+    registry::{ArgError, DeviceActionSpec, DeviceRegistry, DEVICE_GRANT_PREFIX},
+    ssh::Ssh,
 };
 
 /// The one reserved tool name. Ambient providers can never claim it.
 pub(crate) const DEVICE_ACTION_TOOL: &str = "device_action";
 /// Append-only attempt ledger inside the Ocean state dir.
 pub(crate) const LEDGER_FILE: &str = "device-actions.jsonl";
-/// stdout and stderr kept for the model. Output is never persisted.
-const MAX_OUTPUT_CHARS: usize = 4000;
+/// The requester of an action that the owner runs without a room.
+const OWNER: &str = "owner";
+/// Found in the fixed `PATH` that `Ssh` sets.
+const SSH: &str = "ssh";
 /// Summary ceiling, including JSON quotes, commas and field names: at most
 /// 16 * (64 slug bytes + 2 quotes + 1 comma) + 64 fixed bytes. Slugs need
 /// no JSON escaping. Argument values are never inspected or copied.
@@ -50,8 +61,8 @@ const MAX_AUDIT_ARGS_BYTES: usize = 16 * 67 + 64;
 const MAX_AUDIT_NAMES: usize = 16;
 /// Upper bound of the reason the model gives.
 const MAX_REASON_CHARS: usize = 500;
-/// The `status` of a reservation row: written before ssh so a concurrent
-/// attempt in another room sees the cap already spent.
+/// The `status` of a reservation row: written before the action is sent so a
+/// concurrent attempt in another room sees the cap already spent.
 const RESERVATION_STATUS: &str = "reserved";
 /// The number of in-flight reservations per (requester, grant), across every
 /// room of this daemon. Each counter also serializes admission for that key.
@@ -158,15 +169,17 @@ pub(crate) struct DeviceActionRecord {
     /// Opaque id shared by this attempt's `reserved` row and its settled row,
     /// so the two rows of one run are read back as one unit of usage.
     pub(crate) attempt_id: String,
+    /// The agent's member id, or `owner`.
     pub(crate) requester: String,
-    pub(crate) room: String,
+    /// Absent when the owner asked.
+    pub(crate) room: Option<String>,
     pub(crate) device: String,
     pub(crate) action: String,
     pub(crate) args: AuditArgs,
     pub(crate) reason: String,
-    /// `allowed`, `device_failed`, `transport_failed`, or a refusal code.
+    /// The fixed code of the [`Outcome`].
     pub(crate) result: String,
-    /// `ok`, `failed`, or `refused`.
+    /// `ok`, `failed`, or `refused`, which means that nothing ran.
     pub(crate) status: String,
     pub(crate) duration_ms: u64,
 }
@@ -238,17 +251,22 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
         .or_else(|| ocean_providers::default_config_dir().filter(|dir| dir.is_absolute()))
 }
 
-pub(crate) fn ledger_path() -> Option<PathBuf> {
-    state_dir().map(|dir| dir.join(LEDGER_FILE))
-}
-
 /// Keeps a successful reservation active until its outcome has been recorded,
 /// including when the tool future is dropped.
-struct InFlightReservation(Arc<Mutex<usize>>);
+struct InFlightReservation {
+    count: Arc<Mutex<usize>>,
+    /// The UTC day whose cap it spent.
+    day: NaiveDate,
+    /// Whether it counts as [`Quota::pending`] too.
+    writes: bool,
+}
 
 impl Drop for InFlightReservation {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) -= 1;
+        *self
+            .count
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) -= 1;
     }
 }
 
@@ -267,25 +285,24 @@ fn reservation_count(requester: &str, grant: &str) -> Arc<Mutex<usize>> {
 ///
 /// A ledger that cannot be read to its end refuses: an unknown count proves
 /// no headroom, and an unknown last attempt cannot be shown to have cooled.
-/// The reservation row itself must land durably before ssh runs: a ledger
-/// that cannot be written, or written and not yet on the storage the next
-/// boot will read, proves no future reader a spent cap, so the attempt is
+/// The reservation row itself must land durably before the action is sent: a
+/// ledger that cannot be written, or written and not yet on the storage the
+/// next boot will read, proves no future reader a spent cap, so the attempt is
 /// refused rather than run uncounted. Every append is flushed to stable
 /// storage while the write lock is held, and a ledger created by this append
 /// has its directory flushed too, so the new file's name survives as well.
 fn reserve(
-    ledger: Option<&Path>,
+    ledger: &Path,
     action_spec: &DeviceActionSpec,
     record: &DeviceActionRecord,
 ) -> Result<InFlightReservation, &'static str> {
-    let ledger = ledger.ok_or("ledger_unwritable")?;
     let grant = record.grant();
     let count = reservation_count(&record.requester, &grant);
     let mut in_flight = count.lock().unwrap_or_else(|poison| poison.into_inner());
     let now = Utc::now();
     let mut quota = load_quota(ledger, now.date_naive(), &record.requester, &grant)
         .map_err(|_| "ledger_unreadable")?;
-    if quota.pending > *in_flight as u64 {
+    if action_spec.writes() && quota.pending > *in_flight as u64 {
         return Err("cooldown_active"); // An unfinished or unrecorded dispatch never ages out.
     }
     if action_spec.daily_cap().is_some_and(|cap| quota.used >= cap) {
@@ -301,7 +318,7 @@ fn reserve(
         }
     }
     quota.used += 1;
-    quota.pending += 1;
+    quota.pending += u64::from(action_spec.writes());
     save_quota(ledger, &record.requester, &grant, &quota).map_err(|_| "ledger_unwritable")?;
     // The reservation claims the cap now. It is never shown in the room.
     let mut reservation = record.clone();
@@ -310,7 +327,11 @@ fn reserve(
     append_ledger(ledger, &reservation).map_err(|_| "ledger_unwritable")?;
     *in_flight += 1;
     drop(in_flight);
-    Ok(InFlightReservation(count))
+    Ok(InFlightReservation {
+        count,
+        day: quota.day,
+        writes: action_spec.writes(),
+    })
 }
 
 /// Every append to the ledger, from any room, goes through this one lock so a
@@ -321,7 +342,7 @@ static LEDGER_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append one attempt to the ledger, whole, in order and on stable storage.
 /// Returns `Err` when the record could not be written or could not be made
-/// durable; `reserve` turns that into a refusal before anything reaches the
+/// durable; `reserve` turns that into a refusal before the action reaches the
 /// device, and every other caller treats the outcome already decided as final
 /// and logs the miss. The record and its newline are one buffer under one
 /// lock, written with one `write_all`, so two concurrent attempts can never
@@ -394,34 +415,33 @@ fn ledger_sync_fault(_barrier: &'static str) -> std::io::Result<()> {
 
 /// Record a settled attempt (never a reservation). A ledger write that fails
 /// here is logged, and never changes the outcome already decided.
-fn record_ledger(path: Option<&Path>, record: &DeviceActionRecord, reserved: bool) {
-    if let Some(path) = path {
-        let count = reservation_count(&record.requester, &record.grant());
-        let _key = count.lock().unwrap_or_else(|poison| poison.into_inner());
-        let result = append_ledger(path, record).and_then(|()| {
-            if reserved {
-                let mut quota = load_quota(
-                    path,
-                    Utc::now().date_naive(),
-                    &record.requester,
-                    &record.grant(),
-                )?;
-                // A refusal with an owned reservation is the post-reserve
-                // authority recheck: nothing ran, but the cap stays spent.
-                quota.pending = quota
-                    .pending
-                    .checked_sub(1)
-                    .ok_or_else(|| std::io::Error::other("missing dispatch fence"))?;
-                if record.status != "refused" {
-                    quota.last = Some(Utc::now());
-                }
-                save_quota(path, &record.requester, &record.grant(), &quota)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            tracing::warn!(path = %path.display(), %error, "device action settlement failed; fence retained");
+fn record_ledger(
+    path: &Path,
+    record: &DeviceActionRecord,
+    reservation: Option<&InFlightReservation>,
+) {
+    let grant = record.grant();
+    let count = reservation_count(&record.requester, &grant);
+    let _key = count.lock().unwrap_or_else(|poison| poison.into_inner());
+    let result = append_ledger(path, record).and_then(|()| {
+        let Some(reservation) = reservation else {
+            return Ok(());
+        };
+        let mut quota = load_quota(path, Utc::now().date_naive(), &record.requester, &grant)?;
+        quota.pending = quota
+            .pending
+            .checked_sub(u64::from(reservation.writes))
+            .ok_or_else(|| std::io::Error::other("missing dispatch fence"))?;
+        if record.status != "refused" {
+            quota.last = Some(Utc::now());
+        } else if quota.day == reservation.day {
+            // Nothing ran, so the use is given back and no cooldown starts.
+            quota.used = quota.used.saturating_sub(1);
         }
+        save_quota(path, &record.requester, &grant, &quota)
+    });
+    if let Err(error) = result {
+        tracing::warn!(path = %path.display(), %error, "device action settlement failed; fence retained");
     }
 }
 
@@ -432,6 +452,8 @@ struct Quota {
     day: NaiveDate,
     used: u64,
     last: Option<DateTime<Utc>>,
+    /// Writing actions that were reserved and not settled. A read that is cut
+    /// off does no harm.
     pending: u64,
 }
 
@@ -520,8 +542,8 @@ pub(crate) struct LedgerUnreadable;
 /// Live admission reads only the bounded snapshot, never the shared audit file.
 ///
 /// One unit of usage is one `reserved` row: every attempt that claims the cap
-/// writes exactly one before ssh, and its settled `ok`/`failed` row carries the
-/// same `attempt_id`, so the settled row adds nothing to the count. (A settled
+/// writes exactly one before it is sent, and its settled `ok`/`failed` row carries
+/// the same `attempt_id`, so the settled row adds nothing to the count. (A settled
 /// row with no reservation of its own still counts, so a ledger written before
 /// attempt ids existed cannot read as unused.) The settled row is what dates
 /// the attempt: the most recent time comes from whichever row of an attempt is
@@ -609,69 +631,34 @@ fn replay_legacy(
 }
 
 // ---------------------------------------------------------------------------
-// Runner
-// ---------------------------------------------------------------------------
-
-/// Runs the fixed argv on a device. Tests substitute a recording runner.
-#[async_trait]
-trait DeviceRunner: Send + Sync {
-    async fn run(
-        &self,
-        alias: &str,
-        identity_file: &Path,
-        argv: &[String],
-        cancellation: &CancellationToken,
-    ) -> Result<SshOutput, SshError>;
-}
-
-struct SshRunner;
-
-#[async_trait]
-impl DeviceRunner for SshRunner {
-    async fn run(
-        &self,
-        alias: &str,
-        identity_file: &Path,
-        argv: &[String],
-        cancellation: &CancellationToken,
-    ) -> Result<SshOutput, SshError> {
-        ssh::run(alias, identity_file, argv, cancellation).await
-    }
-}
-
-fn truncate(text: &str) -> String {
-    let mut out: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
-    if text.chars().count() > MAX_OUTPUT_CHARS {
-        out.push_str("…[truncated]");
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
 // Decision
 // ---------------------------------------------------------------------------
 
-/// Fixed result codes. These are the only strings a `result` ever holds.
+/// What became of an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Allowed,
     DeviceFailed,
-    /// ssh could not start, connect, or finish in time. The command may or may
-    /// not have run; the operator has to look.
-    TransportFailed,
-    /// The tool future was dropped mid-ssh (operator cancel or a shorter tool
-    /// timeout). The command may or may not have taken effect.
+    /// A reading action was sent, but its end was not seen.
     Interrupted,
+    /// A writing action was sent, but its end was not seen: the time limit
+    /// passed, the connection broke, or the turn was stopped.
+    NotKnown,
+    /// There was no connection to send the action over, for this reason.
+    CouldNotConnect(&'static str),
+    /// Nothing ran, for this reason.
     Refused(&'static str),
 }
 
 impl Outcome {
+    /// Fixed codes. These are the only strings a `result` ever holds.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Allowed => "allowed",
             Self::DeviceFailed => "device_failed",
-            Self::TransportFailed => "transport_failed",
             Self::Interrupted => "interrupted",
+            Self::NotKnown => "not_known_whether_it_ran",
+            Self::CouldNotConnect(_) => "could_not_connect",
             Self::Refused(code) => code,
         }
     }
@@ -679,27 +666,57 @@ impl Outcome {
     fn status(self) -> &'static str {
         match self {
             Self::Allowed => "ok",
-            Self::DeviceFailed | Self::TransportFailed | Self::Interrupted => "failed",
-            Self::Refused(_) => "refused",
+            Self::DeviceFailed | Self::Interrupted | Self::NotKnown => "failed",
+            Self::CouldNotConnect(_) | Self::Refused(_) => "refused",
         }
     }
 
-    /// The tool error for a refusal: the fixed code plus what to do about it.
-    fn refusal(self) -> String {
-        let code = self.as_str();
-        let advice = match self {
+    /// Why nothing ran, and what to do about it.
+    fn advice(self) -> &'static str {
+        match self {
+            Self::CouldNotConnect("wrong_host_key") => {
+                "the machine that answered does not have the agreed host key, so Ocean did not \
+                 log in. Nothing ran. Tell the person; do not retry."
+            }
+            Self::CouldNotConnect("key_refused") => {
+                "the machine did not accept this device's key. Nothing ran. Tell the person; \
+                 do not retry."
+            }
+            Self::CouldNotConnect("connection_lost") => {
+                "the connection broke, or 30 seconds passed, while Ocean checked that this \
+                 device's key is limited. The action was not sent; try again later."
+            }
+            Self::CouldNotConnect(_) => {
+                "the machine did not answer. Nothing ran. It may be off or out of reach; \
+                 try again later."
+            }
             Self::Refused("device_grant_required") => {
                 "this room has not granted that device action. Ask the room operator for the grant."
+            }
+            Self::Refused("device_action_unknown") => {
+                "devices.toml declares no such device or action. Nothing ran."
+            }
+            Self::Refused("owner_reads_only") => {
+                "only an action that reads can run without a room. Nothing ran."
+            }
+            Self::Refused("package_name_not_allowed") => {
+                "a device cannot be told this agent's package name: it may hold only letters, \
+                 digits, `.`, `-` and `_`, and may not be `owner`. Nothing ran. Tell the person; \
+                 do not retry."
             }
             Self::Refused("reason_required") => {
                 "`reason` is required for this action: state why, in one or two sentences."
             }
             Self::Refused("reason_too_long") => "`reason` is too long: shorten it.",
+            Self::Refused("invalid_reason") => {
+                "`reason` must not contain line breaks or other control characters."
+            }
             Self::Refused("daily_cap_reached") => {
                 "this action has used its daily cap. It resets at 00:00 UTC; do not retry."
             }
             Self::Refused("cooldown_active") => {
-                "this action is still running or cooling down. Do not retry yet."
+                "this action is still running or cooling down. Do not retry yet. If this \
+                 outlasts the cooldown, tell the person: the last run may have been cut off."
             }
             Self::Refused("ledger_unreadable") => {
                 "the device action ledger could not be read to its end, so the daily cap \
@@ -718,48 +735,78 @@ impl Outcome {
             Self::Refused("invalid_argument") => {
                 "an argument failed its rule. Check the granted list; nothing ran."
             }
+            Self::Refused("machine_not_limited") => {
+                "the machine did not clearly refuse a harmless command that no action allows, \
+                 so this device's key may open more than the agreed actions. The action did not \
+                 run. Tell the person; do not retry."
+            }
+            Self::Refused(
+                "key_missing" | "key_not_a_file" | "key_not_yours" | "key_open_to_others",
+            ) => {
+                "this device's key file must exist, belong to the account that runs Ocean, and \
+                 be readable by nobody else. Nothing ran. Tell the person; do not retry."
+            }
+            Self::Refused("known_hosts_unusable" | "ssh_not_started") => {
+                "Ocean could not start ssh on its own computer; its log says why. Nothing ran. \
+                 Tell the person; do not retry."
+            }
+            Self::Refused("devices_need_unix") => {
+                "device actions work only when Ocean runs on macOS or Linux. Nothing ran."
+            }
             _ => "the device action did not run",
-        };
-        format!("{code}: {advice}")
+        }
+    }
+
+    /// The tool error when nothing ran: the fixed code plus what to do about it.
+    fn refusal(self) -> String {
+        match self {
+            Self::CouldNotConnect(reason) => {
+                format!("{} ({reason}): {}", self.as_str(), self.advice())
+            }
+            _ => format!("{}: {}", self.as_str(), self.advice()),
+        }
     }
 }
 
-/// Everything one device tool is bound to.
+/// Who asks for an action.
+enum Caller {
+    Room(Arc<RoomAgentAdmission>),
+    /// The person who runs this Ocean, through [`owner_action`].
+    Owner,
+}
+
+/// Everything one caller's device actions are bound to.
 struct DeviceToolBinding {
-    pub(crate) state: AppState,
-    pub(crate) admission: Arc<RoomAgentAdmission>,
-    /// The device registry as it stood at admission: aliases, keys and argv
+    state: AppState,
+    caller: Caller,
+    /// The device registry as it stood at admission: machines, keys and argv
     /// stay fixed for the turn, so an operator edit mid-turn cannot change
     /// what a running turn sends. The next turn reads the edit.
-    pub(crate) registry: Arc<DeviceRegistry>,
+    registry: Arc<DeviceRegistry>,
     /// The device grants the binding held when the turn was admitted. It only
     /// decides which actions the tool offers; every call re-checks the live
     /// binding.
-    pub(crate) grants: Vec<String>,
-    pub(crate) ledger: Option<PathBuf>,
-    runner: Arc<dyn DeviceRunner>,
-}
-
-/// The live authority for one call: the binding is still current and holds
-/// the grant. The requester is the binding's agent member id; the model has no
-/// say in it.
-struct Authorized {
-    requester: String,
+    grants: Vec<String>,
+    state_dir: Option<PathBuf>,
+    ssh_program: PathBuf,
 }
 
 impl DeviceToolBinding {
     /// Re-check the live binding against the admitted generation and digest,
     /// and this turn's own cancellation: an issued capability shares the
     /// turn's lifetime, so a cancelled turn holds no device authority even
-    /// while the store still reports its binding current.
-    fn authorize(&self, grant: &str) -> Result<Authorized, Outcome> {
-        if self.admission.operation_cancel.is_cancelled() {
+    /// while the store still reports its binding current. The owner's key was
+    /// checked by the route.
+    fn authorize(&self, grant: &str) -> Result<(), Outcome> {
+        let Caller::Room(admission) = &self.caller else {
+            return Ok(());
+        };
+        if admission.operation_cancel.is_cancelled() {
             return Err(Outcome::Refused("authority_changed"));
         }
         if !self.grants.iter().any(|held| held == grant) {
             return Err(Outcome::Refused("device_grant_required"));
         }
-        let admission = self.admission.as_ref();
         let (room, member, generation) = (
             &admission.room,
             &admission.agent_member_id,
@@ -786,14 +833,12 @@ impl DeviceToolBinding {
         {
             return Err(Outcome::Refused("device_grant_required"));
         }
-        Ok(Authorized {
-            requester: current.agent_member_id,
-        })
+        Ok(())
     }
 
-    /// Decide and run one attempt. Every path records exactly once and returns
-    /// its outcome; `Err` carries the record of a refusal so the caller can
-    /// read the fixed code without a second source of truth.
+    /// Decide and run one attempt, and record it exactly once. `Ok` is the
+    /// answer of an action that was sent to its device; `Err` says why nothing
+    /// ran.
     ///
     /// The `device` and `action` labels are reduced to a slug or the fixed
     /// `unknown` placeholder before the record exists, so whatever the model
@@ -806,76 +851,63 @@ impl DeviceToolBinding {
         action: &str,
         args: &Value,
         reason: &str,
-    ) -> Result<(Outcome, Option<String>, Option<Vec<String>>), Outcome> {
-        let started = Instant::now();
+    ) -> Result<Value, Outcome> {
         let (device, action) = (Label::parse(device), Label::parse(action));
-        let record = DeviceActionRecord {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
-            requester: self.admission.agent_member_id.clone(),
-            room: self.admission.room.as_str().to_string(),
-            device: DeviceActionRecord::checked(device.clone()),
-            action: DeviceActionRecord::checked(action.clone()),
-            args: AuditArgs::summarize(args),
-            reason: String::new(),
-            result: String::new(),
-            status: String::new(),
-            duration_ms: 0,
+        let known = device != Label::Unknown && action != Label::Unknown;
+        let (requester, room) = match &self.caller {
+            Caller::Room(admission) => (
+                admission.agent_member_id.clone(),
+                Some(admission.room.as_str().to_string()),
+            ),
+            Caller::Owner => (OWNER.to_string(), None),
         };
-        // From here the attempt is live: if the future is dropped while ssh
-        // runs (operator cancel, a shorter tool timeout), the guard records an
-        // `interrupted` attempt on the way out. The command may already have
-        // taken effect, so the room and the ledger must not fall silent.
         let mut guard = AttemptGuard {
             binding: self,
-            record: Some(record),
-            started,
+            record: DeviceActionRecord {
+                attempt_id: uuid::Uuid::new_v4().to_string(),
+                requester,
+                room,
+                device: DeviceActionRecord::checked(device),
+                action: DeviceActionRecord::checked(action),
+                args: AuditArgs::summarize(args),
+                reason: String::new(),
+                result: String::new(),
+                status: String::new(),
+                duration_ms: 0,
+            },
+            started: Instant::now(),
             reservation: None,
+            if_dropped: Some(Outcome::Refused("interrupted")),
         };
-        let decided = if device == Label::Unknown || action == Label::Unknown {
-            // Not a registry-shaped label: no grant can name it and no
-            // lookup is attempted. Nothing of it reaches ssh, the ledger
-            // or the room beyond the fixed placeholder.
-            Err(Outcome::Refused("invalid_target"))
+        let decided = if known {
+            do_run(&mut guard, args, reason).await
         } else {
-            let record = guard
-                .record
-                .as_mut()
-                .expect("record is present until settled");
-            // The refusal-shaped early returns of `do_run` are one
-            // settled outcome; the run path returns its own triple.
-            do_run(
-                self,
-                &DeviceActionRecord::checked(device.clone()),
-                &DeviceActionRecord::checked(action.clone()),
-                args,
-                reason,
-                record,
-                &mut guard.reservation,
-            )
-            .await
+            Err(Outcome::Refused("invalid_target"))
         };
-        let (outcome, output, argv) = match decided {
-            Ok(run) => run,
-            Err(outcome) => (outcome, None, None),
+        let (outcome, answer) = match decided {
+            Ok((outcome, answer)) => (outcome, Ok(answer)),
+            Err(outcome) => (outcome, Err(outcome)),
         };
         guard.settle(outcome);
-        match outcome {
-            Outcome::Refused(_) => Err(outcome),
-            _ => Ok((outcome, output, argv)),
-        }
+        answer
     }
 
     /// Ledger first, then the room line, then the wake. All best-effort: the
     /// decision was already made, and a closed room must not turn it into an
     /// error. The wake is published only after `with_rooms` has returned, so
     /// the allocating transaction has committed and the store guard is released.
-    fn record(&self, record: &DeviceActionRecord, reserved: bool) {
-        record_ledger(self.ledger.as_deref(), record, reserved);
+    fn record(&self, record: &DeviceActionRecord, reservation: Option<&InFlightReservation>) {
+        if let Some(state_dir) = &self.state_dir {
+            record_ledger(&state_dir.join(LEDGER_FILE), record, reservation);
+        }
+        let Caller::Room(admission) = &self.caller else {
+            return;
+        };
         let line = record.room_line();
-        let room = self.admission.room.clone();
+        let room = &admission.room;
         let committed = crate::persistent_rooms::with_rooms(&self.state, |store| {
             store.append_message_threaded(
-                &room,
+                room,
                 "system",
                 RoomParticipantKind::System,
                 RoomMessageKind::System,
@@ -887,54 +919,41 @@ impl DeviceToolBinding {
         })
         .ok();
         if let Some(message) = committed {
-            crate::persistent_rooms::publish_room_wake(&self.state, &room, &message);
+            crate::persistent_rooms::publish_room_wake(&self.state, room, &message);
         }
     }
 }
 
-/// Owns one live attempt's record. A settled attempt records once; an attempt
-/// whose future is dropped before it settles records `interrupted` on drop,
-/// so a cancelled turn still leaves a room line and a ledger row for a command
-/// that may have run.
+/// Owns one live attempt's record and settles it exactly once. If the future is
+/// dropped before that (operator cancel, a shorter tool timeout), the attempt
+/// still leaves a room line and a ledger row, because the command may have run.
 struct AttemptGuard<'a> {
     binding: &'a DeviceToolBinding,
-    record: Option<DeviceActionRecord>,
+    record: DeviceActionRecord,
     /// When the attempt began: every settled or interrupted row reports the
     /// time the attempt took, ssh included.
     started: Instant,
     /// Held through settlement, including the ledger write in `Drop`.
     reservation: Option<InFlightReservation>,
+    /// What became of the attempt if it is dropped now. `None` once settled.
+    if_dropped: Option<Outcome>,
 }
 
 impl AttemptGuard<'_> {
     fn settle(&mut self, outcome: Outcome) {
-        let Some(mut record) = self.record.take() else {
-            return;
-        };
-        record.duration_ms = self.started.elapsed().as_millis() as u64;
-        record.result = outcome.as_str().to_string();
-        record.status = outcome.status().to_string();
-        self.binding.record(&record, self.reservation.is_some());
+        self.if_dropped = None;
+        self.record.duration_ms = self.started.elapsed().as_millis() as u64;
+        self.record.result = outcome.as_str().to_string();
+        self.record.status = outcome.status().to_string();
+        self.binding.record(&self.record, self.reservation.as_ref());
     }
 }
 
 impl Drop for AttemptGuard<'_> {
     fn drop(&mut self) {
-        let Some(mut record) = self.record.take() else {
-            return;
-        };
-        record.duration_ms = self.started.elapsed().as_millis() as u64;
-        // Nothing had been reserved and nothing was sent: the attempt was
-        // dropped before ssh. Record the refusal-shaped outcome that was in
-        // flight as an interruption, never as a success.
-        if self.reservation.is_none() {
-            record.result = "interrupted".into();
-            record.status = "refused".into();
-        } else {
-            record.result = Outcome::Interrupted.as_str().into();
-            record.status = Outcome::Interrupted.status().into();
+        if let Some(outcome) = self.if_dropped {
+            self.settle(outcome);
         }
-        self.binding.record(&record, self.reservation.is_some());
     }
 }
 
@@ -966,7 +985,7 @@ impl AgentTool for DeviceActionTool {
                 "reason": {
                     "type": "string",
                     "maxLength": MAX_REASON_CHARS,
-                    "description": "Why you are running this action, in one or two sentences."
+                    "description": "Why you are running this action, in one or two sentences on one line."
                 }
             },
             "required": ["device", "action"],
@@ -989,28 +1008,17 @@ impl AgentTool for DeviceActionTool {
     }
 
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
-        let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
-        let device = text("device").unwrap_or_default();
-        let action = text("action").unwrap_or_default();
-        let reason = text("reason").unwrap_or_default();
-        let action_args = args.get("args").unwrap_or(&Value::Null);
-        let outcome = self
-            .binding
-            .attempt(&device, &action, action_args, &reason)
-            .await;
-        match outcome {
-            Ok((outcome, output, _)) => Ok(AgentToolResult::text(format!(
-                "{}\n{}",
-                json!({
-                    "status": outcome.status(),
-                    "result": outcome.as_str(),
-                    "device": device,
-                    "action": action,
-                }),
-                output.unwrap_or_default()
-            ))),
-            Err(outcome) => Err(outcome.refusal()),
-        }
+        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+        self.binding
+            .attempt(
+                text("device"),
+                text("action"),
+                args.get("args").unwrap_or(&Value::Null),
+                text("reason"),
+            )
+            .await
+            .map(|answer| AgentToolResult::text(answer.to_string()))
+            .map_err(Outcome::refusal)
     }
 }
 
@@ -1025,11 +1033,11 @@ pub(crate) fn admitted_device_tool(
 ) -> Option<SharedTool> {
     device_tool(DeviceToolBinding {
         state,
-        admission: Arc::new(admission.clone()),
+        caller: Caller::Room(Arc::new(admission.clone())),
         registry: admission.device_registry.clone(),
         grants: admission.device_action_grants.clone(),
-        ledger: ledger_path(),
-        runner: Arc::new(SshRunner),
+        state_dir: state_dir(),
+        ssh_program: SSH.into(),
     })
 }
 
@@ -1050,89 +1058,194 @@ fn device_tool(binding: DeviceToolBinding) -> Option<SharedTool> {
     })
 }
 
-/// Decide and run one attempt in a fixed order, so that nothing reaches ssh
-/// before every refusal has had its chance:
+/// The optional body of [`owner_action`].
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OwnerRequest {
+    args: Value,
+    reason: String,
+}
+
+/// `POST /v1/devices/{device}/actions/{action}`: the owner runs a reading
+/// action without a room, to find out whether Ocean can use the machine.
+pub(crate) async fn owner_action(
+    State(state): State<AppState>,
+    UrlPath((device, action)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let ssh = SSH.into();
+    owner_action_with(state, &device, &action, &headers, &body, state_dir(), ssh).await
+}
+
+async fn owner_action_with(
+    state: AppState,
+    device: &str,
+    action: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    state_dir: Option<PathBuf>,
+    ssh_program: PathBuf,
+) -> (StatusCode, Json<Value>) {
+    if let Err(error) = crate::room_agent_authority::operator(&state, headers) {
+        return error.response();
+    }
+    let body: &[u8] = if body.trim_ascii().is_empty() {
+        b"{}"
+    } else {
+        body
+    };
+    let Ok(request) = serde_json::from_slice::<MapOnly<OwnerRequest>>(body) else {
+        return ApiError::bad_request("invalid_device_action_body").response();
+    };
+    let request = request.into_inner();
+    let refused = |status, error: &str, reason: Option<&str>, message: &str| {
+        let answer = json!({"ok": false, "error": error, "reason": reason, "message": message});
+        (status, Json(answer))
+    };
+    let registry = match DeviceRegistry::load(state.runtime.config_dir()) {
+        Ok(registry) => Arc::new(registry),
+        Err(error) => {
+            let message = error.to_string();
+            return refused(StatusCode::CONFLICT, "devices_file_refused", None, &message);
+        }
+    };
+    let binding = DeviceToolBinding {
+        state,
+        caller: Caller::Owner,
+        registry,
+        grants: Vec::new(),
+        state_dir,
+        ssh_program,
+    };
+    let answer = binding
+        .attempt(device, action, &request.args, &request.reason)
+        .await;
+    match answer {
+        Ok(mut answer) => {
+            answer["ok"] = json!(answer["status"] == "ok");
+            (StatusCode::OK, Json(answer))
+        }
+        Err(outcome) => {
+            let (status, reason) = match outcome {
+                Outcome::Refused("device_action_unknown" | "invalid_target") => {
+                    (StatusCode::NOT_FOUND, None)
+                }
+                Outcome::CouldNotConnect(reason) => (StatusCode::CONFLICT, Some(reason)),
+                _ => (StatusCode::CONFLICT, None),
+            };
+            refused(status, outcome.as_str(), reason, outcome.advice())
+        }
+    }
+}
+
+/// Decide and run one attempt in a fixed order, so that no action reaches the
+/// device before every refusal has had its chance:
 ///
 /// 1. the live binding is current and holds this exact grant;
-/// 2. the registry declares the action (an undeclared grant grants nothing);
+/// 2. the registry declares the action (an undeclared grant grants nothing),
+///    and the owner, who needs no grant, asks for a reading one;
 /// 3. the reason, when the action requires one, is present and bounded;
 /// 4. every argument passes its rule and the fixed argv is built;
-/// 5. the day's cap, if configured, and the cooldown, if configured, are
+/// 5. the device shows that it holds Ocean's key to the agreed actions. This
+///    may take a while and runs no action, so nothing is reserved yet: a
+///    reservation that Ocean dies on blocks a writing action for good;
+/// 6. the day's cap, if configured, and the cooldown, if configured, are
 ///    checked and the reservation is written durably. The reservation stays
 ///    active per (requester, grant) until the attempt has been recorded;
-/// 6. the authority is re-checked immediately before the side effect, and
+/// 7. the authority is re-checked immediately before the side effect, and
 ///    once more against this turn's cancellation.
 ///
 /// A device command failure is reported once; it is never retried.
-#[allow(clippy::too_many_arguments)]
 async fn do_run(
-    binding: &DeviceToolBinding,
-    device: &str,
-    action: &str,
+    guard: &mut AttemptGuard<'_>,
     args: &Value,
     reason: &str,
-    record: &mut DeviceActionRecord,
-    reservation: &mut Option<InFlightReservation>,
-) -> Result<(Outcome, Option<String>, Option<Vec<String>>), Outcome> {
-    let requester = binding.authorize(&record.grant())?;
-    let device_spec = binding
+) -> Result<(Outcome, Value), Outcome> {
+    let binding = guard.binding;
+    let grant = guard.record.grant();
+    binding.authorize(&grant)?;
+    let (requester, undeclared) = match &binding.caller {
+        Caller::Room(admission) if admission.package.package_id == OWNER => {
+            return Err(Outcome::Refused("package_name_not_allowed"));
+        }
+        Caller::Room(admission) => (
+            admission.package.package_id.as_str(),
+            Outcome::Refused("device_grant_required"),
+        ),
+        Caller::Owner => (OWNER, Outcome::Refused("device_action_unknown")),
+    };
+    let device = binding
         .registry
-        .device(device)
-        .ok_or(Outcome::Refused("device_grant_required"))?;
-    let action_spec = device_spec
-        .action(action)
-        .ok_or(Outcome::Refused("device_grant_required"))?;
-    record.requester = requester.requester;
+        .device(&guard.record.device)
+        .ok_or(undeclared)?;
+    let action = device.action(&guard.record.action).ok_or(undeclared)?;
+    if action.writes() && matches!(binding.caller, Caller::Owner) {
+        return Err(Outcome::Refused("owner_reads_only"));
+    }
     let reason = reason.trim();
     if reason.chars().count() > MAX_REASON_CHARS {
         return Err(Outcome::Refused("reason_too_long"));
     }
     let supplied_reason = (!reason.is_empty()).then_some(reason);
-    action_spec.validate_reason(supplied_reason).map_err(|_| {
+    action.validate_reason(supplied_reason).map_err(|_| {
         Outcome::Refused(if supplied_reason.is_none() {
             "reason_required"
         } else {
             "invalid_reason"
         })
     })?;
-    let argv = build_argv(action_spec, args, &record.requester)?;
-    *reservation =
-        Some(reserve(binding.ledger.as_deref(), action_spec, record).map_err(Outcome::Refused)?);
-    // A revocation during validation must not slip through.
-    binding.authorize(&record.grant())?;
-    // Attach validated reason only when dispatching, never to a reservation.
-    record.reason = reason.to_string();
-    let run = binding
-        .runner
-        .run(
-            &device_spec.ssh_alias,
-            Path::new(&device_spec.identity_file),
-            &argv,
-            &binding.admission.operation_cancel,
-        )
-        .await;
-    let (outcome, output) = match run {
-        Ok(run) => {
-            let mut output = truncate(&String::from_utf8_lossy(&run.stdout));
-            if !run.stderr.is_empty() {
-                output.push_str("\nstderr: ");
-                output.push_str(&truncate(&run.stderr));
-                output.push('\n');
-            }
-            (Outcome::Allowed, Some(output))
-        }
-        Err(SshError::Failed { status, diagnostic }) => (
-            Outcome::DeviceFailed,
-            Some(format!(
-                "exit code {}\n{}",
-                status.unwrap_or(-1),
-                truncate(&diagnostic)
-            )),
-        ),
-        Err(SshError::Cancelled) => (Outcome::Interrupted, None),
-        Err(_) => (Outcome::TransportFailed, None),
+    let argv = build_argv(action, args, requester)?;
+    let state_dir = binding
+        .state_dir
+        .as_deref()
+        .ok_or(Outcome::Refused("ledger_unwritable"))?;
+    let ssh = Ssh {
+        program: &binding.ssh_program,
+        state_dir,
+        device,
     };
-    Ok((outcome, output, Some(argv)))
+    ssh.check_limits().await?;
+    guard.reservation = Some(
+        reserve(&state_dir.join(LEDGER_FILE), action, &guard.record).map_err(Outcome::Refused)?,
+    );
+    // A grant that was taken away during the check must not slip through.
+    binding.authorize(&grant)?;
+    // Attach validated reason only when dispatching, never to a reservation.
+    guard.record.reason = reason.to_string();
+    let unseen = if action.writes() {
+        Outcome::NotKnown
+    } else {
+        Outcome::Interrupted
+    };
+    guard.if_dropped = Some(unseen);
+    let (exit_code, stdout) = ssh.run(&argv).await?;
+    let outcome = match exit_code {
+        Some(0) => Outcome::Allowed,
+        Some(_) => Outcome::DeviceFailed,
+        None => unseen,
+    };
+    let mut answer = json!({
+        "status": outcome.status(),
+        "result": outcome.as_str(),
+        "device": device.id,
+        "action": action.action(),
+    });
+    if let Some(code) = exit_code.filter(|code| *code != 0) {
+        answer["exit_code"] = json!(code);
+    }
+    if exit_code.is_some() && !action.output().is_empty() {
+        match action.read_output(&stdout) {
+            Some(output) => answer["output"] = output,
+            None => {
+                answer["note"] = json!("The answer was not one JSON object of at most 64 KiB.");
+            }
+        }
+    }
+    if outcome == Outcome::NotKnown {
+        answer["note"] = json!("Not known whether it ran. Do not try again; tell the person.");
+    }
+    Ok((outcome, answer))
 }
 
 fn build_argv(
@@ -1147,7 +1260,12 @@ fn build_argv(
             named.insert(name.clone(), value.as_str().ok_or(invalid)?.to_owned());
         }
     }
-    action.build_argv(&named, requester).map_err(|_| invalid)
+    action
+        .build_argv(&named, requester)
+        .map_err(|error| match error {
+            ArgError::Requester => Outcome::Refused("package_name_not_allowed"),
+            _ => invalid,
+        })
 }
 
 /// The catalog the model reads: granted actions, their arguments, caps, and
@@ -1178,6 +1296,9 @@ fn describe(granted: &[&DeviceActionSpec]) -> String {
         if let Some(minutes) = action.cooldown_minutes() {
             lines.push_str(&format!(" {minutes} minute cooldown;"));
         }
+        if !action.output().is_empty() {
+            lines.push_str(&format!(" answers {};", action.output().join(", ")));
+        }
     }
     lines
 }
@@ -1189,27 +1310,44 @@ mod tests {
     use ocean_store::RoomStore;
 
     const REGISTRY: &str = r#"
-        [devices.adb-rail]
-        ssh_alias = "adb-rail"
-        identity_file = "/keys/ocean-adb-rail"
+        [devices.greenhouse]
+        host = "greenhouse.example"
+        user = "plants"
+        host_key = "HOST_KEY"
+        identity_file = "IDENTITY"
 
-        [[devices.adb-rail.actions]]
-        name = "kill_switch"
-        argv = ["rail", "operator", "kill-switch", "{state}", "--requester", "{requester}"]
+        [[devices.greenhouse.actions]]
+        name = "heater"
+        argv = ["device-gate", "heater", "{state}", "--requester", "{requester}"]
         reason_required = true
         daily_cap = 2
         cooldown_minutes = 5
         writes = true
-        [[devices.adb-rail.actions.arg]]
+        [[devices.greenhouse.actions.arg]]
         name = "state"
         one_of = ["on", "off"]
+
+        [[devices.greenhouse.actions]]
+        name = "status"
+        argv = ["device-gate", "status", "--requester", "{requester}"]
+        output = ["temperature"]
         "#;
+
+    fn registry_text(key: &Path) -> String {
+        REGISTRY
+            .replace("HOST_KEY", super::super::TEST_HOST_KEY)
+            .replace("IDENTITY", key.to_str().unwrap())
+    }
+
+    fn registry() -> DeviceRegistry {
+        DeviceRegistry::parse(&registry_text(Path::new("/keys/greenhouse"))).unwrap()
+    }
 
     #[test]
     fn tool_arguments_cannot_supply_the_requester() {
-        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let registry = registry();
         let action = registry
-            .action_for_grant("device:adb-rail:kill_switch")
+            .action_for_grant("device:greenhouse:heater")
             .unwrap();
         for args in [
             json!({"state": "half"}),
@@ -1229,27 +1367,27 @@ mod tests {
     fn ledger_usage_counts_reservations_once_and_honours_the_cooldown() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).expect("date");
         let ledger = concat!(
-            r#"{"ts":"2026-12-03T10:00:00Z","attempt_id":"a","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"reserved"}"#,
+            r#"{"ts":"2026-12-03T10:00:00Z","attempt_id":"a","requester":"gardener","grant":"device:greenhouse:heater","status":"reserved"}"#,
             "\n",
-            r#"{"ts":"2026-12-03T10:00:04Z","attempt_id":"a","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"ok"}"#,
+            r#"{"ts":"2026-12-03T10:00:04Z","attempt_id":"a","requester":"gardener","grant":"device:greenhouse:heater","status":"ok"}"#,
             "\n",
             // Another requester and another grant spend nothing of this one.
-            r#"{"ts":"2026-12-03T10:01:00Z","attempt_id":"b","requester":"other","grant":"device:adb-rail:kill_switch","status":"reserved"}"#,
+            r#"{"ts":"2026-12-03T10:01:00Z","attempt_id":"b","requester":"other","grant":"device:greenhouse:heater","status":"reserved"}"#,
             "\n",
-            r#"{"ts":"2026-12-03T10:02:00Z","attempt_id":"c","requester":"rt-ops","grant":"device:adb-rail:status","status":"reserved"}"#,
+            r#"{"ts":"2026-12-03T10:02:00Z","attempt_id":"c","requester":"gardener","grant":"device:greenhouse:status","status":"reserved"}"#,
             "\n",
             // A refusal never reached the device: it spends nothing.
-            r#"{"ts":"2026-12-03T10:03:00Z","attempt_id":"d","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"refused","result":"cooldown_active"}"#,
+            r#"{"ts":"2026-12-03T10:03:00Z","attempt_id":"d","requester":"gardener","grant":"device:greenhouse:heater","status":"refused","result":"cooldown_active"}"#,
             "\n",
             // Before midnight UTC the cap resets, but the cooldown clock keeps running.
-            r#"{"ts":"2026-12-02T23:59:00Z","attempt_id":"e","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"reserved"}"#,
+            r#"{"ts":"2026-12-02T23:59:00Z","attempt_id":"e","requester":"gardener","grant":"device:greenhouse:heater","status":"reserved"}"#,
             "\n",
         );
         let usage = usage_from_reader(
             ledger.as_bytes(),
             today,
-            "rt-ops",
-            "device:adb-rail:kill_switch",
+            "gardener",
+            "device:greenhouse:heater",
         )
         .expect("readable");
         assert_eq!(usage.used, 1, "only today's reservation counts");
@@ -1265,17 +1403,12 @@ mod tests {
             }
         }
         assert_eq!(
-            usage_from_reader(Broken, today, "rt-ops", "device:adb-rail:kill_switch"),
+            usage_from_reader(Broken, today, "gardener", "device:greenhouse:heater"),
             Err(LedgerUnreadable)
         );
         // A ledger no attempt ever reached proves headroom.
         assert_eq!(
-            usage_from_reader(
-                "".as_bytes(),
-                today,
-                "rt-ops",
-                "device:adb-rail:kill_switch"
-            ),
+            usage_from_reader("".as_bytes(), today, "gardener", "device:greenhouse:heater"),
             Ok(LedgerUsage::default())
         );
     }
@@ -1286,7 +1419,7 @@ mod tests {
             .iter()
             .map(|(ts, id, status)| {
                 format!(
-                    r#"{{"ts":"{ts}","attempt_id":"{id}","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"{status}"}}"#
+                    r#"{{"ts":"{ts}","attempt_id":"{id}","requester":"gardener","grant":"device:greenhouse:heater","status":"{status}"}}"#
                 )
             })
             .collect::<Vec<_>>()
@@ -1294,8 +1427,8 @@ mod tests {
         usage_from_reader(
             ledger.as_bytes(),
             today,
-            "rt-ops",
-            "device:adb-rail:kill_switch",
+            "gardener",
+            "device:greenhouse:heater",
         )
         .expect("readable")
     }
@@ -1401,10 +1534,10 @@ mod tests {
     fn record_of(status: &str, result: &str) -> DeviceActionRecord {
         DeviceActionRecord {
             attempt_id: uuid::Uuid::new_v4().to_string(),
-            requester: "rt-ops".into(),
-            room: "rt-hq".into(),
-            device: "adb-rail".into(),
-            action: "kill_switch".into(),
+            requester: "gardener".into(),
+            room: Some("garden-room".into()),
+            device: "greenhouse".into(),
+            action: "heater".into(),
             args: AuditArgs::summarize(&json!({ "state": "on" })),
             reason: "drill".into(),
             result: result.into(),
@@ -1496,6 +1629,11 @@ mod tests {
         }
     }
 
+    fn quota_of(ledger: &Path, record: &DeviceActionRecord) -> Quota {
+        let today = Utc::now().date_naive();
+        load_quota(ledger, today, &record.requester, &record.grant()).unwrap()
+    }
+
     fn ledger_lines(path: &Path) -> Vec<Value> {
         std::fs::read_to_string(path)
             .expect("ledger")
@@ -1546,12 +1684,12 @@ mod tests {
     fn cooled_action_refuses_another_room_until_the_live_attempt_settles() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ledger = tmp.path().join(LEDGER_FILE);
-        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let registry = registry();
         let action = registry
-            .action_for_grant("device:adb-rail:kill_switch")
+            .action_for_grant("device:greenhouse:heater")
             .unwrap();
         let mut first = record_of("reserved", "reserved");
-        let active = reserve(Some(&ledger), action, &first).expect("first reservation");
+        let active = reserve(&ledger, action, &first).expect("first reservation");
 
         // Move the reservation timestamp beyond the cooldown without waiting.
         let mut rows = ledger_lines(&ledger);
@@ -1559,18 +1697,18 @@ mod tests {
         std::fs::write(&ledger, format!("{}\n", rows[0])).expect("backdate the reservation");
 
         let mut second = record_of("reserved", "reserved");
-        second.room = "another-room".into();
+        second.room = Some("another-room".into());
         assert!(matches!(
-            reserve(Some(&ledger), action, &second),
+            reserve(&ledger, action, &second),
             Err("cooldown_active")
         ));
 
         first.status = "ok".into();
         first.result = "allowed".into();
-        record_ledger(Some(&ledger), &first, true);
+        record_ledger(&ledger, &first, Some(&active));
         drop(active);
         assert!(matches!(
-            reserve(Some(&ledger), action, &second),
+            reserve(&ledger, action, &second),
             Err("cooldown_active")
         ));
         let rows: Vec<_> = ledger_lines(&ledger)
@@ -1581,16 +1719,10 @@ mod tests {
             })
             .collect();
         std::fs::write(&ledger, rows.concat()).expect("backdate both rows");
-        let mut quota = load_quota(
-            &ledger,
-            Utc::now().date_naive(),
-            &first.requester,
-            &first.grant(),
-        )
-        .unwrap();
+        let mut quota = quota_of(&ledger, &first);
         quota.last = Some(Utc::now() - chrono::Duration::minutes(10));
         save_quota(&ledger, &first.requester, &first.grant(), &quota).unwrap();
-        assert!(reserve(Some(&ledger), action, &second).is_ok());
+        assert!(reserve(&ledger, action, &second).is_ok());
     }
 
     #[test]
@@ -1602,7 +1734,7 @@ mod tests {
         let row = format!(
             "{}\n",
             json!({"ts":"2026-12-03T00:00:00Z",
-            "requester":"flood", "grant":"device:other:kill_switch", "status":"refused",
+            "requester":"flood", "grant":"device:other:heater", "status":"refused",
             "args":{"value":"x".repeat(500)}, "reason":"y".repeat(500)})
         );
         for _ in 0..20_001 {
@@ -1610,22 +1742,21 @@ mod tests {
         }
         assert!(file.metadata().unwrap().len() > 8 * 1024 * 1024);
         let original = std::fs::read(&ledger).unwrap();
-        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let registry = registry();
         let action = registry
-            .action_for_grant("device:adb-rail:kill_switch")
+            .action_for_grant("device:greenhouse:heater")
             .unwrap();
-        for (requester, device) in [("unrelated", "other"), ("flood", "adb-rail")] {
+        for (requester, device) in [("unrelated", "other"), ("flood", "greenhouse")] {
             let mut record = record_of("ok", "allowed");
             record.requester = requester.into();
             record.device = device.into();
-            let active = reserve(Some(&ledger), action, &record).unwrap();
-            record_ledger(Some(&ledger), &record, true);
+            let active = reserve(&ledger, action, &record).unwrap();
+            record_ledger(&ledger, &record, Some(&active));
             drop(active);
-            let quota =
-                load_quota(&ledger, Utc::now().date_naive(), requester, &record.grant()).unwrap();
+            let quota = quota_of(&ledger, &record);
             assert_eq!((quota.used, quota.pending), (1, 0));
             assert!(matches!(
-                reserve(Some(&ledger), action, &record),
+                reserve(&ledger, action, &record),
                 Err("cooldown_active")
             ));
             let capped = Quota {
@@ -1634,7 +1765,7 @@ mod tests {
             };
             save_quota(&ledger, requester, &record.grant(), &capped).unwrap();
             assert!(matches!(
-                reserve(Some(&ledger), action, &record),
+                reserve(&ledger, action, &record),
                 Err("daily_cap_reached")
             ));
         }
@@ -1643,306 +1774,769 @@ mod tests {
         record.requester = "legacy-unfinished".into();
         append_ledger(&ledger, &record).unwrap();
         assert!(matches!(
-            reserve(Some(&ledger), action, &record),
+            reserve(&ledger, action, &record),
             Err("cooldown_active")
         ));
     }
 
     #[test]
     fn quota_failure_and_restart_never_age_an_unfinished_dispatch() {
-        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let registry = registry();
         let action = registry
-            .action_for_grant("device:adb-rail:kill_switch")
+            .action_for_grant("device:greenhouse:heater")
             .unwrap();
         for failure in ["unfinished", "file", "directory", "quota", "torn"] {
             let tmp = tempfile::tempdir().unwrap();
             let ledger = tmp.path().join(LEDGER_FILE);
             let mut record = record_of("ok", "allowed");
             record.requester = format!("restart-{failure}");
-            let active = reserve(Some(&ledger), action, &record).unwrap();
+            let active = reserve(&ledger, action, &record).unwrap();
             if !matches!(failure, "unfinished" | "torn") {
                 let _fault = SyncFaultGuard::arm(failure);
-                record_ledger(Some(&ledger), &record, true);
+                record_ledger(&ledger, &record, Some(&active));
             }
             drop(active); // The same durable state a new daemon would see.
             let path = quota_path(&ledger, &record.requester, &record.grant());
             if failure == "torn" {
                 std::fs::write(path, b"{broken").unwrap();
             } else {
-                let mut quota = load_quota(
-                    &ledger,
-                    Utc::now().date_naive(),
-                    &record.requester,
-                    &record.grant(),
-                )
-                .unwrap();
+                let mut quota = quota_of(&ledger, &record);
                 quota.day = Utc::now().date_naive() - chrono::Duration::days(1);
                 quota.last = Some(Utc::now() - chrono::Duration::days(1));
                 save_quota(&ledger, &record.requester, &record.grant(), &quota).unwrap();
             }
-            assert!(
-                reserve(Some(&ledger), action, &record).is_err(),
-                "{failure}"
-            );
+            assert!(reserve(&ledger, action, &record).is_err(), "{failure}");
             let other = DeviceActionRecord {
                 requester: "unaffected".into(),
                 ..record
             };
-            assert!(reserve(Some(&ledger), action, &other).is_ok(), "{failure}");
+            assert!(reserve(&ledger, action, &other).is_ok(), "{failure}");
         }
     }
 
-    /// A stub device that records every argv it is asked to run.
-    struct RecordingRunner {
-        runs: std::sync::Mutex<Vec<Vec<String>>>,
-    }
-
-    #[async_trait]
-    impl DeviceRunner for RecordingRunner {
-        async fn run(
-            &self,
-            _alias: &str,
-            _identity_file: &Path,
-            argv: &[String],
-            _cancellation: &CancellationToken,
-        ) -> Result<SshOutput, SshError> {
-            self.runs.lock().unwrap().push(argv.to_vec());
-            Ok(SshOutput {
-                stdout: b"{}".to_vec(),
-                stderr: String::new(),
-                json: Some(json!({})),
-            })
-        }
-    }
-
-    /// One admitted device tool over a real bound agent, with `grants` held by
-    /// the binding and its ledger at `ledger`.
-    async fn admitted_tool(
-        tmp: &tempfile::TempDir,
-        grants: &[&str],
-        ledger: Option<&Path>,
-    ) -> (
-        Result<ocean_runtime::AgentToolResult, String>,
-        Arc<RecordingRunner>,
-        Vec<String>,
-    ) {
-        let state = crate::tests::isolated_room_fixture_state(tmp);
-        let agents = tmp.path().join("agents");
-        // The package requests the grants, as `validate_capability_grants`
-        // requires of every grant a binding may hold.
-        let capabilities = grants
-            .iter()
-            .map(|grant| format!("\"{grant}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        crate::tests::write_agent_fixture(
-            &agents,
-            "builder",
-            &format!("capabilities = [{capabilities}]\n"),
-            None,
-        );
-        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
-        // The registry the daemon reads at admission.
-        std::fs::write(
-            state
-                .runtime
-                .config_dir()
-                .join(super::super::registry::DEVICES_FILE),
-            REGISTRY,
-        )
-        .expect("registry");
-        let package = crate::room_agent_authority::resolve_package("builder").expect("package");
-        let room = RoomKey::new("device-durability");
-        crate::persistent_rooms::with_rooms(&state, |store| {
-            store.create_in_workspace(
-                room.clone(),
-                "Devices",
-                Some(crate::tests::canonical_test_workspace(tmp.path())),
-                None,
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &room,
-                RoomParticipant {
-                    id: "human".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &room,
-                RoomParticipant {
-                    id: "builder".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Builder".into(),
-                },
-                Utc::now(),
-            )?;
-            store.bootstrap_local_room_agent(
-                &room,
-                "human",
-                RoomParticipant {
-                    id: "builder".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Builder".into(),
-                },
-                "builder",
-                "fixture-operator",
-                Utc::now(),
-            )?;
-            store.authorize_room_agent(
-                &room,
-                ocean_store::AuthorizeAgentInput {
-                    agent_member_id: "builder".into(),
-                    agent_package_id: package.package_id.clone(),
-                    agent_definition_digest: package.definition_digest.clone(),
-                    agent_definition_revision: None,
-                    display_name: "Builder".into(),
-                    owner_member_id: "human".into(),
-                    authorized_by: "fixture-operator".into(),
-                    activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
-                    context_policy: ocean_store::ContextPolicy::InvocationOnly,
-                    memory_scope: ocean_store::MemoryScope::None,
-                    requested_capabilities: package.requested_capabilities.clone(),
-                    room_capability_grants: grants.iter().map(|grant| grant.to_string()).collect(),
-                    decision_id: "authorize-device".into(),
-                    request_digest: "authorize-device-digest".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .expect("room-agent authority fixture");
-        let (admission, _permit) = crate::room_agent_authority::admit_room_agent(
-            &state,
-            &room,
-            "builder",
-            "builder",
-            crate::room_agent_authority::AdmissionTrigger::Explicit,
-        )
-        .await
-        .expect("admitted");
-        assert_eq!(
-            admission.device_action_grants,
-            grants
-                .iter()
-                .map(|grant| grant.to_string())
-                .collect::<Vec<_>>(),
-            "the admitted binding holds the declared device grants"
-        );
-        let runner = Arc::new(RecordingRunner {
-            runs: std::sync::Mutex::new(Vec::new()),
+    #[test]
+    fn a_read_runs_again_after_a_crash_and_a_write_does_not() {
+        let registry = registry();
+        let [reads, writes] = ["status", "heater"].map(|action| {
+            let grant = format!("device:greenhouse:{action}");
+            registry.action_for_grant(&grant).unwrap()
         });
-        let tool = device_tool(DeviceToolBinding {
-            state: state.clone(),
-            registry: admission.device_registry.clone(),
-            admission: Arc::new(admission),
-            grants: grants.iter().map(|grant| grant.to_string()).collect(),
-            ledger: ledger.map(Path::to_path_buf),
-            runner: runner.clone(),
-        })
-        .expect("the binding holds a device grant, so the tool exists");
-        let result = tool
-            .execute(
-                "call-1",
-                json!({
-                    "device": "adb-rail",
-                    "action": "kill_switch",
-                    "args": { "state": "on" },
-                    "reason": "drill"
-                }),
-            )
-            .await;
-        let room_rows =
-            crate::persistent_rooms::with_rooms(&state, |store| store.transcript(&room, None))
-                .expect("transcript");
-        let recorded: Vec<String> = room_rows
-            .iter()
-            .filter(|row| row.body.starts_with("device action "))
-            .map(|row| row.body.clone())
-            .collect();
-        (result, runner, recorded)
+        for (name, before, after, blocked) in [
+            ("read", reads, reads, false),
+            ("write", writes, writes, true),
+            ("marked as writing after the crash", reads, writes, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ledger = tmp.path().join(LEDGER_FILE);
+            let mut record = record_of("ok", "allowed");
+            record.requester = name.into();
+            // Dropped without settling, as in a crash.
+            drop(reserve(&ledger, before, &record).unwrap());
+            let again = reserve(&ledger, after, &record);
+            assert_eq!(again.is_err(), blocked, "{name}");
+        }
     }
 
-    #[tokio::test]
-    async fn ledger_sync_failure_refuses_the_attempt_and_never_runs_the_device() {
-        use crate::tests::{TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_CONFIG_DIR",
-            "OCEAN_MODEL",
-            "OCEAN_YOLO",
-            "OCEAN_AGENTS_DIR",
-            "OCEAN_AUTH_FILE",
-            "OCEAN_CODEX_AUTH_FILE",
-        ]);
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let ledger = tmp.path().join("ledger/device-actions.jsonl");
-        let grants = ["device:adb-rail:kill_switch"];
-        let fault = SyncFaultGuard::arm("file");
-        let (result, runner, room_rows) = admitted_tool(&tmp, &grants, Some(&ledger)).await;
-        let refused = result.expect_err("an unconfirmed reservation refuses");
-        assert!(
-            refused.starts_with("ledger_unwritable:"),
-            "wrong refusal: {refused}"
-        );
-        assert!(runner.runs.lock().unwrap().is_empty(), "ssh never ran");
-        let rows = ledger_lines(&ledger);
-        assert_eq!(rows.len(), 1, "quota failed before the audit reservation");
-        assert_eq!(rows[0]["status"], "refused");
-        assert_eq!(rows[0]["result"], "ledger_unwritable");
-        for row in &rows {
-            assert_eq!(row["reason"], "", "no reason before dispatch or on refusal");
+    #[test]
+    fn a_person_can_clear_a_write_as_the_guide_says() {
+        let registry = registry();
+        let heater = registry
+            .action_for_grant("device:greenhouse:heater")
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join(LEDGER_FILE);
+        let mut record = record_of("ok", "allowed");
+        record.requester = "cleared-by-hand".into();
+        drop(reserve(&ledger, heater, &record).unwrap());
+        let again = || reserve(&ledger, heater, &record).err();
+        assert_eq!(again(), Some("cooldown_active"));
+        let counts = quota_path(&ledger, &record.requester, &record.grant());
+        let text = std::fs::read_to_string(&counts).unwrap();
+        std::fs::write(&counts, text.replace(r#""pending":1"#, r#""pending":0"#)).unwrap();
+        assert_eq!(again(), None);
+    }
+
+    #[test]
+    fn a_use_is_given_back_only_on_the_day_it_was_spent() {
+        let registry = registry();
+        let heater = registry
+            .action_for_grant("device:greenhouse:heater")
+            .unwrap();
+        for (days_ago, used) in [(0, 0), (1, 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ledger = tmp.path().join(LEDGER_FILE);
+            let mut record = record_of("refused", "could_not_connect");
+            record.requester = format!("day-{days_ago}");
+            let mut active = reserve(&ledger, heater, &record).unwrap();
+            active.day -= chrono::Duration::days(days_ago);
+            record_ledger(&ledger, &record, Some(&active));
+            drop(active);
+            let quota = quota_of(&ledger, &record);
+            assert_eq!((quota.used, quota.pending, quota.last), (used, 0, None));
+            assert!(reserve(&ledger, heater, &record).is_ok());
+        }
+    }
+
+    /// Everything below runs actions with a script in place of ssh.
+    #[cfg(unix)]
+    mod with_a_fake_ssh {
+        use super::super::super::{registry::DEVICES_FILE, ssh::fake::FakeSsh};
+        use super::*;
+
+        const AGENT: &str = "florist";
+
+        /// One bound agent in one room, one device, and a state folder.
+        struct Garden {
+            state: AppState,
+            room: RoomKey,
+            admission: Arc<RoomAgentAdmission>,
+            fake: FakeSsh,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+            _tmp: tempfile::TempDir,
+            _restore: crate::tests::TestEnvRestore,
+            _env: tokio::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Garden {
+            /// `agent` is the name of a package, and in a local room also the
+            /// member ID.
+            async fn new(agent: &str, fake: FakeSsh) -> Self {
+                let env = crate::tests::process_env_guard_async().await;
+                let restore = crate::tests::TestEnvRestore::capture(&[
+                    "OCEAN_CONFIG_DIR",
+                    "OCEAN_MODEL",
+                    "OCEAN_YOLO",
+                    "OCEAN_AGENTS_DIR",
+                    "OCEAN_AUTH_FILE",
+                    "OCEAN_CODEX_AUTH_FILE",
+                ]);
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let state = crate::tests::isolated_room_fixture_state(&tmp);
+                let agents = tmp.path().join("agents");
+                // The package requests the grants, as `validate_capability_grants`
+                // requires of every grant a binding may hold.
+                let grants = ["device:greenhouse:heater", "device:greenhouse:status"];
+                let config = format!("capabilities = {grants:?}\n");
+                crate::tests::write_agent_fixture(&agents, agent, &config, None);
+                std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+                // The registry the daemon reads at admission.
+                let registry = registry_text(&fake.key());
+                std::fs::write(state.runtime.config_dir().join(DEVICES_FILE), registry)
+                    .expect("registry");
+                let package = crate::room_agent_authority::resolve_package(agent).expect("package");
+                let room = RoomKey::new("garden-room");
+                crate::persistent_rooms::with_rooms(&state, |store| {
+                    store.create_in_workspace(
+                        room.clone(),
+                        "Garden",
+                        Some(crate::tests::canonical_test_workspace(tmp.path())),
+                        None,
+                        Utc::now(),
+                    )?;
+                    let member = RoomParticipant {
+                        id: agent.into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Florist".into(),
+                    };
+                    for participant in [
+                        RoomParticipant {
+                            id: "human".into(),
+                            kind: RoomParticipantKind::Human,
+                            display_name: "Human".into(),
+                        },
+                        member.clone(),
+                    ] {
+                        store.add_participant(&room, participant, Utc::now())?;
+                    }
+                    store.bootstrap_local_room_agent(
+                        &room,
+                        "human",
+                        member,
+                        agent,
+                        "fixture-operator",
+                        Utc::now(),
+                    )?;
+                    store.authorize_room_agent(
+                        &room,
+                        ocean_store::AuthorizeAgentInput {
+                            agent_member_id: agent.into(),
+                            agent_package_id: agent.into(),
+                            agent_definition_digest: package.definition_digest.clone(),
+                            agent_definition_revision: None,
+                            display_name: "Florist".into(),
+                            owner_member_id: "human".into(),
+                            authorized_by: "fixture-operator".into(),
+                            activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
+                            context_policy: ocean_store::ContextPolicy::InvocationOnly,
+                            memory_scope: ocean_store::MemoryScope::None,
+                            requested_capabilities: package.requested_capabilities.clone(),
+                            room_capability_grants: grants.map(str::to_string).to_vec(),
+                            decision_id: "authorize-device".into(),
+                            request_digest: "authorize-device-digest".into(),
+                        },
+                        Utc::now(),
+                    )?;
+                    Ok::<_, ocean_store::RoomStoreError>(())
+                })
+                .expect("room-agent authority fixture");
+                let (admission, permit) = crate::room_agent_authority::admit_room_agent(
+                    &state,
+                    &room,
+                    agent,
+                    agent,
+                    crate::room_agent_authority::AdmissionTrigger::Explicit,
+                )
+                .await
+                .expect("admitted");
+                assert_eq!(
+                    admission.device_action_grants, grants,
+                    "the admitted binding holds the declared device grants"
+                );
+                Self {
+                    state,
+                    room,
+                    admission: Arc::new(admission),
+                    fake,
+                    _permit: permit,
+                    _tmp: tmp,
+                    _restore: restore,
+                    _env: env,
+                }
+            }
+
+            fn state_dir(&self) -> PathBuf {
+                self.fake.folder().join("state")
+            }
+
+            fn tool(&self, state_dir: Option<PathBuf>) -> SharedTool {
+                device_tool(DeviceToolBinding {
+                    state: self.state.clone(),
+                    caller: Caller::Room(self.admission.clone()),
+                    registry: self.admission.device_registry.clone(),
+                    grants: self.admission.device_action_grants.clone(),
+                    state_dir,
+                    ssh_program: self.fake.program(),
+                })
+                .expect("the binding holds a device grant, so the tool exists")
+            }
+
+            /// Run `heater` or `status` as the agent.
+            async fn call(&self, action: &str) -> Result<Value, String> {
+                call(&self.tool(Some(self.state_dir())), action).await
+            }
+
+            /// Run an action as the owner.
+            async fn owner(&self, action: &str, key: &str, body: &str) -> (u16, Value) {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-ocean-operator", key.parse().unwrap());
+                let (status, Json(answer)) = owner_action_with(
+                    self.state.clone(),
+                    "greenhouse",
+                    action,
+                    &headers,
+                    body.as_bytes(),
+                    Some(self.state_dir()),
+                    self.fake.program(),
+                )
+                .await;
+                (status.as_u16(), answer)
+            }
+
+            /// The remote commands, without the check of the limits.
+            fn actions(&self) -> Vec<String> {
+                let mut commands = self.fake.commands();
+                commands.retain(|command| !command.starts_with("echo "));
+                commands
+            }
+
+            fn ledger(&self) -> Vec<Value> {
+                ledger_lines(&self.state_dir().join(LEDGER_FILE))
+            }
+
+            /// The counts of the agent's `heater` or `status`, as stored.
+            fn quota(&self, action: &str) -> Quota {
+                let mut record = record_of("", "");
+                record.requester = AGENT.into();
+                record.action = action.into();
+                quota_of(&self.state_dir().join(LEDGER_FILE), &record)
+            }
+
+            /// `status` and `result` of every settled attempt.
+            fn results(&self) -> Vec<(String, String)> {
+                let text = |value: &Value| value.as_str().unwrap().to_string();
+                self.ledger()
+                    .iter()
+                    .filter(|row| row["status"] != RESERVATION_STATUS)
+                    .map(|row| (text(&row["status"]), text(&row["result"])))
+                    .collect()
+            }
+
+            fn room_lines(&self) -> Vec<String> {
+                crate::persistent_rooms::with_rooms(&self.state, |store| {
+                    store.transcript(&self.room, None)
+                })
+                .expect("transcript")
+                .into_iter()
+                .map(|row| row.body)
+                .filter(|body| body.starts_with("device action "))
+                .collect()
+            }
+        }
+
+        async fn call(tool: &SharedTool, action: &str) -> Result<Value, String> {
+            let args = match action {
+                "heater" => json!({"state": "on"}),
+                _ => json!({}),
+            };
+            let call = json!({
+                "device": "greenhouse",
+                "action": action,
+                "args": args,
+                "reason": "frost tonight"
+            });
+            let answer = tool.execute("call-1", call).await?;
+            let [ocean_protocol::Content::Text { text }] = answer.content.as_slice() else {
+                panic!("one text: {:?}", answer.content);
+            };
+            Ok(serde_json::from_str(text).expect("one JSON object"))
+        }
+
+        #[tokio::test]
+        async fn ledger_sync_failure_refuses_the_attempt_and_never_runs_the_device() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            let fault = SyncFaultGuard::arm("file");
+            let refused = garden.call("heater").await.unwrap_err();
+            drop(fault);
+            assert!(refused.starts_with("ledger_unwritable:"), "{refused}");
+            assert!(garden.actions().is_empty());
+            let rows = garden.ledger();
+            assert_eq!(rows.len(), 1, "quota failed before the audit reservation");
+            assert_eq!(rows[0]["status"], "refused");
+            assert_eq!(rows[0]["result"], "ledger_unwritable");
+            assert_eq!(rows[0]["reason"], "", "no reason on refusal");
             assert_eq!(
-                row["args"],
+                rows[0]["args"],
                 json!({"kind": "object", "names": ["state"], "omitted": false})
             );
+            let lines = garden.room_lines();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("ledger_unwritable") && !lines[0].contains("frost"));
+
+            // A healthy ledger lets the same authorized action reach the device.
+            assert_eq!(garden.call("heater").await.unwrap()["result"], "allowed");
         }
-        assert!(room_rows.iter().all(|line| !line.contains("drill")));
-        assert!(room_rows
-            .iter()
-            .any(|line| line.contains("ledger_unwritable")));
-        drop(fault);
 
-        // A healthy ledger lets the same authorized action reach the runner.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let ledger = tmp.path().join("ledger/device-actions.jsonl");
-        let (result, runner, _) = admitted_tool(&tmp, &grants, Some(&ledger)).await;
-        assert!(result.is_ok(), "a healthy ledger permits the action");
-        assert_eq!(
-            runner.runs.lock().unwrap().as_slice(),
-            [vec![
-                "rail",
-                "operator",
-                "kill-switch",
-                "on",
-                "--requester",
-                "builder"
-            ]]
-        );
-    }
+        #[tokio::test]
+        async fn missing_state_folder_refuses_the_attempt_and_never_runs_the_device() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            let refused = call(&garden.tool(None), "heater").await.unwrap_err();
+            assert!(refused.starts_with("ledger_unwritable:"), "{refused}");
+            assert!(garden.fake.commands().is_empty(), "ssh never ran");
+            assert!(garden.room_lines()[0].contains("ledger_unwritable"));
+        }
 
-    #[tokio::test]
-    async fn missing_ledger_path_refuses_the_attempt_and_never_runs_the_device() {
-        use crate::tests::{TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_CONFIG_DIR",
-            "OCEAN_MODEL",
-            "OCEAN_YOLO",
-            "OCEAN_AGENTS_DIR",
-            "OCEAN_AUTH_FILE",
-            "OCEAN_CODEX_AUTH_FILE",
-        ]);
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let grants = ["device:adb-rail:kill_switch"];
-        let (result, runner, room_rows) = admitted_tool(&tmp, &grants, None).await;
-        let refused = result.expect_err("an attempt without a ledger path refuses");
-        assert!(refused.starts_with("ledger_unwritable:"), "{refused}");
-        assert!(runner.runs.lock().unwrap().is_empty(), "ssh never ran");
-        assert!(room_rows
-            .iter()
-            .any(|line| line.contains("ledger_unwritable")));
+        #[tokio::test]
+        async fn a_device_hears_the_package_name_and_the_ledger_keeps_the_member() {
+            let mut garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            // In a room that is shared with others, these two names differ.
+            let mut admission = RoomAgentAdmission::clone(&garden.admission);
+            admission.package.package_id = "gardener".into();
+            garden.admission = Arc::new(admission);
+            let answer = garden.call("heater").await.unwrap();
+            assert_eq!(
+                answer,
+                json!({
+                    "status": "ok",
+                    "result": "allowed",
+                    "device": "greenhouse",
+                    "action": "heater",
+                })
+            );
+            assert!(
+                garden.fake.commands()[0].starts_with("echo "),
+                "limits are checked first"
+            );
+            assert_eq!(
+                garden.actions(),
+                ["'device-gate' 'heater' 'on' '--requester' 'gardener'"]
+            );
+            for row in garden.ledger() {
+                assert_eq!(row["requester"], AGENT);
+                assert_eq!(row["room"], "garden-room");
+            }
+            assert_eq!(garden.ledger()[1]["reason"], "frost tonight");
+        }
+
+        #[tokio::test]
+        async fn a_package_named_owner_cannot_pass_for_the_owner() {
+            let garden = Garden::new("owner", FakeSsh::gated("")).await;
+            let refused = garden.call("status").await.unwrap_err();
+            assert!(
+                refused.starts_with("package_name_not_allowed:"),
+                "{refused}"
+            );
+            assert!(garden.fake.commands().is_empty());
+        }
+
+        #[tokio::test]
+        async fn only_declared_fields_reach_the_agent_and_no_machine_text_the_room() {
+            let fake = FakeSsh::gated(
+                r#"echo SENTINEL >&2
+                printf '{"temperature": -273.15, "note": "SENTINEL"}'
+                case "$command" in *heater*) exit 3;; esac"#,
+            );
+            let garden = Garden::new(AGENT, fake).await;
+            let status = garden.call("status").await.unwrap();
+            assert_eq!(status["output"], json!({"temperature": -273.15}));
+            let heater = garden.call("heater").await.unwrap();
+            assert_eq!(
+                heater,
+                json!({
+                    "status": "failed",
+                    "result": "device_failed",
+                    "device": "greenhouse",
+                    "action": "heater",
+                    "exit_code": 3,
+                })
+            );
+            assert!(!status.to_string().contains("SENTINEL"));
+            assert_eq!(garden.room_lines().len(), 2);
+            for text in garden
+                .room_lines()
+                .into_iter()
+                .chain(garden.ledger().iter().map(Value::to_string))
+            {
+                assert!(
+                    !text.contains("SENTINEL") && !text.contains("273.15"),
+                    "{text}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_device_costs_no_use_and_no_cooldown() {
+            let fake = FakeSsh::new(
+                r#"
+                [ -e "$folder/on" ] || { echo 'ssh: connect to host: timed out' >&2; exit 255; }
+                echo "$login" >&2
+                case "$command" in echo\ *) exit 1;; esac"#,
+            );
+            let garden = Garden::new(AGENT, fake).await;
+            // More often than the daily cap allows.
+            for _ in 0..3 {
+                let error = garden.call("heater").await.unwrap_err();
+                assert!(
+                    error.starts_with("could_not_connect (unreachable): "),
+                    "{error}"
+                );
+            }
+            std::fs::write(garden.fake.folder().join("on"), "").unwrap();
+            assert_eq!(garden.call("heater").await.unwrap()["status"], "ok");
+            let refused = |result: &str| ("refused".to_string(), result.to_string());
+            let mut expected = vec![refused("could_not_connect"); 3];
+            expected.push(("ok".into(), "allowed".into()));
+            assert_eq!(garden.results(), expected);
+            let error = garden.call("heater").await.unwrap_err();
+            assert!(error.starts_with("cooldown_active:"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_machine_without_limits_gets_no_action_and_costs_no_use() {
+            let open = r#"echo "$login" >&2; eval "$command""#;
+            let garden = Garden::new(AGENT, FakeSsh::new(open)).await;
+            for _ in 0..3 {
+                let error = garden.call("heater").await.unwrap_err();
+                assert!(error.starts_with("machine_not_limited:"), "{error}");
+            }
+            assert_eq!(garden.fake.commands().len(), 3);
+            assert!(garden.actions().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_grant_that_is_taken_away_during_the_check_stops_the_action() {
+            let fake = FakeSsh::new(
+                r#"echo "$login" >&2
+                : > "$folder/ready"
+                until [ -e "$folder/revoked" ]; do sleep 0.01; done
+                exit 1"#,
+            );
+            let garden = Garden::new(AGENT, fake).await;
+            let revoke = async {
+                garden.fake.ready().await;
+                crate::persistent_rooms::with_rooms(&garden.state, |store| {
+                    store.set_room_agent_binding_status(
+                        &garden.room,
+                        AGENT,
+                        ocean_store::SetAgentBindingStatusInput {
+                            status: ocean_store::AgentBindingStatus::Revoked,
+                            actor: "fixture-operator".into(),
+                            decision_id: "revoke-device".into(),
+                            request_digest: "revoke-device-digest".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .expect("revoked");
+                std::fs::write(garden.fake.folder().join("revoked"), "").unwrap();
+            };
+            let (refused, ()) = tokio::join!(garden.call("heater"), revoke);
+            let refused = refused.unwrap_err();
+            assert!(refused.starts_with("authority_changed:"), "{refused}");
+            assert!(garden.actions().is_empty());
+            let quota = garden.quota("heater");
+            assert_eq!((quota.used, quota.pending, quota.last), (0, 0, None));
+        }
+
+        #[tokio::test]
+        async fn a_refusal_says_in_its_own_text_what_is_wrong() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            let call = json!({
+                "device": "greenhouse",
+                "action": "heater",
+                "args": {"state": "on"},
+                "reason": "Frost tonight.\n\nThe seedlings would not survive it."
+            });
+            let tool = garden.tool(Some(garden.state_dir()));
+            let refused = tool.execute("call-1", call).await.unwrap_err();
+            assert_eq!(
+                refused,
+                "invalid_reason: `reason` must not contain line breaks or other control characters."
+            );
+            assert!(garden.fake.commands().is_empty());
+            // Only a build for another system gives this one.
+            let refused = Outcome::Refused("devices_need_unix").refusal();
+            assert!(refused.contains("macOS or Linux"), "{refused}");
+        }
+
+        #[tokio::test]
+        async fn a_connection_that_breaks_leaves_a_write_unknown_and_a_read_repeatable() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("exit 255")).await;
+            let heater = garden.call("heater").await.unwrap();
+            assert_eq!(
+                heater,
+                json!({
+                    "status": "failed",
+                    "result": "not_known_whether_it_ran",
+                    "device": "greenhouse",
+                    "action": "heater",
+                    "note": "Not known whether it ran. Do not try again; tell the person.",
+                })
+            );
+            let error = garden.call("heater").await.unwrap_err();
+            assert!(error.starts_with("cooldown_active:"), "{error}");
+            for _ in 0..2 {
+                assert_eq!(
+                    garden.call("status").await.unwrap()["result"],
+                    "interrupted"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_dropped_call_is_recorded_as_what_it_may_have_done() {
+            // `unfinished` is what a crash at the same moment would leave behind.
+            for (script, action, unfinished, status, result, used) in [
+                // Dropped while the action runs.
+                (
+                    r#"echo "$login" >&2
+                    case "$command" in echo\ *) exit 1;; esac
+                    : > "$folder/ready"; exec sleep 60"#,
+                    "heater",
+                    1,
+                    "failed",
+                    "not_known_whether_it_ran",
+                    1,
+                ),
+                // Dropped while the limits are checked.
+                (
+                    r#"echo "$login" >&2; : > "$folder/ready"; exec sleep 60"#,
+                    "heater",
+                    0,
+                    "refused",
+                    "interrupted",
+                    0,
+                ),
+                (
+                    r#"echo "$login" >&2
+                    case "$command" in echo\ *) exit 1;; esac
+                    : > "$folder/ready"; exec sleep 60"#,
+                    "status",
+                    0,
+                    "failed",
+                    "interrupted",
+                    1,
+                ),
+            ] {
+                let garden = Garden::new(AGENT, FakeSsh::new(script)).await;
+                let while_it_runs = async {
+                    garden.fake.ready().await;
+                    garden.quota(action).pending
+                };
+                let pending = tokio::select! {
+                    ended = garden.call(action) => panic!("ended early: {ended:?}"),
+                    pending = while_it_runs => pending,
+                };
+                assert_eq!(pending, unfinished, "{action} {result}");
+                assert_eq!(garden.results(), [(status.to_string(), result.to_string())]);
+                assert_eq!(garden.room_lines().len(), 1);
+                let quota = garden.quota(action);
+                assert_eq!((quota.used, quota.pending), (used, 0), "{action} {result}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_owner_can_try_a_reading_action_without_a_room() {
+            const KEY: &str = "test-room-operator";
+            let garden = Garden::new(AGENT, FakeSsh::gated("printf '{\"temperature\": 21}'")).await;
+            for body in ["", r#"{"args": {}, "reason": "a first look"}"#] {
+                assert_eq!(
+                    garden.owner("status", KEY, body).await,
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "status": "ok",
+                            "result": "allowed",
+                            "device": "greenhouse",
+                            "action": "status",
+                            "output": {"temperature": 21},
+                        })
+                    )
+                );
+            }
+            assert_eq!(
+                garden.fake.commands()[1],
+                "'device-gate' 'status' '--requester' 'owner'"
+            );
+            let ledger = garden.ledger();
+            assert_eq!(ledger.len(), 4);
+            for row in &ledger {
+                assert_eq!(row["requester"], "owner");
+                assert_eq!(row["room"], Value::Null);
+            }
+            assert_eq!(ledger[3]["reason"], "a first look");
+            assert!(garden.room_lines().is_empty());
+
+            let ran = garden.fake.commands().len();
+            for (action, key, body, status, error) in [
+                ("status", "wrong", "", 403, "operator_credential_invalid"),
+                ("status", KEY, "[]", 400, "invalid_device_action_body"),
+                (
+                    "status",
+                    KEY,
+                    r#"{"room": "x"}"#,
+                    400,
+                    "invalid_device_action_body",
+                ),
+                (
+                    "status",
+                    KEY,
+                    r#"{"args": {"a": "b"}}"#,
+                    409,
+                    "invalid_argument",
+                ),
+                (
+                    "heater",
+                    KEY,
+                    r#"{"args": {"state": "on"}, "reason": "frost"}"#,
+                    409,
+                    "owner_reads_only",
+                ),
+                ("water", KEY, "", 404, "device_action_unknown"),
+                ("Status", KEY, "", 404, "invalid_target"),
+            ] {
+                let (found, answer) = garden.owner(action, key, body).await;
+                assert_eq!(
+                    (found, &answer["error"]),
+                    (status, &json!(error)),
+                    "{answer}"
+                );
+                assert_eq!(answer["ok"], false);
+            }
+            // A mistake in the file is named to the person who can repair it.
+            let file = garden.state.runtime.config_dir().join(DEVICES_FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace("user = \"plants\"", "")).unwrap();
+            assert_eq!(
+                garden.owner("status", KEY, "").await,
+                (
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "devices_file_refused",
+                        "reason": null,
+                        "message":
+                            "device `greenhouse`: `user` is missing or is not an account name",
+                    })
+                )
+            );
+            assert_eq!(
+                garden.fake.commands().len(),
+                ran,
+                "none of these reached ssh"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_answer_that_is_not_one_object_says_so() {
+            for script in [
+                r#"echo 'Warning: the disk is nearly full'; echo '{"temperature": 21}'"#,
+                r#"echo '{"temperature": }'"#,
+                r#"printf '{"temperature": 21, "log": "%070000d"}' 0"#,
+            ] {
+                let garden = Garden::new(AGENT, FakeSsh::gated(script)).await;
+                assert_eq!(
+                    garden.call("status").await.unwrap(),
+                    json!({
+                        "status": "ok",
+                        "result": "allowed",
+                        "device": "greenhouse",
+                        "action": "status",
+                        "note": "The answer was not one JSON object of at most 64 KiB.",
+                    }),
+                    "{script}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_owner_learns_why_a_machine_cannot_be_used() {
+            for (script, error, reason, advice) in [
+                (
+                    "echo 'Host key verification failed.' >&2; exit 255",
+                    "could_not_connect",
+                    json!("wrong_host_key"),
+                    "do not retry",
+                ),
+                (
+                    "exit 255",
+                    "could_not_connect",
+                    json!("unreachable"),
+                    "try again later",
+                ),
+                (
+                    r#"echo "$login" >&2; exit 255"#,
+                    "could_not_connect",
+                    json!("connection_lost"),
+                    "try again later",
+                ),
+                (
+                    r#"echo "$login" >&2; eval "$command""#,
+                    "machine_not_limited",
+                    Value::Null,
+                    "do not retry",
+                ),
+            ] {
+                let garden = Garden::new(AGENT, FakeSsh::new(script)).await;
+                let (status, answer) = garden.owner("status", "test-room-operator", "").await;
+                assert_eq!(status, 409);
+                assert_eq!(
+                    (&answer["error"], &answer["reason"]),
+                    (&json!(error), &reason)
+                );
+                let message = answer["message"].as_str().unwrap();
+                assert!(message.contains(advice), "{answer}");
+            }
+        }
     }
 }

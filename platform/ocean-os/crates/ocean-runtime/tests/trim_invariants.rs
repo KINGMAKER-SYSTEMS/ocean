@@ -202,4 +202,27 @@ proptest! {
             );
         }
     }
+
+    /// A runtime note comes after the results of the newest round. However large
+    /// those are, the note never takes their place.
+    #[test]
+    fn a_trailing_runtime_note_keeps_the_round_before_it(
+        steps in vec(step_strategy(), 0..20),
+        result_len in 1usize..80_000,
+        context_window in 64u32..20_000,
+    ) {
+        let mut msgs = lower(&steps);
+        msgs.push(assistant_tool_call("call-newest", 1));
+        msgs.push(tool_result("call-newest", result_len));
+        msgs.push(Message::runtime_note("3 more rounds."));
+
+        let kept = trim_to_context_window(&msgs, "system", context_window, 0);
+
+        assert_no_orphan_tool_results(&kept);
+        prop_assert!(kept.len() >= 3, "kept only {kept:#?}");
+        prop_assert_eq!(
+            serde_json::to_string(&kept[kept.len() - 3..]).unwrap(),
+            serde_json::to_string(&msgs[msgs.len() - 3..]).unwrap()
+        );
+    }
 }

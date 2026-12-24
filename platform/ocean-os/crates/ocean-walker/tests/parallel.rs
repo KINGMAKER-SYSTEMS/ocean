@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(unix)]
 use std::{
@@ -18,8 +18,8 @@ use std::{
 #[cfg(unix)]
 use ocean_walker::FollowLinks;
 use ocean_walker::{
-    walk_entries, CompiledWalkGlob, Entry, EntryVisitor, ParallelWalkControl, WalkControl,
-    WalkError, WalkFilter, WalkOptions, WalkOrder, WalkRequest, WalkStatus,
+    walk_entries, walk_workers, CompiledWalkGlob, Entry, EntryVisitor, ParallelWalkControl,
+    WalkControl, WalkError, WalkFilter, WalkOptions, WalkOrder, WalkRequest, WalkStatus,
 };
 
 struct TempTree {
@@ -184,6 +184,44 @@ fn parallel_walk_stops_promptly_when_sink_requests_stop() {
 		"stop should prevent most candidate callbacks after five files, saw {} of {full_file_count}",
 		invocations.load(Ordering::SeqCst)
 	);
+}
+
+/// As on a network folder whose server is gone.
+#[test]
+fn a_parallel_walk_that_hangs_holds_up_no_other() {
+    let tree = TempTree::new("hangs");
+    create_wide_tree(tree.path(), 64, 1);
+    let request = WalkRequest::new(tree.path());
+    let gate = Mutex::new(());
+    let hanging = AtomicUsize::new(0);
+    let walk = |hangs: bool| {
+        request.for_each_file_candidate_parallel(
+            |_| {
+                if hangs {
+                    hanging.fetch_add(1, Ordering::SeqCst);
+                    drop(gate.lock());
+                }
+                Ok::<_, Infallible>(ParallelWalkControl::Continue)
+            },
+            || Ok(()),
+        )
+    };
+    let (done, other) = mpsc::channel();
+    let other = std::thread::scope(|scope| {
+        let _closed = gate.lock().unwrap();
+        scope.spawn(|| walk(true));
+        let started = Instant::now();
+        while hanging.load(Ordering::SeqCst) < walk_workers() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        scope.spawn(|| done.send(walk(false)).unwrap());
+        other.recv_timeout(Duration::from_secs(20))
+    });
+    assert_eq!(
+        other.expect("the other walk ends").unwrap(),
+        WalkStatus::Complete
+    );
 }
 
 #[test]

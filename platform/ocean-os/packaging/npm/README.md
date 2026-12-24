@@ -77,7 +77,7 @@ When the `dev.risingtides.ocean-daemon-update` macOS LaunchAgent or the Linux
 `ocean-daemon-update.timer` source updater is installed (or active/loaded),
 package updates are TUI-only. The source updater keeps managing the running
 daemon, including when its schedule is installed but currently stopped.
-See [source updater setup](../../ops/README.md#linux-user-service-updater).
+See [source updater setup](../../ops/README.md#the-updater-agent-devrisingtidesocean-daemon-update).
 
 The command updates the package via Bun or npm and compares the
 installed build's full revision with the local daemon's `/health` response.

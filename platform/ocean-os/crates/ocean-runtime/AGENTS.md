@@ -36,13 +36,32 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   does not lower it. Other providers use the stall setting as it is (120
   seconds by default). `NativeUsage` carries cumulative
   snapshots internally, independent of completed transcript checkpoints.
-  An idle stall, total ceiling, or interrupted stream gets
-  one round replay from the same provider context. Keep completed Ocean tool
-  rounds and block replay after native tool activity. Native CLI interruptions
-  also block replay after any delta. For other retryable failures, whitespace
-  deltas alone do not block replay. Agent discards abandoned deltas from
-  aggregated output on a round retry, while the live retry event marks the
-  boundary for streaming consumers.
+- `round_retry.rs` is the one rule for sending a failed round again. It reads
+  `Error::failure()`, and a new attempt starts from the same provider context
+  with every completed Ocean tool round.
+  Behind a hub it reads the class that the hub reports, before or inside a
+  reply, and a reply that breaks off breaks off here too, so both sides agree.
+  Never: after native tool activity, after any delta on a `native-cli` route, or
+  for a spent quota or balance, a rejected login, a model outside the plan,
+  refused content or a busy local model, not even in the last round.
+  Once per round: after an idle stall, the total ceiling or a dropped stream, and
+  after a rate limit or overload in an attempt that had shown output. Whitespace
+  deltas are not visible output.
+  A rate limit, overload or failed connection before any output is sent again
+  after 500 ms and 1 second, unless a request loop has already given up on it. A
+  connection that closes before any answer is a failed connection
+  (`is_request()`), not a dropped stream.
+  When the turn has a finished round and `wait_helps`, three more attempts follow
+  after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
+  an earlier attempt of the round was cut off. Native routes do not wait this
+  long. A longer stated wait takes the place of any of these. One round waits at
+  most 300 seconds in all, or 60 when no round is finished, so that a first round
+  still reaches failover soon.
+  Any other failure is repeated only in the last round, twice.
+  Agent discards abandoned deltas from aggregated output on a round retry, while
+  the live retry event marks the boundary for streaming consumers. Verify with
+  `cargo test --locked -p ocean-runtime --lib round_retry` and
+  `cargo test --locked -p ocean-runtime --test round_retry`.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
@@ -91,18 +110,33 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
   (same calls, arguments and results; the output of a timed-out bash command
   does not count as a difference, nor do the process group and log of a
-  background process). After 3 in a row the next round's system
-  prompt carries an advisory note; after 6 the turn switches (sticky) to the
-  existing tools-off final synthesis round and the reply ends with a
-  loop-specific sentence. After it trips the turn gets the step limit's budget
-  (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round whose tools ran at
-  least `WAITING_ROUND` (10 s) with at least one successful result is waiting
-  on real work and resets the count; a slow round where every call failed
-  still counts, and a fast poll (under 10 s) counts as a repeat by design.
-  The machine `stop_reason` is `repeat` (a real step limit stays `max_turns`);
-  every consumer handles the two alike. No call is skipped or
+  background process). After 3 in a row the model gets one
+  runtime note, and another only after the count has dropped below 3; after 6
+  the turn switches (sticky) to the final synthesis round and the reply ends
+  with a loop-specific sentence. After it trips the turn gets the
+  step limit's budget (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round
+  whose tools ran at least `WAITING_ROUND` (10 s) with at least one successful
+  result is waiting on real work and resets the count; a slow round where every
+  call failed still counts, and a fast poll (under 10 s) counts as a repeat by
+  design. The machine `stop_reason` is `repeat` (a real step limit stays
+  `max_turns`); every consumer handles the two alike. No call is skipped or
   rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
   repeated_identical slow_identical forced_synthesis`.
+- The system prompt and the tool list are the same in every round of a turn, the
+  last one included: a change to either costs the provider's cache of the whole
+  request. Only a tool search changes the list. Advice that comes up in the
+  middle of a turn goes to the model as a runtime note (`Message::runtime_note`).
+  The loop adds the notes that are due as one message at the top of a round,
+  after steering, only when the newest row is a tool result, checkpoints it at
+  once, and leaves `round_message_end` where it was. No code may take a note for
+  what the operator wrote, and the trim keeps the newest tool results before it.
+  `src/step_warnings.rs` tells the model twice how many rounds with tools are
+  left: at 10 (or a quarter of `max_turns` if that is less) and at 3. Turns of
+  fewer than 12 rounds get no warning. The final synthesis round opens with
+  `WRAP_UP_NOTE`, once per turn and in place of any other note. Regressions:
+  `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due
+  last_round synthesis`, `--test steering runtime_note` and
+  `--test trim_invariants`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -118,7 +152,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   final comparison and rename. Cancellation before publication drops the staged
   file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
-- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry; glob must also check non-matching entries, not just yielded matches. Within a file, `Classic` grep checks before every line, and `Native` before every 64 KiB, or every line where one is longer, and at every match. `Native` lists the folder first and checks every 128 entries there. In-flight OS calls remain non-interruptible.
 - Grep, glob and ls own their bounded record windows in
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
@@ -132,6 +166,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate callers with `cargo test --locked -p ocean-runtime --lib tools::grep`,
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
+- `BuiltinProvider::with_search_engine` chooses what searches for `grep`:
+  `Classic` in `src/tools/grep.rs`, the default, or `Native` in
+  `src/tools/native_search.rs`, on `ocean-search`. Result windows and time limit
+  are the same for both. `Native` must be no less strict than `Classic` about
+  which files it may read. All sessions share the daemon, so one search holds at
+  most 250,000 lines and 32 MiB of found text in memory, and a search that hangs
+  holds up no other. Only `Native` has the options `glob`, `context`,
+  `ignore_case` and `output`, shows paths inside the session folder relative to
+  it, and counts the files it skipped. A match with its context is one record. A
+  record takes at most half a page, or a large one would hide the matches after
+  it; recovery keeps it whole. Tests in `grep.rs` freeze both tool definitions.
+  This crate does not read `OCEAN_SEARCH_ENGINE`; `ocean-agent` does. Validate
+  with `cargo test --locked -p ocean-runtime --lib tools::native_search`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
   The lexical output contract for [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358)
   intentionally omits interior `.` components after the first wildcard: with
@@ -272,9 +319,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   calls consume the entire turn budget without a user-visible assistant reply.
   Deferred diagnostic notes remain in the transcript after the tool results.
   Use the preceding round boundary for synthesis and turn-limit reporting.
-  A clean failure in that read-only, tool-free final synthesis round may retry
-  within the existing bounded round-attempt budget; it must never replay tools,
-  retry cancellation, or broaden ordinary-round retry policy.
+  The final synthesis round lists its tools like any other, but the permission
+  phase refuses every call in it, and one more round follows for the summary.
+  Codex, OpenAI Responses and Kimi K3 also get `tool_choice: none` there. Add a
+  route only when its provider documents that this keeps the cache: on Claude a
+  changed value drops the cached messages, GLM knows only `auto`, and Gemini
+  reads it as a request without tools. On a Chat Completions route whose model
+  may write more than `MAX_SUMMARY_TOKENS` (32,768), that is the round's output
+  limit, unless the caller set a smaller one. A smaller number in the model
+  catalog is the room kept free for a reply, so it is never sent as a limit.
+  Behind a hub, the API that the hub calls decides both.
+  A clean failure in the final synthesis round may retry within the limits of
+  `round_retry.rs`; it must never replay tools, retry cancellation or a final
+  refusal, or broaden ordinary-round retry policy.
 - Assistant text present in a provider's terminal message must be emitted as
   `TextDelta` when the provider did not stream text chunks, so SSE clients always
   render the final reply.
@@ -325,7 +382,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   match of the same search; the result names them in `unloaded`. A match that
   scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
   transcript, where loaded tools stay declared.
-  A search requires one more tool-use round before final synthesis.
+  A search requires one more tool-use round before final synthesis; a later one
+  gets an error that says so. The search hint in the system prompt is there for
+  the whole turn, or not at all in a turn of one or two rounds.
   When `query` is missing or blank, search the newest user message instead,
   with the tools it names first; the result says so in `note` and never copies
   the message. Only already permitted tools can match.
@@ -342,9 +401,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   is reserved on this route and collisions fail closed.
   A real call must have been offered in that exact provider round before ordinary
   permission, cancellation, and execution handling may dispatch it; same-batch
-  search results never grant execution authority. Final synthesis retains all
-  historical declarations, sets `tool_choice` to `none`, and offers no executable
-  tool. Budget-rejected matches are never silently dropped from a `search_tools`
+  search results never grant execution authority. Final synthesis keeps
+  `search_tools` and all historical declarations, sets `tool_choice` to `none`,
+  and refuses every call.
+  Budget-rejected matches are never silently dropped from a `search_tools`
   result: each carries `loaded:false` plus a machine-readable `excluded_reason`
   (`tool_limit` at sixteen loaded tools, `schema_too_large` past the 128-KiB
   per-schema cap, `byte_budget` past the 512-KiB declaration total), and the
@@ -384,10 +444,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
 
-- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
-  on the same folders and records every difference. `ocean-search` is a
-  dev-dependency for this test only. A change to either side that alters a
-  recorded result updates its case. Run
+- `tests/search_parity.rs` runs `grep` with both engines on the same folders and
+  lists every accepted difference. Random folders and patterns look for others;
+  `PROPTEST_CASES=60000` makes them look longer. A change to either engine that
+  alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
   `real_folder` test replays a private list of searches; keep that list out of
@@ -435,8 +495,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
-  streams, idle stalls, mid-body socket drops, and errors sent inside a stream,
-  with checkpointed tool results carried across a retry.
+  streams, idle stalls, mid-body socket drops, errors sent inside a stream, and
+  waits for a limit or an outage to pass, with checkpointed tool results carried
+  across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`

@@ -4,3 +4,6 @@
 # sides' lines (no markers), which is exactly the desired semantics for an
 # append-only log — entries are never deleted, only added.
 events.md merge=union
+
+# Compiled into the prompt byte for byte, so every checkout needs the same bytes.
+crates/ocean-core/src/clients/*.md text eol=lf

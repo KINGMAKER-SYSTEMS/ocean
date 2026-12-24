@@ -218,12 +218,12 @@ operator approval (see the trust boundary in
 A supervised hub is not supported yet. The shipped LaunchAgent leaves
 `OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
 hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` and
-`ops/update-ocean-daemon.sh` need for their `/health` and `/ready` checks. Until
-the daemon can listen on both, run the hub as an operator-started daemon outside
-launchd, in place of the supervised daemon on that host, with the approved
-`OCEAN_BIND` on its tailnet address and the caller-facing hostname in
-`OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay supervised.
+loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
+and `/ready` checks. Until the daemon can listen on both, run the hub as an
+operator-started daemon outside launchd, in place of the supervised daemon on
+that host, with the approved `OCEAN_BIND` on its tailnet address and the
+caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
+supervised.
 
 On every other host set:
 
@@ -261,7 +261,9 @@ one on Gemini through the mini's daemon.
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
 The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
-to make an automation stop prompting.
+to make an automation stop prompting. No mode approves a
+[call that needs a person](OCEAN_RUNTIME_OPERATOR_GUIDE.md#calls-that-need-a-person);
+a scripted run is denied such a call at once.
 
 ### Delete guard
 
@@ -484,6 +486,41 @@ fail with `cannot execute binary file`.
 - It does not stop an agent that sets out to get around it. That needs a
   sandbox.
 - It does not replace backups.
+
+## Search engine
+
+The `grep` tool searches with the engine `classic` by default. Start the daemon
+with `OCEAN_SEARCH_ENGINE=native` to search with `ocean-search` instead. From 256
+files on, each search then reads four at a time; `OCEAN_WALK_WORKERS` sets
+another number. To go back, start the daemon without `OCEAN_SEARCH_ENGINE`. Any
+other value, and `native` on Windows, logs a warning and leaves `classic` in
+place.
+
+Both engines have the same limits and follow the same ignore rules. `native`
+differs in this:
+
+- The agent's tool has four more options: `glob` searches only the files that
+  match it, `context` shows up to 20 lines before and after each match,
+  `ignore_case` ignores case, and `output` lists files or counts matches instead
+  of showing lines. The tool's description asks the agent to use it instead of
+  `rg` or `grep` in the shell. A switch of the engine therefore changes the start
+  of every prompt once, at the restart, and never while the daemon runs.
+- Paths inside the session folder are shown relative to it.
+- One line below the matches counts the links to files, binary files and files
+  over 4 MiB that were skipped.
+- Matches come in path order, not in the order in which the disk lists files.
+- Links to files below the searched folder are not searched.
+- `.git` folders below it are not searched, even when an ignore rule asks for
+  hidden files. You can still name one as the path.
+- A file with a zero byte counts as binary.
+- Text in an older encoding than UTF-8 is searched, and a byte-order mark no
+  longer hides a match at the start of a file.
+- A folder with more than 250,000 files is refused, with the advice to search a
+  narrower one.
+
+Every `grep` result names its engine in the event stream, as `search.engine` in
+`result.metadata_json`. For `native` the number of files searched and the reasons
+for skipping others stand next to it.
 
 ## Project instructions
 

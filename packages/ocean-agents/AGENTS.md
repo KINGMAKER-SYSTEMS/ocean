@@ -1,12 +1,12 @@
 # ocean-agents — public package index
 
-This repository owns provider-agnostic surface profiles and reusable agent
-package conventions for Ocean OS. It is public and organization-neutral.
+This repository owns reusable agent package conventions for Ocean OS and their
+public reference packages. It is public and organization-neutral.
 
 ## Boundary
 
-Public content may define reusable mechanisms, schemas, profiles, transports,
-and examples. It must not contain organization-specific assistants, campaigns,
+Public content may define reusable mechanisms, schemas, transports, and
+examples. It must not contain organization-specific assistants, campaigns,
 artists, destinations, operational workflows, private repository paths, or
 company knowledge.
 
@@ -15,23 +15,14 @@ committed.
 
 ## Assistants
 
-Ocean loads a generated `assistants/<SURFACE>/system.md` profile according to
-the turn's client type. Authored sources live under `_shared/` and
-`_base/<SURFACE>/`.
+| Package | Purpose |
+| --- | --- |
+| `bonzai` | Generic Git branch/worktree hygiene specialist |
 
-| Surface | Public package | Purpose |
-| --- | --- | --- |
-| `[ACP]` `[BRWSR]` `[CLI]` `[CNVS]` `[GUI]` `[MOBL]` `[SLACK]` `[TUI]` `[VOX]` `[WEB]` | house profiles | Surface-aware interaction and rendering behavior |
-| `[BONZAI]` | `bonzai` | Generic Git branch/worktree hygiene specialist |
-
-Never hand-edit generated house profiles. Run `make assistants-compose`, then
-`make assistants-check`.
-
-Profile drift validation is manual: from the monorepo root run
-`make -C packages/ocean-agents assistants-check`. The nested
-`.github/workflows/assistants-compose-check.yml` and `.pre-commit-config.yaml`
-are historical standalone-repository configs, not active monorepo gates.
-Routine root CI does not check profile drift.
+What an agent is told about the client it runs in, such as who reads the chat
+and on what screen, is not package content. Ocean OS owns those texts in
+`platform/ocean-os/crates/ocean-core/src/clients/`; see
+[`docs/DAEMON_INTERACTION.md`](docs/DAEMON_INTERACTION.md).
 
 ## Couriers
 
@@ -52,16 +43,14 @@ python3 couriers/hub/router.py list
 ## Repository contracts
 
 - Read the nearest child `AGENTS.md` before editing.
-- Generated profiles must match their `_base` and `_shared` sources.
 - Add packages through manifests, not router conditionals.
 - Confirm destinations before delivery; do not bypass package harnesses.
 - Keep provider credentials and daemon authority outside package content.
-- After meaningful changes, append a concise entry to `events.md` including the
-  worktree and verification performed.
+- After meaningful changes, add one new file to the repository's root `events/`
+  folder that names the worktree and the verification performed.
 
 ## Verification
 
-- `make assistants-check`
 - `python3 couriers/hub/router.py list`
 - `python3 -m py_compile` for changed Python files
 - validate changed Markdown links
@@ -69,8 +58,7 @@ python3 couriers/hub/router.py list
 
 ## Child index
 
-- `assistants/` — composed surface profiles and named public specialists →
-  `assistants/AGENTS.md`
+- `assistants/` — named public specialists → `assistants/AGENTS.md`
 - `couriers/` — manifest router, transport, and reference package →
   `couriers/AGENTS.md`
 - `docs/` — public architecture and daemon contracts → `docs/AGENTS.md`

@@ -251,6 +251,17 @@
   font: 500 11px/1.4 var(--mono);
 }
 
+.room-card__call {
+  margin: 0 10px 8px 38px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  color: var(--fg);
+  font: 400 12px/1.55 var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .room-card__mail {
   margin: 0 10px 8px 38px;
   padding: 8px 10px;
@@ -555,6 +566,7 @@
 
 @media (max-width: 650px) {
   .room-card__approval,
+  .room-card__call,
   .room-card__mail,
   .room-card__error--decide,
   .room-card__error--cancel {

@@ -17,6 +17,7 @@ pub mod glob_tool;
 pub mod grep;
 pub mod hashline_edit;
 pub mod ls;
+mod native_search;
 pub mod offshore;
 pub mod path;
 pub mod read;

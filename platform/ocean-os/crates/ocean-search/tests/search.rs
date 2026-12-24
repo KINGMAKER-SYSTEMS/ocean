@@ -12,7 +12,11 @@ use std::{
     ffi::OsString,
     fs,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -477,11 +481,8 @@ fn saturated_output_stops_before_admitting_later_windows() {
     assert!(result.summary.limit_reached);
 }
 
-#[test]
-fn cancellation_during_parallel_window_commit_returns_no_partial_success() {
-    if ocean_walker::walk_workers() <= 1 {
-        return;
-    }
+/// 300 files with a hit each, all in one window that several threads search.
+fn one_parallel_window() -> (TempDir, PathOptions) {
     let temp = TempDir::new().unwrap();
     for index in 0..300 {
         write(temp.path(), &format!("{index:03}"), b"hit\n");
@@ -489,21 +490,132 @@ fn cancellation_during_parallel_window_commit_returns_no_partial_success() {
     let mut request = options("hit");
     request.limit = 300;
     request.limits.path_window = 300;
-    let caller = std::thread::current().id();
-    let worker_beats = AtomicUsize::new(0);
-    let error = search_path_with_heartbeat(&PathOptions::new(temp.path(), request), &|| {
-        if std::thread::current().id() != caller {
-            worker_beats.fetch_add(1, Ordering::SeqCst);
+    let request = PathOptions::new(temp.path(), request);
+    (temp, request)
+}
+
+/// A heartbeat that ends the search when `beats` has reached `last`.
+fn beat_until(last: usize, beats: &AtomicUsize) -> Result<(), Interruption> {
+    if beats.fetch_add(1, Ordering::SeqCst) == last {
+        return Err(Interruption("stop".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_parallel_window_commit_returns_no_partial_success() {
+    let (_temp, request) = one_parallel_window();
+    let beats = AtomicUsize::new(0);
+    search_path_with_heartbeat(&request, &|| beat_until(usize::MAX, &beats)).unwrap();
+    let all = beats.into_inner();
+    // The files are committed one after another, each with a beat, once all are searched.
+    for last in [all / 2, all - 150] {
+        let beats = AtomicUsize::new(0);
+        let result = search_path_with_heartbeat(&request, &|| beat_until(last, &beats));
+        assert!(matches!(result, Err(SearchError::Interrupted(_))));
+    }
+}
+
+/// As on a network folder whose server is gone.
+#[test]
+fn a_search_that_hangs_holds_up_no_other() {
+    let threads = ocean_walker::walk_workers();
+    if threads == 1 {
+        return;
+    }
+    let (_temp, request) = one_parallel_window();
+    let gate = Mutex::new(());
+    let hanging = AtomicUsize::new(0);
+    let hang = || {
+        let caller = std::thread::current().id();
+        search_path_with_heartbeat(&request, &|| {
+            // The caller lists the files first. A second thread shows that this is over.
+            if std::thread::current().id() != caller || hanging.load(Ordering::SeqCst) > 0 {
+                hanging.fetch_add(1, Ordering::SeqCst);
+                drop(gate.lock());
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             Ok(())
-        } else if worker_beats.load(Ordering::SeqCst) > 0 {
-            Err(Interruption("cancel-at-ordered-commit".into()))
-        } else {
-            Ok(())
+        })
+    };
+    let (done, other) = mpsc::channel();
+    let other = std::thread::scope(|scope| {
+        let _closed = gate.lock().unwrap();
+        scope.spawn(hang);
+        let started = Instant::now();
+        while hanging.load(Ordering::SeqCst) < threads {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
         }
-    })
-    .unwrap_err();
-    assert!(worker_beats.load(Ordering::SeqCst) > 0);
-    assert!(matches!(error, SearchError::Interrupted(_)));
+        scope.spawn(|| done.send(search_path(&request)).unwrap());
+        other.recv_timeout(Duration::from_secs(20))
+    });
+    let summary = other.expect("the other search ends").unwrap().summary;
+    assert_eq!(summary.files_searched, 300);
+}
+
+/// Longer than the parts of 64 KiB that the searcher is given.
+#[test]
+fn a_long_text_keeps_its_lines_context_and_positions() {
+    let is_hit = |number: usize| number.is_multiple_of(5);
+    let line = |number: usize| {
+        let word = if is_hit(number) { "hit" } else { "miss" };
+        format!("{number} {word} {}", "x".repeat(number % 90))
+    };
+    let lines: Vec<String> = (1..=15_000).map(line).collect();
+    let text = lines.join("\n");
+    assert!(text.len() > 10 * 64 * 1024);
+
+    let mut request = options("hit");
+    request.context_before = 1;
+    request.context_after = 1;
+    request.limit = 3_000;
+    request.limits.max_matches_per_file = 3_000;
+    let found = content(search_bytes(text.as_bytes(), &request).unwrap());
+    let found: Vec<_> = found
+        .iter()
+        .map(|found| {
+            (
+                found.line.line_number as usize,
+                found.match_position as usize,
+                &found.context_before[0].text,
+                &found.line.text,
+                found.context_after.first().map(|line| &line.text),
+            )
+        })
+        .collect();
+    let mut expected = Vec::new();
+    let mut position = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let number = index + 1;
+        if is_hit(number) {
+            let before = &lines[index - 1];
+            expected.push((number, position, before, line, lines.get(index + 1)));
+        }
+        position += line.len() + 1;
+    }
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_search_without_a_match_can_be_ended() {
+    // A line longer than a part must not make the parts after it longer.
+    let text = "x".repeat(1024 * 1024) + "\n" + &"nothing here\n".repeat(80_000);
+    let parts = text.len() / (64 * 1024);
+    let request = options("hit");
+    let search = |last| {
+        let beats = AtomicUsize::new(0);
+        let heartbeat = || beat_until(last, &beats);
+        let result = search_bytes_with_heartbeat(text.as_bytes(), &request, &heartbeat);
+        (result, beats.into_inner())
+    };
+    let (result, beats) = search(usize::MAX);
+    assert_eq!(result.unwrap().summary.files_searched, 1);
+    assert!(beats > parts, "{beats} heartbeats in {parts} parts");
+    let (result, beats) = search(parts / 2);
+    assert_eq!(result.unwrap_err().to_string(), "stop");
+    assert_eq!(beats, parts / 2 + 1);
 }
 
 #[test]
@@ -511,7 +623,13 @@ fn invalid_globs_and_resource_bounds_are_typed() {
     let temp = TempDir::new().unwrap();
     let mut path = PathOptions::new(temp.path(), options("hit"));
     path.globs = vec!["[".into()];
-    assert!(matches!(search_path(&path), Err(SearchError::Glob { .. })));
+    let error = search_path(&path).unwrap_err();
+    assert!(matches!(error, SearchError::Glob { .. }));
+    // It shows the glob as it was given, not as it is matched.
+    assert_eq!(
+        error.to_string(),
+        "glob error in '[': unclosed character class; missing ']'"
+    );
 
     let mut invalid = options("hit");
     invalid.limits.max_file_bytes = usize::MAX;

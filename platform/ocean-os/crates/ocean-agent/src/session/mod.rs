@@ -1,5 +1,5 @@
 use super::*;
-use ocean_core::{SessionGoal, SessionId};
+use ocean_core::{clients::ClientProfile, SessionGoal, SessionId};
 use std::io::{Read, Write};
 
 mod goal;
@@ -47,13 +47,17 @@ pub struct Session {
     /// Git short-commit captured at session creation, when in a repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
-    /// The client surface this session is currently bound to (the last
-    /// `client_type` seen on a turn). Lets the runtime detect a
-    /// surface switch between turns (Fix 3) and re-inject the right
-    /// surface profile on resume (Fix 5). Old session files predate this
+    /// The client this session belongs to: the last `client_type` that could
+    /// name it ([`clients::chat_client`]). Lets the runtime detect a
+    /// surface switch between turns (Fix 3) and run a wake with the text and
+    /// tools of the chat it arrives in. Old session files predate this
     /// field and deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
+    /// Which text about its client the prompt of the most recent turn held.
+    /// `None` when it held none, and in files older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_profile: Option<ClientProfile>,
     /// Human-facing session label, captured from the ORIGINAL user prompt of the
     /// first turn — BEFORE any turn-prep composition (the surface flag, room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory
@@ -148,6 +152,8 @@ struct SessionWire {
     git_commit: Option<String>,
     #[serde(default)]
     client_type: Option<String>,
+    #[serde(default, deserialize_with = "read_stored")]
+    client_profile: Option<ClientProfile>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -172,12 +178,33 @@ struct SessionWire {
     durable_turn: Option<ocean_core::DurableSessionTurn>,
     #[serde(default)]
     pending_continuation: Option<ocean_core::PendingContinuation>,
-    #[serde(default, deserialize_with = "goal::read_stored")]
+    #[serde(default, deserialize_with = "read_stored")]
     goal: Option<SessionGoal>,
     #[serde(default)]
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+}
+
+/// Read an optional field. One this daemon cannot read, such as a goal status
+/// from a later version, is dropped: it must not cost the user the whole
+/// session.
+fn read_stored<'de, T, D>(stored: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let stored = Option::<Value>::deserialize(stored)?;
+    Ok(stored.and_then(|field| {
+        let field = serde_json::from_value(field).ok();
+        if field.is_none() {
+            tracing::warn!(
+                field = std::any::type_name::<T>(),
+                "ignoring a session field this daemon cannot read"
+            );
+        }
+        field
+    }))
 }
 
 impl From<SessionWire> for Session {
@@ -203,6 +230,7 @@ impl From<SessionWire> for Session {
             git_branch: raw.git_branch,
             git_commit: raw.git_commit,
             client_type: raw.client_type,
+            client_profile: raw.client_profile,
             title: raw.title,
             title_source,
             requested_model: raw.requested_model,
@@ -267,6 +295,7 @@ impl Session {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             title: None,
             title_source: None,
             requested_model: None,
@@ -1438,21 +1467,23 @@ pub fn list(
 }
 
 /// Count user messages carrying real operator text: non-empty after the surface
-/// flag and injected turn-prep are peeled off, and not agent-injected context.
-/// Feeds the legacy-record rule of `ocean_core::is_interactive_session`.
+/// flag and injected turn-prep are peeled off, and not agent-injected context or
+/// the daemon's own continuation of a turn.
+/// Feeds the message rule of `ocean_core::is_interactive_session`.
 fn count_real_user_messages(messages: &[Message]) -> usize {
-    const NOISE: [&str; 6] = [
+    const NOISE: [&str; 7] = [
         "<environment_context",
         "<user_instructions",
         "<cwd>",
         "# AGENTS.md",
         "<system",
         "Caveat:",
+        ocean_core::CONTINUATION_MARKER,
     ];
     messages
         .iter()
         .filter(|message| match message {
-            Message::User { content, .. } => {
+            Message::User { content, .. } if !message.is_runtime_note() => {
                 let text = content
                     .iter()
                     .filter_map(|c| c.as_text())
@@ -1473,7 +1504,7 @@ fn count_real_user_messages(messages: &[Message]) -> usize {
 /// [`truncate_title`]'s whitespace-squash would otherwise erase.
 fn first_user_raw(messages: &[Message]) -> Option<String> {
     messages.iter().find_map(|message| match message {
-        Message::User { content, .. } => content
+        Message::User { content, .. } if !message.is_runtime_note() => content
             .iter()
             .find_map(|content| content.as_text().map(str::to_string)),
         _ => None,
@@ -1482,23 +1513,17 @@ fn first_user_raw(messages: &[Message]) -> Option<String> {
 
 /// Strip a leading surface flag (`[WEB] `, `[TUI] `, …) if present. The runtime
 /// prefixes every persisted user message with the surface flag; it is not part
-/// of the user's words, so the label derivation drops it. Matched against the
-/// closed [`system_prompt::surface_flag`] taxonomy (kept honest by
-/// `surface_flag_taxonomy_is_canonical`) rather than a loose all-caps pattern,
-/// so a user prompt that opens with its OWN bracketed token (`[TODO] …`) is left
-/// intact — only a genuine surface flag is removed.
+/// of the user's words, so the label derivation drops it. Only a flag that
+/// [`clients::is_flag`] knows goes, never any all-caps token, so a user prompt
+/// that opens with its OWN bracketed token (`[TODO] …`) is left intact.
 fn strip_surface_flag(text: &str) -> &str {
-    // The full set of flags `surface_flag` can emit, including the `?` unknown.
-    const KNOWN_FLAGS: &[&str] = &[
-        "BRWSR", "TUI", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL", "?",
-    ];
     let Some(rest) = text.strip_prefix('[') else {
         return text;
     };
     let Some(close) = rest.find(']') else {
         return text;
     };
-    if !KNOWN_FLAGS.contains(&&rest[..close]) {
+    if !clients::is_flag(&rest[..close]) {
         return text;
     }
     rest[close + 1..].trim_start()
@@ -1861,6 +1886,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         git_branch: session.git_branch,
         git_commit: session.git_commit,
         client_type: session.client_type,
+        client_profile: session.client_profile,
         // Resolved by the daemon's `enrich_session_detail` from
         // `workspace_root` (it owns the project store path); the agent layer
         // has no project index, so it leaves the binding unresolved here.
@@ -1870,9 +1896,9 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
 
 fn sync_message_is_projectable(message: &Message) -> bool {
     let content = match message {
-        Message::User { content, .. } => content,
+        Message::User { content, .. } if !message.is_runtime_note() => content,
         Message::Assistant(assistant) => &assistant.content,
-        Message::ToolResult(_) => return false,
+        Message::User { .. } | Message::ToolResult(_) => return false,
     };
     content.iter().any(|block| match block {
         Content::Text { text } => !text.is_empty(),
@@ -2000,8 +2026,14 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
             // Persisted user bodies carry the fully composed prompt (surface flag
             // + injected steering blocks + the user's words); render only the
             // user's words (TASK-50). Applied to every user turn, not just the
-            // first — the advisory is injected per turn.
-            let composed = text_from_content(content);
+            // first — the advisory is injected per turn. A runtime note holds
+            // none of them; its entry stays, without text, because an entry's
+            // index is its message's index.
+            let composed = if message.is_runtime_note() {
+                String::new()
+            } else {
+                text_from_content(content)
+            };
             SessionTranscriptEntry {
                 role: "user".into(),
                 timestamp_ms: Some(*timestamp),
@@ -2232,6 +2264,7 @@ mod history_search_tests {
             git_branch: None,
             git_commit: None,
             client_type: None,
+            client_profile: None,
             title: None,
             title_source: None,
             requested_model: None,
@@ -2370,6 +2403,65 @@ mod history_search_tests {
                 .is_empty(),
             "provider thinking must not enter history search"
         );
+    }
+
+    /// A runtime note stays a row of the session, so every row after it keeps
+    /// its index, but it is nobody's message.
+    #[test]
+    fn a_runtime_note_keeps_its_row_and_is_never_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(vec![
+            Message::runtime_note("3 more rounds."),
+            Message::user_text("[TUI] Sail to the harbor."),
+            assistant_text("Casting off.", 2),
+            Message::runtime_note("1 more round."),
+            assistant_text("We reached the harbor.", 3),
+        ]);
+        save(tmp.path(), &session).unwrap();
+
+        assert_eq!(session_display_title(&session), "Sail to the harbor.");
+        assert_eq!(count_real_user_messages(&session.messages), 1);
+        assert_eq!(search_history(tmp.path(), "more round", 20).unwrap(), []);
+        let mut found: Vec<_> = search_history(tmp.path(), "harbor", 20)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.hit_id)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [format!("{}:1", session.id), format!("{}:4", session.id)]
+        );
+
+        let sync = session_sync_snapshot(&session);
+        let synced: Vec<_> = sync.transcript.iter().map(|row| &*row.text).collect();
+        assert_eq!(
+            synced,
+            [
+                "Sail to the harbor.",
+                "Casting off.",
+                "We reached the harbor."
+            ]
+        );
+        assert_eq!(sync.truncated_messages, 0);
+
+        let detail = session_detail(session);
+        let rows: Vec<_> = detail
+            .transcript
+            .iter()
+            .map(|row| (&*row.role, &*row.text))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("user", ""),
+                ("user", "Sail to the harbor."),
+                ("assistant", "Casting off."),
+                ("user", ""),
+                ("assistant", "We reached the harbor."),
+            ]
+        );
+        assert_eq!(detail.messages.len(), rows.len());
     }
 
     #[test]
