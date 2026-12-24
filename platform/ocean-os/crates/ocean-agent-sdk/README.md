@@ -218,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 For a **real, compiling** end-to-end integration — including the SSE reader and
-the permission bridge — read `crates/ocean-cli/src/main.rs`. (Note: the CLI
+the permission bridge — read `crates/ocean-cli/src/commands/prompt.rs`. (Note: the CLI
 currently drives the *legacy* `/v1/prompt` + `/v1/events` rail using `ocean-core`
 types; the `/v1/agent/*` rail described here is the product-level equivalent the
 TUI, ACP bridge, and ocean-surface use.)
@@ -245,7 +245,7 @@ gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
   `decision` is one of `allow`, `allow_session` (remember the choice for this
   run), or `deny { reason? }`.
 
-`crates/ocean-cli/src/main.rs` (`permission_bridge` + `post_decision`) is the
+`crates/ocean-cli/src/commands/prompt.rs` (`permission_bridge` + `post_decision`) is the
 reference implementation: it subscribes to `/v1/events` before submitting the
 turn, matches `PermissionRequest`s, and POSTs the decision so the blocked turn
 unblocks. A non-interactive caller should default to **deny** on prompts it
