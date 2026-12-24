@@ -1,5 +1,5 @@
 //! The real daemon lists another program's session, and its title reaches the
-//! answer, but not the daemon's log or any of its stores.
+//! answer, but not a caller behind a front, the daemon's log or its stores.
 #![cfg(unix)]
 
 use std::{
@@ -62,6 +62,7 @@ async fn the_title_of_a_host_session_stays_in_the_answer() {
             .env("XDG_CONFIG_HOME", written.join("xdg"))
             .env("OCEAN_CONFIG_DIR", written.join("config"))
             .env("OCEAN_BIND", address.to_string())
+            .env("OCEAN_ALLOWED_HOSTS", "ocean.example")
             .env("OCEAN_UNSUPERVISED", "1")
             .env("OCEAN_LONGHOUSE_MODE", "disabled")
             .env("OCEAN_MODEL", "fake-ok")
@@ -91,6 +92,13 @@ async fn the_title_of_a_host_session_stays_in_the_answer() {
     })
     .await
     .expect("fixture daemon startup");
+    // A tunnel or proxy on this computer passes other people's requests on.
+    for (name, value) in [("host", "ocean.example"), ("x-forwarded-for", "192.0.2.9")] {
+        let response = client.get(&url).header(name, value).send().await.unwrap();
+        assert_eq!(response.status(), 403, "{name}");
+        let refusal: Value = response.json().await.unwrap();
+        assert_eq!(refusal, json!({"ok": false, "code": "not_this_computer"}));
+    }
     drop(daemon);
 
     let session = &answer["sessions"][0];

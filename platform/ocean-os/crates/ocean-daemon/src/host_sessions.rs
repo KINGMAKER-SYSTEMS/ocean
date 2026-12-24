@@ -16,22 +16,22 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read},
-    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    extract::connect_info::{ConnectInfo, Connected},
+    extract::Request,
     http::StatusCode,
     response::{IntoResponse, Response},
-    serve::IncomingStream,
     Json,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::sync::Mutex;
+
+use crate::host_guard;
 
 /// How many sessions one answer lists, counted after filtering.
 const MAX_SESSIONS: usize = 500;
@@ -96,33 +96,10 @@ struct SeenHead {
 
 type SeenHeads = HashMap<PathBuf, SeenHead>;
 
-/// Whether a connection comes from the computer the daemon runs on.
-#[derive(Clone, Copy)]
-pub(super) struct Caller {
-    on_this_computer: bool,
-}
-
-impl Caller {
-    fn between(peer: IpAddr, own: Option<IpAddr>) -> Self {
-        let peer = peer.to_canonical();
-        Self {
-            on_this_computer: peer.is_loopback()
-                || own.is_some_and(|own| own.to_canonical() == peer),
-        }
-    }
-}
-
-impl Connected<IncomingStream<'_, TcpListener>> for Caller {
-    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
-        let own = stream.io().local_addr().ok();
-        Self::between(stream.remote_addr().ip(), own.map(|own| own.ip()))
-    }
-}
-
-pub(super) async fn list(ConnectInfo(caller): ConnectInfo<Caller>) -> Response {
+pub(super) async fn list(request: Request) -> Response {
     static SEEN: LazyLock<Arc<Mutex<SeenHeads>>> = LazyLock::new(Arc::default);
 
-    if !caller.on_this_computer {
+    if !host_guard::asked_on_this_computer(&request) {
         return refusal(StatusCode::FORBIDDEN, "not_this_computer");
     }
     // One scan at a time: the next one finds the heads this one read.

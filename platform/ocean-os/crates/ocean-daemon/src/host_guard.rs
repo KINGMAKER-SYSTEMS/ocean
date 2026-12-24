@@ -34,8 +34,8 @@
 use std::{net::IpAddr, net::SocketAddr, sync::Arc};
 
 use axum::{
-    extract::{Request, State},
-    http::{header, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -270,16 +270,9 @@ pub(crate) async fn refuse_foreign_hosts(
     request: Request,
     next: Next,
 ) -> Response {
-    let mut presented = Vec::with_capacity(2);
-    for value in request.headers().get_all(header::HOST) {
-        match value.to_str() {
-            Ok(raw) => presented.push(raw.to_string()),
-            Err(_) => return refusal(None),
-        }
-    }
-    if let Some(authority) = request.uri().authority() {
-        presented.push(authority.as_str().to_string());
-    }
+    let Some(presented) = presented_hosts(&request) else {
+        return refusal(None);
+    };
     if let Some(bad) = presented.iter().find(|host| !hosts.allows(host)) {
         tracing::warn!(
             host = %bad,
@@ -290,6 +283,45 @@ pub(crate) async fn refuse_foreign_hosts(
         return refusal(Some(bad));
     }
     next.run(request).await
+}
+
+/// Every host that the request names: each `Host` header, and the authority of
+/// an absolute-form URI. `None` when a header is not readable text.
+fn presented_hosts(request: &Request) -> Option<Vec<&str>> {
+    let headers = request.headers().get_all(header::HOST).iter();
+    let authority = request.uri().authority();
+    headers
+        .map(|value| value.to_str().ok())
+        .chain(authority.map(|authority| Some(authority.as_str())))
+        .collect()
+}
+
+/// Whether the request was made on this computer: over loopback, addressed to
+/// loopback, and without a mark of a proxy that passes it on for somebody else.
+/// A front on this computer comes from loopback too. It is told apart by the name
+/// it was called by or by the mark it adds; one that hides both is not.
+pub(crate) fn asked_on_this_computer(request: &Request) -> bool {
+    let local_peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    local_peer && addressed_to_loopback(request) && !relayed(request.headers())
+}
+
+/// Whether the request names this machine's loopback address and nothing else.
+fn addressed_to_loopback(request: &Request) -> bool {
+    let loopback = AllowedHosts::default();
+    presented_hosts(request)
+        .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|host| loopback.allows(host)))
+}
+
+/// Whether a proxy says that it passes the request on for somebody else.
+fn relayed(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        *name == header::FORWARDED
+            || *name == header::VIA
+            || name.as_str().starts_with("x-forwarded-")
+    })
 }
 
 #[cfg(test)]

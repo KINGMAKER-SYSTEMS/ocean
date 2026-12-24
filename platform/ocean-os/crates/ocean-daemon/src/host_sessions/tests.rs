@@ -1,7 +1,6 @@
 use std::{fs::OpenOptions, net::SocketAddr};
 
-use axum::{body::Body, extract::connect_info::MockConnectInfo, routing::get, Router};
-use tower::ServiceExt;
+use axum::{body::Body, extract::ConnectInfo};
 
 use super::*;
 
@@ -294,16 +293,14 @@ fn a_session_is_active_for_ninety_seconds_after_its_last_change() {
 }
 
 #[tokio::test]
-async fn only_a_caller_on_this_computer_gets_an_answer() {
-    let caller = Caller {
-        on_this_computer: false,
-    };
-    let response = Router::new()
-        .route("/", get(list))
-        .layer(MockConnectInfo(caller))
-        .oneshot(axum::extract::Request::new(Body::empty()))
-        .await
+async fn a_caller_on_another_computer_gets_no_answer() {
+    let peer: SocketAddr = "192.0.2.8:5".parse().unwrap();
+    let request = Request::get("/v1/host-sessions")
+        .header("host", "127.0.0.1:4780")
+        .extension(ConnectInfo(peer))
+        .body(Body::empty())
         .unwrap();
+    let response = list(request).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = axum::body::to_bytes(response.into_body(), 1024)
         .await
@@ -312,19 +309,4 @@ async fn only_a_caller_on_this_computer_gets_an_answer() {
         serde_json::from_slice::<Value>(&body).unwrap(),
         json!({"ok": false, "code": "not_this_computer"})
     );
-
-    for (peer, own, expected) in [
-        ("127.0.0.1:5", "127.0.0.1:4780", true),
-        ("[::ffff:127.0.0.1]:5", "[::]:4780", true),
-        ("192.0.2.7:5", "192.0.2.7:4780", true),
-        ("192.0.2.8:5", "192.0.2.7:4780", false),
-        ("[2001:db8::2]:5", "[2001:db8::1]:4780", false),
-    ] {
-        let address = |text: &str| text.parse::<SocketAddr>().unwrap().ip();
-        assert_eq!(
-            Caller::between(address(peer), Some(address(own))).on_this_computer,
-            expected,
-            "{peer} to {own}"
-        );
-    }
 }
