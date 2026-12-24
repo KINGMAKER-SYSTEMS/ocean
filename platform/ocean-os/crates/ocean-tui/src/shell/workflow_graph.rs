@@ -311,10 +311,10 @@ impl WorkflowGraph {
                 (EventPayload::PermissionResolved { .. }, Some(index)) => {
                     self.nodes[index].waiting_permission = false;
                 }
-                (EventPayload::ModelRerouted { to_model, .. }, Some(index)) => {
-                    if !to_model.trim().is_empty() {
-                        self.nodes[index].model = Some(to_model.clone());
-                    }
+                (EventPayload::ModelRerouted { to_model, .. }, Some(index))
+                    if !to_model.trim().is_empty() =>
+                {
+                    self.nodes[index].model = Some(to_model.clone());
                 }
                 _ => {}
             }

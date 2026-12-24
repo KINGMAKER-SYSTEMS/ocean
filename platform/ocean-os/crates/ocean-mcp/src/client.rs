@@ -763,7 +763,6 @@ mod tests {
                     Instant::now() + Duration::from_secs(3),
                 )
                 .await
-                .ok()
                 .expect("raw tool call should return the fixture result");
             assert_eq!(&result, expected);
         }
