@@ -3,7 +3,9 @@ use ocean_mcp::{McpClient, StdioTransport};
 use ocean_protocol::Content;
 use serde_json::json;
 use std::{process::Stdio, time::Duration};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, time::Instant};
+
+const LIMIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 async fn actual_server_handshake_health_and_tool_errors() {
@@ -21,7 +23,7 @@ async fn actual_server_handshake_health_and_tool_errors() {
         &[],
     )
     .unwrap();
-    let client = McpClient::new(Box::new(transport)).with_timeout(Duration::from_secs(10));
+    let client = McpClient::new(Box::new(transport)).with_timeout(LIMIT);
     assert_eq!(
         client.initialize("ocean-server-test").await.unwrap(),
         "ocean"
@@ -30,7 +32,11 @@ async fn actual_server_handshake_health_and_tool_errors() {
     assert_eq!(tools.len(), 9);
     assert!(tools.iter().all(|tool| tool.name != "ocean_prompt"));
     let prompt = client
-        .call_tool("ocean_prompt", json!({"prompt":"write a file","yolo":true}))
+        .call_tool(
+            "ocean_prompt",
+            json!({"prompt":"write a file","yolo":true}),
+            Instant::now() + LIMIT,
+        )
         .await
         .unwrap();
     assert!(prompt.is_error);
@@ -38,13 +44,17 @@ async fn actual_server_handshake_health_and_tool_errors() {
         matches!(&prompt.content[0], Content::Text { text } if text.contains("Direct prompts are unavailable"))
     );
     // A refused stale call leaves this same connection usable.
-    let health = client.call_tool("ocean_health", json!({})).await.unwrap();
+    let health = client
+        .call_tool("ocean_health", json!({}), Instant::now() + LIMIT)
+        .await
+        .unwrap();
     assert!(!health.is_error);
     assert!(matches!(&health.content[0], Content::Text { text } if text.contains("test-revision")));
     let bad = client
         .call_tool(
             "ocean_room_post",
             json!({"room":"team","body":"forged","author_id":"peer"}),
+            Instant::now() + LIMIT,
         )
         .await
         .unwrap();

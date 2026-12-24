@@ -478,7 +478,7 @@ fn warn_partial_features() {
 /// Read `ocean.toml` for this daemon, and log what of it is not in effect.
 pub fn load_settings(config_dir: &Path) -> Settings {
     let state_dir = ocean_providers::default_state_dir();
-    let settings = Settings::load_at_start(config_dir, state_dir.as_deref());
+    let settings = Settings::load_and_keep(config_dir, state_dir.as_deref());
     for problem in &settings.problems {
         tracing::error!(%problem, "a setting in ocean.toml is not in effect");
     }

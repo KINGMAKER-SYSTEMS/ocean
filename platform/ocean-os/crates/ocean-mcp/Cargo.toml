@@ -16,6 +16,8 @@ ocean-runtime = { path = "../ocean-runtime" }
 ocean-protocol = { path = "../ocean-protocol" }
 
 anyhow.workspace = true
+# Decodes audio and embedded files in tool results.
+base64.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +47,9 @@ doc = false
 
 [dev-dependencies]
 axum.workspace = true
+tempfile = "3"
 # Parses the [[mcp.server]] section in the config test; the daemon's real
 # loader (ocean-agent) carries the non-dev toml dependency.
 toml.workspace = true
+# Paused time, for the time limits of tool calls.
+tokio = { workspace = true, features = ["test-util"] }

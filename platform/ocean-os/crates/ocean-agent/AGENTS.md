@@ -27,10 +27,12 @@ transcripts by session id.
   broken one is off (never its default, which could allow more than the owner
   wrote), and a mistake never approves anything. Add the section's name to
   `SECTIONS`.
-- The daemon reads the file once at the start (`load_at_start`) and hands the
-  result to `AgentRuntime::with_settings`; that keeps the last good copy in the
-  state folder for a file that is not TOML. Project grants and approvals are
-  read again for each turn and never come from the copy.
+- The daemon reads the file at the start and hands the result to
+  `AgentRuntime::with_settings`. The `[[mcp.server]]` entries are read again for
+  each turn. Both use `load_and_keep`, which keeps the last good copy in the state
+  folder for a start with a file that is not TOML, so the copy is never older than
+  the tool servers in effect. Project grants and approvals are read again for each
+  turn too and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before any provider call or tool. The daemon has saved
@@ -97,6 +99,18 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- `src/tool_servers.rs` starts the `[[mcp.server]]` entries in the background and
+  applies a changed `ocean.toml` at the start of each turn that may use tools. It
+  takes the entries, checked, from `Settings` (`McpSection`): what cannot be used
+  is a `SettingsProblem` and, with a usable name, a server that is down. A file
+  that is not TOML changes nothing. Which servers receive searches is what
+  `[web_search]` said at the start, as for the search tool itself.
+  `AgentRuntime::settings_problems` joins the problems of the start with those
+  of the servers now. The values the entries name come from
+  the process environment, or else from `tools.env`, read at every attempt to
+  connect. A turn whose agent names a tool waits for the first attempt of its
+  server. If the server has never listed its tools by then, the turn runs without
+  that tool and its system prompt says so. Stop ends every wait. Verify with `cargo test --locked -p ocean-agent --lib tests::tool_servers::`.
 - `src/web_search.rs` registers one permission-gated search tool only when
   `[[web_search.providers]]` names one to three distinct configured MCP servers
   in operator order. It uses normal exact-name and Room admission. Admitting

@@ -231,6 +231,8 @@ mod session_inspect;
 mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+/// Tool servers (MCP) and their states, read-only.
+mod tool_servers;
 mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
@@ -1043,6 +1045,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
         .route("/v1/devices/access", post(devices::routes::access))
@@ -2227,6 +2230,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/mcp/servers",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
         "POST /v1/devices/access",
@@ -2424,6 +2428,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/mcp/servers",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
             "POST /v1/devices/access",
@@ -2641,7 +2646,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
         problems: copies::problems(),
-        settings_problems: state.runtime.settings().problems.clone(),
+        settings_problems: state.runtime.settings_problems(),
     })
 }
 
@@ -35133,16 +35138,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 181 = 158 (through local background Ollama preloading, #1026) plus
+        // 182 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
-        // devices, and the four routes of session_inspect; and
-        // GET /v1/host-sessions.
+        // devices, the four routes of session_inspect, the tool server list,
+        // and GET /v1/host-sessions.
         assert_eq!(
             banner.len(),
-            181,
+            182,
             "route baseline changed; review the manifest"
         );
 
