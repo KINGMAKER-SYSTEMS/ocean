@@ -109,6 +109,7 @@ semver = "1"
 moka = { version = "0.12", features = ["future"] }
 ocean-agent-sdk = { path = "crates/ocean-agent-sdk" }
 ocean-agent = { path = "crates/ocean-agent" }
+ocean-cli = { path = "crates/ocean-cli" }
 ocean-providers = { path = "crates/ocean-providers" }
 ocean-browser = { path = "crates/ocean-browser" }
 ocean-call = { path = "crates/ocean-call" }

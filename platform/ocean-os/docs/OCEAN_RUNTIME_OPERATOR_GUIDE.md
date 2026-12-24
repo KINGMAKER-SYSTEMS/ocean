@@ -19,8 +19,8 @@ Current crates in the operator path:
 
 - `ocean-daemon` — local HTTP daemon, default bind `127.0.0.1:4780`.
 - `ocean-agent` — in-process prompt/runtime facade used by the daemon.
-- `ocean-cli` — command named `ocean-rs`; thin CLI client.
-- `ocean-tui` — ratatui chat/session/files/editor/graph/terminal workbench.
+- `ocean-tui` — the program `ocean`: ratatui chat/session/files/editor/graph/terminal workbench, and the commands of `ocean-cli`.
+- `ocean-cli` — the commands of `ocean`; also builds `ocean-rs`, a second name for them without the terminal.
 - `ocean-core` — shared protocol types for health, prompts, requests, permissions, sessions, and events.
 
 ## Startup
@@ -450,15 +450,20 @@ not authorize runtime migration or open profile/resource writes and previews.
 cargo run -p ocean-cli -- --help
 ```
 
-The binary command name is `ocean-rs` and supports:
+`ocean` and `ocean-rs` support:
 
 ```text
-ocean-rs health
-ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
-ocean-rs sessions
-ocean-rs extension list [--project-id UUID]
-ocean-rs extension status ID
+ocean doctor [--json]
+ocean restore [<copy>] [--use]
+ocean health
+ocean prompt [--yolo] [--max-turns N] <prompt...>
+ocean sessions
+ocean extension list [--project-id UUID]
+ocean extension status ID
 ```
+
+See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`.
 
 When running from Cargo, include the Cargo separator before CLI args:
 
@@ -1410,7 +1415,7 @@ This guide was checked against:
 
 - `README.md`
 - `docs/ARCHITECTURE.md`
-- `crates/ocean-cli/src/main.rs`
+- `crates/ocean-cli/src/lib.rs`
 - `crates/ocean-daemon/src/main.rs`
 - `crates/ocean-agent/src/lib.rs`
 - `crates/ocean-core/src/lib.rs`

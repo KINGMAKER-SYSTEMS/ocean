@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 
@@ -7,9 +7,9 @@ mod splash;
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
-/// Ocean's terminal workbench.
+/// Without a command, Ocean's terminal workbench opens.
 #[derive(Debug, Parser)]
-#[command(name = "ocean-tui", about = "Ocean terminal workbench")]
+#[command(name = "ocean", about = "Ocean terminal workbench")]
 struct Cli {
     #[arg(
         long,
@@ -31,21 +31,29 @@ struct Cli {
     /// Resume the most recently updated interactive TUI session.
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     continue_session: bool,
+
+    #[command(subcommand)]
+    command: Option<ocean_cli::Command>,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     if version_requested(env::args_os().skip(1)) {
         println!("{}", version_line());
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let cli = Cli::parse();
+    if let Some(command) = cli.command {
+        let revision = Some(env!("OCEAN_BUILD_REVISION"));
+        return ocean_cli::run(command, &cli.url, cli.project.as_deref(), revision);
+    }
     let root = resolve_project_root(cli.project.as_deref());
     shell::run(
         &cli.url,
         root.to_string_lossy().into_owned(),
         cli.session.as_deref(),
         cli.continue_session,
-    )
+    )?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
@@ -139,6 +147,21 @@ mod tests {
         assert!(version_requested(
             [std::ffi::OsString::from("--version")].into_iter()
         ));
+    }
+
+    #[test]
+    fn a_known_command_runs_instead_of_the_terminal() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(command(&["ocean"]).is_none());
+        assert!(command(&["ocean", "--project", "/work", "-c"]).is_none());
+        for args in [
+            &["ocean", "doctor", "--json"][..],
+            &["ocean", "restore", "12", "--use"],
+            &["ocean", "--url", "http://127.0.0.1:1", "health"],
+            &["ocean", "prompt", "hello", "there"],
+        ] {
+            assert!(command(args).is_some(), "{args:?}");
+        }
     }
 
     #[test]

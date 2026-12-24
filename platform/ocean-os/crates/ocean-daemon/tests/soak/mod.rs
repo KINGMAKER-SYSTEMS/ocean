@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -861,7 +862,7 @@ struct DaemonSpec {
 
 impl DaemonSpec {
     fn spawn(&self) -> DaemonProcess {
-        let mut command = self.command();
+        let mut command = self.command(env!("CARGO_BIN_EXE_ocean-daemon"));
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -869,9 +870,9 @@ impl DaemonSpec {
         DaemonProcess(command.spawn().expect("spawn real ocean-daemon"))
     }
 
-    fn command(&self) -> Command {
+    fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let root = &self.root;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
+        let mut command = Command::new(program);
         command.env_clear();
         for key in ["PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"] {
             if let Some(value) = std::env::var_os(key) {
@@ -947,13 +948,9 @@ impl DaemonControl {
         let _ = process.0.wait();
     }
 
-    /// `ocean-daemon --copy-now` beside this daemon; returns where the copy is.
-    pub fn copy_now(&self) -> PathBuf {
-        let output = self.spec.command().arg("--copy-now").output();
-        let output = output.expect("run ocean-daemon --copy-now");
-        assert!(output.status.success(), "{output:?}");
-        let copy = String::from_utf8(output.stdout).expect("the path is text");
-        PathBuf::from(copy.trim_end())
+    /// Another program with the environment of this daemon.
+    pub fn beside(&self, program: impl AsRef<OsStr>) -> Command {
+        self.spec.command(program)
     }
 
     pub async fn health(&self) -> Value {

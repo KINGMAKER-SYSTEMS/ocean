@@ -4,10 +4,12 @@
 mod soak;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use serde_json::json;
 use soak::*;
 use tempfile::TempDir;
@@ -20,6 +22,24 @@ fn put_back(copy: &Path, data: &Path) {
     ] {
         assert!(command.status().unwrap().success(), "{command:?}");
     }
+}
+
+/// Set for a process of this test that runs `ocean restore <it> --use`.
+const RESTORE: &str = "OCEAN_TEST_RESTORE";
+
+/// Not a test of its own: what that process does.
+#[test]
+fn ocean_restore() {
+    #[derive(Parser)]
+    struct Ocean {
+        #[command(subcommand)]
+        command: ocean_cli::Command,
+    }
+    let Ok(copy) = std::env::var(RESTORE) else {
+        return;
+    };
+    let ocean = Ocean::parse_from(["ocean", "restore", &copy, "--use"]);
+    ocean_cli::run(ocean.command, "http://127.0.0.1:1", None, None).unwrap();
 }
 
 /// Copies the data while a turn waits for the model, loses all of it and puts
@@ -40,11 +60,29 @@ impl Fault for LostDataFault {
     }
     async fn inject(&self, env: &FaultEnv<'_>) {
         env.stub.wait_hits(1).await;
-        let copy = env.daemon.copy_now();
+        let copied = env.daemon.beside(DAEMON).arg("--copy-now").output();
+        let copied = copied.unwrap();
+        assert!(copied.status.success(), "{copied:?}");
         env.daemon.kill();
-        let data = env.state_dir.join("config");
-        fs::remove_dir_all(&data).unwrap();
-        put_back(&copy, &data);
+        fs::remove_dir_all(env.state_dir.join("config")).unwrap();
+
+        let copy = String::from_utf8(copied.stdout).unwrap();
+        let mut restore = env
+            .daemon
+            .beside(std::env::current_exe().unwrap())
+            .args(["--exact", "ocean_restore", "--nocapture"])
+            .env(RESTORE, copy.trim_end())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = restore.stdin.take().unwrap();
+        stdin.write_all(b"yes\n").unwrap();
+        let restored = restore.wait_with_output().unwrap();
+        assert!(restored.status.success(), "{restored:?}");
+        let said = String::from_utf8(restored.stdout).unwrap();
+        assert!(said.contains("The data is from the copy 000001-"), "{said}");
         env.stub.set(StubMode::Normal);
         env.daemon.respawn().await;
     }
@@ -210,6 +248,23 @@ fn a_database_from_a_newer_ocean_stops_the_start() {
         let reason = format!("{name} is from a newer Ocean (version 2, this one reads up to 1)");
         assert!(error.contains(&reason), "{error}");
         assert_eq!(fs::read(ocean.data(name)).unwrap(), before, "{name}");
+    }
+}
+
+/// Half of the data would be from the copy and half from before.
+#[test]
+fn nothing_starts_in_the_middle_of_a_restore() {
+    let ocean = Ocean::new();
+    ocean.write("ocean.toml", "");
+    let copies = ocean.copy_now().parent().unwrap().to_owned();
+    fs::create_dir(copies.join("restore")).unwrap();
+    for args in [&[][..], &["--copy-now"]] {
+        let output = ocean.run(Command::new(DAEMON).args(args));
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("a restore was interrupted"), "{error}");
+        // The restore still has to put the chats there.
+        assert!(!ocean.data("sessions").exists());
     }
 }
 

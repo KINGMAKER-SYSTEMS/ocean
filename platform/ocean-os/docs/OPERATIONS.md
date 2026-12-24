@@ -59,14 +59,39 @@ curl -fsS http://127.0.0.1:4780/metrics | head
 In another terminal:
 
 ```bash
-./target/release/ocean-rs health
-./target/release/ocean-rs prompt "Reply with: pong"
+./target/release/ocean-tui health
+./target/release/ocean-tui prompt "Reply with: pong"
 ./target/release/ocean-tui
 ```
+
+An installed `ocean-tui` is called `ocean`. With a command, such as `health`, it runs
+that command; without one the terminal opens. `ocean-rs` has the same commands and
+no terminal.
 
 The TUI startup chooser creates a new session or enters the resume, editor, or
 project-graph flow. An explicit TUI session argument bypasses discovery; session
 persistence still belongs to the daemon.
+
+## When something is wrong
+
+`ocean doctor` prints one line for each check, with `ok`, `warn` or `fail` and how to
+fix it. It only reads, and works without a daemon. `--json` prints the same as JSON.
+The exit code is 0, 1 for a warning or 2 for a failure.
+
+| Check | What it looks at |
+|---|---|
+| `daemon` | Whether it answers, and the codes in `problems` of `/health` |
+| `version` | How far this `ocean` and the running daemon are behind `main`. It asks GitHub, and is a warning without internet |
+| `updater` | The last result of `ops/update-ocean-daemon.sh` |
+| `disk` | A warning below 5 GB of free space, a failure below 1 GB |
+| `copies` | When the last [copy](#copies) was checked, what it could not read, and an unfinished restore |
+| `logins` | The names of the providers that this terminal has a login for |
+| `settings` | Mistakes in `ocean.toml`, with the line but not its content |
+| `databases` | Their versions, and whether they can be read |
+| `jobs` | launchd or systemd jobs with `ocean` in their name whose program is gone or that ended with an error |
+
+Run it with the same environment as the daemon. A login that only the daemon has,
+for example from its `mesh.env`, is not in the list.
 
 ## Model and provider selection
 
@@ -521,11 +546,47 @@ that stands in a chat or in an agent's own text is copied with it.
 
 ### Put a copy back
 
-Stop the daemon first. Move the present folder away; do not delete it, and do not
-unpack a copy over it, because an old `rooms.db-wal` damages another `rooms.db`.
+```bash
+ocean restore                 # lists the copies, the newest first
+ocean restore 128             # checks copy 128 and unpacks it into a new folder
+ocean restore 128 --use       # puts it in the place of the present data
+```
+
+Run it with the same environment as the daemon. It takes the number or the name of
+a copy, or the path of one from a second disk. Every file is compared with its
+SHA-256 first, and a copy with a changed byte is refused before anything happens.
+
+`--use` needs a stopped daemon. A supervised one starts again by itself, so stop
+its job:
 
 ```bash
-ls ~/.local/state/ocean/copies/*       # the highest number is the newest
+launchctl bootout "gui/$(id -u)/dev.risingtides.ocean-daemon"      # macOS
+systemctl --user stop ocean-daemon                                 # Linux
+```
+
+`--use` shows what it will replace and waits for a typed `yes`. The present data
+moves to `replaced-<time>` in the state folder, and only then the data from the copy
+takes its place. Nothing is deleted. What the copy does not have stays where it is.
+A copy leaves out the logins and the `.git` folder of an agent: take them from
+`replaced-<time>/agents`. Then start the daemon again:
+
+```bash
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist
+systemctl --user start ocean-daemon
+```
+
+If a restore is cut off, for example by a power cut, neither the daemon nor a new
+copy starts before `ocean restore --use` has finished it.
+
+Delete the `replaced-` and `restored-` folders yourself when you no longer need
+them.
+
+`ocean restore --use` does not work when the data and the copies are on different
+disks. Then, and without the `ocean` program, stop the daemon and do it by hand.
+Move the present folder away and do not unpack a copy over it, because an old
+`rooms.db-wal` damages another `rooms.db`.
+
+```bash
 copy=~/.local/state/ocean/copies/ocean-rs-<code>/<number>-<time>
 mv ~/.config/ocean-rs ~/ocean-rs-before
 cp -Rp "$copy" ~/.config/ocean-rs
@@ -533,9 +594,9 @@ gunzip -r ~/.config/ocean-rs
 ```
 
 Then bring back what a copy leaves out, such as logins, extensions and
-`chrome-profile`, from `~/ocean-rs-before`, and start the daemon. When
-`OCEAN_DB_PATH`, `OCEAN_TITLES_DB_PATH` or `OCEAN_AGENTS_DIR` is set, move that
-item to its place; `room-attachments` belongs beside `rooms.db`.
+`chrome-profile`, from `~/ocean-rs-before`. When `OCEAN_DB_PATH`,
+`OCEAN_TITLES_DB_PATH` or `OCEAN_AGENTS_DIR` is set, move that item to its place;
+`room-attachments` belongs beside `rooms.db`.
 
 For a single file, `gunzip -c "$copy/ocean.toml.gz"` prints it.
 
