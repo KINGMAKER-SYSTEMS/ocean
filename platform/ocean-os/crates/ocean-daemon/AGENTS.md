@@ -1285,8 +1285,7 @@ target.
   This repair does not lift independent acceptance or live-migration holds.
 - Deferred: Room metrics/sampler, attachments/context,
   retirement/maintenance/workspace bridge, client onboarding/UI, extension
-  scheduling, Unknown build execution and CI orchestration. Keep #22/#48 holds;
-  automated CI remains only Build Ocean and Build Surface.
+  scheduling, Unknown build execution and CI orchestration. Keep #22/#48 holds.
 
 ### Durable room attachment bytes
 

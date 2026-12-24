@@ -74,11 +74,12 @@ Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui run_
 
 ## CI ownership
 
-Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the
-repository-root `.github/workflows/ci.yml`. `Build Surface` runs the native
-`ocean-surface-ui` and `ocean-surface-proxy` tests. `Build Ocean` also runs the
-`ocean-surface-ui` tests, because they read the daemon's source. CI does not run
-the `ocean-tauri` or Node tests, or Clippy. This component's `.github/workflows/ci.yml` is historical
+The required checks are `Build Ocean` and `Build Surface`, owned by the
+repository-root `.github/workflows/ci.yml`. A Linux job tests `ocean-surface-ui`
+and `ocean-surface-proxy` and builds and tests the Chrome and VSCode extensions,
+also for daemon changes, because those tests read the daemon's source. A macOS
+job builds the web bundle, tests the proxy, and builds and tests `ocean-tauri`.
+CI does not run Clippy here. This component's `.github/workflows/ci.yml` is historical
 standalone-repository configuration; GitHub does not load nested workflows.
 Run the relevant local checks documented below for the actual change.
 
