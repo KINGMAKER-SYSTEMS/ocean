@@ -15,6 +15,6 @@ Two build jobs tested 7 of 32 packages, one after the other. Seven jobs now run 
 - What Ocean and Surface compile from each other's folder is read from the code, so a change to ocean-providers now builds the desktop app.
 - `.github/run-script-tests.py` lists every script test. A new one that is not listed fails `Rules`.
 - Only main saves build caches.
-- Found on the way: on Linux the browser pool's isolation canary went on listening after the pool had closed it; three debug adapter tests failed on a fresh Mac, where `/usr/bin/python3` takes seconds to find the interpreter. Four tests that allowed 100 to 500 ms for a turn of the scheduler no longer do. The evaluator gave up on a daemon that listened but needed over two seconds to answer; now the case's own deadline limits that wait.
+- Found on the way: on Linux the browser pool's isolation canary went on listening after the pool had closed it; three debug adapter tests failed on a fresh Mac, where `/usr/bin/python3` takes seconds to find the interpreter. Four tests that allowed 100 to 500 ms for a turn of the scheduler no longer do. The evaluator gave up on a daemon that listened but needed over two seconds to answer; now the case's own deadline limits that wait. A test of computer control expected the same number of reads from every run; a slower one has fewer.
 
 Still open: Clippy's warnings (19 places) and `cargo deny`'s advisories do not fail `Lint` yet.
