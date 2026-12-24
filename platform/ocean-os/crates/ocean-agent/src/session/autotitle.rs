@@ -150,7 +150,7 @@ fn answer_text(content: &[Content]) -> String {
 /// that models like to put around one.
 fn cleaned(reply: &str) -> Option<String> {
     let line = reply.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    let line = line.replace(|c: char| c.is_control() && !c.is_whitespace(), "");
     let marks = |c: char| c.is_whitespace() || "\"'`*#“”„«».!?:;,".contains(c);
     let words: Vec<&str> = line
         .trim_matches(marks)

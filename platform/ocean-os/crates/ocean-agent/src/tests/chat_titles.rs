@@ -150,7 +150,7 @@ async fn a_failed_call_is_not_repeated_and_leaves_the_first_words() {
     }
     a_while().await;
     assert_eq!(provider.calls(), 1);
-    assert_eq!(title(&rt, id).0.as_deref(), Some("paint it"));
+    assert_eq!(listed(&rt), ["paint it"]);
 }
 
 #[tokio::test]
@@ -211,7 +211,7 @@ async fn a_title_waits_for_the_turn_that_runs_and_never_for_its_place_in_line() 
     provider.may_answer.add_permits(1);
     until("the answer", || provider.titles.lock().unwrap().is_empty()).await;
     a_while().await;
-    assert_eq!(title(&rt, id).0.as_deref(), Some("paint it"));
+    assert_eq!(listed(&rt), ["paint it"]);
     assert!(rt.session_operation_soon(id).await.is_err(), "a turn runs");
     drop(next_turn);
     // The title did not take the lane that became free.

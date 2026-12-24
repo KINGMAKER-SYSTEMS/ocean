@@ -1151,6 +1151,9 @@ impl Harness {
         // The daemon rejects a `cwd` containing symlinks (macOS /var -> /private/var).
         let root = fixture.path().canonicalize().expect("resolve fixture dir");
         std::fs::create_dir(root.join("config")).expect("create config dir");
+        // The tests count what reaches the model.
+        let settings = root.join("config/ocean.toml");
+        std::fs::write(settings, "[titles]\nautomatic = false\n").expect("write settings");
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()

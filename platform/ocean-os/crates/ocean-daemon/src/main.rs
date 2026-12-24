@@ -7440,14 +7440,14 @@ pub(crate) async fn agent_turn_admission(
     // Admission owns the session mutation lane before any TurnStarted or
     // request-registry claim. This makes lifecycle truth match execution and
     // lets compact reject an already-admitted turn without a check/lock race.
-    let admitted = match continuation_lease {
+    let session_lease = match continuation_lease {
         Some(lease) => Ok(lease),
         None => {
             let session_id = core_sid(session_id);
             state.runtime.session_operation_soon(session_id).await
         }
     };
-    let session_lease = match admitted {
+    let session_lease = match session_lease {
         Ok(lease) => lease,
         Err(_) => {
             return (
