@@ -29,11 +29,11 @@ start_idle_deadline() {
 # Idle is an observation, not an atomic drain of request intake.
 # Both the polling loop and the lock-held recheck share a monotonic deadline.
 idle() {
-  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${2:-}" "${3:-}" "${ALLOW_UNREACHABLE_RECOVERY:-0}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
+  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${ALLOW_UNREACHABLE_RECOVERY:-0}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
 import json, re, subprocess, sys, time
 from decimal import Decimal, InvalidOperation
 
-bind, deadline, retry, repo, target, allow_recovery = sys.argv[1:]
+bind, deadline, retry, allow_recovery = sys.argv[1:]
 deadline = float(deadline)
 terminal = {"cancelled", "completed", "errored"}
 active = {"queued", "running", "waiting_for_permission", "cancelling"}
@@ -116,16 +116,6 @@ def observe():
     return executing == 0 and nonterminal == 0 and time.monotonic() < deadline
 
 while time.monotonic() < deadline:
-    if retry == "wait" and repo:
-        try:
-            main = subprocess.check_output(
-                ["git", "-C", repo, "rev-parse", "--verify", "refs/remotes/origin/main"],
-                stderr=subprocess.DEVNULL, text=True, timeout=max(0, deadline - time.monotonic()),
-            ).strip()
-        except (OSError, subprocess.SubprocessError):
-            sys.exit(3)
-        if main != target:
-            sys.exit(2)
     if observe():
         sys.exit(0)
     if retry != "wait":
@@ -159,11 +149,12 @@ flip() {
 }
 
 # Never change persistent launchd overrides. Accept both macOS spellings, and
-# refuse incomplete or unrecognisable observations of the disabled map.
+# refuse incomplete or unrecognisable observations of the disabled map. macOS
+# can print another block, about login items, after it.
 label_enabled() {
   timeout "${1:-$BOOTSTRAP_TIMEOUT}" launchctl print-disabled "$DOMAIN" 2>/dev/null | python3 -c '
 import re, sys
-block = re.fullmatch(r"\s*disabled services\s*=\s*\{(.*?)\}\s*", sys.stdin.read(), re.S)
+block = re.match(r"\s*disabled services\s*=\s*\{(.*?)\}", sys.stdin.read(), re.S)
 if not block:
     sys.exit(1)
 seen = {}
@@ -198,7 +189,7 @@ bootstrap_retry() {
   local deadline=$((SECONDS + BOOTSTRAP_TIMEOUT)) status remaining
   while (( (remaining = deadline - SECONDS) > 0 )); do
     if ! label_enabled "$remaining"; then
-      log "ERROR: daemon label disabled or override unknown"
+      log "ERROR: $LABEL is disabled or its override is unknown"
       return 1
     fi
     (( (remaining = deadline - SECONDS) > 0 )) || break

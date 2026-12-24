@@ -880,10 +880,20 @@ checks are green **and** a release binary builds **and** the daemon is idle
 Idle requires a valid zero `ocean_turns_in_flight` gauge from `GET /metrics`
 and only cancelled, completed or errored requests from `GET /v1/requests`.
 The updater logs executing/nonterminal counts and available busy session IDs.
-It releases its run lock after preparing the binary so another run can build
-while it waits. It checks the local `origin/main` ref during the wait and again
-under the shared installer lock immediately before restarting. If the fetched
-ref has moved, it records `skip` with reason `target-superseded`.
+
+A finished build waits for an idle daemon, also across runs: `update/pending`
+holds its revision, and the next run uses it instead of building a newer one.
+Otherwise a busy daemon would never get an update, because `main` moves on before
+it is idle. A waiting build is dropped when it is 24 hours old, was rejected, is
+not newer than the installed revision, or when `origin/main` no longer contains
+it. The last condition is checked again under the shared installer lock right
+before the restart (`skip`, reason `target-superseded`).
+A new build starts only six hours after the last update or recovery
+(`OCEAN_UPDATE_MIN_AGE`, default 21600 seconds, reason `updated-recently`) and
+with 10 GB of free disk space (reason `disk-low`).
+The updater releases its run lock before it waits, so a run by hand is possible
+meanwhile.
+
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
 in every case; with none of the three it exits 69 before doing anything.
@@ -892,10 +902,15 @@ If both activity endpoints and `/health` fail at the transport layer (connection
 refused, timeout, empty response or disconnected socket), the source updater
 permits supervised recovery instead of repeatedly deferring a dead daemon.
 It must observe idle or full unreachability again under the installer lock;
-any busy or malformed response still blocks restart. A daemon already on main
-can be recovered without rebuilding or rechecking CI for the installed artifact.
-If its listener reports the wrong revision or is not ready, the same recovery
-may proceed after a verified idle observation; busy activity still defers it. The monotonic
+any busy or malformed response still blocks restart. An unreachable daemon gets
+the new revision when one is ready or can be built, whatever the age of the last
+update. Otherwise, for example while checks are pending, it comes back on the
+installed revision without a build. If a daemon already on main reports the wrong
+revision or is not ready, the same recovery may proceed after a verified idle
+observation; busy activity still defers it.
+The updater takes the daemon's address from `OCEAN_BIND` in the installed plist or
+in the systemd unit's `Environment=`, so that a daemon on another address does not
+look dead; `OCEAN_UPDATE_BIND` overrides it. The monotonic
 `OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 900 seconds, the AgentsWorld
 floor's 15-minute ceiling on an Ocean drain) includes HTTP
 observations and the final recheck under the shared installer lock. Busy or
@@ -940,7 +955,7 @@ otherwise the log and status report unproven recovery.
 | Script it runs (installed copy) | `~/.local/libexec/ocean-daemon/update/update-ocean-daemon.sh` |
 | Cadence | `StartInterval` 600 (seconds) |
 | Updater source clone | `~/.local/share/ocean-daemon/src` (standalone clone, **never** a linked worktree) |
-| Updater state | `~/.local/libexec/ocean-daemon/update/state.json`, `.../log` |
+| Updater state | `~/.local/libexec/ocean-daemon/update/state.json`, `.../log`, `.../pending` (waiting build) |
 | Logs (launchd stdout+stderr) | `~/.local/libexec/ocean-daemon/update/launchd.log` |
 
 The updater runs an **installed copy** of the script (same isolation as the
@@ -954,11 +969,31 @@ cat ~/.local/libexec/ocean-daemon/update/state.json
 launchctl print gui/$(id -u)/dev.risingtides.ocean-daemon-update | grep -E 'state|last exit'
 ```
 
-There are no equivalent manual steps for this agent either:
-`install-ocean-daemon.sh` renders the updater plist's `__OCEAN_HOME__`
-placeholders and copies both the rendered plist and the updater script into
-place. `uninstall-ocean-daemon.sh` boots this agent out and removes its plist
-too, so an uninstalled daemon cannot quietly keep updating itself.
+There are no equivalent manual steps for this agent either: the installers
+render the updater plist's `__OCEAN_HOME__` placeholders and copy the plist, the
+updater script and its helper into place. `uninstall-ocean-daemon.sh` boots this
+agent out and removes its plist too, so an uninstalled daemon cannot quietly keep
+updating itself.
+
+From a reviewed checkout, install or refresh **only the updater agent**:
+
+```bash
+ops/install-ocean-daemon-update.sh
+```
+
+This never restarts the daemon and never changes its plist, `launch.sh` or
+`current`. It needs an enabled daemon job that runs
+`~/.local/libexec/ocean-daemon/launch.sh`, and it refuses an updater agent that
+somebody disabled (`launchctl disable`). Environment variables in the installed
+updater plist stay, so set `OCEAN_UPDATE_MIN_AGE`, `GITHUB_TOKEN` and other
+updater settings there; `install-ocean-daemon.sh` writes both plists again from
+their templates. If the new agent does not load, the previous files and job come
+back. To remove only the updater agent:
+
+```bash
+launchctl bootout gui/$(id -u)/dev.risingtides.ocean-daemon-update
+rm ~/Library/LaunchAgents/dev.risingtides.ocean-daemon-update.plist
+```
 
 #### Linux user-service updater
 

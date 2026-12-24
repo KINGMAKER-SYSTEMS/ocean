@@ -6,7 +6,9 @@ import configparser
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,9 +16,12 @@ import time
 import unittest
 
 SOURCE = Path(__file__).with_name("update-ocean-daemon.sh")
+INSTALLER = SOURCE.with_name("install-ocean-daemon-update.sh")
 HELPER = SOURCE.parent.parent / "packaging/npm/ocean-daemon-update-common.sh"
-TARGET = "1" * 40
-PREVIOUS = "2" * 40
+LABEL = "dev.risingtides.ocean-daemon"
+# Main's history in the fixtures, oldest first. REWRITTEN has none of it.
+OLDER, PREVIOUS, TARGET, NEXT = ("5" * 40, "2" * 40, "1" * 40, "3" * 40)
+REWRITTEN = "4" * 40
 
 
 def check(name, conclusion="success", status="completed"):
@@ -31,6 +36,7 @@ MOCK = r"""
 import json
 import os
 from pathlib import Path
+import plistlib
 import sys
 import time
 
@@ -45,17 +51,38 @@ with (home / "calls").open("a") as log:
     log.write(json.dumps([name, selected, *args]) + "\n")
 
 if name == "git":
-    if args[2] == "rev-parse" and args[-1] in ("origin/main", "refs/remotes/origin/main"):
-        print((home / "origin-main").read_text())
+    main = (home / "origin-main").read_text()
+    if args[2:4] == ["merge-base", "--is-ancestor"]:
+        history = [digit * 40 for digit in "5213"]
+        older, newer = (main if ref == "refs/remotes/origin/main" else ref for ref in args[4:])
+        sys.exit(older != newer and (older not in history or newer not in history[history.index(older):]))
+    if args[2] == "rev-parse" and args[-1] == "origin/main":
+        print(main)
     elif args[2] == "rev-parse" and args[-1] == "HEAD":
-        print("1" * 40)
-    elif args[2] not in ("rev-parse", "fetch", "checkout", "status"):
+        print((home / "head").read_text())
+    elif args[2] == "checkout":
+        (home / "head").write_text(args[-1])
+    elif args[2] not in ("rev-parse", "fetch", "status"):
         sys.exit(98)
 elif name == "cargo":
     dest = Path(args[args.index("--target-dir") + 1]) / "release/ocean-daemon"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("#!/bin/sh\nprintf '%s\\n' 111111111111\n")
+    dest.write_text("#!/bin/sh\necho " + os.environ["OCEAN_BUILD_REVISION"][:12] + "\n")
     dest.chmod(0o755)
+elif name == "df":
+    print("Filesystem 1024-blocks Used Available Capacity Mounted on")
+    print("/dev/disk 99999999 1", fixture["free_kb"], "1% /")
+elif name == "plutil":
+    try:
+        value = plistlib.loads(Path(args[-1]).read_bytes())
+        if args[0] == "-extract" and args[2:5] == ["raw", "-o", "-"]:
+            for key in args[1].split("."):
+                value = value[int(key) if key.isdigit() else key]
+            print(value)
+        elif args[0] != "-lint":
+            sys.exit(98)
+    except Exception:
+        sys.exit(1)
 elif name == "uname":
     print(fixture["kernel"])
 elif name == "systemctl":
@@ -66,6 +93,9 @@ elif name == "systemctl":
         print(fixture["unit_state"])
     elif args[:4] == ["--user", "show", "-p", "ActiveState"]:
         print((home / "job").read_text())
+    elif args[:4] == ["--user", "show", "-p", "Environment"]:
+        assignments = map("=".join, fixture["daemon_env"].items())
+        print(" ".join(f'"{item}"' if "[" in item else item for item in assignments))
     elif args[:4] == ["--user", "show", "-p", "ExecStart"]:
         path = str(libexec / "current") if fixture["managed"] else "/ad-hoc/ocean-daemon"
         print("{ path=" + path + " ; argv[]=" + path + " ; }")
@@ -86,7 +116,7 @@ elif name == "systemctl":
             if (home / "job").read_text() != "inactive":
                 (home / "violation").write_text("restart without proven stop")
                 sys.exit(98)
-            mode = fixture["promotion"] if selected.startswith("1") else fixture["recovery"]
+            mode = fixture["recovery"] if selected.startswith("2") else fixture["promotion"]
             if mode == "bootstrap":
                 sys.exit(1)
             (home / "job").write_text("active")
@@ -104,16 +134,44 @@ elif name == "launchctl":
             (home / "violation").write_text(str(args))
             sys.exit(98)
 
-    require((libexec / ".install-lock").is_dir())
+    installer = fixture["installer"]
+    require((libexec / ".install-lock").is_dir() or installer and args[0] == "print-disabled")
     if args[0] == "print-disabled":
         require(args == ["print-disabled", domain])
-        override = fixture["override"]
-        if override == "error":
+        if fixture["override"] == "error":
             sys.exit(17)
         print('disabled services = {')
-        if override != "absent":
-            print(f'    "{label}" => {override}')
+        for service, override in ((label, fixture["override"]), (label + "-update", fixture["update_override"])):
+            if override != "absent":
+                print(f'    "{service}" => {override}')
         print('}')
+        print('login item associations = {\n    "com.example.helper" => "com.example.app"\n}')
+    elif installer:
+        # The installer may only touch the update job. "update-job" holds the plist that launchd loaded.
+        label += "-update"
+        job = home / "update-job"
+        plist = home / "Library/LaunchAgents" / (label + ".plist")
+        script = libexec / "update/update-ocean-daemon.sh"
+        mode = fixture["update_load"]
+        if mode not in ("never", "unknown") and script.exists() and script.read_text() == "old updater":
+            mode = "success"
+        if args == ["print", f"{domain}/{label}"]:
+            sys.exit(5 if mode == "unknown" else 0 if job.exists() else 113)
+        if args == ["bootout", f"{domain}/{label}"]:
+            if not job.exists():
+                sys.exit(3)
+            job.unlink()
+        else:
+            require(args == ["bootstrap", domain, str(plist)] and not job.exists())
+            if mode == "interrupted":
+                (home / "loading").touch()
+                deadline = time.monotonic() + 30
+                while not (home / "interrupted").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            if mode in ("success", "interrupted", "registered"):
+                job.write_bytes(plist.read_bytes())
+            if mode not in ("success", "interrupted"):
+                sys.exit(5)
     elif args[0] == "bootout":
         require(args == ["bootout", f"{domain}/{label}"])
         if state in ("absent", "proven-absent"):
@@ -142,7 +200,7 @@ elif name == "launchctl":
         attempt = home / ("attempts-" + selected)
         count = int(attempt.read_text()) + 1 if attempt.exists() else 1
         attempt.write_text(str(count))
-        mode = fixture["promotion"] if selected.startswith("1") else fixture["recovery"]
+        mode = fixture["recovery"] if selected.startswith("2") else fixture["promotion"]
         job.write_text("absent")  # invalidate the previous absence proof
         if mode == "bootstrap" or (mode == "transient" and count == 1):
             sys.exit(23)
@@ -157,21 +215,25 @@ elif name == "launchctl":
         require(False)
 elif name == "curl":
     url = args[-1]
+    polls = sum(call[-1].endswith("/metrics") for call in
+                map(json.loads, (home / "calls").read_text().splitlines()))
+    phase = "locked" if (libexec / ".install-lock").exists() else str(polls)
+    observation = fixture["activity"].get(phase, fixture["activity"].get("default", {}))
     if url.startswith("https://api.github.com/") and url.endswith(
-        "/commits/" + "1" * 40 + "/check-runs?per_page=100"
+        "/commits/" + (home / "origin-main").read_text() + "/check-runs?per_page=100"
     ):
+        if fixture["checks"] is None:
+            sys.exit(22)
         print(json.dumps({"check_runs": fixture["checks"]}))
     elif url.endswith(("/metrics", "/v1/requests")):
         endpoint = "metrics" if url.endswith("/metrics") else "requests"
-        polls = sum(call[-1].endswith("/metrics") for call in
-                    map(json.loads, (home / "calls").read_text().splitlines()))
-        phase = "locked" if (libexec / ".install-lock").exists() else str(polls)
-        observation = fixture["activity"].get(phase, fixture["activity"].get("default", {}))
         busy = os.environ.get("FIXTURE_BUSY_FILE")
         if endpoint == "metrics" and busy and Path(busy).exists():
-            observation = {"metrics": "ocean_turns_in_flight 1"}
-        if endpoint == "requests" and phase == "locked" and fixture["supersede_at_promotion"]:
-            (home / "origin-main").write_text("3" * 40)
+            # Busy until the test says otherwise, also while another run restarts the daemon.
+            print("ocean_turns_in_flight 1", end="\n200")
+            sys.exit()
+        if endpoint == "requests" and phase == "locked" and fixture["main_at_promotion"]:
+            (home / "origin-main").write_text(fixture["main_at_promotion"])
         delay = observation.get(endpoint + "_delay", 0)
         limit = float(args[args.index("-m") + 1])
         time.sleep(min(delay, limit))
@@ -191,9 +253,9 @@ elif name == "curl":
             (home / "violation").write_text("health probe without installer lock")
             sys.exit(98)
         rev = running.read_text()
-        if not rev:
+        if not rev or observation.get("health_transport"):
             sys.exit(7)
-        mode = fixture["promotion"] if rev.startswith("1") else fixture["recovery"]
+        mode = fixture["recovery"] if rev.startswith("2") else fixture["promotion"]
         endpoint = url.rsplit("/", 1)[-1]
         if mode == "stale-" + endpoint:
             rev = "3" * 12
@@ -213,13 +275,21 @@ else:
 """
 
 
-class UpdaterFixture(unittest.TestCase):
+def fixture_home(script):
+    return re.sub(r"(?<=\$)HOME\b|(?<=\$\{)HOME\b", "OCEAN_UPDATE_FIXTURE_HOME", script.read_text())
+
+
+class Fixture(unittest.TestCase):
     @contextmanager
     def updater(self, checks, promotion="success", recovery="success",
-                activity=None, idle_wait=5, unload="absent", override="false",
-                supersede_at_promotion=False, repo_mode=False, kernel="Darwin",
+                activity=None, idle_wait=30, unload="absent", override="false",
+                main_at_promotion=None, repo_mode=False, kernel="Darwin",
                 unit="ocean-rs.service", unit_state="enabled", dead=False,
-                on_main=False, managed=True, job_state=None, running_rev=None, guard=None):
+                on_main=False, managed=True, job_state=None, running_rev=None, guard=None,
+                free_kb=20 * 1024 * 1024, updated_ago=None, daemon_env=None, installer=False,
+                update_override="absent", update_load="success"):
+        repo_mode = repo_mode or installer
+        daemon_env = {"ADDED_BY_HAND": "1", **(daemon_env or {})}
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
             libexec = home / ".local/libexec/ocean-daemon"
@@ -230,10 +300,14 @@ class UpdaterFixture(unittest.TestCase):
             helper_dir.mkdir(parents=True, exist_ok=True)
             (helper_dir / HELPER.name).write_bytes(HELPER.read_bytes())
             script = script_dir / SOURCE.name
-            script.write_text(re.sub(
-                r"(?<=\$)HOME\b|(?<=\$\{)HOME\b", "OCEAN_UPDATE_FIXTURE_HOME", SOURCE.read_text()
-            ))
-            repo = home / "dev/ocean"
+            script.write_text(fixture_home(SOURCE))
+            if installer:
+                script = script_dir / INSTALLER.name
+                script.write_text(fixture_home(INSTALLER))
+                (component / "deploy").mkdir()
+                for template in (SOURCE.parent.parent / "deploy").glob("*ocean-daemon-update.*"):
+                    (component / "deploy" / template.name).write_bytes(template.read_bytes())
+            repo = home / ".local/share/ocean-daemon/src"
             (repo / ".git").mkdir(parents=True)
             (repo / "platform/ocean-os").mkdir(parents=True)
             libexec.mkdir(parents=True, exist_ok=True)
@@ -246,20 +320,29 @@ class UpdaterFixture(unittest.TestCase):
             if dead:
                 (home / "start-limited").touch()
             (home / "origin-main").write_text(PREVIOUS if on_main else TARGET)
-            plist = home / "Library/LaunchAgents/dev.risingtides.ocean-daemon.plist"
+            (libexec / "launch.sh").write_text("launcher")
+            plist = home / f"Library/LaunchAgents/{LABEL}.plist"
             plist.parent.mkdir(parents=True)
-            plist.touch()
+            plist.write_bytes(plistlib.dumps({
+                "Label": LABEL, "EnvironmentVariables": daemon_env,
+                "ProgramArguments": [str(libexec / "launch.sh") if managed else "/ad-hoc/ocean-daemon"],
+            }))
+            if updated_ago is not None:
+                (libexec / "update").mkdir(exist_ok=True)
+                (libexec / "update/state.json").write_text(json.dumps({"updated_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - updated_ago))}))
             (home / "fixture.json").write_text(json.dumps({
                 "kernel": kernel, "units": unit.split(), "unit_state": unit_state,
-                "managed": managed, "allow_prelock_health": on_main or dead,
+                "managed": managed, "daemon_env": daemon_env, "allow_prelock_health": on_main or dead,
                 "checks": checks, "promotion": promotion, "recovery": recovery,
-                "activity": activity or {},
+                "activity": activity or {}, "free_kb": free_kb,
                 "unload": unload, "override": override, "guard": guard,
-                "supersede_at_promotion": supersede_at_promotion,
+                "main_at_promotion": main_at_promotion, "installer": installer,
+                "update_override": update_override, "update_load": update_load,
             }))
             mocks = home / ".cargo/bin"
             mocks.mkdir(parents=True)
-            for name in ("git", "cargo", "launchctl", "curl", "uname", "systemctl"):
+            for name in ("git", "cargo", "launchctl", "curl", "uname", "systemctl", "df", "plutil"):
                 path = mocks / name
                 path.write_text(f"#!{sys.executable}\n" + MOCK)
                 path.chmod(0o755)
@@ -270,6 +353,7 @@ class UpdaterFixture(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith("OCEAN_UPDATE_") and key != "GITHUB_TOKEN"}
             env["OCEAN_UPDATE_FIXTURE_HOME"] = str(home)
+            env["PATH"] = f"{mocks}:{env['PATH']}"
             env["XDG_CONFIG_HOME"] = str(home / ".config")
             env["OCEAN_UPDATE_HEALTH_TIMEOUT"] = "2"
             env["OCEAN_UPDATE_GUARD_TIMEOUT"] = "4"
@@ -279,25 +363,36 @@ class UpdaterFixture(unittest.TestCase):
             yield home, libexec, ["/bin/bash", str(script)], env
 
     def run_update(self, *args, **kwargs):
-        with self.updater(*args, **kwargs) as (home, libexec, command, env):
-            started = time.monotonic()
-            completed = subprocess.run(
-                command, env=env, capture_output=True, text=True, timeout=30
-            )
-            self.elapsed = time.monotonic() - started
-            self.running = (home / "running").read_text()
-            self.calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
-            self.status = json.loads((libexec / "update/state.json").read_text())
-            self.selected = (libexec / "current").resolve().name
-            self.rejected = (libexec / "update/rejected" / TARGET).exists()
-            self.assertFalse((home / "violation").exists(), completed.stderr)
-            for action in ("kickstart", "enable", "disable"):
-                self.assertFalse(self.launch_calls(action))
-            self.assertTrue((libexec / f"ocean-daemon-{PREVIOUS}").exists())
-            self.assertFalse((libexec / ".install-lock").exists())
-            self.assertFalse((libexec / "update/.lock").exists())
-            return completed
+        with self.updater(*args, **kwargs) as fixture:
+            return self.run_once(*fixture)
 
+    def run_once(self, home, libexec, command, env):
+        started = time.monotonic()
+        completed = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=60
+        )
+        self.elapsed = time.monotonic() - started
+        self.running = (home / "running").read_text()
+        self.calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+        self.status = json.loads((libexec / "update/state.json").read_text())
+        self.selected = (libexec / "current").resolve().name
+        self.rejected = (libexec / "update/rejected" / TARGET).exists()
+        self.assertFalse((home / "violation").exists(), completed.stderr)
+        for action in ("kickstart", "enable", "disable"):
+            self.assertFalse(self.launch_calls(action))
+        self.assertTrue((libexec / f"ocean-daemon-{PREVIOUS}").exists())
+        self.assertFalse((libexec / ".install-lock").exists())
+        self.assertFalse((libexec / "update/.lock").exists())
+        return completed
+
+    def launch_calls(self, action):
+        return [call for call in self.calls if call[:1] == ["launchctl"] and call[2] == action]
+
+    def builds(self):
+        return sum(call[0] == "cargo" for call in self.calls)
+
+
+class UpdaterFixture(Fixture):
     def test_missing_deployed_helper_fails_before_running_update(self):
         with self.updater([BUILD_OCEAN, BUILD_SURFACE]) as (home, libexec, command, env):
             (libexec / "update" / HELPER.name).unlink()
@@ -324,9 +419,6 @@ class UpdaterFixture(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.status["reason"], "checks-failed")
                 self.assertFalse(any(call[0] in ("cargo", "launchctl") for call in self.calls))
-
-    def launch_calls(self, action):
-        return [call for call in self.calls if call[:1] == ["launchctl"] and call[2] == action]
 
     def test_successful_and_skipped_required_checks_allow_promotion(self):
         for unload, override in (("absent", "absent"), ("unloading", "false")):
@@ -427,9 +519,11 @@ class UpdaterFixture(unittest.TestCase):
         self.assertEqual(self.running, TARGET[:12])
 
     def test_overlapping_idle_waits(self):
-        for superseded in (True, False):
-            with self.subTest(superseded=superseded):
-                with self.updater([BUILD_OCEAN, BUILD_SURFACE], idle_wait=30) as (
+        # The second run waits with the finished build of the first. A newer main
+        # contains that build, so it still lands. Only a rewritten main drops it.
+        for main in (TARGET, NEXT, REWRITTEN):
+            with self.subTest(main=main):
+                with self.updater([BUILD_OCEAN, BUILD_SURFACE], idle_wait=60) as (
                     home, libexec, command, env
                 ):
                     runs = []
@@ -444,30 +538,29 @@ class UpdaterFixture(unittest.TestCase):
                                     stdout=log, stderr=subprocess.STDOUT,
                                 )
                             runs.append(run)
-                            deadline = time.monotonic() + 10
+                            deadline = time.monotonic() + 30
                             while "executing=1" not in output.read_text():
                                 self.assertIsNone(run.poll(), output.read_text())
                                 self.assertLess(time.monotonic(), deadline, output.read_text())
                                 time.sleep(0.02)
                         self.assertFalse((libexec / "update/.lock").exists())
-                        if superseded:
-                            (home / "next-main").write_text("3" * 40)
-                            (home / "next-main").replace(home / "origin-main")
+                        (home / "next-main").write_text(main)
+                        (home / "next-main").replace(home / "origin-main")
                         for name, run in zip(("a", "b"), runs):
                             (home / f"busy-{name}").unlink()
-                            self.assertEqual(run.wait(timeout=10), 0,
+                            self.assertEqual(run.wait(timeout=30), 0,
                                              (home / f"output-{name}").read_text())
-                        calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
-                        self.assertEqual(sum(call[0] == "cargo" for call in calls), 2)
-                        self.assertEqual(sum(call[0] == "launchctl" and call[2] == "bootout"
-                                             for call in calls), 0 if superseded else 1)
+                        self.calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+                        self.assertEqual(self.builds(), 1)
+                        dropped = main == REWRITTEN
+                        self.assertEqual(len(self.launch_calls("bootout")), 0 if dropped else 1)
+                        self.assertEqual((home / "running").read_text(), (PREVIOUS if dropped else TARGET)[:12])
                         status = json.loads((libexec / "update/state.json").read_text())
                         self.assertEqual(status["result"], "skip")
-                        self.assertEqual(status["reason"], "target-superseded" if superseded
+                        self.assertEqual(status["reason"], "target-superseded" if dropped
                                          else "selection-changed-during-run")
-                        if superseded:
+                        if dropped:
                             self.assertIn("target-superseded", (home / "output-a").read_text())
-                            self.assertEqual((home / "running").read_text(), PREVIOUS[:12])
                     finally:
                         for run in runs:
                             if run.poll() is None:
@@ -475,12 +568,150 @@ class UpdaterFixture(unittest.TestCase):
                                 run.wait()
 
     def test_main_moves_during_lock_held_idle_recheck(self):
-        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], supersede_at_promotion=True)
+        # A busy main would replace every build before an idle moment, so a newer
+        # main no longer drops a finished build that it contains.
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], main_at_promotion=NEXT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["result"], "installed")
+        self.assertEqual(self.running, TARGET[:12])
+
+    def test_main_rewritten_during_lock_held_idle_recheck(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], main_at_promotion=REWRITTEN)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.status["result"], "skip")
         self.assertEqual(self.status["reason"], "target-superseded")
         self.assertEqual(self.running, PREVIOUS[:12])
         self.assertFalse(self.launch_calls("bootout"))
+
+    def test_finished_build_waits_for_an_idle_daemon_while_main_moves(self):
+        for kernel in ("Darwin", "Linux"):
+            with self.subTest(kernel=kernel), self.updater(
+                [BUILD_OCEAN, BUILD_SURFACE], kernel=kernel
+            ) as (home, libexec, command, env):
+                busy = home / "busy"
+                busy.touch()
+                env["FIXTURE_BUSY_FILE"] = str(busy)
+                pending = libexec / "update/pending"
+                for wait in ("0", "2"):
+                    self.run_once(home, libexec, command, {**env, "OCEAN_UPDATE_IDLE_MAX_WAIT": wait})
+                    self.assertEqual(self.status["reason"], "busy-after-wait")
+                    self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                    self.assertFalse(any(call[0] == "launchctl" for call in self.calls))
+                    self.assertEqual(pending.read_text().strip(), TARGET)
+                (home / "origin-main").write_text(NEXT)
+                busy.unlink()
+                result = self.run_once(home, libexec, command, env)
+                self.assertEqual(self.status["result"], "installed", result.stderr)
+                self.assertEqual(self.running, TARGET[:12])
+                self.assertEqual(self.builds(), 1)
+                self.assertFalse(pending.exists())
+
+    def test_waiting_build_is_dropped_when_it_may_not_be_installed(self):
+        day = 24 * 60 * 60
+        for case, sha, age, main in (("rewritten", TARGET, 0, REWRITTEN), ("rejected", TARGET, 0, NEXT),
+                                     ("too old", TARGET, day + 60, NEXT), ("no artifact", TARGET, 0, NEXT),
+                                     ("older than installed", OLDER, 0, NEXT), ("not a sha", "../x", 0, NEXT)):
+            with self.subTest(case=case), self.updater(
+                [BUILD_OCEAN, BUILD_SURFACE]
+            ) as (home, libexec, command, env):
+                (home / "origin-main").write_text(main)
+                pending = libexec / "update/pending"
+                pending.write_text(sha)
+                os.utime(pending, (time.time() - age,) * 2)
+                if case not in ("no artifact", "not a sha"):
+                    (libexec / f"ocean-daemon-{sha}").touch(mode=0o755)
+                if case == "rejected":
+                    (libexec / "update/rejected").mkdir()
+                    (libexec / "update/rejected" / sha).touch()
+                result = self.run_once(home, libexec, command, env)
+                self.assertEqual(self.status["result"], "installed", result.stderr)
+                self.assertEqual(self.running, main[:12])
+                self.assertEqual(self.builds(), 1)
+        with self.updater([], on_main=True) as (home, libexec, command, env):
+            pending = libexec / "update/pending"
+            pending.write_text(OLDER)
+            (libexec / f"ocean-daemon-{OLDER}").touch(mode=0o755)
+            self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["reason"], "main-equals-installed")
+            self.assertFalse(pending.exists())
+
+    def test_waiting_build_younger_than_a_day_needs_no_new_check(self):
+        with self.updater(None) as (home, libexec, command, env):
+            (home / "origin-main").write_text(NEXT)
+            pending = libexec / "update/pending"
+            pending.write_text(TARGET)
+            os.utime(pending, (time.time() - 23 * 60 * 60,) * 2)
+            (libexec / f"ocean-daemon-{TARGET}").touch(mode=0o755)
+            result = self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["result"], "installed", result.stderr)
+            self.assertEqual(self.running, TARGET[:12])
+            self.assertEqual(self.builds(), 0)
+
+    def test_new_build_starts_six_hours_after_the_last_update(self):
+        for hours, dead, builds in ((5, False, 0), (7, False, 1), (-1, False, 1), (5, True, 1)):
+            with self.subTest(hours=hours, dead=dead):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], updated_ago=hours * 60 * 60, dead=dead)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.builds(), builds)
+                self.assertEqual(self.running, (TARGET if builds else PREVIOUS)[:12])
+                if not builds:
+                    self.assertEqual(self.status["reason"], "updated-recently")
+                    self.assertEqual(self.status["target_sha"], TARGET)
+                    self.assertFalse(any(call[0] == "launchctl" for call in self.calls))
+        with self.updater([BUILD_OCEAN, BUILD_SURFACE], updated_ago=60 * 60) as (home, libexec, command, env):
+            self.run_once(home, libexec, command, {**env, "OCEAN_UPDATE_MIN_AGE": "1800"})
+            self.assertEqual(self.status["result"], "installed")
+
+    def test_low_disk_starts_no_build(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], free_kb=10 * 1024 * 1024 - 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], "disk-low")
+        self.assertEqual(self.builds(), 0)
+        self.assertFalse(self.rejected)
+
+    def test_dead_daemon_comes_back_when_main_cannot_be_built(self):
+        green = [BUILD_OCEAN, BUILD_SURFACE]
+        for kernel, reason, checks in (
+            ("Darwin", "checks-pending", [BUILD_OCEAN]),
+            ("Linux", "checks-failed", [BUILD_OCEAN, check("Build Surface", "failure")]),
+            ("Darwin", "checks-unknown", None),
+            ("Linux", "sha-rejected", green),
+            ("Darwin", "disk-low", green),
+        ):
+            for dead in (True, False):
+                with self.subTest(reason=reason, dead=dead), self.updater(
+                    checks, kernel=kernel, dead=dead, free_kb=1 if reason == "disk-low" else 20 * 1024 * 1024
+                ) as (home, libexec, command, env):
+                    if reason == "sha-rejected":
+                        (libexec / "update/rejected").mkdir()
+                        (libexec / "update/rejected" / TARGET).touch()
+                    result = self.run_once(home, libexec, command, env)
+                    self.assertEqual(self.builds(), 0)
+                    self.assertEqual(self.running, PREVIOUS[:12])
+                    if dead:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.status["reason"], "unreachable-daemon-recovered")
+                    else:
+                        self.assertEqual(result.returncode, 75 if reason == "checks-unknown" else 0, result.stderr)
+                        self.assertEqual(self.status["reason"], reason)
+                        self.assertFalse(self.launch_calls("bootout") or self.systemd_calls("stop"))
+
+    def test_daemon_that_comes_back_by_itself_is_not_restarted(self):
+        result = self.run_update([BUILD_OCEAN], activity={
+            "1": {"metrics_transport": 7, "requests_transport": 7, "health_transport": 7},
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], "checks-pending")
+        self.assertEqual(self.status["target_sha"], TARGET)
+        self.assertFalse(self.launch_calls("bootout"))
+
+    def test_daemon_on_another_address_is_not_taken_for_dead(self):
+        for kernel, address in (("Darwin", "127.0.0.1:4999"), ("Linux", "127.0.0.1:4999"), ("Linux", "[::1]:4999")):
+            with self.subTest(kernel=kernel, address=address):
+                self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel=kernel, daemon_env={"OCEAN_BIND": address})
+                self.assertEqual(self.status["result"], "installed")
+                asked = {call[-1].split("/")[2] for call in self.calls if call[0] == "curl"}
+                self.assertEqual(asked, {"api.github.com", address})
 
     def test_permanently_busy(self):
         for state in ("queued", "running", "waiting_for_permission", "cancelling"):
@@ -654,7 +885,7 @@ class UpdaterFixture(unittest.TestCase):
             for on_main in (False, True):
                 with self.subTest(kernel=kernel, on_main=on_main):
                     result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel=kernel,
-                                             dead=True, on_main=on_main, idle_wait=10)
+                                             dead=True, on_main=on_main)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.status["result"], "recovered")
                     self.assertEqual(self.status["reason"], "unreachable-daemon-recovered")
@@ -702,26 +933,16 @@ class UpdaterFixture(unittest.TestCase):
                 self.assertNotIn("unproven", self.status["reason"])
 
     def test_linux_timer_installer_copies_units_without_restarting_daemon(self):
-        installer = SOURCE.with_name("install-ocean-daemon-update.sh")
         for managed in (True, False):
             with self.subTest(managed=managed), self.updater(
-                [], kernel="Linux", repo_mode=True, managed=managed
+                [], kernel="Linux", installer=True, managed=managed
             ) as (home, libexec, command, env):
-                root = Path(command[-1]).parent.parent
-                script = root / "ops" / installer.name
-                script.write_text(re.sub(r"(?<=\$)HOME\b|(?<=\$\{)HOME\b",
-                                         "OCEAN_UPDATE_FIXTURE_HOME", installer.read_text()))
-                deploy = root / "deploy"
-                deploy.mkdir()
-                for name in ("ocean-daemon-update.service", "ocean-daemon-update.timer"):
-                    (deploy / name).write_bytes((SOURCE.parent.parent / "deploy" / name).read_bytes())
-                result = subprocess.run(["/bin/bash", str(script)], env={**env, "PATH":
-                                        str(home / ".cargo/bin") + ":" + env["PATH"]},
-                                        capture_output=True, text=True, timeout=10)
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0 if managed else 64, result.stderr)
                 calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
                 self.assertFalse(any(call[0] == "systemctl" and call[3] in ("stop", "restart")
                                      for call in calls))
+                self.assertFalse((libexec / ".install-lock").exists())
                 if managed:
                     units = home / ".config/systemd/user"
                     self.assertTrue((units / "ocean-daemon-update.service").is_file())
@@ -731,6 +952,136 @@ class UpdaterFixture(unittest.TestCase):
                     self.assertEqual((libexec / "update" / HELPER.name).read_bytes(), HELPER.read_bytes())
                     self.assertIn(["systemctl", PREVIOUS, "--user", "enable", "--now",
                                    "ocean-daemon-update.timer"], calls)
+
+
+class MacScheduleInstaller(Fixture):
+    """install-ocean-daemon-update.sh on a Mac. The mock refuses every call about the daemon's own job."""
+
+    SECRET = "fixture-token"
+
+    @contextmanager
+    def installer(self, old_job=True, loaded=True, **options):
+        with self.updater([], installer=True, **options) as (home, libexec, command, env):
+            self.home, self.libexec, self.command, self.env = home, libexec, command, env
+            agents = home / "Library/LaunchAgents"
+            self.plist = agents / f"{LABEL}-update.plist"
+            self.script = libexec / "update" / SOURCE.name
+            self.helper = libexec / "update" / HELPER.name
+            self.job = home / "update-job"
+            self.lock = libexec / ".install-lock"
+            self.script.parent.mkdir()
+            if old_job:
+                self.plist.write_bytes(plistlib.dumps({
+                    "Label": LABEL + "-update", "EnvironmentVariables": {"GITHUB_TOKEN": self.SECRET}}))
+                self.script.write_text("old updater")
+                (home / "old-helper").touch()
+                self.helper.symlink_to(home / "old-helper")
+                if loaded:
+                    self.job.write_bytes(self.plist.read_bytes())
+            daemon = [agents / f"{LABEL}.plist", libexec / "launch.sh", home / "job", home / "running"]
+            before = [path.read_bytes() for path in daemon], os.readlink(libexec / "current")
+            yield
+            self.assertEqual(([path.read_bytes() for path in daemon], os.readlink(libexec / "current")), before)
+            self.assertFalse((home / "violation").exists())
+
+    def state(self):
+        """The update job on disk and in launchd, and whatever an install must clean up."""
+        return [(path.is_symlink(), path.read_bytes()) if path.exists() else None
+                for path in (self.plist, self.script, self.helper, self.job)] + [
+            self.lock.exists(), *self.libexec.glob("update/.install.*"), *self.home.glob("**/*.tmp")]
+
+    def install(self, status):
+        result = subprocess.run(self.command, env=self.env, capture_output=True, text=True, timeout=60)
+        self.output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, status, self.output)
+        self.assertNotIn(self.SECRET, self.output)
+
+    def test_installs_and_loads_the_job(self):
+        with self.installer(old_job=False):
+            self.install(0)
+            loaded = plistlib.loads(self.job.read_bytes())
+            self.assertEqual(self.job.read_bytes(), self.plist.read_bytes())
+            self.assertEqual(loaded["Label"], LABEL + "-update")
+            self.assertEqual(loaded["ProgramArguments"], [str(self.script)])
+            self.assertEqual(loaded["StartInterval"], 600)
+            self.assertNotIn(b"__OCEAN_", self.job.read_bytes())
+            self.assertEqual(self.script.read_text(), fixture_home(SOURCE))
+            self.assertTrue(os.access(self.script, os.X_OK))
+            self.assertEqual(self.helper.read_bytes(), HELPER.read_bytes())
+            self.assertEqual(self.state()[4:], [False])
+
+    def test_refresh_keeps_the_variables_of_the_installed_job(self):
+        with self.installer():
+            self.install(0)
+            variables = plistlib.loads(self.job.read_bytes())["EnvironmentVariables"]
+            self.assertEqual(variables["GITHUB_TOKEN"], self.SECRET)
+            self.assertIn("OCEAN_UPDATE_REPO", variables)
+            self.assertEqual(self.script.read_text(), fixture_home(SOURCE))
+            self.assertEqual(self.state()[4:], [False])
+
+    def test_failed_load_puts_the_previous_job_back(self):
+        for load in ("refused", "registered"):
+            for options in ({}, {"loaded": False}, {"old_job": False}):
+                with self.subTest(load=load, **options), self.installer(update_load=load, **options):
+                    before = self.state()
+                    self.install(70)
+                    self.assertEqual(self.state(), before)
+                    self.assertIn("as it was before", self.output)
+
+    def test_unproven_recovery_keeps_a_copy_of_the_previous_files(self):
+        with self.installer(update_load="never"):
+            before = self.state()
+            self.install(70)
+            backup, = self.libexec.glob("update/.install.*")
+            self.assertEqual(self.state(), [*before[:3], None, False, backup])
+            self.assertIn(f"FATAL: cannot prove that the previous update schedule is back; its files are in {backup}/old",
+                          self.output)
+            self.assertEqual((backup / "old" / self.plist.name).read_bytes(), self.plist.read_bytes())
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+
+    def test_interrupted_install_puts_the_previous_job_back(self):
+        with self.installer(update_load="interrupted"):
+            before = self.state()
+            run = subprocess.Popen(self.command, env=self.env, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 30
+                while not (self.home / "loading").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                run.terminate()
+                (self.home / "interrupted").touch()
+                self.assertEqual(run.wait(timeout=30), 128 + signal.SIGTERM)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+                    run.wait()
+            self.assertEqual(self.state(), before)
+
+    def test_refusals_change_nothing(self):
+        def edit_template(old, new):
+            template = Path(self.command[-1]).parent.parent / "deploy" / self.plist.name
+            template.write_text(template.read_text().replace(old, new))
+
+        for case, status, options, prepare in (
+            ("disabled daemon", 69, {"override": "disabled"}, None),
+            ("disabled update job", 75, {"update_override": "disabled"}, None),
+            ("daemon runs another program", 64, {"managed": False}, None),
+            ("missing daemon", 64, {}, lambda: (self.libexec / f"ocean-daemon-{PREVIOUS}").unlink()),
+            ("lock held", 75, {}, lambda: self.lock.mkdir()),
+            ("unknown job state", 70, {"update_load": "unknown"}, None),
+            ("loaded without its plist", 70, {}, lambda: self.plist.unlink()),
+            ("unreadable installed plist", 70, {}, lambda: self.plist.write_text("not a plist")),
+            ("broken template", 70, {}, lambda: edit_template("</dict>", "")),
+            ("leftover placeholder", 70, {}, lambda: edit_template(".log", "__OCEAN_LOG__")),
+        ):
+            with self.subTest(case=case), self.installer(**options):
+                if prepare:
+                    prepare()
+                before = self.state()
+                self.install(status)
+                self.assertEqual(self.state(), before)
+                calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+                self.assertLessEqual({call[2] for call in calls if call[0] == "launchctl"}, {"print", "print-disabled"})
 
 
 class SystemdTemplates(unittest.TestCase):
