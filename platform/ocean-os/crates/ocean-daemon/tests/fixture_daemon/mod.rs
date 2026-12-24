@@ -1,5 +1,8 @@
 //! The real daemon on a folder of its own, with the fake provider.
 
+#[path = "../loopback/mod.rs"]
+mod loopback;
+
 use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
@@ -50,9 +53,7 @@ impl Daemon {
 /// Start a daemon on `root` whose output goes to `daemon.log` there, and wait
 /// until it serves. `configure` may change how it starts.
 pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = loopback::free_address();
     let output = OpenOptions::new()
         .create(true)
         .append(true)
@@ -97,10 +98,10 @@ pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon 
     };
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            assert!(
-                daemon.process.try_wait().unwrap().is_none(),
-                "fixture daemon exited"
-            );
+            if let Some(status) = daemon.process.try_wait().unwrap() {
+                let log = std::fs::read_to_string(root.join("daemon.log")).unwrap();
+                panic!("the fixture daemon ended with {status}: {log}");
+            }
             if let Some(identity) = daemon.get("/v1/identity").await {
                 assert_eq!(identity["member_id"], member, "not the fixture daemon");
                 break;

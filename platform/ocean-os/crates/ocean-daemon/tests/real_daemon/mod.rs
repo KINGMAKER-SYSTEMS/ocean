@@ -1,3 +1,6 @@
+#[path = "../loopback/mod.rs"]
+mod loopback;
+
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -25,9 +28,7 @@ impl Daemon {
         let config = root.join("config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("ocean.toml"), text).unwrap();
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
+        let address = loopback::free_address();
         let member = format!("fixture-{}", uuid::Uuid::new_v4());
         let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
         command.env_clear();

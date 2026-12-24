@@ -1684,6 +1684,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Child devlog Index
 
+- `tests/loopback/mod.rs` — `free_address()`, the address for every real daemon
+  that a test starts. A test never binds a port to reserve it for its daemon.
 - `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
   and structured failure classification fixtures, including credential redaction,
   deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.

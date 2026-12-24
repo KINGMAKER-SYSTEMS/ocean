@@ -91,18 +91,18 @@ async fn models_picker_add_polls_and_refreshes_the_local_group() {
     app.on_crossterm(CrosstermEvent::Paste("qwen5:32b".into()));
     models_pull_key(&mut app, KeyCode::Enter);
 
-    let mut previous = Instant::now();
-    for text in [
-        "↓ qwen5:32b  12.4 / 20.1 GB",
-        "making 1M copy…",
-        "○ not loaded · 20 GB · 1M",
+    let start = Instant::now();
+    for (polls, text) in [
+        (1, "↓ qwen5:32b  12.4 / 20.1 GB"),
+        (2, "making 1M copy…"),
+        (3, "○ not loaded · 20 GB · 1M"),
     ] {
         let action = tokio::time::timeout(Duration::from_secs(6), app.actions_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert!(previous.elapsed() >= Duration::from_millis(1900));
-        previous = Instant::now();
+        // From the start: after a late wake-up the gap to the next one is short.
+        assert!(start.elapsed() >= polls * Duration::from_secs(2));
         app.dispatch(action);
         assert!(render_app_to_string(&mut app, 100, 40).contains(text));
     }
