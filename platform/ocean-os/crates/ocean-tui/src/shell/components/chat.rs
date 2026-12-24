@@ -6988,6 +6988,44 @@ mod tests {
         }));
     }
 
+    /// `clients/tui.md` in ocean-core tells the agent which kinds are drawn.
+    #[test]
+    fn the_agent_is_told_which_components_the_terminal_draws() {
+        let text = ocean_core::clients::client(Some("tui")).text;
+        let (_, components) = text.rsplit_once("\n\n").unwrap();
+        for kind in [
+            "kanban",
+            "form",
+            "table",
+            "progress",
+            "markdown",
+            "dashboard",
+            "chart",
+            "interactive_plot",
+            "timeline",
+            "stat",
+            "file_tree",
+            "diff",
+            "code",
+            "callout",
+            "gallery",
+            "confirm",
+            "map",
+            "video",
+            "deck",
+            "choice",
+        ] {
+            let sentence = components.split(". ").find(|told| told.contains(kind));
+            let card = component_lines(kind, &json!({}), 60, None);
+            assert_eq!(
+                sentence.unwrap().contains("shows only its name"),
+                card.iter()
+                    .any(|line| line.to_string().contains("web-only")),
+                "{kind}"
+            );
+        }
+    }
+
     #[test]
     fn advisor_extension_appends_advisor_turn() {
         let mut chat = ChatComponent::default();

@@ -713,7 +713,10 @@ impl DaemonClient {
                         .get("client_type")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
-                    user_messages: 0,
+                    user_messages: item
+                        .get("user_messages")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default() as usize,
                     path: crate::shell::sessions::find_session_path(id),
                 });
             }
@@ -3723,6 +3726,48 @@ pub(crate) mod tests {
         assert_eq!(
             other_only["event"]["payload"],
             serde_json::json!({ "selected": [], "other": "somewhere else" })
+        );
+    }
+
+    /// An older daemon renamed the first chat when it continued a turn after a
+    /// restart, so only its typed messages say that it is a person's.
+    #[tokio::test]
+    async fn resume_sessions_tags_a_chat_by_the_daemons_message_count() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let chat =
+                |id: &str| serde_json::json!({"id": id, "client_type": "ocean-daemon-restart"});
+            let mut typed = chat("typed");
+            typed["user_messages"] = 5.into();
+            let body = serde_json::json!({"sessions": [typed, chat("uncounted")]}).to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all((head + &body).as_bytes()).await.unwrap();
+        });
+
+        let sessions = client.resume_sessions("/tmp/project", true).await.unwrap();
+        server.await.unwrap();
+        let tags: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                let tag = crate::shell::sessions::session_row_tag(session);
+                (session.id.as_str(), session.user_messages, tag)
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                ("typed", 5, "chat".to_string()),
+                ("uncounted", 0, "headless".to_string())
+            ]
         );
     }
 

@@ -17,27 +17,9 @@ status = "filesystem_convention"
 primitive_native = false
 owns = ["couriers/*/courier.toml", "future assistants/*/agent.toml"]
 acceptance = [
-  "Public packages declare class, mode, bindings, cwd, profile path, and tool grants.",
+  "Public packages declare class, mode, bindings, cwd, instruction path, and tool grants.",
   "The Rust runtime can parse the manifests without Python discovery.",
 ]
-depends_on = []
-
-[[build]]
-id = "A2"
-name = "surface-profile-catalog"
-status = "filesystem_convention"
-primitive_native = false
-owns = [
-  "assistants/_shared/",
-  "assistants/_base/<SURFACE>/",
-  "assistants/<SURFACE>/system.md",
-]
-acceptance = [
-  "Every authored surface has source files and a non-empty generated profile.",
-  "make assistants-check proves generated profiles have no drift.",
-  "New surfaces are data, not daemon rebuilds.",
-]
-verification = ["make assistants-check"]
 depends_on = []
 
 [[build]]
@@ -49,7 +31,7 @@ owns = ["assistants/bonzai/"]
 acceptance = [
   "Bonzai remains a complete organization-neutral git-hygiene specialist.",
 ]
-depends_on = ["A1", "A2"]
+depends_on = ["A1"]
 
 [[build]]
 id = "A4"
@@ -74,17 +56,13 @@ id = "A5"
 name = "verification-gates"
 status = "transitional_harness"
 primitive_native = false
-owns = ["Makefile", ".github/workflows/assistants-compose-check.yml"]
+owns = []
 acceptance = [
-  "Generated profiles cannot drift from authored sources.",
   "Public Python sources compile on the supported Python version.",
   "A manifest/schema linter exists before Python discovery is deleted.",
 ]
-verification = [
-  "make assistants-check",
-  "python3 couriers/hub/router.py list",
-]
-depends_on = ["A1", "A2", "A4"]
+verification = ["python3 couriers/hub/router.py list"]
+depends_on = ["A1", "A4"]
 
 [[build]]
 id = "A6"
@@ -94,6 +72,6 @@ primitive_native = false
 owns = ["docs/PYTHON_TO_RUST_MIGRATION.md"]
 acceptance = [
   "Verified Rust replacements exist before public Python harnesses are retired.",
-  "The final repository contains profiles, manifests, schemas, SOPs, and fixtures only.",
+  "The final repository contains manifests, schemas, SOPs, and fixtures only.",
 ]
-depends_on = ["A1", "A2", "A3", "A4", "A5"]
+depends_on = ["A1", "A3", "A4", "A5"]

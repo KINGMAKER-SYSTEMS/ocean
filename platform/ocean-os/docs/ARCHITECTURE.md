@@ -148,24 +148,45 @@ bounds replay memory without truncating the active stream. The per-turn
 runtime-to-daemon MPSC remains a separate live-queue design concern tracked in
 [`../ROADMAP.md`](../ROADMAP.md).
 
-## Profiles and named agents
+## Clients, profiles and named agents
 
-For ordinary surface turns, `ocean-agent` maps `client_type` to a surface flag
-and prefers an on-disk profile at `assistants/<FLAG>/system.md`, falling back to
-a compiled seed when no non-empty file resolves. `OCEAN_ASSISTANTS_DIR`
-overrides the default profile root. Profile content is owned by the sibling
-Ocean Agents repository.
+A turn's `client_type` names the program that sent it. What a name means is one
+row in `ocean_core::clients`: its flag, whether a person types there, where its
+chats stand in a list, its harness profile, whether anybody can answer a
+question, and what the agent is told about it. Titles, chat lists, tools and the
+prompt all read that row. A name is only what the sender calls itself, so no
+permission depends on it.
 
-Named folder-as-agent turns use the agent folder selected by
+A chat keeps the name of the client it belongs to. Only a client that a person
+types in takes over a person's chat. A wake (`agentsworld-wake`, and
+`ocean-daemon-restart` for a turn the daemon carries on after a restart) runs as
+the chat it arrives in: name, client text and tools stay, and so does the cached
+start of the prompt. Structural edits are the exception: a Surface chat has them
+only in turns the person sent, because each needs that person's preview and click.
+`GET /health` reports the level of names a daemon knows as `clients`.
+
+What the agent is told is a short text of facts, `ocean-core/src/clients/*.md`:
+who reads the chat, on what screen, and what that screen draws. It is the
+"Current client" section of the system prompt and ends with "Nobody can answer
+here." where the row says so. When to ask and which tool to use is not its
+subject; the base prompt and the tools say that. A name without a row is told
+only that the client is new, and the name itself never reaches the prompt.
+
+An operator can replace the text of a client that has a flag, without a rebuild:
+a non-empty `assistants/<FLAG>/system.md` in the daemon's configuration folder
+takes its place from the next turn on. `OCEAN_ASSISTANTS_DIR` overrides the
+`assistants` folder. `client_profile` in the session detail says which text the
+most recent turn was given: the client's name, `built-in` or `file`, and the
+first eight digits of the text's SHA-256.
+
+Named folder-as-agent turns add the instructions of the agent folder selected by
 `AgentTurnRequest.agent`; discovery is exposed through `/v1/agents`. A name that
 does not resolve refuses the turn. Runtime tool and permission enforcement
-remains in Ocean OS regardless of profile source.
+remains in Ocean OS regardless of what these texts say.
 
-Ocean Surface's Tauri host emits `surface-tauri`. `ocean-agent::surface_flag`
-maps that identity to `TAURI` and supplies the native-shell component guidance,
-and the daemon's effective harness seam gives it the same Web profile as
-`surface-web` and `surface-extension`, since all three host the one shared
-Leptos/WASM Surface.
+`surface-web`, `surface-tauri` and `surface-extension` have the same Web harness
+profile and describe their screen in the same words, since all three host the one
+shared Leptos/WASM Surface.
 
 ## Other daemon domains
 
@@ -230,6 +251,5 @@ Ocean OS does not currently claim:
 
 - sandbox-grade isolation beyond its documented permission/cwd/process controls;
 - bounded live per-turn MPSC memory;
-- runtime composition of Ocean Agents `_shared`/`_base` profile sources;
 - a distinct `surface-tauri` effective harness profile beyond the shared Web profile;
 - shared cloud storage authority (Ocean Bedrock owns that plane).
