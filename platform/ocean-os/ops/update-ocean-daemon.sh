@@ -64,7 +64,8 @@ source "$HELPER"
 # curl: connection refused, empty reply, reset. Nothing serves the address.
 DEAD="7 52 56"
 # A timeout (28) can also be an overloaded daemon in the middle of a turn. It may
-# get a new version, but is not restarted when there is none.
+# get a new version, or a restart when main is installed already, but it is left
+# alone while a newer main cannot be built.
 UNREACHABLE="$DEAD 28"
 
 mkdir -p "$STATE_DIR"
