@@ -213,4 +213,10 @@ test('a waiting page survives a lost connection and a restart of the app', async
   const lost = await open('/connect', [WAITING]);
   assert.match(lost.problem(), /no longer knows its number/);
   assert.deepEqual(lost.shown(), ['join']);
+
+  const refused = await open('/connect', [{ ok: true, state: 'refused' }]);
+  assert.match(refused.problem(), /did not let/);
+  assert.deepEqual(refused.shown(), ['join']);
+  const invited = await open(`/connect#${CODE}`, [{ ok: true, state: 'refused' }]);
+  assert.ok(!invited.problem(), 'a new code is a new try');
 });

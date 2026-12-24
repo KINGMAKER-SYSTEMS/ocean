@@ -119,5 +119,7 @@
   } else {
     show('join');
   }
-  tell(standing.state === 'waiting' ? TEXTS.number_lost : problemOf(standing));
+  // What became of the last try, unless a new code is already here.
+  const last = { waiting: TEXTS.number_lost, refused: !linked && TEXTS.refused };
+  tell(last[standing.state] || problemOf(standing));
 })();
