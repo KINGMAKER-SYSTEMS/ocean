@@ -1060,8 +1060,17 @@ pub(crate) async fn owner_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let (state_dir, ssh) = (ocean_providers::default_state_dir(), SSH.into());
-    owner_action_with(state, &device, &action, &headers, &body, state_dir, ssh).await
+    let ssh = SSH.into();
+    owner_action_with(
+        state,
+        &device,
+        &action,
+        &headers,
+        &body,
+        ocean_providers::default_state_dir(),
+        ssh,
+    )
+    .await
 }
 
 async fn owner_action_with(

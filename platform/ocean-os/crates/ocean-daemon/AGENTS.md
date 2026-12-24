@@ -410,6 +410,14 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
+  `ocean_store::snapshot`. `claim_data` runs before anything is written, the
+  daemon's own log too: it takes the lock on the data and refuses a newer database
+  and an unfinished restore. `problems` in `/health` has short codes, never a path
+  or a name, and only reads flags: a copy can take minutes, and the watchdog ends
+  a daemon whose `/health` waits. Verify with
+  `cargo test --locked -p ocean-daemon --test copies`, which restores a real
+  daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

@@ -4307,18 +4307,18 @@ pub fn default_config_dir() -> Option<PathBuf> {
     )
 }
 
-/// Where Ocean keeps what it writes down while it works. Without a state folder
-/// this is the config directory, which also covers Windows USERPROFILE.
+/// Ocean's state folder: the ledgers, the copies of the data and what a restore
+/// replaced. Without a home it is the config folder.
 pub fn default_state_dir() -> Option<PathBuf> {
-    let absolute_dir = |name| {
+    let absolute = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|path| path.is_absolute())
     };
-    absolute_dir("XDG_STATE_HOME")
-        .map(|dir| dir.join("ocean"))
-        .or_else(|| absolute_dir("HOME").map(|dir| dir.join(".local/state/ocean")))
-        .or_else(|| default_config_dir().filter(|dir| dir.is_absolute()))
+    absolute("XDG_STATE_HOME")
+        .map(|path| path.join("ocean"))
+        .or_else(|| absolute("HOME").map(|path| path.join(".local/state/ocean")))
+        .or_else(|| default_config_dir().filter(|path| path.is_absolute()))
 }
 
 fn config_dir_with(

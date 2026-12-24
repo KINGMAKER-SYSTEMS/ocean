@@ -19,8 +19,8 @@ Current crates in the operator path:
 
 - `ocean-daemon` — local HTTP daemon, default bind `127.0.0.1:4780`.
 - `ocean-agent` — in-process prompt/runtime facade used by the daemon.
-- `ocean-cli` — command named `ocean-rs`; thin CLI client.
-- `ocean-tui` — ratatui chat/session/files/editor/graph/terminal workbench.
+- `ocean-tui` — the program `ocean`: ratatui chat/session/files/editor/graph/terminal workbench, and the commands of `ocean-cli`.
+- `ocean-cli` — the commands of `ocean`; also builds `ocean-rs`, a second name for them without the terminal.
 - `ocean-core` — shared protocol types for health, prompts, requests, permissions, sessions, and events.
 
 ## Startup
@@ -119,13 +119,13 @@ applying a structural edit, and the room tools that stop, answer, land or pause
 AgentsWorld work. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
-  full card of the web client, the room card, `ocean-rs prompt` and the question
+  full card of the web client, the room card, `ocean prompt` and the question
   in your editor.
 - An Allow is for this one call. The same call asks again, and there is no
   "allow for the session".
-- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
-  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
-  denies it at once.
+- `skip_all`, `ocean prompt --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal,
+  `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
 
 In the terminal, `Ctrl-Y` first moves through a card that is longer than the
@@ -415,11 +415,16 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-Three SQLite databases live alongside sessions in the config dir:
+Five SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy: leave it out of backups if you like, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+- `memory.sqlite` — what agents remember.
+- `observatory.db` — the recorded events behind the Observatory.
+- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+
+The daemon copies all of this except `session-index.db` every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -527,15 +532,23 @@ not authorize runtime migration or open profile/resource writes and previews.
 cargo run -p ocean-cli -- --help
 ```
 
-The binary command name is `ocean-rs` and supports:
+`ocean` and `ocean-rs` support:
 
 ```text
-ocean-rs health
-ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
-ocean-rs sessions
-ocean-rs extension list [--project-id UUID]
-ocean-rs extension status ID
+ocean doctor [--json]
+ocean restore [<copy>] [--use]
+ocean health
+ocean prompt [--yolo] [--max-turns N] <prompt...>
+ocean sessions
+ocean extension list [--project-id UUID]
+ocean extension status ID
+ocean hooks add tell-me
+ocean hooks remove <name>
 ```
+
+See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
 
@@ -591,6 +604,9 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `problems` lists what needs you as short codes, such as `copy-failed`; see
+  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
+  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
@@ -1573,7 +1589,8 @@ is deleted. Any other file keeps its text. With `OCEAN_UNSUPERVISED=1` the daemo
 goes on writing to the file it was given, without a limit, and only makes it
 private.
 
-The daemon starts its own log when its settings are read and its address is free.
+The daemon starts its own log when its address is free and it may use its data:
+not in the middle of a restore, and not on a database from a newer Ocean.
 **If it does not start, the reason is in the file it was given**, under launchd
 `/private/tmp/ocean-daemon.log`.
 
@@ -1714,7 +1731,7 @@ This guide was checked against:
 
 - `README.md`
 - `docs/ARCHITECTURE.md`
-- `crates/ocean-cli/src/main.rs`
+- `crates/ocean-cli/src/lib.rs`
 - `crates/ocean-daemon/src/main.rs`
 - `crates/ocean-agent/src/lib.rs`
 - `crates/ocean-core/src/lib.rs`
