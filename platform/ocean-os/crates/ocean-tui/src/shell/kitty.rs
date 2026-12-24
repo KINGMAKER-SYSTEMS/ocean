@@ -994,6 +994,64 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_cache_removes_snapshots_and_clears_the_memo() {
+        let _guard = kitty_test_lock();
+        let _env = kitty_env();
+        let root = std::env::temp_dir();
+        let png = tmp_png();
+
+        let snapshot = normalize_to_png(&png, &root).expect("snapshot is produced");
+        assert!(snapshot.is_file());
+        // Memoized: the same source resolves to the same snapshot.
+        assert_eq!(normalize_to_png(&png, &root).as_ref(), Some(&snapshot));
+
+        cleanup_cache();
+        assert!(!snapshot.exists(), "cleanup removes the read-only snapshot");
+        assert_eq!(
+            FILE_WORK_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // cleanup_cache is a final-exit teardown and removes the process-wide
+        // cache directory. Recreate it (test only) so the cleared memo can be
+        // observed and sibling tests keep a usable cache.
+        let cache = CACHE_DIR
+            .get()
+            .and_then(|cache| cache.as_ref())
+            .expect("cache directory was initialised");
+        assert!(!cache.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(cache)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(cache).unwrap();
+
+        let fresh = normalize_to_png(&png, &root).expect("memo was cleared; fresh snapshot");
+        assert!(fresh.is_file());
+        assert_ne!(fresh, snapshot, "a new snapshot, not the memoized path");
+
+        cleanup_cache();
+        cleanup_cache();
+        assert!(!fresh.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(cache)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(cache).unwrap();
+        let _ = std::fs::remove_file(png);
+    }
+
+    #[test]
     fn data_images_are_a_text_fallback_without_decode_or_cache_work() {
         let _guard = kitty_test_lock();
         let _env = kitty_env();
