@@ -121,12 +121,26 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   can also be one that must not be reachable from the network, so do not leave
   the way there.
 - It serves `daemon_routes` behind its own checks, without the layers of the
-  owner's port. A route is closed to devices until `RULES` names it. Before you
-  add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
+  owner's port. A route is closed to devices until `RULES` names it, for every
+  device, or `SEND`, for one with the `send` right. Before you add one, look for a
+  secret in its answer. A route that starts work or says something to an agent
+  belongs in `SEND`, because that is as much as a shell on this computer. `GET /v1/agents/{name}` is left out
   because an agent's file can hold keys for its programs.
 - A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
   a device. It gets the `DeviceCaller` extension, which no request on the owner's
   port has.
+- A device answers any waiting call without its turn's secret
+  (`DecisionProof::Device`), as the operator decided on 2026-12-23. `by_person`
+  holds for it as for every screen. The deny reason of a device without `send` is
+  dropped, because the agent reads it.
+- What a device sends has the `client_type` `surface-web`, whatever its body says.
+  `TurnSubmission` sets it on the parsed request, after the message id is checked
+  against the body.
+- A turn that a device sent runs with a watch on `Devices::gone` that cancels it.
+  Its id is in `DurableSessionTurn.device` and `PendingContinuation.device`, so a
+  continuation after a restart gets the same watch, or is refused if the device is
+  gone. Text that a device adds to a running turn, and its room messages, are not
+  marked and go on.
 - What a device has open ends when the device is removed, when its time is over
   and when the door closes.
 - `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
@@ -310,6 +324,13 @@ target.
   call's `details` in a room. This stops automatic and blind answers, not a
   program that claims to be a person. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- always_ask_call needs_a_person passes_an_always_ask`.
+- "Always allow" is kept in `always_allowed.rs`, one list for the permission
+  policy of each run, with the device that said it. The policy returns a plain
+  Allow to the runtime, so the runtime's own list stays empty, and room authority
+  is still checked on every call. The device is looked up at each use: removing it
+  ends the answer. `check_explicit` never uses the list. Manual mode and the
+  launches of a native CLI do not fill it, and the decision event then says a plain
+  allow.
 - `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
 - Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
@@ -1042,6 +1063,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
+  A connected device from the device list may answer room approvals through the
+  device door, "always allow" included (the operator's decision, 2026-12-23), with
+  `POST /v1/permissions/{id}/decision` and never with this key.
 - Capture parses and hashes one immutable, complete UTF-8 relative-path byte
   map through no-follow descriptors. New local ceilings (not original behavior)
   are 10,000 directory/file entries, depth64, 8MiB per file, and 32MiB combined

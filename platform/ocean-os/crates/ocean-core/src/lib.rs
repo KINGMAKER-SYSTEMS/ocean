@@ -11,7 +11,7 @@ pub mod clients;
 mod permission;
 pub mod speech;
 
-pub use permission::{permission_details, PermissionDetail};
+pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -647,6 +647,10 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The id of the connected device that sent the turn. A continuation is the
+    /// device's work too, and removing the device stops both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Whether a [`SessionGoal`] still steers the session.
@@ -709,6 +713,10 @@ pub struct PendingContinuation {
     /// [`DurableSessionTurn::exact_model`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The connected device whose turn it was (see
+    /// [`DurableSessionTurn::device`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// Text the continuation quotes: the full interrupted request when its
     /// user message was never saved to the transcript, else a short excerpt.
     pub context: String,
@@ -1854,9 +1862,8 @@ pub struct PermissionSettingsResponse {
 pub enum PermissionDecision {
     Allow,
     /// Allow this call and remember the choice for the rest of the run: the same
-    /// tool will not prompt again for the duration of this session/run. Maps to
-    /// the runtime's `AllowSession` decision, which records the tool name in the
-    /// agent loop's per-run `session_allowed` set. Wire tag: `"allow_session"`.
+    /// tool will not prompt again until the run ends, or until the connected
+    /// device that answered is removed. Wire tag: `"allow_session"`.
     AllowSession,
     Deny {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2081,8 +2088,13 @@ pub enum OceanEvent {
     },
     PermissionDecision {
         allowed: bool,
+        /// Why it was denied, or [`ALWAYS_ALLOWED`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The name of the connected device that answered. None for a screen on
+        /// this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
     },
     TurnFinished {
         ok: bool,

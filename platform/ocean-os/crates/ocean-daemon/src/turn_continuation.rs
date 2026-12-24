@@ -13,6 +13,7 @@
 //! - Room work cards (their Room membership/binding cannot be revalidated
 //!   here; the sweep owes them nothing and they keep the interrupted outcome).
 //! - A continuation that was itself interrupted (the sweep owes it nothing).
+//! - A turn of a connected device that was removed, or whose time is over.
 //! - A session whose record moved on (cancelled, completed, newer turn). The
 //!   owed record is cleared and the outcome the session shows stands.
 //! - A turn admission refuses, for example because its named agent no longer
@@ -30,7 +31,7 @@ pub(crate) use ocean_core::CONTINUATION_MARKER;
 use ocean_core::{PendingContinuation, RequestId, SessionId};
 use serde_json::json;
 
-use super::{agent_turn_admission, emit_agent, AppState};
+use super::{agent_turn_admission, devices::DeviceCaller, emit_agent, AppState};
 
 /// `client_type` of a daemon-submitted continuation. A wake in
 /// [`ocean_core::clients`]: the turn runs as the chat it continues.
@@ -132,8 +133,8 @@ async fn continue_one(
         })
         .await
     };
-    let lease = match recheck {
-        Ok((lease, Ok(()))) => lease,
+    let (lease, device) = match recheck {
+        Ok((lease, Ok(device))) => (lease, device),
         Ok((_, Err(reason))) => return ContinuationOutcome::Refused(reason.into()),
         Err(_) => {
             clear_refused(state, session_id, owed.request_id, None).await;
@@ -163,7 +164,7 @@ async fn continue_one(
         message_id: None,
     };
     let (status, axum::Json(ack)) =
-        agent_turn_admission(state.clone(), request, permit, Some(lease), None).await;
+        agent_turn_admission(state.clone(), request, permit, Some(lease), None, device).await;
     if status == StatusCode::ACCEPTED && ack.ok {
         state.agent_events.emit(AgentTurnEvent::Extension {
             extension: TURN_CONTINUED_EXTENSION.into(),
@@ -232,12 +233,13 @@ async fn clear_refused(
         .unwrap_or(false)
 }
 
-/// Validate the settled marker and the outstanding record under the lease.
+/// Validate the settled marker and the outstanding record under the lease, and
+/// find the connected device whose work it is, if any.
 fn recheck_owed(
     state: &AppState,
     lease: &SessionOperationLease,
     owed: &PendingContinuation,
-) -> Result<(), &'static str> {
+) -> Result<Option<DeviceCaller>, &'static str> {
     let session_id = lease.session_id();
     let detail = match state.runtime.session_detail_optional(session_id) {
         Ok(Some(detail)) => detail,
@@ -259,7 +261,10 @@ fn recheck_owed(
     {
         return Err("continuation_no_longer_owed");
     }
-    Ok(())
+    owed.device
+        .as_deref()
+        .map(|id| state.devices.connected(id).ok_or("device_not_connected"))
+        .transpose()
 }
 
 /// Whether the continuation was still owed and is cleared now.

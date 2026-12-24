@@ -49,13 +49,18 @@ use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
     Stream, StreamExt,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 // Re-exported from the event-bus module so the rest of main.rs can reference
 // EventBus / AgentEventBus / SSE_KEEPALIVE_INTERVAL by name.
+use crate::always_allowed::AlwaysAllowed;
 use crate::bus::{AgentEventBus, AgentEventEnvelope, EventBus, SSE_KEEPALIVE_INTERVAL};
+use crate::devices::{DeviceCaller, DEVICE_CLIENT};
 
 // Test-only: the inline daemon tests build buses by hand and assert on the
 // bounded replay ring, so they need `broadcast` and the buffer-cap constant.
@@ -83,6 +88,8 @@ mod harness_profile;
 
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
+/// "Always allow" answers of one run.
+mod always_allowed;
 /// Browser-screencast backend — with the default-off `legacy-chromium` feature
 /// this streams the agent's live Chrome (JPEG frames + input forwarding) for
 /// Ocean Desktop's Browser tab over `/v1/browser/screencast` (SSE) and
@@ -770,6 +777,8 @@ struct DaemonPermissionPolicy {
     /// one, so the same approval doesn't surface twice in the UI. Keyed on the
     /// tool name plus a stable hash of the canonical args JSON.
     seen_permissions: Arc<Mutex<HashMap<(String, u64), PermissionId>>>,
+    /// The tools that need no more questions in this run.
+    always_allowed: Arc<AlwaysAllowed>,
     /// Per-turn permission secret (OCEAN-185, P0). Copied from the submitting
     /// turn's `decision_token` into every `PermissionWaiter` this policy mints,
     /// so the decision POST can be bound to the original submitter. `None` = the
@@ -3310,6 +3319,7 @@ async fn cancel_request(
 async fn permission_decision(
     State(state): State<AppState>,
     Path(permission_id): Path<PermissionId>,
+    device: Option<Extension<DeviceCaller>>,
     Json(decision): Json<PermissionDecisionRequest>,
 ) -> (StatusCode, Json<PermissionControlResponse>) {
     if decision.permission_id != permission_id {
@@ -3327,23 +3337,35 @@ async fn permission_decision(
         &state,
         permission_id,
         decision.decision,
-        decision.decision_token.as_deref(),
+        match &device {
+            Some(Extension(device)) => DecisionProof::Device(device),
+            None => DecisionProof::Token(decision.decision_token.as_deref()),
+        },
         decision.by_person,
     )
     .await;
     (status, Json(body))
 }
 
-/// Verify `decision_token` against the pending waiter, release it with
-/// `decision`, and record the result. A call that needs a person keeps waiting
-/// unless `by_person` says one allowed it, and is allowed one time only. Shared
-/// by the generic decision route and the room run route (team-platform P4), so
-/// both keep one authority.
+/// What entitles a caller to answer a waiting call.
+pub(crate) enum DecisionProof<'a> {
+    /// The secret of the turn that asks, which the screen that started it has.
+    Token(Option<&'a str>),
+    /// A device from the owner's list, through the door for connected devices.
+    /// It counts in place of the secret, also for work started elsewhere.
+    Device(&'a DeviceCaller),
+}
+
+/// Check `proof` against the pending waiter, release it with `decision`, and
+/// record the result. A call that needs a person keeps waiting unless `by_person`
+/// says one allowed it, and is allowed one time only. Shared by the generic
+/// decision route and the room run route (team-platform P4), so both keep one
+/// authority.
 pub(crate) async fn resolve_permission_waiter(
     state: &AppState,
     permission_id: PermissionId,
     decision: PermissionDecisionBody,
-    decision_token: Option<&str>,
+    proof: DecisionProof<'_>,
     by_person: bool,
 ) -> (StatusCode, PermissionControlResponse) {
     // OCEAN-185 (P0): verify the per-turn secret BEFORE consuming the waiter, so
@@ -3370,8 +3392,10 @@ pub(crate) async fn resolve_permission_waiter(
                 );
             }
             Some(waiter) => {
-                if let Some(expected) = waiter.decision_token.as_deref() {
-                    if !ocean_core::decision_token_matches(Some(expected), decision_token) {
+                if let (DecisionProof::Token(presented), Some(expected)) =
+                    (&proof, waiter.decision_token.as_deref())
+                {
+                    if !ocean_core::decision_token_matches(Some(expected), *presented) {
                         drop(permissions);
                         tracing::warn!(
                             %permission_id,
@@ -3414,16 +3438,18 @@ pub(crate) async fn resolve_permission_waiter(
         }
     }
 
+    let device = match proof {
+        DecisionProof::Token(_) => None,
+        DecisionProof::Device(device) => Some(device),
+    };
     let agent_decision = match decision {
         PermissionDecisionBody::Allow => AgentPermissionDecision::Allow,
-        // "Allow for this session": the runtime records the tool in the agent
-        // loop's per-run `session_allowed` set, so identical follow-up calls of
-        // the same tool skip the permission gate for the rest of the run. Without
-        // this arm the wire decision could not reach the runtime at all (the
-        // wire enum previously had no `AllowSession` variant — OCEAN-74).
         PermissionDecisionBody::AllowSession => AgentPermissionDecision::AllowSession,
         PermissionDecisionBody::Deny { reason } => AgentPermissionDecision::Deny {
-            reason: reason.unwrap_or_else(|| "permission denied by operator".into()),
+            // The agent reads the reason, so it is a message to it.
+            reason: reason
+                .filter(|_| device.is_none_or(|device| device.send))
+                .unwrap_or_else(|| "permission denied by operator".into()),
         },
     };
 
@@ -3433,6 +3459,7 @@ pub(crate) async fn resolve_permission_waiter(
         &state.requests,
         permission_id,
         agent_decision,
+        device,
     )
     .await
     {
@@ -3467,12 +3494,19 @@ async fn release_permission_waiter(
     permissions: &PermissionRegistry,
     requests: &RequestRegistry,
     permission_id: PermissionId,
-    agent_decision: AgentPermissionDecision,
+    mut agent_decision: AgentPermissionDecision,
+    device: Option<&DeviceCaller>,
 ) -> bool {
     let Some(mut waiter) = permissions.write().await.remove(&permission_id) else {
         return false;
     };
 
+    if agent_decision == AgentPermissionDecision::AllowSession {
+        match &waiter.always_allowed {
+            Some(tools) => tools.add(&waiter.status.tool, device.map(|device| device.id.as_str())),
+            None => agent_decision = AgentPermissionDecision::Allow,
+        }
+    }
     if let Some(sender) = waiter.sender.take() {
         let _ = sender.send(agent_decision.clone());
     }
@@ -3500,9 +3534,10 @@ async fn release_permission_waiter(
             ),
             reason: match &agent_decision {
                 AgentPermissionDecision::Allow => None,
-                AgentPermissionDecision::AllowSession => Some("allow_session".into()),
+                AgentPermissionDecision::AllowSession => Some(ocean_core::ALWAYS_ALLOWED.into()),
                 AgentPermissionDecision::Deny { reason } => Some(reason.clone()),
             },
+            device: device.map(|device| device.name.clone()),
         },
     );
     true
@@ -3592,6 +3627,7 @@ fn build_prompt_control_inner(
         requests: state.requests.clone(),
         cancel: cancel.clone(),
         seen_permissions: Arc::new(Mutex::new(HashMap::new())),
+        always_allowed: Arc::new(AlwaysAllowed::new(state.devices.clone())),
         decision_token,
         lifecycle,
         wait_hook,
@@ -3619,6 +3655,9 @@ impl PermissionPolicy for DaemonPermissionPolicy {
         if self.mode == PermissionMode::SkipAll {
             return AgentPermissionDecision::Allow;
         }
+        if self.always_allowed.covers(tool_name) {
+            return AgentPermissionDecision::Allow;
+        }
 
         self.request_permission(tool_name, args, false).await
     }
@@ -3634,6 +3673,12 @@ impl PermissionPolicy for DaemonPermissionPolicy {
 }
 
 impl DaemonPermissionPolicy {
+    /// Manual means every action, a call that needs a person is allowed one at a
+    /// time, and each launch of a native CLI carries new instructions.
+    fn always_counts(&self, tool_name: &str, person_required: bool) -> bool {
+        self.mode != PermissionMode::Manual && !person_required && tool_name != "native_cli"
+    }
+
     async fn request_permission(
         &self,
         tool_name: &str,
@@ -3692,6 +3737,9 @@ impl DaemonPermissionPolicy {
                     // verify) or be rejected 403. NOT placed in `status`, so it
                     // never reaches the public /v1/events SSE below.
                     decision_token: self.decision_token.clone(),
+                    always_allowed: self
+                        .always_counts(tool_name, person_required)
+                        .then(|| self.always_allowed.clone()),
                 },
             );
         }
@@ -3814,15 +3862,10 @@ impl DaemonPermissionPolicy {
             }
         }
 
-        // Manual means every action, even if a client submitted the legacy
-        // allow-session choice. Keep later calls visible instead of teaching
-        // the runtime to suppress this tool name for the remainder of the run.
-        if self.mode == PermissionMode::Manual
-            && matches!(decision, AgentPermissionDecision::AllowSession)
-        {
-            AgentPermissionDecision::Allow
-        } else {
-            decision
+        match decision {
+            // See `always_allowed`.
+            AgentPermissionDecision::AllowSession => AgentPermissionDecision::Allow,
+            decision => decision,
         }
     }
 
@@ -3846,6 +3889,7 @@ impl DaemonPermissionPolicy {
                 AgentPermissionDecision::Deny {
                     reason: "nobody answered in ten minutes".into(),
                 },
+                None,
             )
             .await;
         }
@@ -6558,7 +6602,7 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
-        Self::admit_with_provenance(runtime, lease, req, None, None, false, None)
+        Self::admit_with_provenance(runtime, lease, req, None, None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6570,6 +6614,7 @@ impl DurableTurnGuard {
         agent_name: Option<String>,
         agent_strict: bool,
         exact_model: Option<String>,
+        device: Option<String>,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -6587,6 +6632,7 @@ impl DurableTurnGuard {
                         agent_strict,
                         exact_model,
                         origin,
+                        device,
                     )
                 } else {
                     runtime.record_new_provenanced_turn_started_with_lease(
@@ -6599,6 +6645,7 @@ impl DurableTurnGuard {
                         agent_strict,
                         exact_model,
                         origin,
+                        device,
                     )
                 }
             })
@@ -6612,6 +6659,7 @@ impl DurableTurnGuard {
                 agent_strict,
                 exact_model,
                 origin,
+                device,
             )
         };
         result.map_err(|error| {
@@ -7031,6 +7079,7 @@ async fn agent_turn(
     State(state): State<AppState>,
     submission: session_messages::TurnSubmission,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
+    let device = submission.device.clone();
     // A repeated message id is answered before it can need a turn slot.
     let message_id = submission.request.message_id;
     let message = match message_id {
@@ -7082,7 +7131,16 @@ async fn agent_turn(
     };
 
     let session_id = req.session_id;
-    match tokio::spawn(agent_turn_admission(state, req, turn_permit, None, message)).await {
+    match tokio::spawn(agent_turn_admission(
+        state,
+        req,
+        turn_permit,
+        None,
+        message,
+        device,
+    ))
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "turn admission task failed");
@@ -7127,6 +7185,7 @@ pub(crate) async fn agent_turn_admission(
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
     continuation_lease: Option<ocean_agent::SessionOperationLease>,
     message: Option<session_messages::MessageClaim>,
+    device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     let AgentTurnRequest {
         project_command,
@@ -7566,6 +7625,7 @@ pub(crate) async fn agent_turn_admission(
         agent.clone(),
         require_named_agent,
         exact_route,
+        device.as_ref().map(|device| device.id.clone()),
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -7635,6 +7695,14 @@ pub(crate) async fn agent_turn_admission(
         RequestState::Running,
     )
     .await;
+    // Removing the device stops the work it started.
+    let ends_with_device = device.map(|device| {
+        let state = state.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            state.devices.gone(&device).await;
+            let _ = cancel_request(State(state), Path(request_id)).await;
+        }))
+    });
     // Mint one request-scoped atomic terminal authority and distribute clones
     // to normal completion and the orphan/panic guard. No terminal lifecycle
     // API exists without this exact authority. Capacity is normally impossible
@@ -8270,6 +8338,7 @@ pub(crate) async fn agent_turn_admission(
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
         let _permit = _turn_permit;
+        let _ends_with_device = ends_with_device;
         // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
         // The RAII guard decrements metrics.in_flight on drop — including on a
         // cancelled/panicked turn — so /metrics stays honest.
@@ -9139,6 +9208,7 @@ async fn resolve_session_model(
 /// that don't call this endpoint.
 async fn agent_sessions_create(
     State(state): State<AppState>,
+    device: Option<Extension<DeviceCaller>>,
     Json(req): Json<AgentSessionCreateRequest>,
 ) -> (StatusCode, Json<AgentSessionCreateResponse>) {
     let AgentSessionCreateRequest {
@@ -9147,6 +9217,10 @@ async fn agent_sessions_create(
         model,
         client_type,
     } = req;
+    let client_type = match device {
+        Some(_) => Some(DEVICE_CLIENT.to_string()),
+        None => client_type,
+    };
 
     // Resolve the working directory with the same precedence the turn path uses:
     // a non-empty workspace_root wins; else the project's workspace_root; else an
@@ -12358,6 +12432,7 @@ mod tests {
             },
             sender: None,
             decision_token: None,
+            always_allowed: None,
         }
     }
 
@@ -13293,6 +13368,7 @@ mod tests {
                     status: old_status,
                     sender: None,
                     decision_token: Some("old-secret-token".into()),
+                    always_allowed: None,
                 },
             ),
             (
@@ -13301,6 +13377,7 @@ mod tests {
                     status: new_status,
                     sender: Some(tx),
                     decision_token: Some("new-secret-token".into()),
+                    always_allowed: None,
                 },
             ),
         ])));
@@ -14353,6 +14430,7 @@ mod tests {
                 status: permission_status(permission_id, owner_request),
                 sender: Some(tx),
                 decision_token: Some("private".into()),
+                always_allowed: None,
             },
         )])));
 
@@ -14462,6 +14540,7 @@ mod tests {
             status: waiter_status,
             sender: Some(tx),
             decision_token: None,
+            always_allowed: None,
         };
         assert!(!waiter.is_terminal());
         assert_eq!(waiter.terminal_at(), created_at);
@@ -14737,6 +14816,7 @@ mod tests {
                 status: permission_status(permission_id, request_id),
                 sender: None,
                 decision_token: None,
+                always_allowed: None,
             },
         )])));
 
@@ -14776,6 +14856,7 @@ mod tests {
             OceanEvent::PermissionDecision {
                 allowed: false,
                 reason: Some("operator denied".into()),
+                device: None,
             },
         );
 
@@ -14829,6 +14910,7 @@ mod tests {
                 status: permission_status(permission_id, request_id),
                 sender: Some(tx),
                 decision_token: None,
+                always_allowed: None,
             },
         )])));
 
@@ -15109,6 +15191,7 @@ mod tests {
             agent: None,
             agent_strict: false,
             exact_model: None,
+            device: None,
         });
         detail
     }
@@ -15364,6 +15447,7 @@ mod tests {
                 agent.is_some_and(|(_, strict)| strict),
                 None,
                 origin.map(str::to_string),
+                None,
             )
             .unwrap();
         (id, request_id)
@@ -15682,6 +15766,7 @@ mod tests {
                     false,
                     Some(model.to_string()),
                     None,
+                    None,
                 )
                 .unwrap();
             id
@@ -15802,6 +15887,7 @@ mod tests {
                 false,
                 None,
                 Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                None,
             )
             .unwrap();
         drop(lease);
@@ -16110,6 +16196,7 @@ mod tests {
                     status: leaked_status,
                     sender: None,
                     decision_token: None,
+                    always_allowed: None,
                 },
             ),
             // still pending (Some) => never reaped by age
@@ -16119,6 +16206,7 @@ mod tests {
                     status: pending_status,
                     sender: Some(tx),
                     decision_token: None,
+                    always_allowed: None,
                 },
             ),
         ])));
@@ -18081,6 +18169,10 @@ mod tests {
             requests: Arc::new(RwLock::new(HashMap::new())),
             cancel: CancellationToken::new(),
             seen_permissions: Arc::new(Mutex::new(HashMap::new())),
+            always_allowed: Arc::new(AlwaysAllowed::new(Arc::new(devices::Devices::new(
+                std::path::Path::new("/nowhere"),
+                EventBus::new(1),
+            )))),
             decision_token,
             lifecycle: None,
             wait_hook: None,
@@ -19580,6 +19672,7 @@ esac
         let create = |model: &str| {
             agent_sessions_create(
                 State(state.clone()),
+                None,
                 Json(AgentSessionCreateRequest {
                     workspace_root: workspace.clone(),
                     project_id: None,
@@ -19869,7 +19962,7 @@ esac
         turn.guidance = Some(vec!["Be brief.".into()]);
         let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
         let (status, Json(ack)) =
-            agent_turn_admission(state.clone(), turn, permit, None, None).await;
+            agent_turn_admission(state.clone(), turn, permit, None, None, None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let session = core_sid(ack.session_id);
         let marker = state
@@ -20458,6 +20551,7 @@ esac
             .expect("catalog model");
         let (status, created) = agent_sessions_create(
             State(state.clone()),
+            None,
             Json(AgentSessionCreateRequest {
                 workspace_root: workspace.path().to_string_lossy().into_owned(),
                 project_id: None,
@@ -20486,6 +20580,7 @@ esac
         let before = state.runtime.list_sessions(None).unwrap().len();
         let (status, _) = agent_sessions_create(
             State(state.clone()),
+            None,
             Json(AgentSessionCreateRequest {
                 workspace_root: workspace.path().to_string_lossy().into_owned(),
                 project_id: None,
@@ -20545,6 +20640,7 @@ esac
 
         let (status, _) = agent_sessions_create(
             State(state.clone()),
+            None,
             Json(AgentSessionCreateRequest {
                 workspace_root: project_a.workspace_root.clone(),
                 project_id: Some(project_b.id),
@@ -20787,7 +20883,7 @@ esac
             let answer = json!({"permission_id": permission_id, "decision": decision});
             let answer = Json(serde_json::from_value(answer).unwrap());
             let (status, _) =
-                permission_decision(State(state.clone()), Path(permission_id), answer).await;
+                permission_decision(State(state.clone()), Path(permission_id), None, answer).await;
             assert_eq!(status, StatusCode::OK);
         }
         wait_for_turn_end(&state, ack.session_id).await;
@@ -21493,6 +21589,7 @@ esac
                 },
                 sender: Some(tx),
                 decision_token: token,
+                always_allowed: None,
             },
         );
         (permission_id, rx)
@@ -21515,7 +21612,7 @@ esac
             by_person: false,
         };
         let (status, resp) =
-            permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
+            permission_decision(State(state.clone()), Path(permission_id), None, Json(body)).await;
 
         assert_eq!(
             status,
@@ -21551,7 +21648,7 @@ esac
             by_person: false,
         };
         let (status, _resp) =
-            permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
+            permission_decision(State(state.clone()), Path(permission_id), None, Json(body)).await;
 
         assert_eq!(
             status,
@@ -21578,7 +21675,7 @@ esac
             by_person: false,
         };
         let (status, resp) =
-            permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
+            permission_decision(State(state.clone()), Path(permission_id), None, Json(body)).await;
 
         assert_eq!(status, StatusCode::OK, "the correct token must be accepted");
         assert!(resp.0.ok);
@@ -21657,7 +21754,7 @@ esac
             by_person: false,
         };
         let (status, resp) =
-            permission_decision(State(state.clone()), Path(permission_id), Json(body)).await;
+            permission_decision(State(state.clone()), Path(permission_id), None, Json(body)).await;
 
         assert_eq!(status, StatusCode::OK);
         assert!(resp.0.ok);
@@ -21702,6 +21799,7 @@ esac
             permission_decision(
                 State(state.clone()),
                 Path(permission_id),
+                None,
                 Json(PermissionDecisionRequest {
                     permission_id,
                     decision,
@@ -21824,6 +21922,7 @@ esac
             OceanEvent::PermissionDecision {
                 allowed: false,
                 reason: Some("nobody answered in ten minutes".into()),
+                device: None,
             }
         );
     }
@@ -22425,10 +22524,10 @@ esac
     // --- OCEAN-74: AllowSession wire semantics ------------------------------
 
     /// `{"decision":"allow_session"}` must decode to the wire `AllowSession`
-    /// variant and map to the runtime's `AllowSession` (allow + remember for the
-    /// run), not collapse into a plain `Allow` or fail to decode at all.
+    /// variant, not collapse into a plain `Allow` or fail to decode at all. What it
+    /// does is tested in `devices/door/tests/sending.rs`.
     #[test]
-    fn allow_session_wire_decodes_and_maps_to_runtime() {
+    fn allow_session_wire_decodes() {
         let permission_id = PermissionId::new_v4();
         let body = json!({
             "permission_id": permission_id,
@@ -22441,24 +22540,6 @@ esac
             matches!(req.decision, PermissionDecisionBody::AllowSession),
             "wire decision must decode to AllowSession, not Allow/Deny"
         );
-
-        // The handler's mapping: AllowSession (wire) → AllowSession (runtime).
-        let agent_decision = match req.decision {
-            PermissionDecisionBody::Allow => AgentPermissionDecision::Allow,
-            PermissionDecisionBody::AllowSession => AgentPermissionDecision::AllowSession,
-            PermissionDecisionBody::Deny { reason } => AgentPermissionDecision::Deny {
-                reason: reason.unwrap_or_else(|| "denied".into()),
-            },
-        };
-        assert!(
-            matches!(agent_decision, AgentPermissionDecision::AllowSession),
-            "AllowSession must reach the runtime as AllowSession, granting for the run"
-        );
-        // And it counts as an allow for client-facing reporting (not a block).
-        assert!(matches!(
-            agent_decision,
-            AgentPermissionDecision::Allow | AgentPermissionDecision::AllowSession
-        ));
     }
 
     // ---- Auto-convene end-to-end (OCEAN-111) -------------------------------
@@ -23027,6 +23108,7 @@ esac
         let workspace = tempfile::tempdir().unwrap();
         let (status, created) = agent_sessions_create(
             State(state.clone()),
+            None,
             Json(AgentSessionCreateRequest {
                 workspace_root: workspace.path().to_string_lossy().into_owned(),
                 project_id: None,
@@ -29670,6 +29752,7 @@ esac
                         Some(tx)
                     },
                     decision_token: None,
+                    always_allowed: None,
                 },
             );
         }

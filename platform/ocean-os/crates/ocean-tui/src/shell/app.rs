@@ -13199,6 +13199,7 @@ mod tests {
             OceanEvent::PermissionDecision {
                 allowed: false,
                 reason: None,
+                device: None,
             },
         ));
         assert!(app.decision_tokens.is_empty());

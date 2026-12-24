@@ -39,7 +39,7 @@ use crate::agent_events_reset::{
 };
 use crate::canvas::CanvasContext;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
-use crate::permission::{permission_details, PermissionDetail};
+use crate::permission::{permission_answer, permission_details, PermissionDetail};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -1442,6 +1442,13 @@ enum ControlEvent {
         permission_id: Option<String>,
         #[serde(default)]
         session_id: Option<String>,
+        allowed: bool,
+        #[serde(default)]
+        reason: Option<String>,
+        /// The connected device that answered; none for a screen on the
+        /// computer.
+        #[serde(default)]
+        device: Option<String>,
     },
     /// Not about one session, so every open page shows it.
     DeviceChange {
@@ -3712,6 +3719,7 @@ impl Daemon {
         let planner_stream_sources = self.planner_stream_sources.clone();
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
+        let status = self.status;
         let decision_authority = self.decision_authority;
         let device_notice = self.device_notice;
         // Handle for the post-reconnect reconciliation: a reopened control
@@ -3842,7 +3850,14 @@ impl Daemon {
                     }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
                     let authority = decision_authority.get_untracked();
-                    apply_control_event(&evt, &active_session_id, pending, tombstones, &authority);
+                    apply_control_event(
+                        &evt,
+                        &active_session_id,
+                        pending,
+                        tombstones,
+                        status,
+                        &authority,
+                    );
                 }
 
                 clear_stream_marker(permission_stream_ready, &active_session_id, generation);
@@ -8520,8 +8535,9 @@ fn planner_streams_ready(
 /// Apply one control-stream frame to the pending-permission queue, scoped to the
 /// active session. A `permission_request` enqueues a card (deduped by id); a
 /// `permission_decision` removes the matching card (the daemon decided it,
-/// possibly from another surface like the TUI). Frames for other sessions, or
-/// without a `permission_id`, are dropped.
+/// possibly from another surface like the TUI) and, if a connected device
+/// answered, says so in the status line. Frames for other sessions, or without a
+/// `permission_id`, are dropped.
 ///
 /// The enqueued card carries the envelope's `request_id` and is stamped
 /// actionable only when `authority` holds the token for that request — a card
@@ -8531,6 +8547,7 @@ fn apply_control_event(
     active_session_id: &str,
     pending: RwSignal<PermissionView>,
     tombstones: RwSignal<Vec<String>>,
+    status: RwSignal<String>,
     authority: &HashMap<String, DecisionGrant>,
 ) {
     match event {
@@ -8578,11 +8595,23 @@ fn apply_control_event(
         ControlEvent::PermissionDecision {
             permission_id,
             session_id,
+            allowed,
+            reason,
+            device,
         } => {
             if session_id.as_deref() != Some(active_session_id) {
                 return;
             }
             if let Some(id) = permission_id {
+                let tool = pending.with_untracked(|view| {
+                    let mut cards = view.cards().iter();
+                    let card = cards.find(|card| card.permission_id == *id);
+                    card.map(|card| card.tool.clone())
+                });
+                if let (Some(tool), Some(device)) = (tool, device) {
+                    let answer = permission_answer(*allowed, reason.as_deref(), Some(device));
+                    status.set(format!("{tool}: {answer}"));
+                }
                 remove_pending_permission(pending, id);
                 // Tombstone the decided id so a stale `SessionDetail.pending_permissions`
                 // entry cannot resurrect it if a session-load snapshot degrades.
@@ -13886,6 +13915,9 @@ mod tests {
         ControlEvent::PermissionDecision {
             permission_id: Some(id.to_string()),
             session_id: Some("s1".to_string()),
+            allowed: true,
+            reason: None,
+            device: None,
         }
     }
 
@@ -13910,8 +13942,35 @@ mod tests {
             "s1",
             daemon.permission_view,
             daemon.permission_tombstones,
+            daemon.status,
             &daemon.decision_authority.get_untracked(),
         );
+    }
+
+    #[test]
+    fn an_answer_from_a_connected_device_closes_the_card_and_says_so() {
+        let daemon = wrapper_daemon();
+        let answer = |device: Option<&str>| -> ControlEvent {
+            let frame = serde_json::json!({
+                "permission_id": "perm-1",
+                "session_id": "s1",
+                "type": "permission_decision",
+                "allowed": true,
+                "reason": "allow_session",
+                "device": device
+            });
+            serde_json::from_value(frame).unwrap()
+        };
+        for (device, line) in [
+            (None, ""),
+            (Some("Ana's phone"), "bash: always allowed from Ana's phone"),
+        ] {
+            daemon.status.set(String::new());
+            drive_frame(&daemon, &request_frame("perm-1"));
+            drive_frame(&daemon, &answer(device));
+            assert!(daemon.permission_view.get_untracked().cards().is_empty());
+            assert_eq!(daemon.status.get_untracked(), line);
+        }
     }
 
     #[test]

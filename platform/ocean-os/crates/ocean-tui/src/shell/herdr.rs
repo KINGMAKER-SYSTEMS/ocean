@@ -469,6 +469,7 @@ mod tests {
                 OceanEvent::PermissionDecision {
                     allowed: true,
                     reason: None,
+                    device: None,
                 },
             ),
             Some(sid),

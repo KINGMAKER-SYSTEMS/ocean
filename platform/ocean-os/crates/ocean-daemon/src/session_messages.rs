@@ -39,7 +39,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 
-use super::RequestRegistry;
+use super::{
+    devices::{DeviceCaller, DEVICE_CLIENT},
+    RequestRegistry,
+};
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id`.
@@ -58,6 +61,8 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// the JSON it came from. Rejects exactly what `Json<AgentTurnRequest>` does.
 pub(crate) struct TurnSubmission {
     pub(crate) request: AgentTurnRequest,
+    /// The connected device that sent it; none on this computer's own port.
+    pub(crate) device: Option<DeviceCaller>,
     body_hash: String,
 }
 
@@ -67,7 +72,11 @@ impl TurnSubmission {
             Some(_) => body_hash(&body(&request)),
             None => String::new(),
         };
-        Self { request, body_hash }
+        Self {
+            request,
+            device: None,
+            body_hash,
+        }
     }
 }
 
@@ -87,7 +96,8 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
         // their order and its size limit all stay its own.
         let chunks = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let seen = Arc::clone(&chunks);
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
+        let device = parts.extensions.remove::<DeviceCaller>();
         let body = Body::from_stream(body.into_data_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 lock(&seen).push(bytes.clone());
@@ -95,7 +105,12 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
             chunk
         }));
         let Json(request) = Json::from_request(Request::from_parts(parts, body), state).await?;
-        Ok(Self::new(request, |_| lock(&chunks).concat()))
+        let mut submission = Self::new(request, |_| lock(&chunks).concat());
+        if device.is_some() {
+            submission.request.client_type = Some(DEVICE_CLIENT.to_string());
+        }
+        submission.device = device;
+        Ok(submission)
     }
 }
 
@@ -1087,7 +1102,7 @@ mod tests {
         };
         let slot = state.turn_limiter.clone().try_acquire_owned().unwrap();
         let (status, _) =
-            agent_turn_admission(state, submission.request, slot, None, Some(claim)).await;
+            agent_turn_admission(state, submission.request, slot, None, Some(claim), None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
