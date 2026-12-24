@@ -2,7 +2,8 @@
 //! the chat, and on what screen.
 
 use super::*;
-use ocean_core::clients::{ClientProfile, ProfileSource, NO_FLAG};
+use crate::system_prompt::Instructions;
+use ocean_core::clients::{ClientProfile, NO_FLAG};
 use sha2::{Digest, Sha256};
 
 /// The text about a turn's client, and which text that is. A non-empty
@@ -12,16 +13,25 @@ pub(crate) fn load(
     client_type: Option<&str>,
     config_dir: &Path,
 ) -> Option<(String, ClientProfile)> {
-    let assistants = std::env::var_os("OCEAN_ASSISTANTS_DIR")
+    load_from(client_type, &assistants_dir(config_dir))
+}
+
+/// The file whose text [`load`] gives, if it is not Ocean's own.
+pub(crate) fn load_file(client_type: Option<&str>, config_dir: &Path) -> Option<Instructions> {
+    let client = clients::client(client_type);
+    read_file(client.flag, &assistants_dir(config_dir))
+}
+
+fn assistants_dir(config_dir: &Path) -> PathBuf {
+    std::env::var_os("OCEAN_ASSISTANTS_DIR")
         .filter(|dir| !dir.is_empty())
-        .map_or_else(|| config_dir.join("assistants"), PathBuf::from);
-    load_from(client_type, &assistants)
+        .map_or_else(|| config_dir.join("assistants"), PathBuf::from)
 }
 
 fn load_from(client_type: Option<&str>, assistants: &Path) -> Option<(String, ClientProfile)> {
     let client = clients::client(client_type);
     let (text, source) = match read_file(client.flag, assistants) {
-        Some(text) => (text, ProfileSource::File),
+        Some(file) => (file.text, ProfileSource::File),
         None if client.text.is_empty() => return None,
         None => {
             let mut text = client.text.trim_end().to_owned();
@@ -37,13 +47,22 @@ fn load_from(client_type: Option<&str>, assistants: &Path) -> Option<(String, Cl
     Some((text, ClientProfile { name, source, hash }))
 }
 
-fn read_file(flag: &str, assistants: &Path) -> Option<String> {
+fn read_file(flag: &str, assistants: &Path) -> Option<Instructions> {
     if flag == NO_FLAG {
         return None;
     }
-    let text = std::fs::read_to_string(assistants.join(flag).join("system.md")).ok()?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    let path = assistants.join(flag).join("system.md");
+    let content = std::fs::read_to_string(&path).ok()?;
+    let text = content.trim();
+    (!text.is_empty()).then(|| Instructions {
+        file: RulesFile {
+            path: path.display().to_string(),
+            bytes: content.len() as u64,
+            loaded_bytes: text.len() as u64,
+            problem: None,
+        },
+        text: text.to_owned(),
+    })
 }
 
 #[cfg(test)]

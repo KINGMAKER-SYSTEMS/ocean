@@ -104,18 +104,27 @@ room projections.
 A surface opens a room by key (`open_room` in `rooms.rs`):
 
 ```
-GET /v1/rooms/persistent/{key}
--> { ok, room, transcript, has_more, next_seq, access, agent_owners, aliases }
+GET /v1/rooms/persistent/{key}?tail=true&limit=200
+-> { ok, room, transcript, has_more, next_seq, prev_seq, access, agent_owners, aliases }
 ```
 
-`transcript` is the room's first transcript page from seq 0 (the store's
-1000-row cap; `has_more`/`next_seq` say when the room is longer). The surface
-reads it once and never pages `/transcript` or `/snapshot` itself: the live
-tail below resumes from the last row it holds and the daemon replays every
-newer row on it. A soft-closed room answers 404 here.
+`transcript` holds the room's newest rows, ascending, however long the room is.
+`prev_seq` names the page before them and is `null` at the first row. A
+soft-closed room answers 404 here.
 
-The transcript hydrates once from that response, then the surface subscribes
-to the room-scoped SSE endpoint (`start_live_tail`):
+Older rows load when the reader scrolls near the top (`load_older`), a page at
+a time, until `prev_seq` is `null`:
+
+```
+GET /v1/rooms/persistent/{key}/transcript?before_seq=<first loaded seq>&limit=200
+```
+
+A thread picked from the inbox or from search can be older than every loaded
+row. The surface then reads that thread alone, its root first
+(`/transcript?thread=<root seq>`).
+
+Newer rows come from the room-scoped SSE endpoint, which the surface subscribes
+to right after the open (`start_live_tail`):
 
 ```
 GET /v1/rooms/persistent/{key}/events?after_seq=<last held seq>
@@ -536,7 +545,7 @@ applies immediately behind the room-generation guard.
 5. The rail calls `GET /v1/rooms/persistent` and `GET /v1/me` — the room list
    and the owner identity render.
 6. Operator clicks a room → `GET /v1/rooms/persistent/{key}` hydrates the room,
-   its transcript page and its access projection; `GET .../agents` loads the
+   its newest messages and its access projection; `GET .../agents` loads the
    bindings.
 7. The live tail opens on `GET /v1/rooms/persistent/{key}/events?after_seq=…`.
 8. Transcript renders; composer enables if access is `local` or `live`.
@@ -674,7 +683,8 @@ operator key; the page only asks the shell for them.
 | `GET` | `/v1/me` | Daemon owner identity (`rooms.rs`) |
 | `GET` | `/v1/rooms/persistent` | List rooms, one page; `?cursor=` appends the next, `?limit=` covers the extended rail on refetch (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent` | Create a room (`rooms.rs`) |
-| `GET` | `/v1/rooms/persistent/{key}` | Open: room + first transcript page + access projection; roster re-read (`rooms.rs`) |
+| `GET` | `/v1/rooms/persistent/{key}?tail=true&limit=` | Open: room + newest messages + access projection; roster re-read (`rooms.rs`) |
+| `GET` | `/v1/rooms/persistent/{key}/transcript?before_seq=` | Older messages, a page at a time; `?thread=` reads one picked thread (`rooms.rs`) |
 | `PATCH` | `/v1/rooms/persistent/{key}` | Bind, rebind or unbind the room's default folder: `{ workspace_root }`, string or explicit `null` (`rooms.rs`, from the drawer's Default folder row) |
 | `GET` | `/v1/rooms/persistent/{key}/events?after_seq=` | SSE: `room_message`, `room_access`, `room_read_cursor`, `room_agent_run` (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/{key}/messages` | Send a message (`rooms.rs`) |
@@ -703,4 +713,4 @@ operator key; the page only asks the shell for them.
 | `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize` | Re-authorize a binding (Tauri shell) |
 | `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke` | Revoke a binding (Tauri shell) |
 | `GET` | `/v1/agents` | List known agent identities (`rooms.rs`) |
-| `GET` | `/v1/sessions/{id}` | Work-card steps for an opened run (`daemon.rs`) |
+| `GET` | `/v1/sessions/{id}?limit=` | Work-card steps for an opened run (`daemon/session_pages.rs`) |

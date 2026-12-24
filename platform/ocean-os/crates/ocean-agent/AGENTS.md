@@ -11,7 +11,7 @@ transcripts by session id.
 
 - **Scope:** `crates/ocean-agent/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
+- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
   `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
   opaque admitted tools and interfaces for daemon-owned authority. They do not
@@ -19,14 +19,38 @@ transcripts by session id.
 
 ## Local Contracts
 
-- `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
-  Verify focused changes with `cargo test -p ocean-agent config::tests`.
-- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
-  own, because a mistake elsewhere in that file must not drop protection. It
-  keeps valid entries and describes the rest in `problems` without their
-  values, which `/health` shows. Verify with
-  `cargo test --locked -p ocean-agent --lib delete_guard`.
+- `src/config.rs` owns what the sections of `ocean.toml` can say; a `validate`
+  there never quotes a value. `src/settings.rs` (`Settings::load`) is the only
+  reader. It never fails: it reads each section, and each entry of a list, on
+  its own, and turns what cannot be used into a `SettingsProblem`, which
+  `/health` shows without a credential. Two rules hold for every new section: a
+  broken one is off (never its default, which could allow more than the owner
+  wrote), and a mistake never approves anything. Add the section's name to
+  `SECTIONS`.
+- The daemon reads the file once at the start (`load_at_start`) and hands the
+  result to `AgentRuntime::with_settings`; that keeps the last good copy in the
+  state folder for a file that is not TOML. Project grants and approvals are
+  read again for each turn and never come from the copy.
+- An entry with an `on_failure` other than `continue` that is not in effect
+  makes `Settings::refusal` refuse every turn in `prompt_inner` with
+  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
+- `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
+  task of their own. A turn's ending is noted where it is saved
+  (`record_turn_completed_with_lease`) and told when the session operation lease
+  is dropped, so every route tells it once and after the lane is free;
+  `interrupt_unfinished_turns` tells the turns that a restart cut off. These
+  hooks come from the file as it is at that moment, or as it was last readable,
+  and a new mistake in them is logged. The daemon calls `finish_turn_hooks`
+  before it exits, because the end of the process kills them. The daemon gives each turn
+  one `TurnNotices`, which its permission policy and the turn's event loop share.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
+  `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
+  [Hooks](../../docs/HOOKS.md).
+- `src/settings_file.rs` changes one named entry and keeps the owner's comments.
+  It refuses an edit that would add a problem. Verify all of this with
+  `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
+  and `cargo test --locked -p ocean-daemon --test settings_problems`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
@@ -105,8 +129,9 @@ transcripts by session id.
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
   `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
   continue such a turn, and then ends it as failed in the same save.
-  Recovery ranks ID-named regular bucket/loose copies by resume ordering,
-  deduplicating symlink aliases and preserving settled winners. Legacy migration
+  Recovery takes its candidates from the session index, which ranks ID-named
+  regular bucket/loose copies by resume ordering, and checks each in its file, so
+  symlink aliases count once and settled winners are preserved. Legacy migration
   never replaces collisions. Nonregular/misnamed copies and dangling links are
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request
@@ -267,6 +292,36 @@ transcripts by session id.
   latches on load once a Room has used the session: it drops the goal, refuses
   new ones, and no later turn clears it. Verify
   `cargo test --locked -p ocean-agent --lib goal`.
+- `Session.context` is what filled the window at the latest answer
+  (`src/context_record.rs`). `RequestMeasured` replaces it, a compaction
+  estimates it again, and a native CLI turn, which is not measured, removes it.
+  The parts add up to the provider's count of the prompt. One this daemon cannot
+  read is dropped, never a failed load.
+- `system_prompt::rules_files` and the turn prompt read the instruction files
+  through one function, so the list cannot differ from what a turn loads. An
+  `assistants/<FLAG>/system.md` that takes the place of a client's text is one of
+  them, and its bytes count as rules in `Session.context`. Ocean's own client text
+  is no file and counts as system prompt.
+- `Session.edits` (`src/session/edits.rs`) lists every file the session's edit
+  tools wrote, by its whole path. A checkpoint adds to it before the row limit
+  applies, so neither that limit nor a compaction can make an edit look like
+  somebody else's. It also keeps the folders they ran in, because a row names a
+  relative path without one: the text of an edit is shown for a file only when no
+  other file can be meant. `Session.rows_dropped` says that older rows are gone. A
+  session stored without the two gets both from the rows it has left, and
+  `/diff` then says that the record may have a gap.
+- `src/handoff.rs` writes the handover of a session into
+  `<workspace>/.ocean/handoffs` from the session record alone, without a model
+  call: the user's requests word for word, the last answer, open tasks, the goal
+  and the changed files, each with a size limit. A request whose row is gone is
+  taken from `durable_turn`, and only a real compaction counts as a summary of
+  the earlier part. A runtime note and the daemon's continuation of a turn are no
+  requests. A room session is refused,
+  because a Room's words stay in the Room. Only claims that the files bear out
+  when it is written are kept, so one that fails when it is opened says that the
+  code has moved on. Verify
+  `cargo test --locked -p ocean-agent --lib session_inspect` and
+  `cargo test --locked -p ocean-agent --lib session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The
@@ -445,7 +500,27 @@ transcripts by session id.
 - Track-0 room prompt guidance is retired; prompt assembly must not infer a closed room role from agent-turn input.
 - Desktop Surface guidance is exclusively `surface-tauri` and uses the shared
   Leptos component contract; do not add parallel desktop prompt families.
-- Persisted history search reads only display-projected user/assistant transcript text; it must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Preflight cumulative raw session-file size against the 64 MiB request budget, then enforce the same cumulative bound while reading so concurrent replacement/growth cannot bypass it.
+- `src/session/index.rs` answers every question about all sessions at once from
+  `<config_dir>/session-index.db`: the list, history search, unfinished turns and
+  owed continuations. It is derived. The session files stay the only authority,
+  and saving, resuming, healing and GC never read it. Every read first walks the
+  store and parses again only files whose time or size moved, so another writer,
+  a restored backup or a deleted folder needs no notice, and a lost, damaged or
+  foreign index is built again. Only the later pages of a list skip that walk:
+  they continue what the first page found. Do not write to it from a save, and do
+  not walk the session files elsewhere to answer such a question. Raise its
+  `VERSION` when a column changes or a rule that fills one. It repeats what
+  sessions say, so it is readable by its owner only and drops text with the file
+  it came from. Verify with
+  `cargo test --locked -p ocean-agent --lib session::index`.
+- Persisted history search ranks the display-projected user/assistant text in that index, whatever the size of the session files. It must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Verify with `cargo test --locked -p ocean-agent --lib session::search`.
+- A client that shows a session reads a `SessionWindow` of it
+  (`src/session/window.rs`): the newest messages, bounded in number and bytes,
+  then the ones before by cursor. An ordinary session drops its oldest messages
+  on save, so rows move. A `TranscriptCursor` therefore names a message by row and
+  time, and clients send it back unread. Windows that meet repeat nothing, miss
+  nothing, and agree on which components are on screen. Verify with
+  `cargo test --locked -p ocean-agent --lib session::window`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.
@@ -547,9 +622,10 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
-- `SessionDetail.transcript` has one entry for each saved message, because an
-  entry's index is its message's index (search hits and accepted-user boundaries
-  use it). The entry of a runtime note (`Message::is_runtime_note`) has role
+- `SessionDetail.transcript` of a whole session has one entry for each saved
+  message, because an entry's index is its message's index (search hits and
+  accepted-user boundaries use it). A `SessionWindow` leaves out what no longer
+  shows, and only its cursor names a message. The entry of a runtime note (`Message::is_runtime_note`) has role
   `user`, no text and no images. Titles, user-turn counts, the auto-title
   excerpt, the sync snapshot and history search leave notes out. Verify with
   `cargo test --locked -p ocean-agent --lib runtime_note`.

@@ -1,6 +1,6 @@
 //! Offline compatibility fixtures: no provider, process HOME or live config.
 use super::*;
-use ocean_agent::{DaemonConfig, ProjectCompatibility, ProjectSource};
+use ocean_agent::{ProjectCompatibility, ProjectSource, Settings};
 use ocean_longhouse::{SkillIndex, SkillRoots, SkillSource, TurnBrief};
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ impl Fixture {
         std::fs::write(config.join("ocean.toml"), format!(
             "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\", \"opencode\", \"claude\"]\n", root.to_str().unwrap()
         )).unwrap();
-        let grants = DaemonConfig::load(&config).unwrap().project_compatibility;
+        let grants = Settings::load(&config).config.project_compatibility;
         Self { temp, root, grants }
     }
     fn write(&self, relative: &str, body: &str) -> PathBuf {

@@ -47,6 +47,12 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - `SessionGoal` is both the stored record and the session-config `goal` field;
   `SessionGoalUpdate` is that route's PATCH value. Status names (`active`,
   `done`) and actions (`set`, `complete`, `clear`) are stable.
+- `src/inspect.rs` holds what a client shows about a session besides its
+  transcript. In `ContextBreakdown` (`SessionDetail.context`) only the two
+  totals and the cache counts can come from a provider, and the totals only
+  while `counted`; `parts` is always an estimate, and a client must mark an
+  estimate as one. `context` is null until something was measured, and only an
+  older daemon leaves it out.
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.

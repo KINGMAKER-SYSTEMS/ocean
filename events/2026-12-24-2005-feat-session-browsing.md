@@ -1,0 +1,8 @@
+time:      [20:05] [12-24-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/session-browsing
+type:      [merge]
+area:      [backend]
+
+Merged main, which had gained approvals by a person, the table of clients with its short texts, runtime notes with a steady last round, and the update schedule for the Mac. Twelve files conflicted. The copies this branch still had of client names, flags and texts are gone: /rules lists the file that takes the place of a client's text, and /context counts it as rules, by the code that loads it for a turn. A runtime note and the daemon's continuation of a turn are no requests in a handover and no typed messages in the session index, whose version is now 2, so index files from before are built again. A session stored without the record of dropped rows counts as cut when it begins with a runtime note, and by the 200 rows that were kept then instead of the limit in force now. One correction beside the merge: the text of a relative edit went to one file when a session had written the same name in two folders. The record of edits now keeps the folders, and a text that could belong to two files is left out. Validation on Linux: docs-check; the full suites of ocean-core, ocean-store, ocean-context, ocean-protocol, ocean-runtime, ocean-agent, ocean-daemon, ocean-tui, ocean-mcp, ocean-cli and ocean-acp with 5,693 passed, where only the three ocean-mcp transport tests fail that fail on main; clippy for the workspace, which reports nothing on a line this branch changes; for the web client, clippy with warnings denied and 1,556 tests of its workspace without the desktop shell, and the script test of its social cards.
+_________________________________________________________________________________
