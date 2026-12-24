@@ -262,8 +262,8 @@ mod tests {
         assert!(TranscriptCursor::try_from("7".to_string()).is_err());
     }
 
-    /// An ordinary session keeps its newest messages only: by the time a reader
-    /// scrolls up, the row they come to can hold another message.
+    /// Earlier versions kept only the newest messages, so a cursor can be from
+    /// before a cut: the row that it names then holds another message.
     #[test]
     fn a_page_meets_the_one_after_it_when_rows_have_moved() {
         let opened = session_window(session(numbered(0..10)), newest(3));

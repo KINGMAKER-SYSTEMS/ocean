@@ -1,7 +1,7 @@
 //! Provider-context branching inspired by Oh My Pi's MIT-licensed checkpoint
 //! and branch summary mechanism. See the workspace NOTICE for provenance.
 
-use crate::agent_loop::{cut_text, estimate_tokens_json};
+use crate::agent_loop::{cut_text, estimate_tokens_json, image_tokens};
 use ocean_protocol::{
     now_ms, AssistantMessage, Content, Message, StopReason, Tool, ToolResultMessage,
 };
@@ -18,6 +18,10 @@ const MAX_REPORT_BYTES: usize = 8_192;
 /// The most that a summary repeats of the request it hides, in estimated tokens.
 const MAX_REQUEST_TOKENS: usize = 25_000;
 const SUMMARY_LABEL: &str = "\n\nSummary:\n";
+/// The user row that earlier versions put, with a summary, in the place of the
+/// messages that a compaction deleted.
+pub const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
+                                    conversation that was replaced to save context.";
 const REWIND_NOTICE: &str = "Context rewound. Filesystem and other tool effects remain in effect.";
 
 pub(crate) fn definitions() -> [Tool; 2] {
@@ -92,36 +96,42 @@ impl ProjectedHistory {
         }
     }
 
-    /// The latest thing that a person wrote, unless the summary stands for it.
+    /// The instruction that the current turn works on, unless the summary stands
+    /// for it.
     pub(crate) fn latest_operator_input(&self) -> Option<usize> {
         self.messages
             .iter()
             .zip(&self.rows)
-            .rposition(|(message, row)| row.is_some() && is_request(message))
+            .rposition(|(message, row)| row.is_some() && is_operator_input(message))
     }
 
-    /// The latest thing that a person wrote, if hiding the first `prefix`
-    /// messages would hide it. See [`Self::request_before`].
+    /// The latest thing that a person wrote, by `is_request`, if hiding the first
+    /// `prefix` messages would hide it. See [`Self::request_before`].
     pub fn hidden_request(
         &self,
         saved: &[Message],
         prefix: usize,
         context_window: u32,
+        is_request: impl Fn(&Message) -> bool,
     ) -> Option<Message> {
-        if self
-            .latest_operator_input()
-            .is_some_and(|index| index >= prefix)
-        {
+        let mut kept = self.messages.iter().zip(&self.rows).skip(prefix);
+        if kept.any(|(message, row)| row.is_some() && is_request(message)) {
             return None;
         }
-        self.request_before(saved, prefix, context_window as usize)
+        self.request_before(saved, prefix, context_window as usize, is_request)
     }
 
     /// The last thing that a person wrote before message `prefix`. It is read
     /// from the `saved` rows, because an earlier summary may be all that is left
     /// of it here. A request that is large for `limit` tokens is shortened, so
     /// that the summary that repeats it still fits beside the work that follows.
-    fn request_before(&self, saved: &[Message], prefix: usize, limit: usize) -> Option<Message> {
+    fn request_before(
+        &self,
+        saved: &[Message],
+        prefix: usize,
+        limit: usize,
+        is_request: impl Fn(&Message) -> bool,
+    ) -> Option<Message> {
         let kept = self.rows[prefix..].iter().flatten().next();
         let saved = &saved[..kept.copied().unwrap_or(saved.len())];
         let Message::User { content, timestamp } =
@@ -133,7 +143,10 @@ impl ProjectedHistory {
         let content = content
             .iter()
             .map(|part| {
-                let cost = estimate_tokens_json(part);
+                let cost = match part {
+                    Content::Image { data, .. } => image_tokens(data.len(), true),
+                    _ => estimate_tokens_json(part),
+                };
                 if cost <= room {
                     room -= cost;
                     return part.clone();
@@ -153,8 +166,20 @@ impl ProjectedHistory {
     }
 }
 
-fn is_request(message: &Message) -> bool {
+fn is_operator_input(message: &Message) -> bool {
     matches!(message, Message::User { .. }) && !message.is_runtime_note()
+}
+
+/// The summary of a session that an earlier version compacted, which is all that
+/// is left of the messages before it.
+pub fn summary_of_deleted_rows(saved: &[Message]) -> Option<&str> {
+    let [Message::User { content, .. }, Message::Assistant(summary), ..] = saved else {
+        return None;
+    };
+    if content.first()?.as_text()? != COMPACTED_NOTICE {
+        return None;
+    }
+    summary.content.iter().find_map(Content::as_text)
 }
 
 impl ContextHistory {
@@ -534,7 +559,9 @@ mod tests {
         // The second time only the first summary is left of the request.
         for (prefix, hidden) in [(3, 3), (3, 5)] {
             let view = history.project_with(&rows, |index| rows[index].clone());
-            let repeated = view.hidden_request(&rows, prefix, 200_000).unwrap();
+            let repeated = view
+                .hidden_request(&rows, prefix, 200_000, is_operator_input)
+                .unwrap();
             assert_eq!(json!(repeated), json!(request_row));
             history.compact(
                 rows.len(),
@@ -564,8 +591,12 @@ mod tests {
         let view = history.project_with(&rows, |index| rows[index].clone());
         let newest = view.messages.len() - 1;
         assert_eq!(view.latest_operator_input(), Some(newest));
-        assert!(view.hidden_request(&rows, newest, 200_000).is_none());
-        assert!(view.hidden_request(&rows, newest + 1, 200_000).is_some());
+        assert!(view
+            .hidden_request(&rows, newest, 200_000, is_operator_input)
+            .is_none());
+        assert!(view
+            .hidden_request(&rows, newest + 1, 200_000, is_operator_input)
+            .is_some());
     }
 
     #[test]
@@ -583,7 +614,9 @@ mod tests {
         }];
         let view = ContextHistory::default().project_with(&rows, |index| rows[index].clone());
         for (window, tokens) in [(1_000_000, MAX_REQUEST_TOKENS), (32_000, 4_000)] {
-            let Some(Message::User { content, .. }) = view.hidden_request(&rows, 1, window) else {
+            let Some(Message::User { content, .. }) =
+                view.hidden_request(&rows, 1, window, is_operator_input)
+            else {
                 panic!("the only request is hidden");
             };
             let text = content[0].as_text().unwrap();

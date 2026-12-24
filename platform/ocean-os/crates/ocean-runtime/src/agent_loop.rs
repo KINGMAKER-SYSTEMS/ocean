@@ -990,7 +990,7 @@ pub async fn run_agent_with_history(
             &system_prompt,
             trim_window,
             trim_reply,
-            |message| local_trim.trim_estimate(message),
+            |message| estimate_for(message, &config.model),
         );
         // Preserve the most recent real user instruction when a long tool
         // loop outlasts it, on every provider: the trim keeps the newest
@@ -1029,7 +1029,7 @@ pub async fn run_agent_with_history(
             let protected: Vec<_> = protected
                 .into_iter()
                 .flatten()
-                .map(|index| (index, local_trim.trim_estimate(&provider_history[index])))
+                .map(|index| (index, estimate_for(&provider_history[index], &config.model)))
                 .filter(|&(index, cost)| {
                     let goal =
                         ocean_protocol::session_goal::newest(&provider_history[index..=index])
@@ -1045,7 +1045,7 @@ pub async fn run_agent_with_history(
                     &system_prompt,
                     trim_window,
                     trim_reply.saturating_add(u32::try_from(reserve).unwrap_or(u32::MAX)),
-                    |message| local_trim.trim_estimate(message),
+                    |message| estimate_for(message, &config.model),
                 );
                 for (index, _) in protected.into_iter().rev() {
                     if !kept.contains(&index) {
@@ -2692,8 +2692,8 @@ pub(crate) fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
 /// is not trusted to loosen the trim: it may be lighter only because the dense
 /// output was already trimmed out, and a looser trim would let it back in past
 /// the window. The cost is that one dense round keeps the trim tighter for the
-/// rest of that run; the next run starts over. Other providers keep the plain
-/// estimate: their windows are large and some of their usage reports sum
+/// rest of that run; the next run starts over. Other providers are not
+/// calibrated: their windows are large and some of their usage reports sum
 /// several model calls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LocalTrim {
@@ -2718,17 +2718,6 @@ impl LocalTrim {
             enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
             density: 1.0,
             sends_images: model.supports_images,
-        }
-    }
-
-    /// What `message` costs in the history trim. A local route counts an image
-    /// at its [`image_tokens`]: by its base64 length one screenshot looks
-    /// larger than a small window, and everything before it would be dropped.
-    fn trim_estimate(&self, message: &Message) -> usize {
-        if self.enabled {
-            estimate_with_images(message, self.sends_images, true)
-        } else {
-            estimate_tokens_json(message)
         }
     }
 
@@ -2796,10 +2785,8 @@ impl LocalTrim {
         if !self.enabled {
             return;
         }
-        let budget = (window as usize)
-            .saturating_sub(reply as usize)
-            .saturating_sub(estimate_tokens_json(&system_prompt))
-            .saturating_sub(window as usize / 20);
+        let budget =
+            prompt_room(window, reply).saturating_sub(estimate_tokens_json(&system_prompt));
         fit_tool_results(messages, budget, self.sends_images);
     }
 
@@ -2817,7 +2804,7 @@ impl LocalTrim {
     }
 }
 
-/// The least an image costs on a local route whose model takes images. Vision
+/// The least an image costs on a route whose model takes images. Vision
 /// encoders commonly spend about one token per 32x32 pixels, so a 1280x800
 /// screenshot is about 1,000; this leaves some room, and
 /// [`LocalTrim::observe`] corrects for a model that spends more.
@@ -2827,13 +2814,13 @@ const SENT_IMAGE_TOKENS: usize = 1_500;
 /// cost stops growing while its bytes do not.
 const MAX_IMAGE_TOKENS: usize = 4_096;
 
-/// What an image costs on a local route whose model takes none: the encoder
+/// What an image costs on a route whose model takes none: the encoder
 /// sends a note of about 200 bytes in its place.
 const OMITTED_IMAGE_TOKENS: usize = 64;
 
-/// What an image of `base64_len` costs on a local route. One that is sent
-/// grows with its bytes, so a tall full-page capture counts for more: a
-/// screenshot JPEG spends well over 64 base64 bytes on 32x32 pixels.
+/// What an image of `base64_len` costs. One that is sent grows with its bytes, so
+/// a tall full-page capture counts for more: a screenshot JPEG spends well over 64
+/// base64 bytes on 32x32 pixels.
 pub fn image_tokens(base64_len: usize, sent: bool) -> usize {
     if sent {
         (base64_len / 64).clamp(SENT_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
@@ -2872,6 +2859,13 @@ pub fn estimate_with_images(message: &Message, sends_images: bool, thinking: boo
         _ => true,
     });
     estimate_tokens_json(&message) + images
+}
+
+/// What `message` costs in a request to `model`. The request trim, the check of
+/// `/compact` and the budget of a long session all count this way: with two rules,
+/// one would drop what the other takes for sent.
+pub(crate) fn estimate_for(message: &Message, model: &ocean_protocol::Model) -> usize {
+    estimate_with_images(message, model.supports_images, true)
 }
 
 /// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
@@ -3000,8 +2994,9 @@ pub(crate) fn cut_text(text: &mut String, cap: usize, what: &str) {
 /// originating assistant turn was trimmed away — so we drop any such leading
 /// orphan(s). (Pairing within the kept suffix is intact by construction.)
 ///
-/// Exposed `pub` so the no-orphan-tool-result invariant can be exercised by the
-/// `trim_invariants` property test in `crates/ocean-runtime/tests/`.
+/// This form counts plain JSON, pictures too. It is `pub` for the `trim_invariants`
+/// property test in `crates/ocean-runtime/tests/` and the history cost benchmark; a
+/// request is trimmed by [`estimate_for`].
 pub fn trim_to_context_window(
     messages: &[Message],
     system_prompt: &str,
@@ -3020,6 +3015,33 @@ pub fn trim_to_context_window(
     .collect()
 }
 
+/// Whether one request to `model` can hold all of `messages` beside a reply of
+/// `max_tokens`, by the rule of the request trim.
+pub fn fits_context_window(
+    messages: &[Message],
+    system_prompt: &str,
+    model: &ocean_protocol::Model,
+    max_tokens: u32,
+) -> bool {
+    let kept = trim_indices_to_context_window(
+        messages,
+        system_prompt,
+        model.context_window,
+        max_tokens,
+        |message| estimate_for(message, model),
+    );
+    kept.len() == messages.len()
+}
+
+/// The room for the prompt beside the reply, less a 5% margin for tool schemas and
+/// estimator slop.
+pub(crate) fn prompt_room(context_window: u32, max_tokens: u32) -> usize {
+    let window = context_window as usize;
+    window
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(window / 20)
+}
+
 /// [`trim_to_context_window`] expressed as the ordered indices of the kept
 /// messages, so request-only projections stay aligned to exact transcript
 /// ordinals through every trim. `cost` estimates one message's tokens.
@@ -3034,16 +3056,8 @@ fn trim_indices_to_context_window(
         return Vec::new();
     }
 
-    // Reserve room for the system prompt and the model's max output, plus a
-    // 5% margin to cover tool-schema overhead and estimator slop.
-    let window = context_window as usize;
-    let reserve_output = max_tokens as usize;
-    let system = estimate_tokens_json(&system_prompt);
-    let margin = window / 20;
-    let budget = window
-        .saturating_sub(reserve_output)
-        .saturating_sub(system)
-        .saturating_sub(margin);
+    let budget = prompt_room(context_window, max_tokens)
+        .saturating_sub(estimate_tokens_json(&system_prompt));
 
     // Walk newest → oldest, accumulating until we'd exceed the budget. Always
     // keep the last message even if it alone exceeds the budget (the provider
@@ -3665,7 +3679,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_route_counts_an_image_at_what_it_sends() {
+    fn every_route_counts_an_image_at_what_it_sends() {
         let mut shot = tool_result("shot", "the screen");
         if let Message::ToolResult(result) = &mut shot {
             result.content.push(Content::Image {
@@ -3684,9 +3698,8 @@ mod tests {
         ];
         let mut model = Model::openai_compat("ollama", "local-model", "", 16_384, 2_048);
         let kept = |model: &Model| {
-            let trim = LocalTrim::for_model(model);
             trim_indices_to_context_window(&messages, "", 16_384, 2_048, |message| {
-                trim.trim_estimate(message)
+                estimate_for(message, model)
             })
             .len()
         };
@@ -3707,9 +3720,10 @@ mod tests {
         // A multi-megabyte photo stops at the ceiling.
         assert_eq!(image_tokens(4 * 1024 * 1024, true), MAX_IMAGE_TOKENS);
         assert_eq!(image_tokens(256 * 1024, false), OMITTED_IMAGE_TOKENS);
-        // Other providers keep the plain estimate.
         model.provider = "glm".into();
-        assert!(kept(&model) < messages.len());
+        assert_eq!(kept(&model), messages.len());
+        assert!(fits_context_window(&messages, "", &model, 2_048));
+        assert!(!fits_context_window(&messages, "", &model, 14_000));
     }
 
     #[test]

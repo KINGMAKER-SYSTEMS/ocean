@@ -694,6 +694,9 @@ pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
 /// plainly that the daemon (not the operator) submitted the turn. Nobody typed
 /// such a message, so it does not count as one.
 pub const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
+/// What a continuation says when it holds the only copy of the request.
+pub const CONTINUATION_IN_FULL: &str =
+    "The request below was never saved to the transcript, so it is quoted in full.";
 
 /// The restart continuation (#635) the startup sweep owes a session whose
 /// ordinary turn it settled as interrupted. Written in the same save that

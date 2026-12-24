@@ -422,6 +422,8 @@ transcripts by session id.
   - `ContextHistory::hide_oldest` limits what is sent, at the start of a turn (see
     `ocean-runtime`). `compact_history` blanks old tool output instead, only where
     `context_budget` is `None` and the route is not a native CLI: small windows.
+  - `session::is_request` tells a person's request from Ocean's own user rows. The
+    handover, `/compact` and a hide step repeat the latest request by it.
   - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
     that ran into its output limit.
   - Session files are never deleted for their age unless the operator sets
@@ -670,10 +672,10 @@ transcripts by session id.
   session lock must be held for the entire load-call-save cycle. The
   session pin is resolved through `SessionModelConfig` with the same model,
   provider credentials and routing as a normal turn; unpinned sessions use the
-  current runtime selection. Summarizer requests pass through
-  `trim_to_context_window`, reserving the system prompt and summary output (the
-  model's own limit, at most 16,000 tokens and a quarter of the window). If
-  trimming would omit any source message,
+  current runtime selection. A summarizer request must pass
+  `fits_context_window`, with room for the system prompt and summary output (the
+  model's own limit, at most 16,000 tokens and a quarter of the window). If the
+  request trim would omit any source message,
   refuse before provider dispatch and preserve the session bytes; a partial
   suffix summary must never replace unsummarized history. Oversized tool
   arguments are subject to the same refusal, not silent deletion.

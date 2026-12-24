@@ -3,7 +3,9 @@
 
 use super::session_goal::{bytes, turn, Requests};
 use super::*;
+use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_protocol::AssistantMessageEvent;
+use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 
 /// A runtime whose model is served by `requests` and has `window`.
 fn chat(dir: &Path, requests: &Arc<Requests>, window: u32) -> AgentRuntime {
@@ -188,6 +190,111 @@ async fn a_chat_over_its_budget_records_one_step_and_keeps_every_row() {
         let start = &pair[1].messages[..pair[0].messages.len()];
         assert_eq!(bytes(start), bytes(&pair[0].messages));
     }
+}
+
+/// The text of the message that stands for the hidden rows, part by part.
+fn first_sent(rt: &AgentRuntime, id: SessionId) -> Vec<String> {
+    let saved = stored(rt, id);
+    let history = saved.context_history.unwrap();
+    let Message::User { content, .. } = &history.project(&saved.messages)[0] else {
+        panic!("a user message stands for the hidden rows");
+    };
+    let parts = content.iter().filter_map(Content::as_text);
+    parts.map(str::to_owned).collect()
+}
+
+fn summarizer(text: &str) -> Option<TestCompactProvider> {
+    Some(TestCompactProvider(Arc::new(ScriptedCompactProvider {
+        calls: Default::default(),
+        script: vec![AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: scripted_assistant(text),
+        }],
+    })))
+}
+
+/// The request trim and `/compact` count a picture as the budget does, not by its
+/// base64: a chat of screenshots far under its budget is sent whole.
+#[tokio::test]
+async fn screenshots_push_no_message_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Requests::default());
+    let route = provider_config(ProviderId::Anthropic, "claude-sonnet-4-6", true);
+    let mut rt = chat_on(route, dir.path(), &requests, 1_000_000);
+    let mut rows = vec![Message::user_text("Make the page look right.")];
+    rows.extend(rounds(30, 0));
+    for row in &mut rows {
+        if let Message::ToolResult(result) = row {
+            result.content.push(Content::Image {
+                data: "A".repeat(250_000),
+                mime_type: "image/jpeg".into(),
+            });
+        }
+    }
+    let (id, _) = seeded_session(&rt, rows.clone());
+    for prompt in ["one", "two"] {
+        turn(&rt, id, prompt, "surface-web").await;
+    }
+    {
+        let requests = requests.0.lock().unwrap();
+        assert_eq!(requests[0].messages.len(), rows.len() + 1);
+        let start = &requests[1].messages[..rows.len() + 1];
+        assert_eq!(bytes(start), bytes(&requests[0].messages));
+    }
+    let history = serde_json::to_value(stored(&rt, id).context_history).unwrap();
+    assert_eq!(history, serde_json::json!({}));
+
+    rt.test_compact_provider = summarizer("The goal.");
+    let res = rt.compact_session(id).await.unwrap();
+    assert!(res.ok && res.elided_messages > 0, "{}", res.stderr);
+}
+
+/// After a restart the daemon asks for the rest of a turn. That is not the user's
+/// request, unless it holds the only copy of it.
+#[tokio::test]
+async fn a_continuation_does_not_pass_for_the_latest_request() {
+    let continued = |quoted: &str| format!("[TUI] {CONTINUATION_MARKER}\n{quoted}\nPort");
+    let excerpt = continued("The request below is an excerpt.");
+    let in_full = continued(CONTINUATION_IN_FULL);
+    let request = "[TUI] Port the parser.\nKeep the tests.";
+    for (continuation, latest) in [(&excerpt, request), (&in_full, in_full.as_str())] {
+        for compact in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = chat(dir.path(), &Arc::default(), 200_000);
+            let mut rows = vec![
+                Message::user_text(request),
+                Message::user_text(continuation.as_str()),
+            ];
+            rows.extend(rounds(150, 4));
+            let (id, _) = seeded_session(&rt, rows);
+            if compact {
+                rt.test_compact_provider = summarizer("The goal.");
+                let res = rt.compact_session(id).await.unwrap();
+                assert!(res.ok, "{}", res.stderr);
+            } else {
+                turn(&rt, id, "go on", "tui").await;
+            }
+            assert_eq!(first_sent(&rt, id)[1], latest, "compact: {compact}");
+        }
+    }
+}
+
+/// An earlier version deleted what its summary stands for, so a step that hides
+/// that summary repeats it.
+#[tokio::test]
+async fn a_step_keeps_the_summary_of_an_earlier_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = chat(dir.path(), &Arc::default(), 200_000);
+    let mut rows = vec![
+        Message::user_text(COMPACTED_NOTICE),
+        Message::Assistant(scripted_assistant("They port the parser.")),
+    ];
+    rows.extend(rounds(150, 4));
+    let (id, _) = seeded_session(&rt, rows);
+    turn(&rt, id, "go on", "tui").await;
+    let first = first_sent(&rt, id);
+    assert!(first[0].ends_with("A model wrote the summary below."));
+    assert_eq!(first[1..], ["\n\nSummary:\nThey port the parser."]);
 }
 
 /// A restart in the middle of a turn of a long chat: the row of the request, the

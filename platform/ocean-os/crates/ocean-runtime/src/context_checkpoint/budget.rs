@@ -3,8 +3,8 @@
 //! each one changes the start of the request, and so costs the provider's cache
 //! of it.
 
-use super::{ContextHistory, ProjectedHistory};
-use crate::agent_loop::{estimate_with_images, prompt_and_tools_estimate};
+use super::{summary_of_deleted_rows, ContextHistory, ProjectedHistory};
+use crate::agent_loop::{estimate_for, prompt_and_tools_estimate, prompt_room};
 use crate::types::AgentConfig;
 use ocean_protocol::{Message, Model};
 
@@ -37,31 +37,36 @@ pub struct HideStep {
 impl ContextHistory {
     /// Hide the oldest messages of a session that starts a turn over the budget
     /// of its model, down to a third of that budget. `sent` holds the `saved`
-    /// rows as this model is sent them. A checkpoint lasts one run, so none can
-    /// be open here.
+    /// rows as this model is sent them, and `is_request` tells what a person
+    /// wrote. A checkpoint lasts one run, so none can be open here.
     pub fn hide_oldest(
         &mut self,
         saved: &[Message],
         sent: &[Message],
         config: &AgentConfig,
+        is_request: impl Fn(&Message) -> bool,
     ) -> Option<HideStep> {
-        let budget = context_budget(&config.model)?;
+        let model = &config.model;
+        let budget = context_budget(model)?;
         let view = self.project_with(sent, |index| sent[index].clone());
         let costs: Vec<_> = view
             .messages
             .iter()
-            .map(|message| estimate(message, &config.model))
+            .map(|message| estimate_for(message, model))
             .collect();
         let fixed = prompt_and_tools_estimate(config);
+        let estimated = costs.iter().sum::<usize>();
         let tokens_before = self
             .measured_tokens(&view, &costs)
-            .unwrap_or_else(|| fixed + costs.iter().sum::<usize>());
-        if tokens_before <= budget {
+            .unwrap_or(fixed + estimated);
+        // The request trim goes by the estimate alone, which runs high on
+        // pictures. What it would drop without a word is hidden here instead.
+        let trimmed = fixed + estimated > prompt_room(model.context_window, model.max_tokens);
+        if tokens_before <= budget && !trimmed {
             return None;
         }
 
-        let estimated = costs.iter().sum::<usize>().max(1);
-        let density = tokens_before.saturating_sub(fixed) as f64 / estimated as f64;
+        let density = tokens_before.saturating_sub(fixed) as f64 / estimated.max(1) as f64;
         let third = (budget as f64 / 3.0 / density.clamp(1.0, MAX_DENSITY)) as usize;
         let mut prefix = costs.len().saturating_sub(1);
         let mut kept = costs.last().copied().unwrap_or_default();
@@ -79,8 +84,12 @@ impl ContextHistory {
             return None;
         }
 
-        let request = view.request_before(saved, prefix, budget);
-        let summary = self.summary_text().unwrap_or_default().to_owned();
+        let request = view.request_before(saved, prefix, budget, is_request);
+        let summary = match self.compaction {
+            Some(_) => self.summary_text(),
+            None => summary_of_deleted_rows(saved),
+        };
+        let summary = summary.unwrap_or_default().to_owned();
         let below = if summary.is_empty() {
             ""
         } else {
@@ -133,13 +142,10 @@ impl ContextHistory {
     }
 }
 
-fn estimate(message: &Message, model: &Model) -> usize {
-    estimate_with_images(message, model.supports_images, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context_checkpoint::{is_operator_input, COMPACTED_NOTICE};
     use ocean_protocol::{AssistantMessage, Content, StopReason, ToolResultMessage, Usage};
     use serde_json::json;
 
@@ -195,6 +201,15 @@ mod tests {
         (0..count).flat_map(|id| tool_round(id, 0, 950))
     }
 
+    /// The step at the start of a turn of `rows`.
+    fn hide(
+        history: &mut ContextHistory,
+        rows: &[Message],
+        config: &AgentConfig,
+    ) -> Option<HideStep> {
+        history.hide_oldest(rows, rows, config, is_operator_input)
+    }
+
     fn text(message: &Message) -> String {
         let Message::User { content, .. } = message else {
             panic!("expected a user message: {message:?}");
@@ -227,7 +242,7 @@ mod tests {
         rows.push(Message::runtime_note("a note is not a request"));
         rows.push(Message::user_text("continue"));
         let mut history = ContextHistory::default();
-        let step = history.hide_oldest(&rows, &rows, &config()).unwrap();
+        let step = hide(&mut history, &rows, &config()).unwrap();
         assert_eq!(step.budget, 90_000);
         assert!(step.tokens_before > 90_000);
 
@@ -242,7 +257,10 @@ mod tests {
             )
         );
         assert!(matches!(view[1], Message::Assistant(_)), "a whole round");
-        let left: usize = view.iter().map(|row| estimate(row, &config().model)).sum();
+        let left: usize = view
+            .iter()
+            .map(|row| estimate_for(row, &config().model))
+            .sum();
         assert!((25_000..=31_000).contains(&left), "{left}");
 
         // The next turn failed before an answer, so nothing new was measured.
@@ -253,7 +271,7 @@ mod tests {
             Message::user_text("and now?"),
         ] {
             rows.push(next);
-            assert!(history.hide_oldest(&rows, &rows, &config()).is_none());
+            assert!(hide(&mut history, &rows, &config()).is_none());
             assert_eq!(json!(history.project(&rows)[..view.len()]), json!(view));
         }
     }
@@ -266,7 +284,7 @@ mod tests {
         let hides = |last: Message| {
             let rows = [&rows[..], &[last, ask.clone()]].concat();
             let mut history = ContextHistory::default();
-            let step = history.hide_oldest(&rows, &rows, &config());
+            let step = hide(&mut history, &rows, &config());
             step.map(|step| (step.tokens_before / 1_000, step.hidden_messages))
         };
         assert_eq!(hides(said("ok", 0)), None, "about 50,000 estimated");
@@ -291,7 +309,7 @@ mod tests {
         rows.extend([said("ok", 200_000), Message::user_text("go on")]);
         let mut history = ContextHistory::default();
         history.compact(rows.len(), 81, |_| "[hidden]".into(), None, "The goal.");
-        assert!(history.hide_oldest(&rows, &rows, &config()).is_none());
+        assert!(hide(&mut history, &rows, &config()).is_none());
     }
 
     #[test]
@@ -309,7 +327,7 @@ mod tests {
                 rows.push(Message::user_text(request));
                 rows.extend(rounds(100));
                 rows.push(Message::user_text("continue"));
-                history.hide_oldest(&rows, &rows, &config()).unwrap();
+                hide(&mut history, &rows, &config()).unwrap();
                 let first = text(&history.project(&rows)[0]);
                 let (heading, rest) = first.split_once("\n\n").unwrap();
                 assert!(heading.ends_with("A model wrote the summary below."));
@@ -323,17 +341,109 @@ mod tests {
     }
 
     #[test]
+    fn a_step_carries_the_summary_of_rows_that_an_earlier_version_deleted() {
+        let mut rows = vec![
+            Message::user_text(COMPACTED_NOTICE),
+            said("The goal.", 0),
+            Message::user_text("Port the parser."),
+        ];
+        rows.extend(rounds(100));
+        rows.push(Message::user_text("continue"));
+        let mut history = ContextHistory::default();
+        hide(&mut history, &rows, &config()).unwrap();
+        let first = text(&history.project(&rows)[0]);
+        let (heading, rest) = first.split_once("\n\n").unwrap();
+        assert!(heading.ends_with("A model wrote the summary below."));
+        assert_eq!(
+            rest,
+            "Latest request, word for word:\nPort the parser.\n\nSummary:\nThe goal."
+        );
+    }
+
+    #[test]
+    fn the_prompt_and_the_tools_count_where_nothing_was_measured() {
+        let mut rows = vec![Message::user_text("start")];
+        rows.extend(rounds(85));
+        let config = config();
+        let spent: usize = rows
+            .iter()
+            .map(|row| estimate_for(row, &config.model))
+            .sum();
+        let over = 90_001 - spent;
+        let hides = |config: &AgentConfig| {
+            hide(&mut ContextHistory::default(), &rows, config).map(|step| step.tokens_before)
+        };
+        assert_eq!(hides(&config), None);
+        let mut long_prompt = config.clone();
+        long_prompt.system_prompt = "z".repeat(over * 4);
+        assert!(hides(&long_prompt).unwrap() > 90_000);
+        let tools: Vec<_> = (0..=over / 50)
+            .map(|_| std::sync::Arc::new(crate::tools::component::ComponentRenderTool) as _)
+            .collect();
+        assert!(hides(&config.with_tools(tools)).unwrap() > 90_000);
+    }
+
+    #[test]
+    fn a_hidden_request_keeps_its_picture() {
+        let asked = vec![
+            Content::text("Make it look like this."),
+            Content::Image {
+                data: "i".repeat(300_000),
+                mime_type: "image/png".into(),
+            },
+        ];
+        let mut rows = vec![Message::User {
+            content: asked.clone(),
+            timestamp: 0,
+        }];
+        rows.extend(rounds(100));
+        rows.push(Message::user_text("continue"));
+        let mut history = ContextHistory::default();
+        hide(&mut history, &rows, &config()).unwrap();
+        let view = history.project(&rows);
+        let Message::User { content, .. } = &view[0] else {
+            unreachable!()
+        };
+        assert_eq!(content[1..], asked);
+    }
+
+    /// The provider can count a picture at far less than the request trim does.
+    #[test]
+    fn a_chat_that_the_request_trim_would_cut_records_a_step() {
+        let mut config = config();
+        config.model.context_window = 200_000;
+        config.model.max_tokens = 64_000;
+        let mut rows = vec![Message::user_text("Port the parser.")];
+        rows.extend((0..40).flat_map(|id| {
+            let mut round = tool_round(id, 0, 0);
+            if let Message::ToolResult(result) = &mut round[1] {
+                result.content.push(Content::Image {
+                    data: "i".repeat(250_000),
+                    mime_type: "image/png".into(),
+                });
+            }
+            round
+        }));
+        rows.extend([said("Seen.", 60_000), Message::user_text("continue")]);
+        let mut history = ContextHistory::default();
+        let step = hide(&mut history, &rows, &config).unwrap();
+        assert!(step.tokens_before < step.budget);
+        assert!(text(&history.project(&rows)[0]).ends_with("Port the parser."));
+        assert!(hide(&mut history, &rows, &config).is_none());
+    }
+
+    #[test]
     fn a_step_that_would_free_little_is_not_taken() {
         // The newest message is most of the request.
         let mut rows: Vec<_> = rounds(10).collect();
         rows.push(Message::user_text("y".repeat(340_000)));
         let mut history = ContextHistory::default();
-        assert!(history.hide_oldest(&rows, &rows, &config()).is_none());
+        assert!(hide(&mut history, &rows, &config()).is_none());
         // So is the system prompt.
         let mut config = config();
         config.system_prompt = "z".repeat(400_000);
         let rows = [Message::user_text("hi"), said("hello", 0)];
-        assert!(history.hide_oldest(&rows, &rows, &config).is_none());
+        assert!(hide(&mut history, &rows, &config).is_none());
         assert!(!history.has_projection());
     }
 
@@ -344,7 +454,7 @@ mod tests {
         rows.extend((0..100).flat_map(|id| tool_round(id, 950, 0)));
         rows.push(Message::user_text("continue"));
         let mut history = ContextHistory::default();
-        history.hide_oldest(&rows, &rows, &config()).unwrap();
+        hide(&mut history, &rows, &config()).unwrap();
         let view = history.project(&rows);
         assert!(view.len() < 70 && matches!(view[1], Message::Assistant(_)));
     }
@@ -361,6 +471,8 @@ mod tests {
             }
         }
         let mut history = ContextHistory::default();
-        assert!(history.hide_oldest(&rows, &sent, &config()).is_none());
+        assert!(history
+            .hide_oldest(&rows, &sent, &config(), |_| true)
+            .is_none());
     }
 }

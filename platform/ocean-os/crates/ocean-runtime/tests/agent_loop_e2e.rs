@@ -2821,7 +2821,7 @@ async fn a_tight_window_keeps_the_summary_of_a_compacted_session() {
             saved.len(),
             2,
             |hidden| format!("[{hidden} hidden]"),
-            view.hidden_request(&saved, 2, 8_000),
+            view.hidden_request(&saved, 2, 8_000, |_| true),
             &"summary ".repeat(words),
         );
         let run = ocean_runtime::run_agent_with_history(&cfg, saved.clone(), None)

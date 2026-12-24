@@ -1,5 +1,7 @@
 use super::*;
 use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
+use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
+use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 use std::io::{Read, Write};
 
 mod edits;
@@ -13,11 +15,6 @@ pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
-
-/// The user row that earlier versions put, with a summary, in the place of the
-/// messages that a compaction deleted.
-pub(crate) const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
-                                           conversation that was replaced to save context.";
 
 /// Provenance of [`Session::title`].
 ///
@@ -1042,6 +1039,22 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
     }
 }
 
+/// Whether a person asked for this, as far as the latest request goes that a
+/// handover, a compaction and a hide step repeat. Advice from the runtime, the
+/// notice of an earlier compaction and the daemon's continuation of a turn are no
+/// requests, except a continuation that holds the only copy of one.
+pub(crate) fn is_request(message: &Message) -> bool {
+    let Message::User { content, .. } = message else {
+        return false;
+    };
+    let text = content.first().and_then(Content::as_text);
+    let text = text.unwrap_or_default();
+    let asked = strip_injected_turn_prep(text);
+    !message.is_runtime_note()
+        && text != COMPACTED_NOTICE
+        && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
+}
+
 /// Count user messages carrying real operator text: non-empty after the surface
 /// flag and injected turn-prep are peeled off, and not agent-injected context or
 /// the daemon's own continuation of a turn.
@@ -1054,7 +1067,7 @@ pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
         "# AGENTS.md",
         "<system",
         "Caveat:",
-        ocean_core::CONTINUATION_MARKER,
+        CONTINUATION_MARKER,
     ];
     messages
         .iter()

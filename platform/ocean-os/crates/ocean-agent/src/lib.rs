@@ -3232,7 +3232,12 @@ impl AgentRuntime {
         strip_unsent_thinking(&selection.provider, None, &mut view.messages);
         sent_history::shorten_cut_off_answers(&mut view.messages);
         let split = compact_protected_split(&view.messages, model.context_window);
-        let request = view.hidden_request(&session.messages, split, model.context_window);
+        let request = view.hidden_request(
+            &session.messages,
+            split,
+            model.context_window,
+            session::is_request,
+        );
         let replaced_tokens = view.messages[..split]
             .iter()
             .map(estimate_message_tokens)
@@ -3275,7 +3280,7 @@ impl AgentRuntime {
             "Summarize the conversation above now, following the system instructions.",
         ));
 
-        let mut ctx = Context {
+        let ctx = Context {
             system_prompt: Some(
                 "You summarize a conversation between a user and an AI agent, so that the \
                  agent can go on with the work from your summary and the newest messages. \
@@ -3304,17 +3309,15 @@ impl AgentRuntime {
             .min(COMPACT_MAX_OUTPUT_TOKENS)
             .min(model.context_window / 4)
             .max(1);
-        let source_message_count = ctx.messages.len();
-        ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
-            &ctx.messages,
-            ctx.system_prompt.as_deref().unwrap_or_default(),
-            model.context_window,
-            summary_max_tokens,
-        );
         // A summary can replace history only if the provider receives all of
         // that history. A suffix-only request (even one with some source left)
         // would silently discard unsummarized facts when the session is saved.
-        if ctx.messages.len() != source_message_count {
+        if !ocean_runtime::agent_loop::fits_context_window(
+            &ctx.messages,
+            ctx.system_prompt.as_deref().unwrap_or_default(),
+            &model,
+            summary_max_tokens,
+        ) {
             return Ok(fail(
                 "compact: complete conversation does not fit the summary input budget; history unchanged".into(),
                 &start,
@@ -4261,7 +4264,9 @@ impl AgentRuntime {
             cfg = cfg.with_thinking(level);
         }
         let context_history = session.context_history.get_or_insert_with(Default::default);
-        if let Some(step) = context_history.hide_oldest(&session.messages, &history, &cfg) {
+        let step =
+            context_history.hide_oldest(&session.messages, &history, &cfg, session::is_request);
+        if let Some(step) = step {
             tracing::info!(
                 %session_id,
                 hidden_messages = step.hidden_messages,
@@ -6950,7 +6955,7 @@ fn estimate_message_tokens(message: &Message) -> usize {
 /// them needs no model call. As the protected window slides forward, each turn
 /// may blank results that the turn before still sent, so the request changes
 /// from there on. A larger window hides rows in rare steps instead (see
-/// [`context_budget`]). The runtime's per-request `trim_to_context_window`
+/// [`context_budget`]). The runtime's trim of each request
 /// remains the hard floor beneath this.
 ///
 /// Returns how many tool results were elided this pass.

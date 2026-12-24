@@ -5,6 +5,7 @@ use ocean_core::{
     CacheTokens, ContextBreakdown, DiffFile, FileChange, LineCounts, CONTINUATION_MARKER,
 };
 use ocean_protocol::AssistantMessageEvent;
+use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 
 /// Answers each request with the next message.
 struct Answers(std::sync::Mutex<std::collections::VecDeque<AssistantMessage>>);
@@ -470,7 +471,7 @@ async fn a_compacted_session_hands_over_its_summary() {
         &rt,
         &root,
         vec![
-            Message::user_text(session::COMPACTED_NOTICE),
+            Message::user_text(COMPACTED_NOTICE),
             Message::Assistant(scripted_assistant("They chose exponential waits.")),
             Message::user_text("go on"),
         ],
@@ -482,7 +483,7 @@ async fn a_compacted_session_hands_over_its_summary() {
     let text = std::fs::read_to_string(written.path).unwrap();
     assert!(text.contains("## Summary of the earlier part\n\nThey chose exponential waits.\n"));
     assert!(text.contains("## What the user asked for\n\n> go on\n"));
-    assert!(!text.contains(session::COMPACTED_NOTICE));
+    assert!(!text.contains(COMPACTED_NOTICE));
     assert!(!text.contains("## Last answer"), "{text}");
 
     // Now the rows stay, and the summary is kept beside them.
