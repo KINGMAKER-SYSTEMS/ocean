@@ -889,6 +889,7 @@ GET    /                                  root banner (JSON route list)
 GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
+GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
@@ -1210,7 +1211,7 @@ this computer, and HTTPS certificates turned on for your network. Ocean runs
 the address:
 
 ```json
-{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "problem": null}
+{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "web_app": true, "problem": null}
 ```
 
 The certificate puts the computer's name in a public list. If something is in the
@@ -1237,26 +1238,41 @@ If the computer is signed in by tag, everyone in the network may try a code, and
 you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
+The door serves the Ocean web app itself, at `https://<address>:4783/`. So far Ocean
+does not come with the app's files. `OCEAN_WEB_DIR` names the folder that
+`trunk build --release` makes in `apps/ocean-surface` (`dist`). Ocean reads it when the
+door opens, so after a new build turn access off and on again. Without the files
+`web_app` is false: devices can connect, but there is no app to open.
+
+These files are public code, and everyone who gets to the door gets them, connected
+or not. The browser runs only Ocean's own scripts in them, and tells no other site the
+address of this computer. Therefore a TikTok or Instagram card is only a link on a
+connected device, YouTube offers a link in place of its player, and there are no maps
+or calls.
+
 Ocean keeps a list of the devices that may come in. A device joins with a
 one-time code and a yes from the owner:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
-2. The device sends the code to `POST /v1/devices/knock` at the door and shows the
-   number from the answer. `GET /v1/devices` then has it under `waiting`, without
-   the number.
+2. Open `https://<address>:4783/connect#<code>` on the device and tap Connect. Only
+   the tap uses the code up. The device shows a number, and `GET /v1/devices` has it
+   under `waiting`, without the number. On an iPhone put Ocean on the Home Screen
+   first, as the page says: the app there does not share Safari's sign-in.
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
 
+A device that is not connected gets to `/connect` from every page of the app.
+
 A connected device can read chats, rooms, projects, models, waiting approvals and
 live events, and mark a room as read. So far it can do nothing else, with or
-without `send`, and the door has no page yet that a browser could open. A device
-ends 90 days after it joined, or after 30 days without use.
+without `send`. A device ends 90 days after it joined, or after 30 days without use.
 `DELETE /v1/devices/{device}` ends it at once, with everything it has open.
 
-At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
-`connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
-browser keeps the device's secret in a cookie. It sends cookies to every port of
+The Connect page sends the code to `POST /v1/devices/knock`. At the door a device can
+ask `GET /v1/devices/self` whether it is `waiting`, `connected`, `refused` or
+`unknown`, and leave with `DELETE /v1/devices/self`. `GET /api/config` tells the web
+app its device's name and rights, and the computer's name. A browser keeps the device's secret in a cookie. It sends cookies to every port of
 the same computer name, so serve only pages that you trust from that name.
 
 The list is `devices/devices.json` in Ocean's state folder
