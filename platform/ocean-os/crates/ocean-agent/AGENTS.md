@@ -315,13 +315,14 @@ transcripts by session id.
   call: the user's requests word for word, the last answer, open tasks, the goal
   and the changed files, each with a size limit. A request whose row is gone is
   taken from `durable_turn`, and only a real compaction counts as a summary of
-  the earlier part. A runtime note and the daemon's continuation of a turn are no
-  requests. A room session is refused,
-  because a Room's words stay in the Room. Only claims that the files bear out
-  when it is written are kept, so one that fails when it is opened says that the
-  code has moved on. Verify
-  `cargo test --locked -p ocean-agent --lib session_inspect` and
-  `cargo test --locked -p ocean-agent --lib session::edits`.
+  the earlier part. A runtime note and the daemon's continuation of a turn are
+  no requests. A room session is refused, because a Room's words stay in the
+  Room. The other way round, `confine` in `room_resources.rs` refuses the
+  handovers in a contributed folder. Only claims that the files bear out when it
+  is written are kept, so one that fails when it is opened says that the code
+  has moved on. Verify `cargo test --locked -p ocean-agent --lib
+  session_inspect` and `cargo test --locked -p ocean-agent --lib
+  session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The

@@ -651,7 +651,8 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 A daemon that runs on but no longer answers does not exit, so its supervisor
 does not restart it. The daemon therefore asks itself `/health` every 30
 seconds. After four misses in a row it writes down what each of its threads is
-doing, logs an error and exits with code 75, and its supervisor starts it again.
+doing, logs an error, kills the shell commands that its turns wait for, and exits
+with code 75. Its supervisor starts it again.
 The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
 
 A round does not count if the computer slept, or if its load is above 8 per
@@ -691,6 +692,11 @@ daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
 unwind, and then exits, so a stuck turn can't hang shutdown. `TurnEnd` hooks that
 still run then get up to 5s while the daemon closes its plugins and browsers.
+
+A second signal ends the daemon at once with code 75, and so does a shutdown that
+takes too long all the same. It first kills the shell commands that its turns wait
+for, so that none of them goes on beside a second try. What a command had left
+running in the background stays.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -995,7 +1001,7 @@ GET    /v1/rooms/persistent/{key}/attachments/{attachment_id}  download attachme
 DELETE /v1/rooms/persistent/{key}/attachments/{attachment_id}  remove an attachment
 POST   /v1/rooms/maintenance/run             run a retention/orphan sweep now (operator lane)
 GET    /v1/rooms/persistent/{key}/resources   list contributed-folder grants (safe projection)
-POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision)
+POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision); their list and read tools do not open the handovers in it
 GET    /v1/rooms/persistent/{key}/resources/{resource_id}  one grant (safe projection, no local_root)
 DELETE /v1/rooms/persistent/{key}/resources/{resource_id}  revoke a grant
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/suspend  suspend a grant

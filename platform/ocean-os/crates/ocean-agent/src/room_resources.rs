@@ -312,6 +312,9 @@ pub enum ConfineRefusal {
     NotFound,
     /// Canonicalized outside the root (a symlink escape).
     Escapes,
+    /// A handover in the folder. It quotes what its owner typed in chats that
+    /// are not the Room's.
+    Handover,
 }
 
 impl ConfineRefusal {
@@ -320,6 +323,7 @@ impl ConfineRefusal {
             Self::NotRelative => "invalid_relative_path",
             Self::NotFound => "path_not_found",
             Self::Escapes => "path_escapes_root",
+            Self::Handover => "handover_is_private",
         }
     }
 }
@@ -352,7 +356,24 @@ pub fn confine(canonical_root: &Path, relative: &str) -> Result<PathBuf, Confine
     if resolved != canonical_root && !resolved.starts_with(canonical_root) {
         return Err(ConfineRefusal::Escapes);
     }
+    // An owner who contributes the handovers themselves means to share them.
+    if holds_handovers(&resolved) && !holds_handovers(canonical_root) {
+        return Err(ConfineRefusal::Handover);
+    }
     Ok(resolved)
+}
+
+/// Whether `path` is a folder where `/handoff` writes, or lies in one. A file
+/// system can take names in another case for the same.
+fn holds_handovers(path: &Path) -> bool {
+    let folder = ocean_context::store::default_dir(Path::new(""));
+    let folder: Vec<_> = folder.iter().collect();
+    let parts: Vec<_> = path.iter().collect();
+    parts.windows(folder.len()).any(|part| {
+        part.iter()
+            .zip(&folder)
+            .all(|(part, name)| part.eq_ignore_ascii_case(name))
+    })
 }
 
 type IoFailure = (&'static str, Option<String>);
@@ -1060,6 +1081,33 @@ mod tests {
             confine(&root, "sub/escape.txt"),
             Err(ConfineRefusal::Escapes)
         );
+    }
+
+    #[test]
+    fn confine_refuses_handovers_unless_they_are_what_was_contributed() {
+        let (_guard, root) = confine_fixture();
+        let handovers = root.join("project/.ocean/handoffs");
+        std::fs::create_dir_all(&handovers).unwrap();
+        std::fs::write(handovers.join("a.handoff.md"), "private words").unwrap();
+        std::fs::write(root.join("project/.ocean/AGENTS.md"), "rules").unwrap();
+
+        let refused = Err(ConfineRefusal::Handover);
+        for path in [
+            "project/.ocean/handoffs",
+            "project/.ocean/handoffs/a.handoff.md",
+        ] {
+            assert_eq!(confine(&root, path), refused, "{path}");
+        }
+        assert_eq!(confine(&root.join("project/.ocean"), "handoffs"), refused);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&handovers, root.join("notes")).unwrap();
+            assert_eq!(confine(&root, "notes/a.handoff.md"), refused);
+        }
+        assert!(holds_handovers(Path::new("/work/.Ocean/Handoffs/a.md")));
+
+        assert!(confine(&root, "project/.ocean/AGENTS.md").is_ok());
+        assert!(confine(&handovers, "a.handoff.md").is_ok());
     }
 
     #[test]

@@ -1037,6 +1037,8 @@ target.
   supervisor that does not confirm this process and its restart, three restarts
   within an hour, or a report that cannot be saved. `/health` must never wait
   without a limit or panic, because a missing answer now ends the daemon.
+  Nothing drops the turns then, nor in `force_exit`, so both kill the commands
+  that turns wait for.
   Verify all three with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
   and `cargo test --locked -p ocean-daemon --test daemon_log`.

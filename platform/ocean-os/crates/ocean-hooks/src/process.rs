@@ -119,8 +119,10 @@ pub(crate) async fn run(
         ended
     };
     let Ok((status, _)) = ended else {
-        drop(group);
+        // The program first, or it goes on without what it had started. Once it
+        // is reaped, too, the group can become empty.
         child.kill().await.context("stop timed-out hook")?;
+        drop(group);
         anyhow::bail!("timed out after {}s", limit.as_secs());
     };
     if !limited {
@@ -155,10 +157,15 @@ impl Drop for Group {
         let _ = self.0; // `kill_on_drop` ends the program alone.
         #[cfg(unix)]
         if let Some(group) = self.0.and_then(|id| i32::try_from(id).ok()) {
-            // SAFETY: kill only takes numbers. The group is the one that
-            // `process_group(0)` made for our child; ESRCH says it is gone.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
+            // Again until the group is gone, because macOS misses a process that
+            // starts at the same moment. This blocks for 0.1 seconds at most.
+            for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
+                std::thread::sleep(Duration::from_millis(pause));
+                // SAFETY: kill only takes numbers. The group is the one that
+                // `process_group(0)` made for our child.
+                if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+                    break;
+                }
             }
         }
     }

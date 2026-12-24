@@ -261,20 +261,44 @@ struct ProcessTreeGuard {
     leader: Option<i32>,
 }
 
+/// The leaders of the commands that turns wait for at this moment.
+#[cfg(unix)]
+static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// Kill every command that a turn waits for. This is for a daemon that is about
+/// to end without dropping its turns: the next one takes them for interrupted,
+/// and a command must not go on beside a second try. What a command has left in
+/// the background goes on.
+pub fn kill_running_commands() {
+    #[cfg(unix)]
+    {
+        let running = std::mem::take(&mut *lock(&RUNNING));
+        for leader in running {
+            drop(ProcessTreeGuard {
+                leader: Some(leader),
+            });
+        }
+    }
+}
+
 impl ProcessTreeGuard {
     fn new(pid: Option<u32>) -> Self {
         #[cfg(not(unix))]
         let _ = pid;
+        #[cfg(unix)]
+        let leader = pid.and_then(|pid| i32::try_from(pid).ok());
+        #[cfg(unix)]
+        lock(&RUNNING).extend(leader);
         Self {
             #[cfg(unix)]
-            leader: pid.and_then(|pid| i32::try_from(pid).ok()),
+            leader,
         }
     }
 
     fn disarm(&mut self) {
         #[cfg(unix)]
-        {
-            self.leader = None;
+        if let Some(leader) = self.leader.take() {
+            lock(&RUNNING).retain(|running| *running != leader);
         }
     }
 
@@ -414,6 +438,7 @@ impl ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         self.kill();
+        self.disarm();
     }
 }
 
@@ -655,8 +680,8 @@ impl Capture {
     }
 }
 
-fn lock(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
-    capture.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn read_capped(stream: impl AsyncRead + Unpin, cap: usize) -> Capture {
