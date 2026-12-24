@@ -1206,7 +1206,12 @@ joined, or after 30 days without use. `DELETE /v1/devices/{device}` ends it at o
 
 Removing it does not take back an approval that was used, text that it added to a
 turn somebody else started, or its messages in rooms: agents that already answer
-those go on.
+those go on. So do helpers that one of its turns started, and programs that a turn
+left running in the background.
+
+A request that is still on its way in then gets `401` with
+`"error": "device_not_connected"`. When the door closes or Ocean stops, it gets
+`503` with `"error": "door_closed"`: the device is still in the list.
 
 At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
 `connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
