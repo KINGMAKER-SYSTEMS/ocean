@@ -161,11 +161,13 @@ jobs:
         with:
           tool: cargo-deny@0.19.0
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Check the feature that no default build compiles
         run: cargo check --locked -p ocean-daemon --features legacy-chromium
-      - name: Licenses, bans and sources
-        run: cargo deny check bans licenses sources
+      # A new advisory appears without any commit, and would stop every pull
+      # request at once. So main alone checks for them.
+      - name: Dependency policy
+        run: cargo deny check ${{ github.event_name == 'pull_request' && 'bans licenses sources' || '' }}
 
   # Surface's native tests read the daemon's source (event names, browser keys,
   # room fixtures), so a change on either side runs them.

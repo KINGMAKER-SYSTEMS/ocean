@@ -96,7 +96,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
   | `daemon` | Linux | Ocean | builds the five programs by name, tests ocean-daemon |
   | `packages` | Linux | Ocean | tests every other package of the workspace |
   | `mac-daemon` | macOS | Ocean | tests ocean-daemon, ocean-runtime, ocean-hands and both Swift integrations |
-  | `lint` | Linux | Ocean | Clippy, licenses, bans and sources, the feature `legacy-chromium` |
+  | `lint` | Linux | Ocean | Clippy with denied warnings, `cargo deny`, the feature `legacy-chromium` |
   | `surface-linux` | Linux | either | tests the web client and the proxy, builds the Chrome and VSCode extensions |
   | `surface` | macOS | Surface | web bundle, proxy and desktop app |
   | `build-ocean`, `build-surface` | Linux | always | the required checks `Build Ocean` and `Build Surface` |
@@ -111,8 +111,11 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - Each commit on main keeps its own run. Elsewhere a newer push cancels the run
   before it.
 - Only main saves build caches. A pull request restores them.
-- `lint` still lets Clippy's warnings and `cargo deny`'s advisories pass, because
-  there are findings to repair first. Clippy's errors fail it.
+- `lint` fails on every Clippy warning. Repair the finding, or put a narrow
+  `#[allow]` with its reason on the item. `cargo deny` checks licenses, bans and
+  sources everywhere, and advisories on main and in manual runs: a new advisory
+  appears without any commit. A red main then says what to update;
+  `platform/ocean-os/deny.toml` holds the exceptions and why.
 - Surface's native tests read the daemon's source (event names, browser keys,
   room fixtures), so `surface-linux` runs for a change on either side.
 - No suite filters or skips a test, and a failure does not hide the next one

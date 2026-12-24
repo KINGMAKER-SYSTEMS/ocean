@@ -1089,9 +1089,8 @@ cargo xtask ci --compatibility
 cargo +1.88.0 xtask ci --msrv
 ```
 
-CI runs supported-feature/release checks on macOS and Ubuntu, a pinned Rust 1.88
-lane on Ubuntu, and `cargo-deny` separately. A local run does not replace those
-hosted lanes.
+A pull request runs the checks of `cargo xtask ci` in parallel jobs; the
+compatibility and MSRV commands run only locally.
 
 ## Recovery rules
 

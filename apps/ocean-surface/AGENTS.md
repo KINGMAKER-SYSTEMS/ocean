@@ -79,8 +79,7 @@ repository-root `.github/workflows/ci.yml`. A Linux job tests `ocean-surface-ui`
 and `ocean-surface-proxy` and builds and tests the Chrome and VSCode extensions,
 also for daemon changes, because those tests read the daemon's source. A macOS
 job builds the web bundle, tests the proxy, and builds and tests `ocean-tauri`.
-CI does not run Clippy here. This component's `.github/workflows/ci.yml` is historical
-standalone-repository configuration; GitHub does not load nested workflows.
+CI does not run Clippy here. GitHub does not load workflows from this folder.
 Run the relevant local checks documented below for the actual change.
 
 ## Platform Contract (binding — web + desktop + mobile)

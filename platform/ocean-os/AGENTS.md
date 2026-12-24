@@ -116,13 +116,12 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 
 - A pull request needs `Build Ocean` and `Build Surface`. They are green only when every job of the root `.github/workflows/ci.yml` that the change can affect passed: rustfmt, docs-check, script tests, Clippy, `cargo deny` and the tests of every package.
 - Run relevant local checks for the actual change. `cargo xtask ci` remains an optional broad developer sweep, not a universal merge prerequisite.
-- `cargo xtask ci --dry-run` prints the portable command manifest plus omitted CI-only matrix/setup lanes without executing them.
+- `cargo xtask ci --dry-run` prints the commands without executing them.
 - Fresh reviewer acknowledgement is required for feature, logic, security, protocol, or architecture changes.
 
-The component-local `.github/workflows/ci.yml` is historical standalone-repository
-configuration, not an active gate: GitHub does not load nested workflows.
-The monorepo root `.github/` owns automatic CI. The MSRV and compatibility
-matrices stay local tools, not merge requirements.
+The monorepo root `.github/` owns automatic CI; GitHub does not load workflows
+from this folder. The MSRV and compatibility matrices stay local tools, not merge
+requirements.
 
 ## Child devlog Index
 
@@ -132,5 +131,5 @@ matrices stay local tools, not merge requirements.
 - `integrations/` — distributable adapters for external host extension surfaces → `integrations/AGENTS.md`
 - `deploy/` — launchd and systemd templates (daemon, updater, local Whisper STT), plus the daemon launcher → `ops/README.md`
 - `ops/` — cross-platform daemon updater/timer installation, daemon and TUI operations, local Whisper STT installation, local model configuration, teammate onboarding, offline coding-agent evaluation, automatic patch releases, and the browser pool runtime, lease model and HTTP lease API → `ops/README.md`
-- `packaging/` — team distribution: npm wrapper package publishing prebuilt `ocean` + `ocean-daemon` binaries via the active monorepo stable-tag workflow at `../../.github/workflows/release.yml`; the nested `.github/workflows/release.yml` remains for the original-repository migration → `packaging/AGENTS.md`
+- `packaging/` — team distribution: npm wrapper package publishing prebuilt `ocean` + `ocean-daemon` binaries via the active monorepo stable-tag workflow at `../../.github/workflows/release.yml` → `packaging/AGENTS.md`
 - `plugins/` — distributable permission-gated Ocean subprocess tool plugins → `plugins/AGENTS.md`

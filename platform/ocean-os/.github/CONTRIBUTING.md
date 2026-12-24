@@ -63,18 +63,16 @@ cargo xtask ci
 
 This local developer command runs docs/index integrity, workspace build/test,
 all-target Clippy with denied warnings, format, and `cargo deny check`.
-Use `cargo xtask ci --dry-run` to inspect its command manifest and historical
-CI-only lanes. Run `cargo xtask ci --compatibility` locally for relevant
-feature/build changes, or `cargo +1.88.0 xtask ci --msrv` for MSRV changes.
+Use `cargo xtask ci --dry-run` to inspect its command manifest. Run
+`cargo xtask ci --compatibility` locally for relevant feature/build changes, or
+`cargo +1.88.0 xtask ci --msrv` for MSRV changes.
 
 A pull request needs the checks `Build Ocean` and `Build Surface`, owned by the
 repository-root `.github/workflows/ci.yml`. They are green when every job the
 change can affect passed: formatting, documentation, script tests, Clippy,
 `cargo deny` and the tests of every package. The compatibility and MSRV matrices
-stay local. The component-local
-`.github/workflows/ci.yml` is a historical standalone-repository config; GitHub
-does not load nested workflows. Run the relevant local checks for your change;
-the broad sweep above is not a universal merge prerequisite.
+stay local. Run the relevant local checks for your change; the broad sweep above
+is not a universal merge prerequisite.
 
 ## Review
 
