@@ -1,0 +1,512 @@
+//! The door for connected devices: a port of its own that this computer's
+//! Tailscale leads to. It is closed until the owner opens it.
+//!
+//! A request passes two checks. [`from_this_person`] is about the network: it
+//! was sent to this computer's address by someone signed in as the owner.
+//! [`connected`] is about the device: it is in the list and asks for something
+//! in [`RULES`]. Only then does a handler see it, without the headers that mean
+//! something on the owner's port.
+//!
+//! A program on this computer can call this port too and write any header. It
+//! can also use the owner's port, so the door does not try to stop it.
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    future::IntoFuture as _,
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, HttpBody as _},
+    extract::{MatchedPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, Method},
+    middleware::{from_fn_with_state, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    list::{write_private, LIFE},
+    routes::fields,
+    tailnet::{Computer, Problem, Tailnet},
+    DeviceCaller, Devices, Standing,
+};
+use crate::{
+    room_agent_authority::ApiError, room_operator::OPERATOR_HEADER, stream_until, AppState,
+};
+
+/// On this computer and on the private network. If it is taken the door stays
+/// closed: a phone keeps the address, and would not find another port.
+const PORT: u16 = 4783;
+
+/// A browser keeps a cookie whose name starts with `__Host-` only if it is
+/// `Secure` and belongs to this one host.
+const COOKIE: &str = "__Host-ocean-device";
+
+/// All that a connected device may ask for, as `GET /` names it. A new route is
+/// closed to devices until it is added here.
+const RULES: &[&str] = &[
+    "GET /health",
+    "GET /v1/identity",
+    "GET /v1/me",
+    "GET /v1/host",
+    "GET /v1/events",
+    "GET /v1/agent/events",
+    "GET /v1/agent/sessions",
+    "GET /v1/agent/sessions/{id}",
+    "GET /v1/agent/sessions/{id}/config",
+    "GET /v1/agent/history/search",
+    "GET /v1/sessions",
+    "GET /v1/sessions/{id}",
+    "GET /v1/sessions/{id}/sync",
+    "GET /v1/requests",
+    "GET /v1/permissions",
+    "GET /v1/settings/permissions",
+    "GET /v1/agents",
+    "GET /v1/projects",
+    "GET /v1/projects/{id}",
+    "GET /v1/model",
+    "GET /v1/models",
+    "GET /v1/rooms/inbox",
+    "GET /v1/rooms/persistent",
+    "GET /v1/rooms/persistent/{key}",
+    "GET /v1/rooms/persistent/{key}/agents",
+    "GET /v1/rooms/persistent/{key}/agents/{agent_member_id}",
+    "GET /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
+    "GET /v1/rooms/persistent/{key}/attachments",
+    "GET /v1/rooms/persistent/{key}/attachments/{attachment_id}",
+    "GET /v1/rooms/persistent/{key}/board",
+    "GET /v1/rooms/persistent/{key}/transcript",
+    "GET /v1/rooms/persistent/{key}/artifacts",
+    "GET /v1/rooms/persistent/{key}/artifacts/{artifact_id}",
+    "GET /v1/rooms/persistent/{key}/snapshot",
+    "GET /v1/rooms/persistent/{key}/runs",
+    "GET /v1/rooms/persistent/{key}/search",
+    "GET /v1/rooms/persistent/{key}/prefs",
+    "GET /v1/rooms/persistent/{key}/events",
+    "GET /v1/rooms/persistent/{key}/read-cursor",
+    "PATCH /v1/rooms/persistent/{key}/read-cursor",
+];
+
+pub(crate) struct Door {
+    port: u16,
+    /// The folder of this one Ocean. All that the user runs share the state
+    /// folder, but only the one that was told to may open the door.
+    config_dir: PathBuf,
+    tailnet: Arc<dyn Tailnet>,
+    /// Held while the door is opened or closed, so one change follows another.
+    change: tokio::sync::Mutex<()>,
+    now: Mutex<Now>,
+}
+
+#[derive(Default)]
+struct Now {
+    open: Option<Open>,
+    /// Why the door did not open at the start, or what still leads to it after
+    /// it was turned off.
+    problem: Option<Problem>,
+}
+
+struct Open {
+    computer: Computer,
+    closed: CancellationToken,
+    serving: JoinHandle<io::Result<()>>,
+}
+
+/// What `device-door.json` says, for as long as Tailscale may lead to this door.
+/// It is all that a start needs: Tailscale keeps its own settings, and may start
+/// later than Ocean.
+#[derive(Deserialize)]
+struct Saved {
+    /// This computer, as it was when the owner opened the door. None once the
+    /// owner closed it.
+    open: Option<Computer>,
+}
+
+impl Door {
+    pub(crate) fn new(config_dir: &Path, tailnet: Arc<dyn Tailnet>) -> Self {
+        Self {
+            port: PORT,
+            config_dir: config_dir.to_path_buf(),
+            tailnet,
+            change: tokio::sync::Mutex::default(),
+            now: Mutex::default(),
+        }
+    }
+
+    /// Whether devices can come in, and where.
+    pub(super) fn shown(&self) -> Value {
+        let now = self.now();
+        let computer = now.open.as_ref().map(|open| &open.computer);
+        json!({
+            "on": computer.is_some(),
+            "address": computer.map(|computer| &computer.address),
+            "sign_in": computer.and_then(|computer| computer.sign_in.as_ref()),
+            "problem": now.problem.map(|problem| {
+                let (error, message) = problem.told();
+                json!({ "error": error, "message": message })
+            }),
+        })
+    }
+
+    /// Open the door if it was open when Ocean stopped.
+    pub(crate) async fn reopen(&self, state: &AppState) {
+        let _change = self.change.lock().await;
+        let Some(computer) = self.saved().and_then(|saved| saved.open) else {
+            return;
+        };
+        match self.listen().await {
+            Ok(listener) => self.open(listener, computer, state),
+            Err(problem) => self.now().problem = Some(problem),
+        }
+    }
+
+    pub(super) async fn turn_on(&self, state: &AppState) -> Result<(), ApiError> {
+        let _change = self.change.lock().await;
+        let computer = self.tailnet.computer().await?;
+        let same = |open: &Open| open.computer == computer;
+        if self.now().open.as_ref().is_some_and(same) {
+            return Ok(self.tailnet.lead_here(self.port).await?);
+        }
+        // Under another name or sign-in it serves nobody any more.
+        self.close().await;
+        let listener = self.listen().await?;
+        // If this ends halfway, turning it off takes back what was done.
+        self.save(None)?;
+        self.tailnet.lead_here(self.port).await?;
+        self.save(Some(&computer))?;
+        self.open(listener, computer, state);
+        Ok(())
+    }
+
+    /// Close the door, now and at the next start. If Tailscale still leads to it
+    /// afterwards, the problem says why, and turning it off once more tries again.
+    pub(super) async fn turn_off(&self) -> Result<(), ApiError> {
+        let _change = self.change.lock().await;
+        let open = self.now().open.is_some();
+        if !open && self.saved().is_none() {
+            // Tailscale may lead to the door of another Ocean.
+            return Ok(());
+        }
+        let saved = self.save(None);
+        self.close().await;
+        saved?;
+        let led_away = self.tailnet.lead_away(self.port).await;
+        if led_away.is_ok() {
+            // What leads to the port later on is not from this Ocean.
+            let _ = std::fs::remove_file(self.file());
+        }
+        self.now().problem = led_away.err();
+        Ok(())
+    }
+
+    async fn listen(&self) -> Result<TcpListener, Problem> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await;
+        listener.map_err(|error| {
+            tracing::warn!(port = self.port, %error, "the door for connected devices stays closed");
+            Problem::PortTaken
+        })
+    }
+
+    fn open(&self, listener: TcpListener, computer: Computer, state: &AppState) {
+        let closed = state.shutdown.child_token();
+        let checks = Checks {
+            host: format!("{}:{}", computer.address, self.port),
+            sign_in: computer.sign_in.clone(),
+            devices: state.devices.clone(),
+            closed: closed.clone(),
+        };
+        let app = router(crate::daemon_routes(false), checks).with_state(state.clone());
+        let serving = axum::serve(listener, app)
+            .with_graceful_shutdown(closed.clone().cancelled_owned())
+            .into_future();
+        tracing::info!(address = %computer.address, "connected devices can come in");
+        *self.now() = Now {
+            open: Some(Open {
+                computer,
+                closed,
+                serving: tokio::spawn(serving),
+            }),
+            problem: None,
+        };
+    }
+
+    /// Cut every connection. The port is free again when this returns.
+    async fn close(&self) {
+        let open = self.now().open.take();
+        if let Some(open) = open {
+            open.closed.cancel();
+            // A request that is still being answered does not hold the port.
+            let _ = tokio::time::timeout(Duration::from_secs(1), open.serving).await;
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.config_dir.join("device-door.json")
+    }
+
+    /// Nothing if this Ocean left nothing in Tailscale, or the file is damaged.
+    fn saved(&self) -> Option<Saved> {
+        serde_json::from_slice(&std::fs::read(self.file()).ok()?).ok()
+    }
+
+    fn save(&self, open: Option<&Computer>) -> Result<(), ApiError> {
+        let contents = json!({ "open": open });
+        write_private(&self.config_dir, "device-door", &contents).map_err(|error| {
+            tracing::warn!(%error, "access for connected devices was not saved");
+            ApiError::internal("access_not_saved")
+                .saying("Ocean could not save this. Look at Ocean's log, then try again.")
+        })
+    }
+
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// What a request is compared with.
+#[derive(Clone)]
+struct Checks {
+    host: String,
+    /// The owner. Nobody, if this computer is signed in by tag.
+    sign_in: Option<String>,
+    devices: Arc<Devices>,
+    closed: CancellationToken,
+}
+
+/// The person who asks, as Tailscale says.
+#[derive(Clone)]
+struct SignIn(String);
+
+/// The daemon's `routes` behind the second check, beside those that a device
+/// needs before it is connected.
+fn router(routes: Router<AppState>, checks: Checks) -> Router<AppState> {
+    Router::new()
+        .route("/v1/devices/knock", post(knock))
+        .route("/v1/devices/self", get(standing).delete(leave))
+        .merge(routes.layer(from_fn_with_state(checks.clone(), connected)))
+        .layer(from_fn_with_state(checks.clone(), from_own_page))
+        .layer(from_fn_with_state(checks, from_this_person))
+}
+
+/// First check: the request came over the private network from the owner's
+/// sign-in. Tailscale writes these headers and drops those that a device sends.
+async fn from_this_person(
+    State(checks): State<Checks>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let headers = request.headers();
+    if text(headers, "host") != Some(checks.host.as_str()) {
+        return Err(ApiError::forbidden("wrong_address")
+            .saying("Use the address that Ocean shows on the computer."));
+    }
+    if headers.contains_key("tailscale-funnel-request") {
+        return Err(ApiError::forbidden("not_private")
+            .saying("Ocean answers only on your private Tailscale network."));
+    }
+    let Some(sign_in) = text(headers, "tailscale-user-login").filter(|name| !name.is_empty())
+    else {
+        return Err(ApiError::forbidden("no_sign_in").saying(
+            "Open this on the other device, signed in to Tailscale as you. The computer that \
+             Ocean runs on does not say who asks.",
+        ));
+    };
+    if checks.sign_in.as_deref().is_some_and(|own| own != sign_in) {
+        return Err(ApiError::forbidden("other_sign_in").saying(
+            "This device is signed in to Tailscale as someone else. Use the same account as on \
+             the computer that Ocean runs on.",
+        ));
+    }
+    let sign_in = SignIn(sign_in.to_string());
+    request.extensions_mut().insert(sign_in);
+    Ok(next.run(request).await)
+}
+
+/// No page of another site asks in the device's name. Other computers of the
+/// network have pages on the same site, so that is not enough either.
+async fn from_own_page(
+    State(checks): State<Checks>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let headers = request.headers();
+    let origin = headers.get(header::ORIGIN);
+    let own = origin.map_or(request.method() == Method::GET, |origin| {
+        origin.as_bytes().strip_prefix(b"https://") == Some(checks.host.as_bytes())
+    });
+    let site = headers.get("sec-fetch-site");
+    if !own || site.is_some_and(|site| site != "same-origin" && site != "none") {
+        return Err(not_allowed());
+    }
+    Ok(next.run(request).await)
+}
+
+/// Second check: a connected device asks for something in [`RULES`].
+async fn connected(
+    State(checks): State<Checks>,
+    Extension(sign_in): Extension<SignIn>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let caller = caller(&checks.devices, request.headers(), &sign_in)?;
+    let path = request.extensions().get::<MatchedPath>();
+    let allowed = path.is_some_and(|path| {
+        let asked = (request.method().as_str(), path.as_str());
+        RULES.iter().any(|rule| rule.split_once(' ') == Some(asked))
+    });
+    if !allowed {
+        return Err(not_allowed());
+    }
+    let headers = request.headers_mut();
+    let private: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| is_private(name))
+        .cloned()
+        .collect();
+    for name in private {
+        headers.remove(name);
+    }
+    request.extensions_mut().insert(caller.clone());
+    let mut response = next.run(request).await;
+    // Without its length an answer that is cut would look like a whole one.
+    if let Some(length) = response.body().size_hint().exact() {
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    }
+    let over = async move {
+        tokio::select! {
+            () = checks.closed.cancelled() => {}
+            () = checks.devices.gone(&caller) => {}
+        }
+    };
+    Ok(response.map(|body| Body::from_stream(stream_until(body.into_data_stream(), over))))
+}
+
+/// On the owner's port these say who asks, or stand for the owner.
+fn is_private(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    ["cookie", "authorization", OPERATOR_HEADER].contains(&name)
+        || name.starts_with("tailscale-")
+        || name.starts_with("x-forwarded-")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Code {
+    code: String,
+}
+
+/// Send a code in. The answer is the number to show; the cookie is of use only
+/// after the owner's yes.
+async fn knock(
+    State(state): State<AppState>,
+    Extension(SignIn(sign_in)): Extension<SignIn>,
+    headers: HeaderMap,
+    body: super::routes::Body<Code>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Code { code } = fields(body)?;
+    let address = text(&headers, "x-forwarded-for").and_then(|address| address.parse().ok());
+    let address = address.ok_or_else(|| ApiError::bad_request("invalid_request"))?;
+    let agent = text(&headers, "user-agent").unwrap_or_default();
+    let label = ["iPhone", "iPad", "Android", "Mac", "Windows", "Linux"]
+        .into_iter()
+        .find(|name| agent.contains(name));
+    let label = label.unwrap_or_default();
+    let knock = state.devices.knock(&code, &sign_in, address, label)?;
+    Ok((
+        [(
+            header::SET_COOKIE,
+            cookie(&knock.secret, LIFE.num_seconds()),
+        )],
+        Json(json!({ "ok": true, "number": knock.number })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Asked {
+    /// From a new link, for a device that is in already.
+    code: Option<String>,
+}
+
+/// Tell a device how it stands, before and after it is connected.
+async fn standing(
+    State(state): State<AppState>,
+    Extension(SignIn(sign_in)): Extension<SignIn>,
+    Query(Asked { code }): Query<Asked>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let secret = secret(&headers).unwrap_or_default();
+    Json(match state.devices.standing(secret, &sign_in) {
+        Standing::Waiting => json!({ "ok": true, "state": "waiting" }),
+        Standing::Refused => json!({ "ok": true, "state": "refused" }),
+        Standing::Unknown => json!({ "ok": true, "state": "unknown" }),
+        Standing::Connected { name, send, open } => json!({
+            "ok": true,
+            "state": "connected",
+            "name": name,
+            "send": send,
+            "open": open.or_else(|| state.devices.opens(&code?)),
+        }),
+    })
+}
+
+/// A device removes itself.
+async fn leave(
+    State(state): State<AppState>,
+    Extension(sign_in): Extension<SignIn>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = caller(&state.devices, &headers, &sign_in)?;
+    state.devices.remove(&caller.id)?;
+    Ok((
+        [(header::SET_COOKIE, cookie("", 0))],
+        Json(json!({ "ok": true })),
+    ))
+}
+
+fn caller(
+    devices: &Devices,
+    headers: &HeaderMap,
+    SignIn(sign_in): &SignIn,
+) -> Result<DeviceCaller, ApiError> {
+    secret(headers)
+        .and_then(|secret| devices.check(secret, sign_in).ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized("device_not_connected")
+                .saying("This device is not connected to Ocean. Connect it with a new code.")
+        })
+}
+
+fn secret(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|cookies| cookies.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|cookie| cookie.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+fn cookie(secret: &str, seconds: i64) -> String {
+    format!("{COOKIE}={secret}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Strict")
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+fn not_allowed() -> ApiError {
+    ApiError::forbidden("not_allowed_from_device")
+        .saying("A connected device cannot do this. Do it on the computer that Ocean runs on.")
+}

@@ -14,6 +14,7 @@ use std::{
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -418,10 +419,7 @@ fn capture_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit,
         .turn_limiter
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "room_turn_capacity",
-        })
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "room_turn_capacity"))
 }
 
 pub(super) fn resolve_package(package_id: &str) -> Result<ResolvedPackage, ApiError> {
@@ -2652,48 +2650,51 @@ fn into_response(result: Result<(StatusCode, Value), ApiError>) -> (StatusCode, 
 pub(super) struct ApiError {
     status: StatusCode,
     code: &'static str,
+    message: Option<&'static str>,
 }
 
 impl ApiError {
-    pub(super) fn bad_request(code: &'static str) -> Self {
+    fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             code,
+            message: None,
         }
+    }
+
+    pub(super) fn bad_request(code: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code)
+    }
+
+    pub(super) fn unauthorized(code: &'static str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code)
     }
 
     pub(super) fn forbidden(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code,
-        }
+        Self::new(StatusCode::FORBIDDEN, code)
     }
 
     pub(super) fn not_found(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code,
-        }
+        Self::new(StatusCode::NOT_FOUND, code)
     }
 
     pub(super) fn conflict(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            code,
-        }
+        Self::new(StatusCode::CONFLICT, code)
     }
 
     pub(super) fn service_unavailable(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code,
-        }
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code)
     }
 
     pub(super) fn internal(code: &'static str) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
+    }
+
+    /// Tell the person who reads the answer what to do.
+    pub(super) fn saying(self, message: &'static str) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code,
+            message: Some(message),
+            ..self
         }
     }
 
@@ -2702,7 +2703,17 @@ impl ApiError {
     }
 
     pub(super) fn response(self) -> (StatusCode, Json<Value>) {
-        (self.status, Json(json!({"ok": false, "error": self.code})))
+        let mut body = json!({"ok": false, "error": self.code});
+        if let Some(message) = self.message {
+            body["message"] = message.into();
+        }
+        (self.status, Json(body))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.response().into_response()
     }
 }
 
@@ -2719,10 +2730,7 @@ impl From<OperatorAuthError> for ApiError {
             | OperatorAuthError::AmbientCredential
             | OperatorAuthError::ForeignOrigin => StatusCode::FORBIDDEN,
         };
-        Self {
-            status,
-            code: error.code(),
-        }
+        Self::new(status, error.code())
     }
 }
 

@@ -57,6 +57,8 @@ Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remo
 
 The daemon is a local trust boundary. Two env vars control how strict it is.
 **Both default to the safe setting** — you only set them to loosen the daemon.
+Neither changes port 4783, which leads in from your private network. It is closed
+until you open it and has checks of its own: see [Connected devices](#connected-devices).
 
 #### Permission approval modes
 
@@ -945,6 +947,15 @@ DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
+# Connected devices (X-Ocean-Operator)
+GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
+POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
+DELETE /v1/devices/codes                  end the code or the waiting request
+POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
+PATCH  /v1/devices/{device}               change { send?, name? }
+DELETE /v1/devices/{device}               remove a device
+
 # Projects (named directory-bound workspaces)
 GET    /v1/projects                       list registered projects
 POST   /v1/projects                       create a project bound to a directory
@@ -1071,6 +1082,75 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 ```
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
+
+### Connected devices
+
+Connected devices reach Ocean through a door of their own: port 4783 of this
+computer, over your private Tailscale network. The door is closed until you open
+it.
+
+`POST /v1/devices/access` with `{"on": true}` opens it. This needs Tailscale on
+this computer, and HTTPS certificates turned on for your network. Ocean runs
+`tailscale serve` for port 4783, leaves every other port alone, and answers with
+the address:
+
+```json
+{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "problem": null}
+```
+
+The certificate puts the computer's name in a public list. If something is in the
+way nothing changes, and `message` says what to do. The codes are
+`tailscale_missing`, `signed_out`, `https_off`, `needs_permission`, `port_in_use`
+and `tailscale_failed`.
+
+`{"on": false}` closes the door, cuts every connection and gives the port back.
+Ocean keeps the choice in `device-door.json` in its config directory, so an open
+door is open again after a restart. `GET /v1/devices` shows the same under `access`.
+A `problem` there says why the door did not open at the start, or why Tailscale
+still leads to a closed one; turn it on or off again to try again. While Ocean is
+stopped, devices get an error page from Tailscale. After you rename the computer
+or sign it in as someone else, turn access on again.
+
+All Oceans on this computer use the same port, so only one of them can have its door
+open. If you turn access off in an Ocean whose door was open before, devices no
+longer reach any of them: turn access on again in the one that you use. Turn
+access off in an Ocean you no longer use before you open the door in another one;
+otherwise either of them may get the port at the next start.
+
+Only a person with the same Tailscale sign-in as this computer gets to the door.
+If the computer is signed in by tag, everyone in the network may try a code, and
+you see who asks. The door keeps other computers out. It does not keep out the
+programs on this one, which can use port 4780 anyway.
+
+Ocean keeps a list of the devices that may come in. A device joins with a
+one-time code and a yes from the owner:
+
+1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
+   ten minutes. A new code ends the one before it.
+2. The device sends the code to `POST /v1/devices/knock` at the door and shows the
+   number from the answer. `GET /v1/devices` then has it under `waiting`, without
+   the number.
+3. The owner types the number that the device shows in
+   `POST /v1/devices/{device}/decision`. A wrong number ends the request.
+
+A connected device can read chats, rooms, projects, models, waiting approvals and
+live events, and mark a room as read. So far it can do nothing else, with or
+without `send`, and the door has no page yet that a browser could open. A device
+ends 90 days after it joined, or after 30 days without use.
+`DELETE /v1/devices/{device}` ends it at once, with everything it has open.
+
+At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
+`connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
+browser keeps the device's secret in a cookie. It sends cookies to every port of
+the same computer name, so serve only pages that you trust from that name.
+
+The list is `devices/devices.json` in Ocean's state folder
+(`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
+device's secret, not the secret. If the file is damaged
+(`device_list_unreadable`) or from a newer Ocean
+(`device_list_from_newer_ocean`), no device is connected, the routes that need
+the list answer 503 with that code, and Ocean does not write over the file.
+Repair it, or move it away to start with an empty list.
 
 ### Health/readiness metrics — GET /metrics
 
@@ -1386,6 +1466,7 @@ Events are Server-Sent Events carrying an `EventEnvelope` with IDs and optional 
 - `tool_ended`
 - `permission_request`
 - `permission_decision`
+- `device_change`
 - `turn_finished`
 - `cancelled`
 - `error`
