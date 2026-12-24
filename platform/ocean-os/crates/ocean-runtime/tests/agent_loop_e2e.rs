@@ -2818,6 +2818,7 @@ async fn a_tight_window_keeps_the_summary_of_a_compacted_session() {
             .context_history
             .project_with(&saved, |index| saved[index].clone());
         cfg.context_history.compact(
+            saved.len(),
             2,
             |hidden| format!("[{hidden} hidden]"),
             view.hidden_request(&saved, 2, 8_000),

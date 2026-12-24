@@ -93,9 +93,8 @@ transcripts by session id.
   `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
-  History capping remaps that checkpoint with row movement, clearing it when the
-  accepted row is removed (never matching text). Compaction moves no row.
-  Verify `cargo test --locked -p ocean-agent --lib cap_session_history` and
+  The boundary is set once, when the request is saved: rows never move.
+  Verify `cargo test --locked -p ocean-agent --lib saved_history` and
   `cargo test --locked -p ocean-agent --lib compact_session_hides_older_rows`.
   `interrupted_turn_sessions` exposes the same candidates read-only before the sweep
   settles them (the daemon's #635 restart continuation reads its identity from
@@ -128,10 +127,10 @@ transcripts by session id.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and a positive request `max_turns` takes precedence.
   Stop hooks run on capped turns, but continuations share the remaining budget
   and cannot overwrite `max_turns`. Sessions persist cumulative `model_rounds`
-  and `last_turn_model_rounds` independently of history trimming. Verify with
+  and `last_turn_model_rounds` apart from the rows. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
-  the daemon `agent_turn_max_turns` integration test covers trimmed history.
+  the daemon `agent_turn_max_turns` integration test covers a turn of more than 200 rows.
 - In `ocean.toml`, `[browser]` picks where each session's browser runs:
   `backend = "local"` (default) or `"remote"`. Local has `local_mode =
   "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
@@ -354,11 +353,25 @@ transcripts by session id.
   8 digits of the text's SHA-256) of its latest turn, and the session detail shows
   it. Verify with `cargo test --locked -p ocean-agent --lib client_`.
 - For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
-  with the original transcript under the existing session operation lease. After
-  the first successful mark or explicit compaction, the session retains original rows
-  across model/surface changes and automatic tool-result elision. Session detail and
-  search read the original rows. Verify with `cargo test --locked -p ocean-agent
-  --lib checkpoint_rewind_`.
+  with the original transcript under the existing session operation lease. Session
+  detail and search read the original rows. Verify with
+  `cargo test --locked -p ocean-agent --lib checkpoint_rewind_`.
+- A saved session is append-only, for every provider and client. `run_prompt` shapes
+  `history`, a copy for the request, and saves only `session.messages`: never write
+  a shaped row back, and never drop one. What the model reads changes in three
+  recorded ways: rows are added, a rewind, or a summary or hide step
+  (`ContextHistory`). `run_prompt` gives every session a context history, because
+  earlier versions cut sessions without one to 200 rows. On one route, a request
+  starts with the bytes of the one before until a rewind or a step: the provider's
+  cache needs that.
+  - `ContextHistory::hide_oldest` limits what is sent, at the start of a turn (see
+    `ocean-runtime`). `compact_history` blanks old tool output instead, only where
+    `context_budget` is `None` and the route is not a native CLI: small windows.
+  - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
+    that ran into its output limit.
+  - Session files are never deleted for their age unless the operator sets
+    `OCEAN_SESSION_TTL_DAYS`.
+  Verify with `cargo test --locked -p ocean-agent --lib saved_history`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
 - Hub-routed turns keep the agent loop and tools local. The relay receives
   the upstream API and base URL separately from the hub destination. The
@@ -535,7 +548,9 @@ transcripts by session id.
   reasoning items and MUST receive them back — stripping them degenerates
   gpt-5.x into malformed tool calls across tool rounds). Kimi K2.x and other
   OpenAI-compatible routes retain the existing thinking-strip boundary;
-  provider encoders still drop cross-provider thinking. Manual compaction sends
+  provider encoders still drop cross-provider thinking. A route whose encoder
+  sends none (GLM, xAI and Gemini too) is stripped here, so that saved reasoning
+  does not count as sent. Manual compaction sends
   no tools, so it strips DeepSeek thinking too: DeepSeek ignores it there, and it
   must not use up the summary budget. A turn and a compaction drop thinking that
   the encoder never sends before any size estimate: DeepSeek's at another
@@ -568,8 +583,8 @@ transcripts by session id.
   provider thinking, image bytes, and MIME metadata never enter this response.
 - `compact_session` is owned here: a one-shot no-tools model call writes a
   summary that stands for the older rows in what the model reads
-  (`ContextHistory::compact`). It never removes or changes a saved row, and a
-  compacted session is append-only from then on. The summary is one user message:
+  (`ContextHistory::compact`). It never removes or changes a saved row. The
+  summary is one user message:
   a heading that says a model wrote it, the latest real user message with its
   original blocks if that one is hidden (at most 25,000 estimated tokens or an
   eighth of the window, with a note where it was cut), then the summary text. The

@@ -26,9 +26,10 @@ pub use ocean_providers::{
     known_models, known_models_with_readiness, KnownModel, ProviderEnv, ReadyModel,
 };
 use ocean_runtime::{
-    estimate_with_images, run_agent_with_history, tools::grep::SearchEngine, AgentConfig,
-    AgentError, AgentEvent, BuiltinProvider, CapabilityProvider, CapabilityRegistry,
-    PermissionDecision, PermissionPolicy, SessionContext, SharedTool,
+    context_checkpoint::context_budget, estimate_with_images, run_agent_with_history,
+    tools::grep::SearchEngine, AgentConfig, AgentError, AgentEvent, BuiltinProvider,
+    CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy, SessionContext,
+    SharedTool,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,6 +93,7 @@ pub use room_resources::{
     RoomResourceError, RoomResourceOp, RoomResourceScope, ROOM_LIST_TOOL, ROOM_READ_TOOL,
 };
 mod rooms;
+mod sent_history;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 
 /// How long to wait for a single MCP server to connect + list its tools at
@@ -2526,10 +2528,9 @@ impl AgentRuntime {
         session::migrate_legacy_sessions(&self.config_dir);
     }
 
-    /// Prune on-disk session files older than `OCEAN_SESSION_TTL_DAYS` (default
-    /// 90; `0` disables). Run opportunistically at startup, off the hot turn
-    /// path, to bound disk growth on long-lived daemons (OCEAN-209). Returns
-    /// the number of files pruned.
+    /// Prune on-disk session files older than `OCEAN_SESSION_TTL_DAYS`, for an
+    /// operator who sets it. Without it, or at `0`, nothing is pruned. Run at
+    /// startup, off the hot turn path. Returns the number of files pruned.
     pub fn session_file_gc(&self) -> usize {
         // Read OCEAN_SESSION_TTL_DAYS once, overflow-safely, here at the edge —
         // the GC function itself takes the resolved TTL as a parameter (OCEAN-211).
@@ -3155,6 +3156,7 @@ impl AgentRuntime {
             history.project_with(&session.messages, |index| session.messages[index].clone());
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, None, &mut view.messages);
+        sent_history::shorten_cut_off_answers(&mut view.messages);
         let split = compact_protected_split(&view.messages, model.context_window);
         let request = view.hidden_request(&session.messages, split, model.context_window);
         let replaced_tokens = view.messages[..split]
@@ -3318,6 +3320,7 @@ impl AgentRuntime {
         };
 
         history.compact(
+            session.messages.len(),
             split,
             |hidden| {
                 format!(
@@ -3544,22 +3547,18 @@ impl AgentRuntime {
 
         let stdout = "OCEAN_FAKE_OK\n".to_string();
 
-        let mut messages = session.messages.clone();
         // Everything past this index is this turn's; the advisor's view reads
         // only that slice, so no earlier turn's tool calls leak in.
-        let turn_start = messages.len();
+        let turn_start = session.messages.len();
         if reuse_accepted_user {
             anyhow::ensure!(
-                matches!(messages.last(), Some(Message::User { .. })),
+                matches!(session.messages.last(), Some(Message::User { .. })),
                 "fallback session is missing its accepted user turn"
             );
         } else {
-            messages.push(Message::user_text(req.prompt));
+            session.messages.push(Message::user_text(req.prompt));
         }
-        if let Some(turn) = session.durable_turn.as_mut() {
-            turn.accepted_user_boundary.get_or_insert(messages.len());
-        }
-        session.replace_messages(messages.clone());
+        session.mark_request_accepted();
         session::save(&self.config_dir, &session)?;
         // OCEAN-127: emit the assistant text as a streaming delta, exactly like
         // the real provider path does. `run_prompt` streams the model's reply
@@ -3580,7 +3579,7 @@ impl AgentRuntime {
             });
         }
 
-        messages.push(Message::Assistant(AssistantMessage {
+        session.messages.push(Message::Assistant(AssistantMessage {
             content: vec![Content::text(stdout.trim_end())],
             api: snapshot.model.api.clone(),
             provider: snapshot.model.provider.clone(),
@@ -3598,7 +3597,7 @@ impl AgentRuntime {
                 session.ensure_title(title);
             }
         }
-        session.replace_messages(messages);
+        session.updated_ms = ocean_protocol::now_ms();
         session.model_rounds = session.model_rounds.saturating_add(1);
         session::save(&self.config_dir, &session)?;
 
@@ -3819,83 +3818,38 @@ impl AgentRuntime {
             }
         }
 
-        // Shape provider bytes without changing row ordinals. Keep this
-        // projection out of local transcripts: a temporary metadata failure
-        // can shrink the replay window for one turn.
+        // `history` is this request's copy, row for row; the saved rows are only
+        // ever added to. A session with a context history is append-only in
+        // earlier versions too.
+        let context_history = session.context_history.get_or_insert_with(Default::default);
         let mut history = session.messages.clone();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
-        // Rows that a summary stands for stay saved but are not sent. They must
-        // not count here, or a compacted chat would lose its newer tool output.
-        let sent = session
-            .context_history
-            .as_ref()
-            .map(|saved| saved.project(&history));
-        let elided = if outgrows_half(
-            sent.as_deref().unwrap_or(&history),
-            snapshot.model.context_window,
-        ) {
-            compact_history(&mut history, snapshot.model.context_window)
-        } else {
-            0
-        };
-        if elided > 0 {
-            tracing::info!(%session_id, elided, "elided old tool results in provider context");
+        sent_history::shorten_cut_off_answers(&mut history);
+        // Rows that a summary stands for are not sent. They must not count here,
+        // or a compacted chat would lose its newer tool output.
+        if !native_cli
+            && context_budget(&snapshot.model).is_none()
+            && outgrows_half(
+                &context_history.project(&history),
+                snapshot.model.context_window,
+            )
+        {
+            let elided = compact_history(&mut history, snapshot.model.context_window);
+            if elided > 0 {
+                tracing::info!(%session_id, elided, "elided old tool results in provider context");
+            }
         }
         if should_strip_assistant_thinking(&selection.provider, &selection.model) {
             strip_assistant_thinking_content(&mut history);
         }
 
-        // Keep the original prefix available until a successful mark activates
-        // append-only history. Sessions that never mark a checkpoint and are
-        // never compacted retain the row cap.
-        let preserve_original = checkpoint_tools
-            || matches!(
-                selection.provider,
-                ProviderId::Ollama
-                    | ProviderId::LlamaCpp
-                    | ProviderId::OpenAiCompatible
-                    | ProviderId::Mesh
-            );
-        let mut capped_messages = session.context_history.is_none().then(|| {
-            if preserve_original {
-                session.messages.clone()
-            } else {
-                // The strip above is for this request only: the chat keeps the
-                // reasoning for the next turn that sends it back.
-                let to_deepseek = selection.provider == ProviderId::DeepSeek;
-                let mut saved = history.clone();
-                for (row, original) in saved.iter_mut().zip(&session.messages) {
-                    let Message::Assistant(answer) = original else {
-                        continue;
-                    };
-                    if to_deepseek || answer.provider == "deepseek" {
-                        *row = original.clone();
-                    }
-                }
-                saved
-            }
-        });
-        // Keep the checkpoint in uncapped coordinates while streaming; each
-        // save projects it into the retained suffix, including orphan removal.
-        let accepted_user_boundary = session.durable_turn.as_mut().map(|turn| {
-            *turn
-                .accepted_user_boundary
-                .get_or_insert(session.messages.len())
-        });
+        session.mark_request_accepted();
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
                 tracing::info_span!("checkpoint", kind = "accepted", messages = history.len());
             let _accept = accept_span.enter();
-            if let Some(messages) = &capped_messages {
-                replace_capped_session_history(
-                    &mut session,
-                    messages.clone(),
-                    accepted_user_boundary,
-                );
-            }
-            session.updated_ms = ocean_protocol::now_ms();
             session::save(&self.config_dir, &session)?;
         }
 
@@ -4200,7 +4154,6 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.checkpoint_tools = checkpoint_tools;
-        cfg.context_history = session.context_history.clone().unwrap_or_default();
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -4211,6 +4164,21 @@ impl AgentRuntime {
         if let Some(level) = thinking_level {
             cfg = cfg.with_thinking(level);
         }
+        let context_history = session.context_history.get_or_insert_with(Default::default);
+        if let Some(step) = context_history.hide_oldest(&session.messages, &history, &cfg) {
+            tracing::info!(
+                %session_id,
+                hidden_messages = step.hidden_messages,
+                tokens_before = step.tokens_before,
+                budget = step.budget,
+                "hid the oldest messages from the model"
+            );
+            if let Err(error) = session::save(&self.config_dir, &session) {
+                project_mcp::close(project_mcp_leases).await;
+                return Err(error);
+            }
+        }
+        cfg.context_history = session.context_history.clone().unwrap_or_default();
         if native_cli {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
@@ -4392,28 +4360,13 @@ impl AgentRuntime {
                     // stock Pi's message-end durability without ever saving an
                     // orphan tool call.
                     use ocean_runtime::context_checkpoint::ContextChange;
-                    if let Some(change) = context_change {
-                        let history = session.context_history.get_or_insert_with(Default::default);
-                        if let ContextChange::Rewound(rewind) = change {
-                            history.record_rewind(rewind);
-                        }
-                        if let Some(prefix) = capped_messages.take() {
-                            session.messages = prefix;
-                            if let Some(turn) = session.durable_turn.as_mut() {
-                                turn.accepted_user_boundary = accepted_user_boundary;
-                            }
-                        }
+                    if let Some(ContextChange::Rewound(rewind)) = context_change {
+                        session
+                            .context_history
+                            .get_or_insert_with(Default::default)
+                            .record_rewind(rewind);
                     }
-                    if let Some(capped) = &mut capped_messages {
-                        capped.extend(messages);
-                        replace_capped_session_history(
-                            &mut session,
-                            capped.clone(),
-                            accepted_user_boundary,
-                        );
-                    } else {
-                        session.messages.extend(messages);
-                    }
+                    session.messages.extend(messages);
                     session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
                     let checkpoint_span =
                         tracing::info_span!("checkpoint", messages = session.messages.len());
@@ -4438,8 +4391,7 @@ impl AgentRuntime {
             // no transcript, so a fallback retry starts from the same clean
             // history with no partial/duplicated state.
             Err(e) => {
-                let mut usage_messages =
-                    capped_messages.as_deref().unwrap_or(&session.messages)[turn_start..].to_vec();
+                let mut usage_messages = session.messages[turn_start..].to_vec();
                 if let Some(usage) = native_usage {
                     usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
                         usage,
@@ -4469,13 +4421,7 @@ impl AgentRuntime {
             }
         };
         // The terminal round has already been persisted through TurnCheckpoint.
-        debug_assert_eq!(
-            capped_messages
-                .as_deref()
-                .unwrap_or(&session.messages)
-                .len(),
-            run.messages.len()
-        );
+        debug_assert_eq!(session.messages.len(), run.messages.len());
 
         if stdout.trim().is_empty() {
             stdout = last_assistant_text(&run.messages).unwrap_or_default();
@@ -4507,12 +4453,8 @@ impl AgentRuntime {
         // Bounded view of the tool calls this turn made, for the daemon's
         // post-turn advisor observer (OMP/AD01). Projected from the rows the
         // turn added to its own transcript (from `turn_start`, so no earlier
-        // turn leaks in) after the final round was checkpointed. Both forms of
-        // the turn's durable transcript carry the same tool calls.
-        let activity = match &capped_messages {
-            Some(capped) => advisor_activity::advisor_activity_view(&capped[turn_start..]),
-            None => advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
-        };
+        // turn leaks in) after the final round was checkpointed.
+        let activity = advisor_activity::advisor_activity_view(&session.messages[turn_start..]);
         debug_assert_eq!(completed_model_rounds, run.model_rounds);
         Ok((
             session.id,
@@ -6776,6 +6718,9 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
         provider,
         ProviderId::OpenAiCompatible
             | ProviderId::MiniMax
+            | ProviderId::Glm
+            | ProviderId::Xai
+            | ProviderId::Google
             | ProviderId::Ollama
             | ProviderId::LlamaCpp
             | ProviderId::Mesh
@@ -6813,14 +6758,6 @@ fn strip_assistant_thinking_content(messages: &mut [Message]) {
         }
     }
 }
-
-/// Max messages we persist per session. The agent loop trims per-send to the
-/// model's context window, but the stored transcript is reloaded in full at the
-/// start of every future turn — so without a stored cap a long-lived session
-/// reloads an ever-growing history and re-pays for it on every turn. Keep the
-/// most recent messages; this is a hard bound on session file size and reload
-/// cost, well above what any single coherent task needs.
-const MAX_SESSION_MESSAGES: usize = 200;
 
 /// Wall-clock bound on the operator-invoked `compact_session` model call — the
 /// same budget as one provider round in a real turn
@@ -6924,7 +6861,8 @@ fn estimate_message_tokens(message: &Message) -> usize {
     estimate_with_images(message, true, true)
 }
 
-/// Threshold-based, cache-stable compaction of stored session history.
+/// Blanks old tool output in the request of a model with a small window. The
+/// saved rows keep it.
 ///
 /// Trigger: estimated history tokens exceed 50% of the model's context window.
 /// Action: walk newest → oldest reserving a PROTECTED window (20% of the model
@@ -6933,14 +6871,12 @@ fn estimate_message_tokens(message: &Message) -> usize {
 /// Tool-call/result pairing is untouched (the result message stays, only its
 /// body shrinks), so the transcript remains provider-valid by construction.
 ///
-/// Why elide-only (no summarize, no drop): tool results dominate transcript
-/// tokens by an order of magnitude, eliding is deterministic (no LLM call on
-/// the turn's critical path), and idempotent — an already-elided result is
-/// tiny and skipped, so re-running compaction as the protected window slides
-/// forward only touches results that newly aged out. The messages BEFORE the
-/// newly-elided region are byte-identical across turns, which is what keeps
-/// the provider prompt-cache prefix warm. The runtime's per-request
-/// `trim_to_context_window` remains the hard floor beneath this.
+/// Tool results dominate transcript tokens by an order of magnitude, and eliding
+/// them needs no model call. As the protected window slides forward, each turn
+/// may blank results that the turn before still sent, so the request changes
+/// from there on. A larger window hides rows in rare steps instead (see
+/// [`context_budget`]). The runtime's per-request `trim_to_context_window`
+/// remains the hard floor beneath this.
 ///
 /// Returns how many tool results were elided this pass.
 fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
@@ -6989,36 +6925,6 @@ fn outgrows_half(messages: &[Message], context_window: u32) -> bool {
     tokens > context_window as usize / 2
 }
 
-fn replace_capped_session_history(
-    session: &mut session::Session,
-    messages: Vec<Message>,
-    accepted_user_boundary: Option<usize>,
-) {
-    let original_len = messages.len();
-    session.messages = cap_session_history(messages);
-    let dropped = original_len - session.messages.len();
-    if let Some(turn) = session.durable_turn.as_mut() {
-        turn.accepted_user_boundary = accepted_user_boundary
-            .and_then(|boundary| boundary.checked_sub(dropped))
-            .filter(|boundary| *boundary > 0);
-    }
-}
-
-fn cap_session_history(mut messages: Vec<Message>) -> Vec<Message> {
-    if messages.len() <= MAX_SESSION_MESSAGES {
-        return messages;
-    }
-    let drop = messages.len() - MAX_SESSION_MESSAGES;
-    messages.drain(0..drop);
-    // Don't let the kept history begin with an orphan tool-result whose
-    // originating assistant ToolCall was just dropped — a provider would reject
-    // it on the next turn's replay.
-    while matches!(messages.first(), Some(Message::ToolResult(_))) {
-        messages.remove(0);
-    }
-    messages
-}
-
 fn last_assistant_text(messages: &[Message]) -> Option<String> {
     messages.iter().rev().find_map(|message| match message {
         Message::Assistant(assistant) => {
@@ -7043,6 +6949,7 @@ mod tests {
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
+    mod saved_history;
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
@@ -8851,14 +8758,6 @@ mod tests {
             panic!("expected a user message");
         };
         assert_eq!(content.len(), 1);
-    }
-
-    #[test]
-    fn cap_session_history_is_noop_under_limit() {
-        let msgs: Vec<Message> = (0..10)
-            .map(|i| Message::user_text(format!("m{i}")))
-            .collect();
-        assert_eq!(cap_session_history(msgs).len(), 10);
     }
 
     /// One assistant tool_call + its big tool_result pair, ~`kb` KB of result.
@@ -12079,162 +11978,6 @@ done
         assert_eq!(providers.len(), 1, "broken plugin skipped, good one loaded");
 
         let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
-    fn cap_session_history_keeps_accepted_user_checkpoint_aligned() {
-        let (rt, _) = compact_runtime("cap-accepted-checkpoint", vec![]);
-        let mut messages: Vec<_> = (0..MAX_SESSION_MESSAGES)
-            .map(|_| Message::user_text("repeated ask"))
-            .collect();
-        let (id, _) = seeded_session(&rt, messages.clone());
-        let mut stored = session::load(&rt.config_dir, id).unwrap();
-        AgentRuntime::mark_turn_started(
-            &mut stored,
-            RequestId::new_v4(),
-            "latest ask",
-            None,
-            None,
-            false,
-            None,
-            None,
-        );
-        let boundary = Some(messages.len());
-        for extra in 1..=MAX_SESSION_MESSAGES {
-            messages.push(Message::Assistant(scripted_assistant("reply")));
-            replace_capped_session_history(&mut stored, messages.clone(), boundary);
-            session::save(&rt.config_dir, &stored).unwrap();
-            let detail = rt.session_detail(id).unwrap();
-            let expected = MAX_SESSION_MESSAGES - extra;
-            assert_eq!(
-                detail.durable_turn.unwrap().accepted_user_boundary,
-                (expected > 0).then_some(expected)
-            );
-            if expected > 0 {
-                assert_eq!(detail.transcript[expected - 1].role, "user");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&rt.config_dir);
-    }
-
-    #[test]
-    fn cap_session_history_keeps_most_recent_within_limit() {
-        let msgs: Vec<Message> = (0..MAX_SESSION_MESSAGES + 50)
-            .map(|i| Message::user_text(format!("m{i}")))
-            .collect();
-        let capped = cap_session_history(msgs);
-        assert!(capped.len() <= MAX_SESSION_MESSAGES);
-        // Oldest dropped, newest retained.
-        assert!(matches!(
-            capped.last(),
-            Some(Message::Assistant(_)) | Some(Message::User { .. })
-        ));
-        if let Some(Message::User { content, .. }) = capped.last() {
-            let want = format!("m{}", MAX_SESSION_MESSAGES + 50 - 1);
-            assert!(content.iter().any(|c| c.as_text() == Some(want.as_str())));
-        }
-    }
-
-    #[test]
-    fn cap_session_history_drops_leading_orphan_tool_results() {
-        use ocean_protocol::ToolResultMessage;
-        // Build an over-limit history where the trim boundary lands on a
-        // tool-result; the kept slice must not begin with one.
-        let mut msgs: Vec<Message> = Vec::new();
-        for _ in 0..MAX_SESSION_MESSAGES + 5 {
-            msgs.push(Message::user_text("u"));
-        }
-        // Force the message right after the drop boundary to be a tool result.
-        let boundary = msgs.len() - MAX_SESSION_MESSAGES;
-        msgs[boundary] = Message::ToolResult(ToolResultMessage {
-            tool_call_id: "c".into(),
-            tool_name: "bash".into(),
-            content: vec![Content::text("orphan")],
-            is_error: false,
-            timestamp: 0,
-        });
-        let capped = cap_session_history(msgs);
-        assert!(!matches!(capped.first(), Some(Message::ToolResult(_))));
-    }
-
-    // OCEAN-85: the orphan-trim drops a *run* of leading tool-results, not just
-    // one. If a turn ended mid-tool-call and the trim boundary lands inside a
-    // back-to-back batch of tool-results whose originating ToolCall was dropped,
-    // every one of them is an orphan a provider would reject on replay — the
-    // `while` loop must peel them all.
-    #[test]
-    fn cap_session_history_drops_a_run_of_leading_orphan_tool_results() {
-        use ocean_protocol::ToolResultMessage;
-        let orphan = |id: &str| {
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: id.into(),
-                tool_name: "bash".into(),
-                content: vec![Content::text("orphan")],
-                is_error: false,
-                timestamp: 0,
-            })
-        };
-
-        let mut msgs: Vec<Message> = Vec::new();
-        for _ in 0..MAX_SESSION_MESSAGES + 6 {
-            msgs.push(Message::user_text("u"));
-        }
-        // Three consecutive tool-results straddling the boundary, then real
-        // content. After trimming to MAX, the kept head begins with the run.
-        let boundary = msgs.len() - MAX_SESSION_MESSAGES;
-        msgs[boundary] = orphan("c1");
-        msgs[boundary + 1] = orphan("c2");
-        msgs[boundary + 2] = orphan("c3");
-
-        let capped = cap_session_history(msgs);
-        // The whole run is peeled — the head is NOT a tool-result...
-        assert!(
-            !matches!(capped.first(), Some(Message::ToolResult(_))),
-            "leading orphan run not fully dropped"
-        );
-        // ...and no orphan tool-result remains as the very first message.
-        assert!(matches!(capped.first(), Some(Message::User { .. })));
-    }
-
-    // OCEAN-85: trimming must not over-drop. A clean conversation that lands
-    // exactly on the cap, or just over it with no orphan at the boundary, keeps
-    // a non-tool-result head and stays within the bound.
-    #[test]
-    fn cap_session_history_keeps_clean_head_when_boundary_is_not_an_orphan() {
-        use ocean_protocol::{AssistantMessage, StopReason, Usage};
-        let assistant = || {
-            Message::Assistant(AssistantMessage {
-                content: vec![Content::text("ok")],
-                api: "fake".into(),
-                provider: "fake".into(),
-                model: "fake-ok".into(),
-                usage: Usage::default(),
-                stop_reason: StopReason::Stop,
-                error_message: None,
-                timestamp: 0,
-            })
-        };
-        // Alternating user/assistant, a few over the cap. No tool-results at all,
-        // so the boundary message is a normal turn — nothing should be peeled
-        // beyond the plain drain.
-        let mut msgs: Vec<Message> = Vec::new();
-        for i in 0..MAX_SESSION_MESSAGES + 8 {
-            if i % 2 == 0 {
-                msgs.push(Message::user_text(format!("u{i}")));
-            } else {
-                msgs.push(assistant());
-            }
-        }
-        let capped = cap_session_history(msgs);
-        assert_eq!(
-            capped.len(),
-            MAX_SESSION_MESSAGES,
-            "clean history should trim to exactly the cap, no over-drop"
-        );
-        assert!(
-            !matches!(capped.first(), Some(Message::ToolResult(_))),
-            "clean head must not be a tool-result"
-        );
     }
 
     #[test]

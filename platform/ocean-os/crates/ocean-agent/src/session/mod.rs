@@ -30,8 +30,8 @@ pub struct Session {
     #[serde(default)]
     pub config_revision: u64,
     pub messages: Vec<Message>,
-    /// Present once a session marks a checkpoint or is compacted. From then on
-    /// it retains its original rows.
+    /// What the model does not read of `messages`. Every turn adds it, because
+    /// earlier versions keep all rows only of a session that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context_history: Option<ocean_runtime::context_checkpoint::ContextHistory>,
     /// Workspace anchor — git toplevel if the cwd is inside a repo,
@@ -99,7 +99,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
     /// Cumulative provider model rounds executed across this session. Never
-    /// reduced by `MAX_SESSION_MESSAGES` history trimming or compaction.
+    /// reduced by compaction.
     #[serde(default)]
     pub model_rounds: u32,
     /// Provider model rounds executed during the most recent turn.
@@ -339,6 +339,17 @@ impl Session {
         self.git_commit = commit;
     }
 
+    /// The latest admitted turn's request is among `messages`. A turn is accepted
+    /// once, and rows never move, so the first boundary stays.
+    pub(crate) fn mark_request_accepted(&mut self) {
+        if let Some(turn) = self.durable_turn.as_mut() {
+            turn.accepted_user_boundary
+                .get_or_insert(self.messages.len());
+        }
+        self.updated_ms = ocean_protocol::now_ms();
+    }
+
+    #[cfg(test)]
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
         self.updated_ms = ocean_protocol::now_ms();
@@ -564,10 +575,10 @@ pub fn migrate_legacy_sessions(config_dir: &Path) {
     }
 }
 
-/// Env knob for the session-file TTL, in days. Default 90; `0` disables
-/// pruning entirely. Read once per GC pass.
+/// Env knob for the session-file TTL, in days. By default, and at `0`, a session
+/// is never pruned. Read once per GC pass.
 const SESSION_TTL_ENV: &str = "OCEAN_SESSION_TTL_DAYS";
-const DEFAULT_SESSION_TTL_DAYS: u64 = 90;
+const DEFAULT_SESSION_TTL_DAYS: u64 = 0;
 
 /// Resolve the session-file TTL from `OCEAN_SESSION_TTL_DAYS` into the
 /// `Option<Duration>` that [`session_file_gc`] consumes. Read ONCE here, off
@@ -575,8 +586,7 @@ const DEFAULT_SESSION_TTL_DAYS: u64 = 90;
 /// (no process-global env reads — that keeps its tests free of env races).
 ///
 /// Semantics:
-/// - unset / unparseable → default 90 days
-/// - `0` → `None` (pruning disabled)
+/// - unset / unparseable / `0` → `None` (pruning disabled)
 /// - any other `n` → `Some(n days)`
 ///
 /// Overflow safety (the OCEAN-211 bug): `days * 86_400` can overflow `u64`
@@ -619,12 +629,9 @@ pub(crate) fn ttl_from_days(days: u64) -> Option<std::time::Duration> {
 
 /// Prune on-disk session files older than the configured TTL.
 ///
-/// Background: the store caps message *count* per session
-/// (`MAX_SESSION_MESSAGES`) but never deleted old session *files*, so a
-/// long-lived daemon accumulated `sessions/<workspace>/*.json` unbounded —
-/// and [`list`] deserializes every one of them on each call, so the dir's
-/// growth slows listing too. This is distinct from OCEAN-182's in-memory
-/// per-session *lock* prune (that's the registry; this is the files).
+/// Off unless the operator sets a TTL: a chat is the user's. This is distinct
+/// from OCEAN-182's in-memory per-session *lock* prune (that's the registry;
+/// this is the files).
 ///
 /// Age signal: file **mtime** via `metadata()`, not the persisted
 /// `updated_ms`. mtime is cheaper (no read + JSON parse per file) and the
@@ -632,10 +639,10 @@ pub(crate) fn ttl_from_days(days: u64) -> Option<std::time::Duration> {
 /// faithfully. GC is opportunistic, but there's no reason to deserialize
 /// thousands of files when a stat suffices.
 ///
-/// Safety: a file whose mtime is older than the TTL (default 90d) cannot
-/// belong to an active session — an in-flight turn rewrites the file on
-/// save, refreshing its mtime — so the TTL gate alone protects live
-/// sessions. No need to consult the in-memory session/lock map.
+/// Safety: a file whose mtime is older than the TTL cannot belong to an active
+/// session — an in-flight turn rewrites the file on save, refreshing its mtime —
+/// so the TTL gate alone protects live sessions. No need to consult the
+/// in-memory session/lock map.
 ///
 /// `ttl` is the resolved age threshold (`None` = pruning disabled / never
 /// prune); the caller reads `OCEAN_SESSION_TTL_DAYS` once via [`ttl_from_env`]

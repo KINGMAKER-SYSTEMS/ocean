@@ -338,6 +338,20 @@ impl Model {
             && self.base_url.trim_end_matches('/') == "https://api.moonshot.ai/v1"
     }
 
+    /// The prompt size, in tokens, above which the whole request costs more, for
+    /// models that are priced by prompt length. Sources (read 2026-12-24):
+    /// <https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing>,
+    /// <https://developers.openai.com/api/docs/pricing> and
+    /// <https://docs.x.ai/developers/pricing>.
+    pub fn long_prompt_price_step(&self) -> Option<u32> {
+        match self.provider.as_str() {
+            "openai" if self.context_window == 1_050_000 => Some(272_000),
+            "xai" => Some(200_000),
+            _ if self.id.ends_with("haiku-5-5") => Some(100_000),
+            _ => None,
+        }
+    }
+
     /// Anthropic Claude Sonnet 5 — current Sonnet generation. Verified live
     /// against api.anthropic.com (2026-07-08): the undated id is recognized on
     /// both API-key and Claude-subscription OAuth auth.
@@ -756,6 +770,26 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde::Serialize;
     use serde_json::{json, Value};
+
+    #[test]
+    fn long_prompt_price_step_follows_the_route_and_the_model() {
+        let compat = |provider, window| {
+            Model::openai_compat(provider, "m", "http://localhost", window, 8_000)
+                .long_prompt_price_step()
+        };
+        assert_eq!(compat("openai", 1_050_000), Some(272_000));
+        assert_eq!(compat("openai", 128_000), None);
+        assert_eq!(compat("openai-codex", 1_050_000), None, "a plan");
+        assert_eq!(compat("xai", 500_000), Some(200_000));
+        assert_eq!(
+            Model::anthropic_claude_haiku_5_5().long_prompt_price_step(),
+            Some(100_000)
+        );
+        assert_eq!(
+            Model::anthropic_claude_haiku_4_5().long_prompt_price_step(),
+            None
+        );
+    }
 
     #[test]
     fn effective_retry_config_uses_global_unless_overridden() {

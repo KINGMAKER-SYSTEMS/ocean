@@ -697,6 +697,42 @@ pub async fn run_agent(
     run_agent_with_history(config, vec![initial_prompt], events).await
 }
 
+/// Whether a run declares its tools in messages (Kimi K3), and whether it lists
+/// only the essential ones and lets the model search for the rest.
+fn tool_discovery(config: &AgentConfig) -> (bool, bool) {
+    let kimi_declarations = config.model.supports_dynamic_tools() && !config.tools.is_empty();
+    let top_level_discovery = config.tool_discovery
+        && !kimi_declarations
+        && !config
+            .tools
+            .iter()
+            .any(|tool| tool.name() == DYNAMIC_SEARCH_TOOL)
+        && config.max_turns >= 3
+        && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
+            .contains(&config.tools.len())
+        && matches!(
+            config.model.api.as_str(),
+            "anthropic-messages"
+                | "openai-completions"
+                | "openai-responses"
+                | "codex-responses"
+                | "google-generative-ai"
+        );
+    (kimi_declarations, top_level_discovery)
+}
+
+/// The estimated tokens of a run's first request without its messages: the
+/// system prompt and the tools that it lists.
+pub(crate) fn prompt_and_tools_estimate(config: &AgentConfig) -> usize {
+    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
+    let tools = config
+        .tools
+        .iter()
+        .filter(|tool| !kimi_declarations && (!top_level_discovery || essential_tool(tool.name())))
+        .map(|tool| estimate_tokens_json(&crate::types::tool_def(tool.as_ref())));
+    estimate_tokens_json(&config.system_prompt) + tools.sum::<usize>()
+}
+
 /// Continue a run with an existing transcript. Use this for `pi --resume`.
 ///
 /// Instrumented as the `agent_loop` span (OCEAN-274). This — not `run_agent` —
@@ -759,21 +795,7 @@ pub async fn run_agent_with_history(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
         )));
     }
-    let kimi_declarations = config.model.supports_dynamic_tools() && !tool_defs.is_empty();
-    let top_level_discovery = config.tool_discovery
-        && !kimi_declarations
-        && !reserved_search_collision
-        && config.max_turns >= 3
-        && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
-            .contains(&tool_defs.len())
-        && matches!(
-            config.model.api.as_str(),
-            "anthropic-messages"
-                | "openai-completions"
-                | "openai-responses"
-                | "codex-responses"
-                | "google-generative-ai"
-        );
+    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
     let discovery = kimi_declarations || top_level_discovery;
     // One system prompt for the whole turn: every message comes after it, so a
     // change would cost the provider's cache of the conversation. A turn of one
@@ -983,7 +1005,7 @@ pub async fn run_agent_with_history(
         // The summary of a compacted session comes back the same way: it is all
         // the model has of the messages it stands for.
         let latest_operator_input = match &projected {
-            Some(history) => history.latest_operator_input,
+            Some(history) => history.latest_operator_input(),
             None => provider_history.iter().rposition(|message| {
                 matches!(message, Message::User { .. }) && !message.is_runtime_note()
             }),

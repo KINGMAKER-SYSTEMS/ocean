@@ -308,6 +308,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - A compaction summary (`ContextHistory::compact`) is all the model has of the
   rows it stands for. When the request trim would drop it, it comes back like the
   turn's instruction, as long as it fits a quarter of the window.
+- `ContextHistory::hide_oldest` (`context_checkpoint/budget.rs`) limits what a long
+  session sends. A turn that starts over `context_budget` hides the oldest rows in
+  one recorded step, down to a third of the budget, and the message in their place
+  repeats the latest request among them and any summary. The size is the provider's
+  own count from the newest row that was added after the last step; without one it
+  is estimated. A step that would free less than a third of the budget is not taken,
+  so steps stay rare. A checkpoint lasts one run, so none is open then. The request
+  trim stays as the last limit inside a long turn.
 - Mid-turn steering (`AgentConfig::steering`, `SteeringInbox`): at the top of
   every round after the first, the loop moves waiting messages into the
   transcript as user messages after the previous round's tool results, emits
