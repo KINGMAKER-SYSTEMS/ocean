@@ -6,6 +6,7 @@ SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
 participant retirement. One database file (`rooms.db`), one owning crate.
+Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
 
@@ -36,6 +37,10 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `rooms.db` with `synchronous=FULL`. The first final state of a row stays. Add
   columns through `PRAGMA table_info` and `ALTER TABLE ADD COLUMN`. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
+  `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
+  Ocean then refuses to start; an added table or column does not need it.
+  Opening the store never lowers the number.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
   limit. Missing preferences and legacy bodies default to unarchived.
@@ -168,6 +173,31 @@ Verify with `cargo test --locked -p ocean-store schedule_`.
 Scheduler position writes compare the enumerated binding generation and complete
 schedule, refusing stale snapshots. Removal and settings replacement share one
 transaction; top-level scheduled output still enforces the daily post cap.
+
+### Copies (`src/snapshot.rs`)
+
+`src/places.rs` says where the data and its copies are. Its list of items is all
+that a restore brings back, so a new file or database of the config folder belongs
+there, unless it holds logins or keys, opens a door or can be made again. What stays
+out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says when to copy.
+
+- A copy exists only after its final rename, and nothing changes it afterwards:
+  a file that did not change is one hard-linked file in many copies.
+- Chats are replaced by a rename, so size and time come from the open file.
+- Never open a live database with `std::fs` in the daemon's process: closing it
+  drops SQLite's locks. `metadata` is fine.
+- Of two items that need the same name in a copy, the one that the copies have
+  keeps it, and the other one is reported in every round.
+- What cannot be read keeps its last good version and is reported. What cannot be
+  written ends the round, removes `partial` and leaves the older copies.
+- `snapshot/restore.rs` puts a copy back. The rename of the folder `restore` into
+  place decides it: before that nothing has changed, and from there on every run
+  finishes the same plan while `refuse_unfinished_restore` keeps daemons and
+  copies away. It moves the present data and never deletes it. The files beside a
+  database (`-wal`) move with it.
+- `snapshot/second_disk.rs` writes to a disk that may not protect its files. A new
+  table with a credential must be added to `remove_keys` there.
+- Verify with `cargo test --locked -p ocean-store --lib snapshot`.
 
 ### Load-bearing invariants
 

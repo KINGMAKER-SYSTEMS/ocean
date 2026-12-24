@@ -36,6 +36,8 @@ partitions, schema compatibility, and ingest adapters.
   non-operator rows and restores the old single-ID schema transactionally;
   upgrading rehydrates the archive. The command requires `--offline-confirm`,
   an absolute existing regular database file, and every database user stopped.
+- `SCHEMA_VERSION` is `user_version` of `memory.sqlite`. Raise it only when an
+  older Ocean cannot read the data, because that Ocean then refuses to start.
 - Edits compare the expected revision under an immediate transaction. Legacy
   live rows start at revision 1. Edit revisions and the latest operation's
   session UUID and time live in one metadata row per edited fact. Retention
