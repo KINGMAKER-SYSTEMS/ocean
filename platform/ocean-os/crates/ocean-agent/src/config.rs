@@ -1,38 +1,32 @@
-//! Daemon configuration loaded from `<config_dir>/ocean.toml`.
+//! What the sections of `<config_dir>/ocean.toml` can say, and the rules each
+//! must meet. [`Settings`](crate::Settings) reads the file.
 //!
-//! This is the first real daemon-level config layer (until now the daemon read
-//! only `OCEAN_BIND` from the environment). Its first content is the
-//! `[[mcp.server]]` array — the list of MCP servers whose tools plug into the
-//! agent via the capability registry.
-//!
-//! The file is **optional**: if it's absent or empty, the daemon runs with
-//! built-in tools only (zero behaviour change from before this layer existed).
-//! A present-but-malformed file is a hard error at startup — better to fail
-//! loudly than silently ignore a misconfigured server.
+//! The file is optional and grows one section at a time.
 //!
 //! Secrets are never stored here. Each server lists the *names* of the env vars
 //! it needs (`env = ["LINEAR_API_KEY"]`); the values are resolved from the
 //! daemon's process environment (loaded from `tools.env`) at spawn time.
+//!
+//! `GET /health` shows why a section was refused, so a `validate` here never
+//! quotes a value.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{ensure, Context, Result};
 use ocean_hooks::HooksConfig;
 use ocean_mcp::McpServerConfig;
 use serde::{Deserialize, Serialize};
 
-/// Top-level daemon config. Everything is optional so the file can grow one
-/// section at a time.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// The sections of `ocean.toml` that can be used. The default allows nothing,
+/// not even what a file without a section gets: that is for
+/// [`Settings`](crate::Settings) to fill in.
+#[derive(Debug, Clone, Default)]
 pub struct DaemonConfig {
-    #[serde(default)]
     pub mcp: McpSection,
-    #[serde(default)]
     pub hooks: HooksConfig,
-    #[serde(default)]
-    pub voice: Option<VoiceSection>,
+    pub voice: VoiceSection,
     /// Named model *roles* (oh-my-pi-style indirection): a `[roles]` table
     /// mapping a symbolic role name to a concrete model alias. E.g.
     ///
@@ -49,35 +43,37 @@ pub struct DaemonConfig {
     /// default for spoken turns and call answers that pick no model themselves.
     /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
-    #[serde(default)]
     pub roles: HashMap<String, String>,
     /// Total provider round ceilings in seconds, keyed by provider or by
     /// "provider/model". Exact routes take precedence over provider defaults.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub provider_round_timeout_secs: HashMap<String, NonZeroU32>,
     /// Retry overrides keyed by provider or "provider/model". Exact routes win.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub provider_retry: HashMap<String, ProviderRetryConfig>,
     /// The `[offshore]` table: dispatch agent work to a remote Ocean daemon
-    /// (reachable over the tailnet) inside per-job git worktrees. Absent →
-    /// the offshore tool family is not registered (zero behavior change).
-    #[serde(default)]
+    /// (reachable over the tailnet) inside per-job git worktrees. `None` →
+    /// the offshore tool family is not registered.
     pub offshore: Option<OffshoreSection>,
-    /// The `[browser]` table: where sessions' browsers come from. Absent →
-    /// local, one shared visible Chrome on the persistent profile.
-    #[serde(default, skip_serializing_if = "BrowserSection::is_default")]
-    pub browser: BrowserSection,
+    /// The `[browser]` table: where sessions' browsers come from. `None` → no
+    /// browser. A file without the table gets the default one: local, one
+    /// shared visible Chrome on the persistent profile.
+    pub browser: Option<BrowserSection>,
     /// Opt-in ordered recipients for the permission-gated `web_search` tool.
-    #[serde(default)]
     pub web_search: Option<WebSearchConfig>,
     /// Operator grants for importing named compatibility sources in a workspace.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_compatibility: Vec<ProjectCompatibility>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
     /// More folders for the bash tool's delete guard to protect.
-    #[serde(default, skip_serializing_if = "DeleteGuardSection::is_default")]
     pub delete_guard: DeleteGuardSection,
+    /// `None` → the copies of the data stay on one disk.
+    pub copies: Option<CopiesSection>,
+}
+
+/// The `[copies]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiesSection {
+    /// The folder on another disk that gets the newest copy once a day.
+    pub second_disk: PathBuf,
 }
 
 /// The `[delete_guard]` table. Both lists can only add protection.
@@ -87,98 +83,19 @@ pub struct DaemonConfig {
 /// protect = ["~/important"]      # nothing inside can be deleted
 /// keep_children = ["~/projects"] # each item directly inside is kept
 /// ```
-///
-/// Reading it never fails. A mistake here must not switch off the rest of the
-/// guard or of `ocean.toml`, so invalid entries are left out and described in
-/// `problems`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(from = "toml::Value")]
+#[derive(Debug, Clone, Default)]
 pub struct DeleteGuardSection {
     /// Absolute paths, or paths that start with `~/`.
     pub protect: Vec<String>,
     pub keep_children: Vec<String>,
-    /// What was wrong, without paths: `GET /health` shows it.
-    #[serde(skip)]
-    pub problems: Vec<String>,
 }
 
-impl From<toml::Value> for DeleteGuardSection {
-    fn from(value: toml::Value) -> Self {
-        let mut section = Self::default();
-        let toml::Value::Table(table) = value else {
-            section.problems.push("delete_guard is not a table".into());
-            return section;
-        };
-        for (key, value) in table {
-            let paths = match key.as_str() {
-                "protect" => &mut section.protect,
-                "keep_children" => &mut section.keep_children,
-                _ => {
-                    let problem = "delete_guard has a setting other than protect and keep_children";
-                    section.problems.push(problem.into());
-                    continue;
-                }
-            };
-            let toml::Value::Array(entries) = value else {
-                section
-                    .problems
-                    .push(format!("delete_guard.{key} is not a list"));
-                continue;
-            };
-            for (index, entry) in entries.into_iter().enumerate() {
-                match entry {
-                    toml::Value::String(path)
-                        if Path::new(&path).is_absolute() || path.starts_with("~/") =>
-                    {
-                        paths.push(path);
-                    }
-                    _ => section.problems.push(format!(
-                        "delete_guard.{key} entry {} is not an absolute or ~/ path",
-                        index + 1
-                    )),
-                }
-            }
-        }
-        section
-    }
-}
-
-impl DeleteGuardSection {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Read only this table from `<config_dir>/ocean.toml`, so a mistake in
-    /// another section cannot take these folders' protection away.
-    pub fn load(config_dir: &Path) -> Self {
-        let table = match std::fs::read_to_string(config_dir.join("ocean.toml")) {
-            Ok(text) => text.parse::<toml::Table>().ok(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => None,
-        };
-        match table {
-            Some(mut table) => table
-                .remove("delete_guard")
-                .map(Self::from)
-                .unwrap_or_default(),
-            None => Self {
-                problems: vec![
-                    "ocean.toml could not be read, so only the built-in folders are protected"
-                        .into(),
-                ],
-                ..Self::default()
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The `[voice]` table.
+#[derive(Debug, Clone, Default)]
 pub struct VoiceSection {
-    #[serde(default)]
     pub stt: Option<VoiceSttConfig>,
-    /// Who speaks `POST /v1/voice/tts` replies. Absent → xAI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Who speaks `POST /v1/voice/tts` replies. `None` → nobody. A file without
+    /// the table gets the default one: xAI.
     pub tts: Option<VoiceTtsConfig>,
 }
 
@@ -202,6 +119,14 @@ pub struct VoiceTtsConfig {
 }
 
 impl VoiceTtsConfig {
+    /// No provider, for a table that cannot be used.
+    pub fn nobody() -> Self {
+        Self {
+            providers: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
     pub fn effective_providers(&self) -> Vec<&str> {
         match (&self.providers, &self.local_url) {
             (Some(providers), _) => providers.iter().map(String::as_str).collect(),
@@ -210,22 +135,17 @@ impl VoiceTtsConfig {
         }
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let providers = self.effective_providers();
-        anyhow::ensure!(
-            !providers.is_empty(),
-            "[voice.tts] providers must not be empty"
+        ensure!(!providers.is_empty(), "`providers` must not be empty");
+        ensure!(
+            providers.iter().all(|p| ["local", "xai"].contains(p)),
+            "`providers` can only be `local` and `xai`"
         );
-        for p in &providers {
-            anyhow::ensure!(
-                ["local", "xai"].contains(p),
-                "unknown [voice.tts] provider `{p}`"
-            );
-        }
         if providers.contains(&"local") {
-            anyhow::ensure!(
+            ensure!(
                 self.local_url.as_deref().is_some_and(is_http_base_url),
-                "[voice.tts] local_url must be an absolute HTTP(S) URL with a host"
+                "`local_url` must be an absolute HTTP(S) URL with a host"
             );
         }
         Ok(())
@@ -307,37 +227,33 @@ impl VoiceSttConfig {
             self.providers.iter().map(String::as_str).collect()
         }
     }
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.providers_present() || !self.providers.is_empty(),
-            "[voice.stt] providers must not be empty"
-        );
-        for p in &self.providers {
-            anyhow::ensure!(
-                ["local", "xai", "openai"].contains(&p.as_str()),
-                "unknown [voice.stt] provider `{p}`"
-            );
-        }
-        anyhow::ensure!(
-            ["openai", "whispercpp"].contains(&self.local_kind.as_str()),
-            "unknown [voice.stt] local_kind `{}`",
-            self.local_kind
-        );
+    pub fn validate(&self) -> Result<()> {
         let providers = self.effective_providers();
+        ensure!(!providers.is_empty(), "`providers` must not be empty");
+        ensure!(
+            providers
+                .iter()
+                .all(|p| ["local", "xai", "openai"].contains(p)),
+            "`providers` can only be `local`, `xai` and `openai`"
+        );
+        ensure!(
+            ["openai", "whispercpp"].contains(&self.local_kind.as_str()),
+            "`local_kind` must be `openai` or `whispercpp`"
+        );
         if providers.contains(&"local") {
-            anyhow::ensure!(
+            ensure!(
                 self.local_url.as_deref().is_some_and(is_http_base_url),
-                "[voice.stt] local_url must be an absolute HTTP(S) URL with a host"
+                "`local_url` must be an absolute HTTP(S) URL with a host"
             );
         }
         if providers.contains(&"openai") {
-            anyhow::ensure!(
+            ensure!(
                 self.openai_url.as_deref().is_some_and(is_http_base_url),
-                "[voice.stt] openai_url must be an absolute HTTP(S) URL with a host"
+                "`openai_url` must be an absolute HTTP(S) URL with a host"
             );
-            anyhow::ensure!(
+            ensure!(
                 self.openai_model.as_deref().is_some_and(|s| !s.is_empty()),
-                "[voice.stt] openai_model required for openai provider"
+                "the `openai` provider needs an `openai_model`"
             );
         }
         Ok(())
@@ -357,6 +273,27 @@ pub struct ProviderRetryConfig {
 pub struct ProjectCompatibility {
     pub root: PathBuf,
     pub sources: Vec<ProjectSource>,
+}
+
+impl ProjectCompatibility {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(self.root.is_absolute(), "`root` must be absolute");
+        let canonical = self
+            .root
+            .canonicalize()
+            .context("`root` cannot be resolved")?;
+        ensure!(
+            self.root.as_os_str() == canonical.as_os_str() && canonical.is_dir(),
+            "`root` must be a canonical directory"
+        );
+        ensure!(!self.sources.is_empty(), "`sources` must not be empty");
+        let mut seen = HashSet::new();
+        ensure!(
+            self.sources.iter().all(|source| seen.insert(source)),
+            "`sources` names a source twice"
+        );
+        Ok(())
+    }
 }
 
 /// Operator-owned launch approval, bound to an existing project source grant.
@@ -405,10 +342,21 @@ impl DaemonConfig {
 }
 
 /// The `[mcp]` table, holding the `[[mcp.server]]` array.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default)]
 pub struct McpSection {
-    #[serde(default)]
     pub server: Vec<McpServerConfig>,
+}
+
+/// Tools are named `mcp__<server>__<tool>`, so a server's name must not hold
+/// the separator: a server `a__b` with a tool `c` and a server `a` with a tool
+/// `b__c` would share one name.
+pub(crate) fn validate_server(server: &McpServerConfig) -> Result<()> {
+    let mut chars = server.name.chars();
+    ensure!(
+        !server.name.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "`name` can only have ASCII letters, digits and `-`"
+    );
+    Ok(())
 }
 
 const MAX_SEARCH_PROVIDERS: usize = 3;
@@ -417,6 +365,35 @@ const MAX_SEARCH_PROVIDERS: usize = 3;
 #[serde(deny_unknown_fields)]
 pub struct WebSearchConfig {
     pub providers: Vec<SearchProviderConfig>,
+}
+
+impl WebSearchConfig {
+    pub(crate) fn validate(&self, servers: &[McpServerConfig]) -> Result<()> {
+        ensure!(
+            (1..=MAX_SEARCH_PROVIDERS).contains(&self.providers.len()),
+            "`providers` must have 1 to {MAX_SEARCH_PROVIDERS} entries"
+        );
+        let (mut names, mut recipients) = (HashSet::new(), HashSet::new());
+        for provider in &self.providers {
+            ensure!(
+                valid_search_name(&provider.name) && valid_search_name(&provider.server),
+                "`name` and `server` must be 1–64 ASCII letters, digits or hyphens"
+            );
+            ensure!(
+                names.insert(&provider.name) && recipients.insert(&provider.server),
+                "every `name` and every `server` must be unique"
+            );
+            let usable = |server: &McpServerConfig| {
+                let command = server.command.as_deref().unwrap_or_default();
+                server.name == provider.server && server.enabled && !command.trim().is_empty()
+            };
+            ensure!(
+                servers.iter().any(usable),
+                "every `server` must be an enabled `[[mcp.server]]` with a command"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -545,47 +522,38 @@ impl Default for BrowserSection {
 }
 
 impl BrowserSection {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.max_sessions == 0 {
-            anyhow::bail!("[browser] max_sessions must be at least 1");
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (key, value) in [
+            ("max_sessions", self.max_sessions as u64),
+            ("idle_secs", self.idle_secs),
+            ("release_after_turn_secs", self.release_after_turn_secs),
+            ("takeover_ttl_secs", self.takeover_ttl_secs),
+        ] {
+            ensure!(value > 0, "`{key}` must be at least 1");
         }
-        if self.idle_secs == 0 {
-            anyhow::bail!("[browser] idle_secs must be at least 1");
-        }
-        if self.release_after_turn_secs == 0 {
-            anyhow::bail!("[browser] release_after_turn_secs must be at least 1");
-        }
-        if self.takeover_ttl_secs == 0 {
-            anyhow::bail!("[browser] takeover_ttl_secs must be at least 1");
-        }
-        if self.phones && self.backend != BrowserBackend::Remote {
-            anyhow::bail!("[browser] phones = true needs backend = \"remote\"");
-        }
+        ensure!(
+            !self.phones || self.backend == BrowserBackend::Remote,
+            "`phones = true` needs `backend = \"remote\"`"
+        );
         if self.backend == BrowserBackend::Remote {
             let url = self.pool_url.as_deref().unwrap_or_default();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                anyhow::bail!("[browser] backend = \"remote\" needs an http(s) pool_url");
-            }
+            ensure!(
+                url.starts_with("http://") || url.starts_with("https://"),
+                "`backend = \"remote\"` needs an http(s) `pool_url`"
+            );
         }
         if let Some(seed) = &self.seed_profile {
-            if is_everyday_chrome_profile(seed) {
-                anyhow::bail!(
-                    "[browser] seed_profile must not be an everyday Chrome profile; \
-                     copy it to a dedicated directory first"
-                );
-            }
+            ensure!(
+                !is_everyday_chrome_profile(seed),
+                "`seed_profile` must not be an everyday Chrome profile; \
+                 copy it to a dedicated directory first"
+            );
             // The remote backend sends the path to the pool, which resolves it
             // on its own host, so only a local seed must exist here.
-            if self.backend == BrowserBackend::Local && !seed.is_dir() {
-                anyhow::bail!(
-                    "[browser] seed_profile {} must be an existing directory",
-                    seed.display()
-                );
-            }
+            ensure!(
+                self.backend == BrowserBackend::Remote || seed.is_dir(),
+                "`seed_profile` must be an existing directory"
+            );
         }
         Ok(())
     }
@@ -612,8 +580,8 @@ fn is_everyday_chrome_profile(path: &Path) -> bool {
 ///
 /// ```toml
 /// [offshore]
-/// remote_url = "http://100.90.205.60:4780"
-/// ssh_host   = "smathdaddy@100.90.205.60"
+/// remote_url = "http://box.example:4780"
+/// ssh_host   = "me@box.example"
 /// # ssh_bin           = "/usr/bin/ssh"   (default)
 /// # remote_root       = "offshore"       (default; dir under the remote $HOME)
 /// # turn_timeout_secs = 900              (default; dispatch is synchronous)
@@ -662,148 +630,15 @@ impl OffshoreSection {
         self.turn_timeout_secs.unwrap_or(900)
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
-        if !(self.remote_url.starts_with("http://") || self.remote_url.starts_with("https://")) {
-            anyhow::bail!(
-                "[offshore] remote_url must be an http(s) URL, got `{}`",
-                self.remote_url
-            );
-        }
-        if self.ssh_host.trim().is_empty() {
-            anyhow::bail!("[offshore] ssh_host must not be empty");
-        }
-        Ok(())
-    }
-}
-
-impl DaemonConfig {
-    /// Load `<config_dir>/ocean.toml`. Missing file → default (built-ins only).
-    /// Present-but-unparseable → error.
-    pub fn load(config_dir: &Path) -> anyhow::Result<Self> {
-        let path = config_dir.join("ocean.toml");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(path = %path.display(), "no ocean.toml; built-in tools only");
-                return Ok(Self::default());
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("read {}", path.display()));
-            }
-        };
-        let cfg: DaemonConfig =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        cfg.validate()
-            .with_context(|| format!("invalid {}", path.display()))?;
-        tracing::debug!(
-            path = %path.display(),
-            mcp_servers = cfg.mcp.server.len(),
-            stop_hooks = cfg.hooks.count_for(ocean_hooks::HookEvent::Stop),
-            offshore = cfg.offshore.as_ref().is_some_and(|o| o.enabled),
-            "loaded daemon config"
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.remote_url.starts_with("http://") || self.remote_url.starts_with("https://"),
+            "`remote_url` must be an http(s) URL"
         );
-        Ok(cfg)
-    }
-
-    /// Validate cross-field invariants the type system can't express. Run at
-    /// load so a misconfiguration surfaces here — where the operator can act on
-    /// it — instead of silently as a confusing per-tool "duplicate" warning at
-    /// runtime, or an ambiguous namespaced tool name.
-    fn validate(&self) -> anyhow::Result<()> {
-        let mut roots = HashSet::new();
-        for grant in &self.project_compatibility {
-            let root = &grant.root;
-            anyhow::ensure!(
-                root.is_absolute(),
-                "[[project_compatibility]] root must be absolute: {root:?}"
-            );
-            let canonical = root
-                .canonicalize()
-                .with_context(|| format!("resolve [[project_compatibility]] root {root:?}"))?;
-            anyhow::ensure!(
-                root.as_os_str() == canonical.as_os_str() && canonical.is_dir(),
-                "[[project_compatibility]] root must name a canonical directory: {root:?} (resolved to {canonical:?})"
-            );
-            anyhow::ensure!(
-                roots.insert(root),
-                "duplicate [[project_compatibility]] root {root:?}"
-            );
-            anyhow::ensure!(
-                !grant.sources.is_empty(),
-                "[[project_compatibility]] sources must be nonempty for {root:?}"
-            );
-            let mut sources = HashSet::new();
-            for source in &grant.sources {
-                anyhow::ensure!(
-                    sources.insert(source),
-                    "duplicate [[project_compatibility]] source {source:?} for {root:?}"
-                );
-            }
-        }
-        crate::project_mcp::validate_approvals(self)?;
-        let mut seen = HashSet::new();
-        for s in &self.mcp.server {
-            // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
-            // with the same name would collide and silently drop one's tools.
-            if !seen.insert(s.name.as_str()) {
-                anyhow::bail!("duplicate [[mcp.server]] name `{}`", s.name);
-            }
-            // The `__` separator and non-identifier chars would make the
-            // namespaced name ambiguous (e.g. a server `a__b` tool `c` vs server
-            // `a` tool `b__c` both render to `mcp__a__b__c`). Restrict names to a
-            // safe charset.
-            if s.name.is_empty()
-                || s.name.contains("__")
-                || !s
-                    .name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
-                anyhow::bail!(
-                    "invalid [[mcp.server]] name `{}`: use only ASCII letters, digits, and `-` (no `__`)",
-                    s.name
-                );
-            }
-        }
-        if let Some(search) = &self.web_search {
-            if !(1..=MAX_SEARCH_PROVIDERS).contains(&search.providers.len()) {
-                anyhow::bail!("[web_search] requires 1 to {MAX_SEARCH_PROVIDERS} providers");
-            }
-            let mut names = HashSet::new();
-            let mut servers = HashSet::new();
-            for provider in &search.providers {
-                if !valid_search_name(&provider.name) || !valid_search_name(&provider.server) {
-                    anyhow::bail!("[web_search] provider and server names must be 1–64 ASCII letters, digits or hyphens");
-                }
-                if !names.insert(&provider.name) || !servers.insert(&provider.server) {
-                    anyhow::bail!("[web_search] provider and server names must each be unique");
-                }
-                let usable = self.mcp.server.iter().any(|server| {
-                    server.name == provider.server
-                        && server.enabled
-                        && server
-                            .command
-                            .as_ref()
-                            .is_some_and(|cmd| !cmd.trim().is_empty())
-                });
-                if !usable {
-                    anyhow::bail!("[web_search] provider `{}` requires an enabled, configured MCP server `{}`", provider.name, provider.server);
-                }
-            }
-        }
-        self.browser.validate()?;
-        if let Some(offshore) = &self.offshore {
-            offshore.validate()?;
-        }
-        if let Some(voice) = &self.voice {
-            if let Some(stt) = &voice.stt {
-                stt.validate()?;
-            }
-            if let Some(tts) = &voice.tts {
-                tts.validate()?;
-            }
-        }
-        self.hooks.validate()?;
+        ensure!(
+            !self.ssh_host.trim().is_empty(),
+            "`ssh_host` must not be empty"
+        );
         Ok(())
     }
 }
@@ -816,12 +651,21 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn read(text: &str) -> DaemonConfig {
+        let settings = crate::settings::parse(text.as_bytes()).unwrap();
+        assert_eq!(settings.problems, [], "{text}");
+        settings.config
+    }
+
+    /// The one thing that is wrong with `text`.
+    fn problem(text: &str) -> String {
+        let problems = crate::settings::parse(text.as_bytes()).unwrap().problems;
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        problems[0].to_string()
+    }
+
     #[test]
     fn voice_tts_config_picks_its_chain_and_refuses_bad_values() {
-        let parse = |body: &str| {
-            let cfg: DaemonConfig = toml::from_str(&format!("[voice.tts]\n{body}")).unwrap();
-            cfg.voice.unwrap().tts.unwrap()
-        };
         for (body, chain) in [
             ("", vec!["xai"]),
             ("local_url='http://127.0.0.1:8880'", vec!["local", "xai"]),
@@ -830,30 +674,28 @@ mod tests {
                 vec!["local"],
             ),
         ] {
-            let tts = parse(body);
+            let tts = read(&format!("[voice.tts]\n{body}")).voice.tts.unwrap();
             assert_eq!(tts.effective_providers(), chain, "{body}");
-            tts.validate().unwrap();
         }
         for body in [
             "providers=[]",
             "providers=['openai']",
             "providers=['local']",
             "local_url='127.0.0.1:8880'",
+            "local_kind='x'",
         ] {
-            assert!(parse(body).validate().is_err(), "{body}");
+            let error = problem(&format!("[voice.tts]\n{body}"));
+            assert!(error.starts_with("voice.tts, line "), "{error}");
         }
-        assert!(toml::from_str::<DaemonConfig>("[voice.tts]\nlocal_kind='x'").is_err());
+        assert!(VoiceTtsConfig::nobody().effective_providers().is_empty());
     }
 
     #[test]
     fn voice_stt_config_distinguishes_omitted_and_empty_providers() {
-        let absent: DaemonConfig = toml::from_str("").unwrap();
-        assert!(absent.voice.is_none());
-        let omitted: DaemonConfig =
-            toml::from_str("[voice.stt]\nlocal_url='http://local'").unwrap();
-        let stt = omitted.voice.unwrap().stt.unwrap();
+        assert!(read("").voice.stt.is_none());
+        let stt = read("[voice.stt]\nlocal_url='http://local'").voice.stt;
+        let stt = stt.unwrap();
         assert_eq!(stt.effective_providers(), vec!["local", "xai"]);
-        assert!(stt.validate().is_ok());
         let mut edited = stt.clone();
         edited.providers = vec!["openai".to_owned()];
         assert!(edited.validate().is_err());
@@ -861,32 +703,33 @@ mod tests {
         assert!(!encoded.contains("providers"));
         let round_tripped: VoiceSttConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(round_tripped.effective_providers(), vec!["local", "xai"]);
-        let explicit: DaemonConfig = toml::from_str("[voice.stt]\nproviders=[]").unwrap();
-        assert!(explicit.voice.unwrap().stt.unwrap().validate().is_err());
-        let defaulted: DaemonConfig = toml::from_str("[voice.stt]").unwrap();
-        assert_eq!(
-            defaulted.voice.unwrap().stt.unwrap().effective_providers(),
-            vec!["xai"]
-        );
+        assert!(problem("[voice.stt]\nproviders=[]").contains("must not be empty"));
+        let defaulted = read("[voice.stt]").voice.stt.unwrap();
+        assert_eq!(defaulted.effective_providers(), vec!["xai"]);
     }
 
     #[test]
     fn voice_stt_config_validates_providers_kind_and_urls() {
-        let all: DaemonConfig = toml::from_str("[voice.stt]\nproviders=['local','xai','openai']\nlocal_url='http://local'\nlocal_kind='whispercpp'\nlocal_model='m'\nopenai_url='https://api.openai.com'\nopenai_model='m'").unwrap();
-        all.voice.unwrap().stt.unwrap().validate().unwrap();
-        for text in [
-            "[voice.stt]\nproviders=['bad']",
-            "[voice.stt]\nlocal_kind='bad'",
-            "[voice.stt]\nproviders=['local']",
-            "[voice.stt]\nproviders=['openai']\nopenai_url='https://example.com'",
-            "[voice.stt]\nproviders=['local']\nlocal_url='localhost:8080'",
-            "[voice.stt]\nproviders=['openai']\nopenai_url='not a URL'\nopenai_model='m'",
+        read("[voice.stt]\nproviders=['local','xai','openai']\nlocal_url='http://local'\nlocal_kind='whispercpp'\nlocal_model='m'\nopenai_url='https://api.openai.com'\nopenai_model='m'");
+        for (body, setting) in [
+            ("providers=['bad']", "`providers`"),
+            ("local_kind='bad'", "`local_kind`"),
+            ("providers=['local']", "`local_url`"),
+            (
+                "providers=['openai']\nopenai_url='https://example.com'",
+                "`openai_model`",
+            ),
+            (
+                "providers=['local']\nlocal_url='localhost:8080'",
+                "`local_url`",
+            ),
+            (
+                "providers=['openai']\nopenai_url='not a URL'\nopenai_model='m'",
+                "`openai_url`",
+            ),
         ] {
-            let cfg: DaemonConfig = toml::from_str(text).unwrap();
-            assert!(
-                cfg.voice.unwrap().stt.unwrap().validate().is_err(),
-                "{text}"
-            );
+            let error = problem(&format!("[voice.stt]\n{body}"));
+            assert!(error.contains(setting), "{body}: {error}");
         }
     }
 
@@ -915,30 +758,31 @@ mod tests {
 
     #[test]
     fn provider_round_timeout_config_requires_positive_seconds() {
-        let cfg: DaemonConfig =
-            toml::from_str("[provider_round_timeout_secs]\nglm = 900\n'glm/glm-5.4' = 2400")
-                .unwrap();
-        assert_eq!(cfg.provider_round_timeout_secs["glm"].get(), 900);
-        assert_eq!(cfg.provider_round_timeout_secs["glm/glm-5.4"].get(), 2400);
-        assert!(toml::from_str::<DaemonConfig>("[provider_round_timeout_secs]\nglm = 0").is_err());
+        let secs = read("[provider_round_timeout_secs]\nglm = 900\n'glm/glm-5.4' = 2400")
+            .provider_round_timeout_secs;
+        assert_eq!(secs["glm"].get(), 900);
+        assert_eq!(secs["glm/glm-5.4"].get(), 2400);
+        assert_eq!(
+            problem("[provider_round_timeout_secs]\nglm = 0"),
+            "provider_round_timeout_secs, line 2: wrong value, expected a whole number above 0"
+        );
     }
 
     #[test]
     fn provider_retry_config_parses_partial_overrides_and_rejects_invalid_values() {
-        let cfg: DaemonConfig = toml::from_str(
+        let retry = read(
             "[provider_retry]\nglm = { max_attempts = 8 }\n'glm/glm-5.4' = { base_backoff_ms = 2000, max_backoff_ms = 30000 }",
         )
-        .unwrap();
-        assert_eq!(cfg.provider_retry["glm"].max_attempts, Some(8));
-        assert_eq!(
-            cfg.provider_retry["glm/glm-5.4"].base_backoff_ms,
-            Some(2000)
-        );
-        assert!(toml::from_str::<DaemonConfig>(
-            "[provider_retry]\nglm = { max_attempts = 'many' }"
-        )
-        .is_err());
-        assert!(toml::from_str::<DaemonConfig>("[provider_retry]\nglm = { unknown = 1 }").is_err());
+        .provider_retry;
+        assert_eq!(retry["glm"].max_attempts, Some(8));
+        assert_eq!(retry["glm/glm-5.4"].base_backoff_ms, Some(2000));
+        for (value, expected) in [
+            ("{ max_attempts = 'many' }", "wrong type"),
+            ("{ unknown = 1 }", "unknown setting"),
+        ] {
+            let error = problem(&format!("[provider_retry]\nglm = {value}"));
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -951,40 +795,24 @@ mod tests {
         assert!(!encoded.contains("open_code"));
     }
 
-    #[test]
-    fn missing_config_is_default_builtins_only() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-none-{}", uuid::Uuid::new_v4()));
-        let cfg = DaemonConfig::load(&dir).unwrap();
-        assert!(cfg.mcp.server.is_empty());
-        assert!(cfg.web_search.is_none());
-    }
+    const SERVER: &str = "[[mcp.server]]\nname = \"brave\"\ncommand = \"fixture\"\n";
+    const SEARCH: &str =
+        "[[web_search.providers]]\nname = \"primary\"\nadapter = \"brave_mcp\"\nserver = \"brave\"\n";
 
     #[test]
     fn web_search_configuration_resolves_named_instances_in_order() {
-        let cfg: DaemonConfig = toml::from_str(
-            r#"
-            [[mcp.server]]
-            name = "first"
-            command = "fixture"
-
-            [[mcp.server]]
-            name = "second"
-            command = "fixture"
-
-            [[web_search.providers]]
-            name = "primary"
-            adapter = "brave_mcp"
-            server = "second"
-
-            [[web_search.providers]]
-            name = "backup"
-            adapter = "brave_mcp"
-            server = "first"
-        "#,
-        )
-        .unwrap();
-        cfg.validate().unwrap();
-        let providers = cfg.web_search.unwrap().providers;
+        let text = [
+            &SERVER.replace("brave", "first"),
+            &SERVER.replace("brave", "second"),
+            &SEARCH.replace("\"brave\"", "\"second\""),
+            &SEARCH
+                .replace("\"brave\"", "\"first\"")
+                .replace("primary", "backup"),
+        ];
+        let providers = read(&text.map(String::as_str).concat())
+            .web_search
+            .unwrap()
+            .providers;
         assert_eq!(providers[0].server, "second");
         assert_eq!(providers[1].server, "first");
         assert!(matches!(providers[1].adapter, SearchAdapter::BraveMcp));
@@ -992,68 +820,43 @@ mod tests {
 
     #[test]
     fn web_search_configuration_rejects_unbound_or_ambiguous_recipients() {
-        let cfg: DaemonConfig = toml::from_str(
-            r#"
-            [[mcp.server]]
-            name = "brave"
-            command = "fixture"
-
-            [[web_search.providers]]
-            name = "primary"
-            adapter = "brave_mcp"
-            server = "brave"
-        "#,
-        )
-        .unwrap();
-
-        for (edit, expected) in [
-            ("empty", "1 to 3 providers"),
-            ("too many", "1 to 3 providers"),
-            ("duplicate name", "unique"),
-            ("duplicate server", "unique"),
-            ("missing server", "enabled, configured MCP server"),
-            ("disabled server", "enabled, configured MCP server"),
-            ("missing command", "enabled, configured MCP server"),
-            ("bad name", "ASCII letters"),
+        let good = format!("{SERVER}{SEARCH}");
+        read(&good);
+        for (text, expected) in [
+            (
+                format!("{SERVER}[web_search]\nproviders = []"),
+                "1 to 3 entries",
+            ),
+            (format!("{SERVER}{}", SEARCH.repeat(4)), "1 to 3 entries"),
+            (
+                format!("{good}{}", SEARCH.replace("\"brave\"", "\"another\"")),
+                "unique",
+            ),
+            (
+                format!("{good}{}", SEARCH.replace("primary", "backup")),
+                "unique",
+            ),
+            (SEARCH.into(), "enabled `[[mcp.server]]`"),
+            (
+                format!("{SERVER}enabled = false\n{SEARCH}"),
+                "enabled `[[mcp.server]]`",
+            ),
+            (
+                good.replace("command = \"fixture\"\n", ""),
+                "enabled `[[mcp.server]]`",
+            ),
+            (good.replace("primary", "two words"), "ASCII letters"),
+            (good.replace("brave_mcp", "automatic"), "unknown value"),
         ] {
-            let mut cfg = cfg.clone();
-            let providers = &mut cfg.web_search.as_mut().unwrap().providers;
-            match edit {
-                "empty" => providers.clear(),
-                "too many" => providers.resize(4, providers[0].clone()),
-                "duplicate name" => providers.push(SearchProviderConfig {
-                    server: "another".into(),
-                    ..providers[0].clone()
-                }),
-                "duplicate server" => providers.push(SearchProviderConfig {
-                    name: "backup".into(),
-                    ..providers[0].clone()
-                }),
-                "missing server" => providers[0].server = "unknown".into(),
-                "disabled server" => cfg.mcp.server[0].enabled = false,
-                "missing command" => cfg.mcp.server[0].command = None,
-                "bad name" => providers[0].name = "two words".into(),
-                _ => unreachable!(),
-            }
-            let error = cfg.validate().unwrap_err();
-            assert!(error.to_string().contains(expected), "{edit}: {error}");
+            let error = problem(&text);
+            assert!(error.starts_with("web_search"), "{error}");
+            assert!(error.contains(expected), "{text}: {error}");
         }
-
-        let invalid = r#"
-            [[web_search.providers]]
-            name = "primary"
-            adapter = "automatic"
-            server = "brave"
-        "#;
-        assert!(toml::from_str::<DaemonConfig>(invalid).is_err());
     }
 
     #[test]
-    fn loads_mcp_servers_from_ocean_toml() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
+    fn loads_mcp_servers_and_hooks() {
+        let cfg = read(
             r#"
             [[mcp.server]]
             name = "brave"
@@ -1065,39 +868,34 @@ mod tests {
             command = "/tmp/stop-hook.sh"
             timeout_secs = 9
             "#,
-        )
-        .unwrap();
-        let cfg = DaemonConfig::load(&dir).unwrap();
+        );
         assert_eq!(cfg.mcp.server.len(), 1);
         assert_eq!(cfg.mcp.server[0].name, "brave");
         assert_eq!(cfg.mcp.server[0].env, vec!["BRAVE_API_KEY".to_string()]);
         assert_eq!(cfg.hooks.stop.len(), 1);
         assert_eq!(cfg.hooks.stop[0].command, "/tmp/stop-hook.sh");
         assert_eq!(cfg.hooks.stop[0].timeout_secs, 9);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn roles_table_resolves_known_and_unknown() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-roles-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
+        let cfg = read(
             r#"
             [roles]
             fast = "deepseek/deepseek-chat"
             advisor = "anthropic/claude-sonnet-4"
+            blank = ""
+            " Mixed Role " = "  spaced alias  "
             "#,
-        )
-        .unwrap();
-        let cfg = DaemonConfig::load(&dir).unwrap();
-        // Known role → its alias.
+        );
+        // Known role → its alias, letter for letter.
         assert_eq!(cfg.role_model("fast"), Some("deepseek/deepseek-chat"));
+        assert_eq!(cfg.role_model("blank"), Some(""));
+        assert_eq!(cfg.role_model(" Mixed Role "), Some("  spaced alias  "));
         // Unknown role → None (caller falls back to default model).
         assert_eq!(cfg.role_model("nope"), None);
         // The advisor switch is derived from the same table.
         assert_eq!(cfg.advisor_model(), Some("anthropic/claude-sonnet-4"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1105,8 +903,7 @@ mod tests {
         let ollama = ("ollama/qwen4:35b", "http://127.0.0.1:11434/v1");
         let llama_cpp = ("llama-cpp/deepseek-flash", "http://127.0.0.1:8110/v1");
         for (first, backup) in [(ollama, llama_cpp), (llama_cpp, ollama)] {
-            let cfg: DaemonConfig =
-                toml::from_str(&format!("[roles]\nhands = \"{}\"\n", first.0)).unwrap();
+            let cfg = read(&format!("[roles]\nhands = \"{}\"\n", first.0));
             let env = ocean_providers::ProviderEnv {
                 vars: [
                     ("OCEAN_MODEL", cfg.role_model("hands").unwrap()),
@@ -1148,65 +945,32 @@ mod tests {
 
     #[test]
     fn delete_guard_section_keeps_valid_entries_and_describes_the_rest() {
-        let body = r#"
-            [delete_guard]
-            protect = ["~/important", "/srv/data", "relative/path", 3]
-            keep_children = "~/projects"
-            protected = ["~/typo"]
-        "#;
-        let section = load_toml(body).unwrap().delete_guard;
+        let text = r#"[delete_guard]
+protect = ["~/important", "/srv/data", "relative/path", 3]
+keep_children = "~/projects"
+protected = ["~/typo"]
+"#;
+        let settings = crate::settings::parse(text.as_bytes()).unwrap();
+        let section = settings.config.delete_guard;
         assert_eq!(section.protect, ["~/important", "/srv/data"]);
         assert!(section.keep_children.is_empty());
-        let mut problems = section.problems.clone();
-        problems.sort();
+        let problems: Vec<_> = settings.problems.iter().map(ToString::to_string).collect();
         assert_eq!(
             problems,
             [
-                "delete_guard has a setting other than protect and keep_children",
-                "delete_guard.keep_children is not a list",
-                "delete_guard.protect entry 3 is not an absolute or ~/ path",
-                "delete_guard.protect entry 4 is not an absolute or ~/ path",
+                "delete_guard.protect, line 2: must be an absolute or ~/ path",
+                "delete_guard.protect, line 2: wrong type, expected a string",
+                "delete_guard.keep_children, line 3: expected a list",
+                "delete_guard, line 4: unknown setting, expected one of `protect`, `keep_children`",
             ]
         );
-        assert!(load_toml("").unwrap().delete_guard.is_default());
-        assert!(!load_toml("delete_guard = 1")
-            .unwrap()
-            .delete_guard
-            .problems
-            .is_empty());
-    }
-
-    #[test]
-    fn delete_guard_section_survives_mistakes_elsewhere_in_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let load = |body: &str| {
-            std::fs::write(dir.path().join("ocean.toml"), body).unwrap();
-            DeleteGuardSection::load(dir.path())
-        };
-        assert!(DeleteGuardSection::load(dir.path()).is_default());
-        let section = load("roles = 5\n[delete_guard]\nprotect = ['/srv/data']");
-        assert_eq!(section.protect, ["/srv/data"]);
-        assert!(section.problems.is_empty());
-        assert!(DaemonConfig::load(dir.path()).is_err());
-
-        let section = load("not toml");
-        assert!(section.protect.is_empty());
-        assert_eq!(section.problems.len(), 1);
-    }
-
-    fn load_toml(body: &str) -> anyhow::Result<DaemonConfig> {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-browser-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ocean.toml"), body).unwrap();
-        let loaded = DaemonConfig::load(&dir);
-        let _ = std::fs::remove_dir_all(dir);
-        loaded
+        assert!(problem("delete_guard = 1").contains("expected a table"));
     }
 
     #[test]
     fn browser_section_defaults_to_local_headless() {
         for body in ["", "[browser]\n"] {
-            let browser = load_toml(body).unwrap().browser;
+            let browser = read(body).browser.unwrap();
             assert_eq!(browser, BrowserSection::default());
             assert_eq!(browser.backend, BrowserBackend::Local);
             assert_eq!(browser.local_mode, BrowserLocalMode::Shared);
@@ -1216,14 +980,11 @@ mod tests {
             assert!(!browser.phones);
             assert_eq!(browser.release_after_turn_secs, 300);
         }
-        // An untouched section is not written back into the file.
-        let text = toml::to_string(&DaemonConfig::default()).unwrap();
-        assert!(!text.contains("browser"), "{text}");
     }
 
     #[test]
     fn browser_section_loads_the_remote_backend() {
-        let browser = load_toml(
+        let browser = read(
             r#"
             [browser]
             backend = "remote"
@@ -1234,8 +995,8 @@ mod tests {
             phones = true
             "#,
         )
-        .unwrap()
-        .browser;
+        .browser
+        .unwrap();
         assert_eq!(browser.backend, BrowserBackend::Remote);
         assert_eq!(browser.pool_url.as_deref(), Some("http://pool.test:7790"));
         assert!(browser.fallback_local);
@@ -1245,9 +1006,9 @@ mod tests {
 
     #[test]
     fn browser_section_loads_per_session_local_mode() {
-        let browser = load_toml("[browser]\nlocal_mode = \"per_session\"\nheadful = true")
-            .unwrap()
-            .browser;
+        let browser = read("[browser]\nlocal_mode = \"per_session\"\nheadful = true")
+            .browser
+            .unwrap();
         assert_eq!(browser.local_mode, BrowserLocalMode::PerSession);
         assert_eq!(browser.backend, BrowserBackend::Local);
         assert!(browser.headful);
@@ -1255,94 +1016,81 @@ mod tests {
 
     #[test]
     fn browser_section_rejects_bad_values() {
+        let chrome = "everyday Chrome profile";
         for (body, expected) in [
+            ("backend = \"remote\"", "needs an http(s) `pool_url`"),
+            ("phones = true", "`phones = true` needs `backend"),
             (
-                "[browser]\nbackend = \"remote\"",
-                "needs an http(s) pool_url",
+                "backend = \"remote\"\npool_url = \"pool.test\"",
+                "needs an http(s) `pool_url`",
             ),
-            ("[browser]\nphones = true", "phones = true needs backend"),
+            ("max_sessions = 0", "max_sessions"),
+            ("idle_secs = 0", "idle_secs"),
+            ("takeover_ttl_secs = 0", "takeover_ttl_secs"),
+            ("release_after_turn_secs = 0", "release_after_turn_secs"),
+            ("backend = \"cloud\"", "unknown value"),
+            ("local_mode = \"private\"", "unknown value"),
+            ("token = \"secret\"", "unknown setting"),
             (
-                "[browser]\nbackend = \"remote\"\npool_url = \"pool.test\"",
-                "needs an http(s) pool_url",
-            ),
-            ("[browser]\nmax_sessions = 0", "max_sessions"),
-            ("[browser]\nidle_secs = 0", "idle_secs"),
-            ("[browser]\ntakeover_ttl_secs = 0", "takeover_ttl_secs"),
-            (
-                "[browser]\nrelease_after_turn_secs = 0",
-                "release_after_turn_secs",
-            ),
-            ("[browser]\nbackend = \"cloud\"", "unknown variant"),
-            ("[browser]\nlocal_mode = \"private\"", "unknown variant"),
-            ("[browser]\ntoken = \"secret\"", "unknown field"),
-            (
-                "[browser]\nseed_profile = \"/definitely/not/here\"",
+                "seed_profile = \"/definitely/not/here\"",
                 "existing directory",
             ),
             (
-                "[browser]\nseed_profile = \"/home/u/.config/google-chrome/Default\"",
-                "everyday Chrome profile",
+                "seed_profile = \"/home/u/.config/google-chrome/Default\"",
+                chrome,
             ),
             (
-                "[browser]\nseed_profile = \"/Users/u/Library/Application Support/Google/Chrome\"",
-                "everyday Chrome profile",
+                "seed_profile = \"/home/u/Library/Application Support/Google/Chrome\"",
+                chrome,
             ),
             (
-                "[browser]\nseed_profile = \"C:\\\\Users\\\\u\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\"",
-                "everyday Chrome profile",
+                "seed_profile = \"C:\\\\Users\\\\u\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\"",
+                chrome,
             ),
         ] {
-            let error = format!("{:#}", load_toml(body).unwrap_err());
+            let error = problem(&format!("[browser]\n{body}"));
             assert!(error.contains(expected), "{body}: {error}");
+            assert!(!error.contains("secret") && !error.contains("/u/"), "{error}");
         }
     }
 
     #[test]
     fn browser_section_accepts_an_existing_seed_profile_directory() {
-        let seed = std::env::temp_dir().join(format!("ocean-cfg-seed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&seed).unwrap();
-        let body = format!(
+        let seed = tempfile::tempdir().unwrap();
+        let browser = read(&format!(
             "[browser]\nheadful = true\nseed_profile = {:?}\nmax_sessions = 2\nidle_secs = 30",
-            seed.to_string_lossy()
-        );
-        let browser = load_toml(&body).unwrap().browser;
-        let _ = std::fs::remove_dir_all(&seed);
+            seed.path()
+        ))
+        .browser
+        .unwrap();
         assert!(browser.headful);
-        assert_eq!(browser.seed_profile.as_deref(), Some(seed.as_path()));
+        assert_eq!(browser.seed_profile.as_deref(), Some(seed.path()));
         assert_eq!((browser.max_sessions, browser.idle_secs), (2, 30));
     }
 
     #[test]
     fn loads_offshore_section_with_defaults_applied() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-off-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
+        let offshore = read(
             r#"
             [offshore]
-            remote_url = "http://100.90.205.60:4780"
-            ssh_host = "smathdaddy@100.90.205.60"
+            remote_url = "http://box.example:4780"
+            ssh_host = "me@box.example"
             "#,
         )
-        .unwrap();
-        let cfg = DaemonConfig::load(&dir).unwrap();
-        let offshore = cfg.offshore.expect("offshore section present");
-        assert_eq!(offshore.remote_url, "http://100.90.205.60:4780");
-        assert_eq!(offshore.ssh_host, "smathdaddy@100.90.205.60");
+        .offshore
+        .expect("offshore section present");
+        assert_eq!(offshore.remote_url, "http://box.example:4780");
+        assert_eq!(offshore.ssh_host, "me@box.example");
         // Defaults, applied through the accessors.
         assert_eq!(offshore.ssh_bin(), "/usr/bin/ssh");
         assert_eq!(offshore.remote_root(), "offshore");
         assert_eq!(offshore.turn_timeout_secs(), 900);
         assert!(offshore.enabled, "present table defaults to enabled");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn loads_offshore_section_with_every_field_set() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-off2-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
+        let offshore = read(
             r#"
             [offshore]
             remote_url = "https://tide-net:4780"
@@ -1353,64 +1101,26 @@ mod tests {
             enabled = false
             "#,
         )
-        .unwrap();
-        let cfg = DaemonConfig::load(&dir).unwrap();
-        let offshore = cfg.offshore.expect("offshore section present");
+        .offshore
+        .expect("offshore section present");
         assert_eq!(offshore.ssh_bin(), "/opt/homebrew/bin/ssh");
         assert_eq!(offshore.remote_root(), "jobs-root");
         assert_eq!(offshore.turn_timeout_secs(), 1200);
         assert!(!offshore.enabled);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn absent_offshore_table_is_none() {
-        let cfg = DaemonConfig::default();
-        assert!(cfg.offshore.is_none());
-    }
-
-    #[test]
-    fn offshore_with_a_non_http_url_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-off3-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
-            r#"
-            [offshore]
-            remote_url = "tide-net:4780"
-            ssh_host = "me@tide-net"
-            "#,
-        )
-        .unwrap();
-        let err = DaemonConfig::load(&dir).unwrap_err();
-        assert!(format!("{err:#}").contains("remote_url"), "{err:#}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn offshore_with_an_empty_ssh_host_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-off4-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("ocean.toml"),
-            r#"
-            [offshore]
-            remote_url = "http://tide-net:4780"
-            ssh_host = "  "
-            "#,
-        )
-        .unwrap();
-        let err = DaemonConfig::load(&dir).unwrap_err();
-        assert!(format!("{err:#}").contains("ssh_host"), "{err:#}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn malformed_config_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("ocean-cfg-bad-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ocean.toml"), "this is = not valid = toml [[[").unwrap();
-        assert!(DaemonConfig::load(&dir).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+    fn offshore_needs_an_http_url_and_an_ssh_host() {
+        assert!(read("").offshore.is_none());
+        for (url, host, setting) in [
+            ("tide-net:4780", "me@tide-net", "`remote_url`"),
+            ("http://tide-net:4780", "  ", "`ssh_host`"),
+        ] {
+            let error = problem(&format!(
+                "[offshore]\nremote_url = \"{url}\"\nssh_host = \"{host}\""
+            ));
+            assert!(error.contains(setting), "{error}");
+            assert!(!error.contains("tide-net"), "{error}");
+        }
     }
 }

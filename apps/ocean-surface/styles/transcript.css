@@ -352,6 +352,44 @@
   white-space: nowrap;
 }
 
+/* "Load older messages": one quiet row above the first loaded message, in
+   sessions and rooms. Scrolling up loads them too; the row says that there are
+   more and offers the retry. */
+.transcript-older {
+  appearance: none;
+  flex: none;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg-3);
+  font-family: var(--font);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.transcript-older:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.transcript-older:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.transcript-older:disabled {
+  background: transparent;
+  color: var(--fg-4);
+  cursor: default;
+}
+
 /* ── Turns and prose blocks ──────────────────────────────────────── */
 .turn {
   display: flex;

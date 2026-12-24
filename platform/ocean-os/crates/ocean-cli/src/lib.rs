@@ -10,12 +10,16 @@ mod commands {
     pub(crate) mod doctor;
     pub(crate) mod extension;
     pub(crate) mod health;
+    pub(crate) mod hooks;
+    pub(crate) mod notify;
     pub(crate) mod onboard;
     pub(crate) mod prompt;
     pub(crate) mod restore;
     pub(crate) mod sessions;
 }
-use commands::{agents, doctor, extension, health, onboard, prompt, restore, sessions};
+use commands::{
+    agents, doctor, extension, health, hooks, notify, onboard, prompt, restore, sessions,
+};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
@@ -48,6 +52,14 @@ pub enum Command {
         #[command(subcommand)]
         subcmd: agents::AgentsCmd,
     },
+    /// Let Ocean run a program when something happens.
+    Hooks {
+        #[command(subcommand)]
+        command: hooks::HooksCommand,
+    },
+    /// Show a desktop alert for the hook payload on stdin. `ocean hooks add
+    /// tell-me` sets this up.
+    Notify,
 }
 
 /// The daemon that a command talks to.
@@ -76,6 +88,8 @@ pub fn run(
             Command::Doctor(args) => return doctor::run(&daemon, revision, args).await,
             Command::Agents { subcmd } => return agents::run(subcmd),
             Command::Restore(args) => restore::run(args),
+            Command::Hooks { command } => hooks::run(command),
+            Command::Notify => notify::run(),
             Command::Health => health::run(&daemon).await,
             Command::Prompt(args) => prompt::run(&daemon, args).await,
             Command::Sessions => sessions::list(&daemon).await,

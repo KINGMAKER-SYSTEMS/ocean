@@ -105,11 +105,13 @@ ocean-minimizer = { path = "crates/ocean-minimizer" }
 ocean-runtime = { path = "crates/ocean-runtime" }
 ocean-mcp = { path = "crates/ocean-mcp" }
 toml = "0.8"
+# The same release `toml` builds on: `ocean.toml` is read with line numbers and
+# edited without losing comments.
+toml_edit = { version = "0.22", features = ["serde"] }
 semver = "1"
 moka = { version = "0.12", features = ["future"] }
 ocean-agent-sdk = { path = "crates/ocean-agent-sdk" }
 ocean-agent = { path = "crates/ocean-agent" }
-ocean-cli = { path = "crates/ocean-cli" }
 ocean-providers = { path = "crates/ocean-providers" }
 ocean-browser = { path = "crates/ocean-browser" }
 ocean-call = { path = "crates/ocean-call" }
@@ -129,6 +131,7 @@ ocean-store = { path = "crates/ocean-store" }
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }
 ocean-extension = { path = "crates/ocean-extension" }
 ocean-plugin = { path = "crates/ocean-plugin" }
+ocean-cli = { path = "crates/ocean-cli" }
 ocean-hooks = { path = "crates/ocean-hooks" }
 regex = "1"
 ocean-context = { path = "crates/ocean-context" }

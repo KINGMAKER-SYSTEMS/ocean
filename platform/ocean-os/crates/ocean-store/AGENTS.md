@@ -314,9 +314,13 @@ out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says
   must be fsynced before metadata commit and unlinked only after deletion/cut
   commits. Stored ids never authorize paths on their own.
 - **Bounded history.** Forward and newest-tail paging are distinct, including
-  separate closed-room audit APIs. `RoomRecord.transcript_has_more` carries the
-  limit-plus-one sentinel; a full page is not proof of another page. Mutable
-  room-list ordering cursors encode the captured timestamp and id boundary.
+  separate closed-room audit APIs. Both seek to their cursor, so a page costs the
+  same wherever it is in the log. A caller that serves or pages a transcript takes
+  the room from `load_room` and the rows from a page; a record always decodes the
+  oldest rows. `thread_page` reads one thread's rows alone, open room or closed.
+  `RoomRecord.transcript_has_more` carries the limit-plus-one
+  sentinel; a full page is not proof of another page. Mutable room-list ordering
+  cursors encode the captured timestamp and id boundary.
 - **Profiles and grants.** Profiles contain references only. One live grant per
   canonical root is enforced by a partial unique index; effective expiry is
   revoked, revocation is terminal, and grant generations/replay are exact.

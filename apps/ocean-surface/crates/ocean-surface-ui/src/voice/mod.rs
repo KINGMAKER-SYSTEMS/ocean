@@ -27,6 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gloo_net::http::Request;
+use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -258,59 +259,44 @@ pub fn VoiceOrb(
     };
 
     // Keyboard chord: Cmd/Ctrl+Shift+V cycles voice mode from anywhere. Off is
-    // in the cycle so the chord doubles as a panic kill. Registered once on
-    // mount; the listener is leaked intentionally (lives for the app's
-    // lifetime), matching the capture-layer idiom.
-    {
-        if let Some(window) = web_sys::window() {
-            let on_key = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-                let key = ev.key().to_lowercase();
-                if (ev.meta_key() || ev.ctrl_key()) && ev.shift_key() && key == "v" {
-                    ev.prevent_default();
-                    // The chord is also a panic kill for a live voice chat.
-                    realtime::stop();
-                    tts::prime();
-                    let next = voice_mode.get().next();
-                    voice_mode.set(next);
-                    persist_mode(next);
-                }
-            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-            let _ =
-                window.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
-            on_key.forget();
+    // in the cycle so the chord doubles as a panic kill.
+    let chord = window_event_listener(ev::keydown, move |ev| {
+        let key = ev.key().to_lowercase();
+        if (ev.meta_key() || ev.ctrl_key()) && ev.shift_key() && key == "v" {
+            ev.prevent_default();
+            // The chord is also a panic kill for a live voice chat.
+            realtime::stop();
+            tts::prime();
+            let next = voice_mode.get_untracked().next();
+            voice_mode.set(next);
+            persist_mode(next);
         }
-    }
-
-    // Escape closes the menu; a click outside the wrap closes it. Registered
-    // once on mount; leaked for the app's lifetime (same idiom as the chord).
-    {
-        if let Some(window) = web_sys::window() {
-            let on_escape = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-                if ev.key() == "Escape" {
-                    show_menu.set(false);
-                }
-            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-            let on_click = Closure::wrap(Box::new(move |ev: web_sys::Event| {
-                if !show_menu.get_untracked() {
-                    return;
-                }
-                let target = ev.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
-                let inside = match (wrap_ref.get(), target) {
-                    (Some(el), Some(t)) => el.contains(Some(&t)),
-                    _ => false,
-                };
-                if !inside {
-                    show_menu.set(false);
-                }
-            }) as Box<dyn FnMut(web_sys::Event)>);
-            let _ = window
-                .add_event_listener_with_callback("keydown", on_escape.as_ref().unchecked_ref());
-            let _ =
-                window.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref());
-            on_escape.forget();
-            on_click.forget();
+    });
+    // Escape closes the menu; a click outside the wrap closes it.
+    let escape = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" {
+            show_menu.set(false);
         }
-    }
+    });
+    let outside_click = window_event_listener(ev::click, move |ev| {
+        if !show_menu.get_untracked() {
+            return;
+        }
+        let target = ev.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        let inside = match (wrap_ref.get_untracked(), target) {
+            (Some(el), Some(t)) => el.contains(Some(&t)),
+            _ => false,
+        };
+        if !inside {
+            show_menu.set(false);
+        }
+    });
+    // They read the orb's own signals, which end with it.
+    on_cleanup(move || {
+        chord.remove();
+        escape.remove();
+        outside_click.remove();
+    });
 
     // Reactive hands-free capture status: the listen loop publishes onto this so
     // the orb can show "listening… → transcribing… → final text" per utterance.

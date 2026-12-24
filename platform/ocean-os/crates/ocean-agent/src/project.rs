@@ -4,7 +4,7 @@
 //! A project is a name + a `workspace_root` + optional config. It does **not**
 //! own a separate session store: a project's sessions are simply the sessions in
 //! its `workspace_root` bucket under the existing per-workspace session layout
-//! (`session::list(config_dir, Some(&workspace_root))`). So projects are a thin
+//! (`AgentRuntime::list_sessions(Some(&workspace_root))`). So projects are a thin
 //! index on top of the session store, not a parallel one.
 //!
 //! Storage is a single `<config_dir>/projects.json` array, written with the same
@@ -37,21 +37,9 @@ pub fn load_all(config_dir: &Path) -> anyhow::Result<Vec<Project>> {
     serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
 }
 
-/// Serialize cooperating threads and processes on a stable sibling inode.
-/// Never remove the lock file: replacement would let writers lock different inodes.
 fn lock_projects(config_dir: &Path) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(config_dir)
-        .with_context(|| format!("mkdir {}", config_dir.display()))?;
     let path = config_dir.join(".projects.json.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    fs2::FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
-    // Closing the independently opened handle releases its lock, including on error.
-    Ok(file)
+    crate::durable::lock(&path).with_context(|| format!("lock {}", path.display()))
 }
 
 /// Replace the full project list under writer custody. Read-modify-write callers

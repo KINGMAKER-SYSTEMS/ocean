@@ -4,7 +4,6 @@
 //! stays out and when it is time.
 
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +13,6 @@ use anyhow::{bail, Context, Result};
 use ocean_agent::config_dir_from_env;
 use ocean_store::places::Places;
 use ocean_store::snapshot::{self, Copies, Round};
-use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -55,8 +53,8 @@ pub(crate) fn problems() -> Vec<String> {
         .collect()
 }
 
-/// Makes a copy every 15 minutes until `stop`.
-pub(crate) async fn run(stop: CancellationToken) {
+/// Makes a copy every 15 minutes until `stop`, and one a day in `second_disk`.
+pub(crate) async fn run(second_disk: Option<PathBuf>, stop: CancellationToken) {
     let copies = match open() {
         Ok(copies) => copies,
         Err(error) => return COPY.report::<()>(Err(error)),
@@ -68,10 +66,11 @@ pub(crate) async fn run(stop: CancellationToken) {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(delay) => {}
         }
-        let (copies, stop) = (Arc::clone(&copies), stop.clone());
+        let (copies, second_disk, stop) = (Arc::clone(&copies), second_disk.clone(), stop.clone());
         let worker = tokio::task::spawn_blocking(move || {
             round(
                 &mut copies.lock().unwrap_or_else(PoisonError::into_inner),
+                second_disk.as_deref(),
                 &stop,
             );
         });
@@ -89,12 +88,10 @@ fn first_delay(since_last_check: Option<Duration>) -> Duration {
     INTERVAL.saturating_sub(since).max(FIRST_DELAY)
 }
 
-fn round(copies: &mut Copies, stop: &CancellationToken) {
+fn round(copies: &mut Copies, second_disk: Option<&Path>, stop: &CancellationToken) {
     let stopped = || stop.is_cancelled();
     let copy = copies.round(false, &stopped).and_then(complete);
-    let second = second_disk(&config_dir_from_env()).and_then(|folder| {
-        folder.map_or(Ok(None), |folder| copies.to_second_disk(&folder, &stopped))
-    });
+    let second = second_disk.map_or(Ok(None), |folder| copies.to_second_disk(folder, &stopped));
     if !stopped() {
         COPY.report(copy);
         SECOND_DISK.report(second);
@@ -180,29 +177,6 @@ fn can_hold_a_key(path: &Path) -> bool {
         || name == ".git"
 }
 
-/// `second_disk` of `[copies]` in `ocean.toml`. Read apart from the rest, so that
-/// a mistake here does not switch off the other settings.
-fn second_disk(data: &Path) -> Result<Option<PathBuf>> {
-    #[derive(Deserialize)]
-    struct Settings {
-        copies: Option<Section>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Section {
-        second_disk: PathBuf,
-    }
-
-    let path = data.join("ocean.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        text => text.with_context(|| format!("reading {}", path.display()))?,
-    };
-    let settings: Settings =
-        toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-    Ok(settings.copies.map(|section| section.second_disk))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,23 +235,6 @@ mod tests {
         }
         for name in ["agent.toml", "environment.md", ".gitignore", ".env.example"] {
             assert!(!left_out(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn the_second_disk_is_off_until_it_is_set() {
-        let data = tempfile::tempdir().unwrap();
-        assert_eq!(second_disk(data.path()).unwrap(), None);
-        let read = |text: &str| {
-            std::fs::write(data.path().join("ocean.toml"), text).unwrap();
-            second_disk(data.path())
-        };
-        assert_eq!(read("[roles]\nfast = 'fake'").unwrap(), None);
-        // A mistake in another table does not matter here.
-        let text = "roles = 1\n[copies]\nsecond_disk = '/backup'";
-        assert_eq!(read(text).unwrap(), Some(PathBuf::from("/backup")));
-        for wrong in ["[copies]\nsecond_disc = '/backup'", "[copies]", "[copies"] {
-            assert!(read(wrong).is_err(), "{wrong}");
         }
     }
 }

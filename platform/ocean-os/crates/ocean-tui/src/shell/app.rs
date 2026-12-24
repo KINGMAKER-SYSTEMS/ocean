@@ -29,7 +29,7 @@ use crossterm::event::{
 };
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
 use ocean_core::{
-    PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
+    HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
     SessionGoalUpdate,
 };
 use ratatui::{
@@ -64,6 +64,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
+    inspect::{self, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     status::{self, RecordingStatus, StatusData, Tone},
@@ -507,6 +508,25 @@ fn goal_notice(
     }
 }
 
+/// The first message of a chat that continues from a handover. Its first line
+/// becomes the title of the new session.
+fn continue_from(handoff: &HandoffFile, note: &str) -> String {
+    let title = handoff.title.trim_start_matches("Continue: ");
+    let mut message = format!(
+        "Continue: {title}\n\nThe handover is in `{}`.",
+        handoff.path
+    );
+    if !handoff.outdated.is_empty() {
+        message += " The files no longer bear out these statements in it:\n- ";
+        message += &handoff.outdated.join("\n- ");
+    }
+    if !note.is_empty() {
+        message += "\n\n";
+        message += note;
+    }
+    message
+}
+
 /// The session-addressed URL a `/web` or `/desk` handoff opens. Both shapes
 /// resolve to the exact same chat on the sibling surface: the desktop app
 /// parses `ocean://session/<id>` (its Tauri shell registers the scheme and
@@ -687,6 +707,7 @@ pub struct App {
     confirmed_session_titles: HashMap<String, (u64, String)>,
     /// One `/goal` request at a time, so two changes cannot land out of order.
     goal_in_flight: bool,
+    handoff_in_flight: bool,
     rail_dirty: bool,
     rail_loading: bool,
     rail_refresh_generation: u64,
@@ -832,10 +853,9 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// `/lsp` panel: detected language servers for the active workspace.
-    lsp_open: bool,
-    lsp_loading: bool,
-    lsp_servers: Vec<crate::shell::client::LspServer>,
+    /// The panel of `/context`, `/diff`, `/rules` and `/lsp`, when open.
+    inspect: Option<inspect::Panel>,
+    inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
     /// the cell rect the pixels fill (set during draw); `image_placed` tracks
     /// whether the kitty image is currently on screen (place once, clear on
@@ -1029,6 +1049,7 @@ impl App {
             session_title_epoch: 0,
             confirmed_session_titles: HashMap::new(),
             goal_in_flight: false,
+            handoff_in_flight: false,
             rail_dirty: false,
             rail_loading: false,
             rail_refresh_generation: 0,
@@ -1110,9 +1131,8 @@ impl App {
             memory_entries: Vec::new(),
             memory_query: String::new(),
             memory_sel: 0,
-            lsp_open: false,
-            lsp_loading: false,
-            lsp_servers: Vec::new(),
+            inspect: None,
+            inspect_request: 0,
             image_view: None,
             image_body: Rect::default(),
             image_placed: false,
@@ -1191,9 +1211,7 @@ impl App {
         session: crate::shell::sessions::Session,
     ) -> anyhow::Result<()> {
         let id = AgentSessionId(uuid::Uuid::parse_str(&session.id)?);
-        self.chat
-            .load_history(crate::shell::sessions::load_transcript(&session.path));
-        self.bind_session_with(id, false);
+        self.show_session(id);
         if self.compacting_session != Some(id) && !self.sessions_requiring_sync.contains(&id) {
             self.spawn_session_activity_probe(id, self.session_binding_generation, 0, false, false);
         }
@@ -1203,8 +1221,7 @@ impl App {
         // `--session` startup path reports the correct `resume` source to Herdr.
         let resume = Action::ResumeSession {
             id,
-            path: session.path.clone(),
-            cwd: session.cwd.clone(),
+            cwd: session.cwd,
         };
         let _ = self.tray.update(&resume);
         self.herdr.observe(&resume, self.session_id);
@@ -1212,6 +1229,15 @@ impl App {
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
+    }
+
+    /// Load what session `id` holds and follow it from there. Without its file
+    /// on this machine, the daemon replays the events it still has.
+    fn show_session(&mut self, id: AgentSessionId) {
+        let file = crate::shell::sessions::find_session_path(&id.to_string());
+        let history = file.as_deref().map(crate::shell::sessions::load_transcript);
+        self.chat.load_history(history.unwrap_or_default());
+        self.bind_session_with(id, file.is_none());
     }
 
     fn sync_resume(&mut self) {
@@ -1683,24 +1709,18 @@ impl App {
                 _ => return,
             }
         }
-        // The `/lsp` panel is a read-only modal: any key or click closes it.
-        if self.lsp_open {
-            match evt {
-                CrosstermEvent::Key(_) => {
-                    self.lsp_open = false;
-                    return;
-                }
-                CrosstermEvent::Mouse(m)
-                    if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) =>
-                {
-                    self.lsp_open = false;
-                    return;
-                }
-                // No text sink in this panel — swallow pastes so they can't
-                // leak into the composer beneath the overlay.
-                CrosstermEvent::Paste(_) => return,
-                _ => {}
+        // The panel of `/context`, `/diff`, `/rules` and `/lsp` is modal and has
+        // no text sink, so a paste must not reach the composer beneath it.
+        if let Some(panel) = &mut self.inspect {
+            let closed = match evt {
+                CrosstermEvent::Key(key) => panel.key(key),
+                CrosstermEvent::Mouse(mouse) => panel.mouse(mouse),
+                _ => false,
+            };
+            if closed {
+                self.inspect = None;
             }
+            return;
         }
         // The `/memory` browser is modal (typing filters, so keys route here).
         if self.memory_open {
@@ -3189,6 +3209,12 @@ impl App {
                     }
                 }
             }
+            Action::Handoff(note) => self.hand_over(note),
+            Action::HandoffFinished {
+                session_id,
+                note,
+                result,
+            } => follow_up = self.handed_over(*session_id, note, result),
             Action::CompactSession => {
                 let recovery = self.compacting_session.filter(|session_id| {
                     self.compact_refresh_required
@@ -3848,6 +3874,7 @@ impl App {
                     }
                 }
             }
+            Action::RefreshRailSessions => self.request_rail_sessions(),
             Action::RailSessionsLoaded {
                 generation,
                 title_epoch,
@@ -3863,7 +3890,7 @@ impl App {
                     }
                 }
             }
-            Action::ResumeSession { id, path, cwd } => {
+            Action::ResumeSession { id, cwd } => {
                 self.pending_interrupt_send = None;
                 if self
                     .pending_new_session
@@ -3878,15 +3905,7 @@ impl App {
                 if !self.set_active_project(cwd.clone()) {
                     return;
                 }
-                let local_path = crate::shell::sessions::find_session_path(&id.0.to_string());
-                let baseline_path = if local_path.as_os_str().is_empty() {
-                    path
-                } else {
-                    &local_path
-                };
-                self.chat
-                    .load_history(crate::shell::sessions::load_transcript(baseline_path));
-                self.bind_session_with(*id, baseline_path.as_os_str().is_empty());
+                self.show_session(*id);
                 self.rail.live_id = Some(id.0.to_string());
                 if self.compacting_session != Some(*id)
                     && !self.sessions_requiring_sync.contains(id)
@@ -4509,28 +4528,11 @@ impl App {
                 self.memory_entries = entries.clone();
                 self.memory_sel = 0;
             }
-            // `/lsp`: open the language-server panel and fetch the detected
-            // servers for the active workspace off-thread.
-            Action::OpenLsp => {
-                self.lsp_open = true;
-                self.lsp_loading = true;
-                let client = self.client.clone();
-                let tx = self.actions_tx.clone();
-                let cwd = self.workspace_root.clone();
-                tokio::spawn(async move {
-                    match client.lsp(&cwd).await {
-                        Ok(r) => {
-                            let _ = tx.send(Action::LspLoaded { servers: r.servers });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Action::Error(format!("lsp: {e}")));
-                        }
-                    }
-                });
-            }
-            Action::LspLoaded { servers } => {
-                self.lsp_loading = false;
-                self.lsp_servers = servers.clone();
+            Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::InspectLoaded { request, answer } => {
+                if let Some(panel) = &mut self.inspect {
+                    panel.answered(*request, answer);
+                }
             }
             // `/image [path]`: open the full-screen viewer. Resolve a relative
             // path against the active workspace; a missing file surfaces in the
@@ -5000,12 +5002,8 @@ impl App {
                 session.title = title.to_string();
             }
         }
-        if !self.rail.set_session_title(&id, title) {
-            if self.show_sessions {
-                self.request_rail_sessions();
-            } else {
-                self.rail_dirty = true;
-            }
+        if !self.rail.set_session_title(&id, title) && self.show_sessions {
+            self.request_rail_sessions();
         }
     }
 
@@ -5031,7 +5029,7 @@ impl App {
 
     fn set_sessions_visible(&mut self, visible: bool) {
         self.show_sessions = visible;
-        if visible && self.rail_dirty {
+        if visible {
             self.request_rail_sessions();
         }
     }
@@ -5042,7 +5040,6 @@ impl App {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.rail_dirty = true;
             return;
         };
         self.rail_loading = true;
@@ -5051,13 +5048,18 @@ impl App {
         let generation = self.rail_refresh_generation;
         let title_epoch = self.session_title_epoch;
         let root = self.rail.root().to_path_buf();
+        let client = self.client.clone();
         let tx = self.actions_tx.clone();
-        handle.spawn_blocking(move || {
-            let sessions = crate::shell::sessions::discover(&root);
+        handle.spawn(async move {
+            let found = crate::shell::sessions::discover_for_resume(&client, &root, false).await;
             let _ = tx.send(Action::RailSessionsLoaded {
                 generation,
                 title_epoch,
-                sessions,
+                sessions: if found.fell_back_global {
+                    Vec::new()
+                } else {
+                    found.sessions
+                },
             });
         });
     }
@@ -5803,50 +5805,18 @@ impl App {
         self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
         let title_epoch = self.session_title_epoch;
-        let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
         let client = self.client.clone();
         tokio::spawn(async move {
-            let remote = client.resume_sessions(&workspace_root, show_all).await;
-            let mut hidden = crate::shell::sessions::HiddenCounts::default();
-            let (sessions, fell_back_global) = match remote {
-                Ok(sessions) => {
-                    let scoped = sessions
-                        .iter()
-                        .any(|s| !s.cwd.as_os_str().is_empty() && s.cwd.starts_with(&root));
-                    if scoped {
-                        (
-                            sessions
-                                .into_iter()
-                                .filter(|s| s.cwd.starts_with(&root))
-                                .collect(),
-                            false,
-                        )
-                    } else {
-                        (sessions, true)
-                    }
-                }
-                Err(_) => {
-                    let found = tokio::task::spawn_blocking(move || {
-                        crate::shell::sessions::discover_for_resume(&root, show_all)
-                    })
-                    .await;
-                    match found {
-                        Ok(found) => {
-                            hidden = found.hidden;
-                            (found.sessions, found.fell_back_global)
-                        }
-                        Err(_) => (Vec::new(), false),
-                    }
-                }
-            };
+            let root = Path::new(&workspace_root);
+            let found = crate::shell::sessions::discover_for_resume(&client, root, show_all).await;
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all: show_all,
                 title_epoch,
-                fell_back_global,
-                hidden,
-                sessions,
+                fell_back_global: found.fell_back_global,
+                hidden: found.hidden,
+                sessions: found.sessions,
             });
         });
     }
@@ -5943,7 +5913,6 @@ impl App {
         self.launch_open = false;
         self.dispatch(Action::ResumeSession {
             id: AgentSessionId(id),
-            path: session.path,
             cwd: session.cwd,
         });
     }
@@ -6654,6 +6623,95 @@ impl App {
         }
     }
 
+    /// Open the panel on `topic` and ask the daemon for what it shows.
+    fn open_inspect(&mut self, topic: Topic) {
+        let session_id = self.session_id;
+        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes) {
+            self.set_notice("no session yet — send a message first".into());
+            return;
+        }
+        self.inspect_request += 1;
+        let request = self.inspect_request;
+        self.inspect = Some(inspect::Panel::new(topic, request, Self::home_dir()));
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let answer = match (topic, session_id) {
+                (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
+                (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
+                (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
+                (Topic::Changes, Some(id)) => client
+                    .session_diff(id)
+                    .await
+                    .map(|diff| Answer::Changes(diff.into())),
+                (Topic::Context | Topic::Changes, None) => return,
+            };
+            let answer = answer.map(Arc::new);
+            let _ = tx.send(Action::InspectLoaded { request, answer });
+        });
+    }
+
+    /// Write a handover of the bound session or, without one, look for the
+    /// newest in the workspace.
+    fn hand_over(&mut self, note: &str) {
+        if self.handoff_in_flight {
+            self.set_notice("the last /handoff is still in progress".into());
+            return;
+        }
+        self.handoff_in_flight = true;
+        let session_id = self.session_id;
+        let note = note.to_string();
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let result = match session_id {
+                Some(id) => {
+                    let note = (!note.is_empty()).then(|| note.clone());
+                    client.write_handoff(id, note).await.map(Some)
+                }
+                None => client.latest_handoff(&cwd).await,
+            };
+            let _ = tx.send(Action::HandoffFinished {
+                session_id,
+                note,
+                result,
+            });
+        });
+    }
+
+    fn handed_over(
+        &mut self,
+        session_id: Option<AgentSessionId>,
+        note: &str,
+        result: &Result<Option<HandoffFile>, String>,
+    ) -> Option<Action> {
+        self.handoff_in_flight = false;
+        let still_open = self.session_id == session_id;
+        match (result, session_id) {
+            (Err(error), _) => self.set_notice(format!("/handoff failed · {error}")),
+            (Ok(None), _) => self.set_notice(
+                "no handover in this folder yet · run /handoff in the chat to hand over".into(),
+            ),
+            (Ok(Some(handoff)), Some(_)) if still_open => self.chat.push_handoff(&handoff.path),
+            (Ok(Some(_)), Some(_)) => {
+                self.set_notice("handover written · /handoff continues from it".into());
+            }
+            (Ok(Some(handoff)), None) if still_open => {
+                let mut about = format!("handover written {}", inspect::since(handoff.written_ms));
+                if let Some(branch) = &handoff.git_branch {
+                    about += &format!(" on {branch}");
+                }
+                self.set_notice(about);
+                return Some(Action::ComposerInsert(continue_from(handoff, note)));
+            }
+            // The new chat has begun without it.
+            (Ok(Some(_)), None) => {}
+        }
+        None
+    }
+
     // ── /memory browser ──────────────────────────────────────────────────────
 
     /// The memories matching the current search filter (case-insensitive
@@ -6873,93 +6931,6 @@ impl App {
                     .style(Style::default().bg(theme::BG_DARK)),
                 Rect::new(body.x + 2, y, body.width.saturating_sub(4), 1),
             );
-        }
-    }
-
-    /// Render the `/lsp` panel: the language servers relevant to this
-    /// workspace, each with its ready/install state. A read-only info modal —
-    /// live diagnostics are the agent's `lsp` tool (ask it in-turn).
-    fn draw_lsp(&mut self, frame: &mut ratatui::Frame) {
-        use ratatui::widgets::{Block, Borders, Clear};
-        let full = frame.area();
-        let width = 72u16.min(full.width.saturating_sub(4));
-        let rows = self.lsp_servers.len().max(1) as u16;
-        let height = (rows + 5).min(full.height.saturating_sub(4)).max(7);
-        let x = full.x + (full.width.saturating_sub(width)) / 2;
-        let y = full.y + (full.height.saturating_sub(height)) / 2;
-        let area = Rect::new(x, y, width, height);
-
-        frame.render_widget(Clear, area);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
-            .style(Style::default().bg(theme::SLATE))
-            .title(Span::styled(
-                " LANGUAGE SERVERS ",
-                Style::default()
-                    .fg(theme::CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height < 2 {
-            return;
-        }
-
-        let mut y = inner.y;
-        if self.lsp_loading {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "detecting…",
-                    Style::default().fg(theme::COMMENT),
-                ))
-                .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1),
-            );
-            return;
-        }
-        if self.lsp_servers.is_empty() {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "no language servers match this project (no root marker found)",
-                    Style::default().fg(theme::COMMENT),
-                ))
-                .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1),
-            );
-        } else {
-            for s in self
-                .lsp_servers
-                .iter()
-                .take(inner.height.saturating_sub(2) as usize)
-            {
-                let (glyph, gcolor, state) = if s.ready {
-                    (g("●", "*"), theme::GREEN, "ready".to_string())
-                } else {
-                    (g("○", "o"), theme::YELLOW, format!("install {}", s.command))
-                };
-                let exts = if s.extensions.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", s.extensions.join(" "))
-                };
-                let name_w = 26usize;
-                let name = format!("{:<name_w$}", truncate_str(&s.name, name_w));
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(format!(" {glyph} "), Style::default().fg(gcolor)),
-                        Span::styled(
-                            name,
-                            Style::default().fg(theme::FG).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("  {state}"), Style::default().fg(gcolor)),
-                        Span::styled(exts, Style::default().fg(theme::COMMENT)),
-                    ]))
-                    .style(Style::default().bg(theme::SLATE)),
-                    Rect::new(inner.x, y, inner.width, 1),
-                );
-                y += 1;
-            }
         }
     }
 
@@ -7785,7 +7756,7 @@ impl App {
                                     &session.cwd,
                                     Some(home.as_path()),
                                 )),
-                                sanitize_line(&crate::shell::sessions::ago(session.mtime)),
+                                sanitize_line(&crate::shell::sessions::ago(session.updated_ms)),
                             )
                         })
                         .collect()
@@ -8480,7 +8451,7 @@ impl App {
             || self.models_open
             || self.advisor_open
             || self.memory_open
-            || self.lsp_open
+            || self.inspect.is_some()
             || self.providers_open
     }
 
@@ -8727,8 +8698,8 @@ impl App {
         if self.memory_open {
             self.draw_memory(frame);
         }
-        if self.lsp_open {
-            self.draw_lsp(frame);
+        if let Some(panel) = &mut self.inspect {
+            panel.draw(frame);
         }
         if self.providers_open {
             self.draw_providers(frame);
@@ -11054,6 +11025,7 @@ mod tests {
     }
 
     mod goal;
+    mod inspect;
     mod model_pull;
     mod rename;
 
@@ -11887,7 +11859,6 @@ mod tests {
         let cwd = PathBuf::from(app.workspace_root.clone());
         app.dispatch(Action::ResumeSession {
             id: resume_session,
-            path: PathBuf::from("/not-read-while-pending-new"),
             cwd,
         });
 
@@ -11941,13 +11912,12 @@ mod tests {
         crate::shell::sessions::Session {
             id: uuid::Uuid::from_u128(index + 1).to_string(),
             title: title.into(),
-            cwd: root.clone(),
+            cwd: root,
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
             user_messages: 2,
-            mtime: index as u64,
-            path: root.join("session.json"),
+            updated_ms: index as u64,
         }
     }
 
@@ -12341,9 +12311,8 @@ mod tests {
         app.launch_apply();
         assert!(app.resume_open && app.resume_loading);
 
-        // Discovery scans the operator's real `~/.config/ocean-rs/sessions`
-        // archive (spawn_blocking + serde over every record; 700+ files / 55MB
-        // on a long-lived box). The assertion is about the action-channel
+        // No daemon answers this client, so discovery reads the operator's real
+        // session files. The assertion is about the action-channel
         // plumbing — discovery RETURNS through the channel — not its latency,
         // so the bound is generous to stay honest on large archives and busy
         // machines.
@@ -12419,10 +12388,10 @@ mod tests {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs();
+            .as_millis() as u64;
         let mut session = resumable_session(4, "alpha\t\u{1b}beta");
         session.cwd = App::home_dir().join("ocean-resume-row\t\u{1b}name");
-        session.mtime = now;
+        session.updated_ms = now;
         app.resume_sessions = vec![session];
 
         let screen = render_app_to_string(&mut app, 96, 24);
@@ -14242,7 +14211,6 @@ mod tests {
                 )))),
                 _ => app.dispatch(Action::ResumeSession {
                     id: session_id,
-                    path: PathBuf::from(&app.workspace_root).join("absent.json"),
                     cwd: PathBuf::from(&app.workspace_root),
                 }),
             }

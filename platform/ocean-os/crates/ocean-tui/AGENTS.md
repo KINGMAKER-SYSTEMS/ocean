@@ -138,39 +138,37 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the PTY is left alone because it may hold a live shell.
 - The `shell/` workbench is the sole TUI. Do not reintroduce `--legacy`, nested TUI session resume, Track-0 room tabs, the mesh parity subcommand, or room-scoped `AgentTurnRequest` fields.
 - Do not introduce agent/session logic into the TUI; session state lives in the daemon via `ocean-agent`.
-- Session discovery and `--session` resolve (`shell/sessions.rs`) read the
-  daemon's own store: `sessions_dir()` is the daemon config dir
-  (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
-  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::default_config_dir`
-  and its injected-value twin `config_dir_from`) plus `sessions`. Never join
-  `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
-  would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. Whose chat a record is comes
-  from the shared `ocean_core::is_interactive_session` / `classify_session`, and
-  the `[FLAG]` tags stripped from rail titles and resumed history from
-  `ocean_core::clients::is_flag`; keep no list of client names or flags here. A
-  message that carries `ocean_core::CONTINUATION_MARKER` was not typed and does
-  not count as one. `latest_interactive`
-  returns the newest interactive record whose
-  `workspace_root` (or `cwd`) falls under the project root, otherwise the
-  newest one in the store. `ocean --continue` / `-c`
-  (conflicting with `--session` / `OCEAN_SESSION`) calls `latest_interactive`
-  from `shell::run`, resumes the match via `resume_initial_session`, or falls
+- The resume picker, the session rail and `--continue` find sessions through
+  one function, `discover_for_resume` (`shell/sessions.rs`). It asks the daemon,
+  which lists them without opening a session file; never walk the store while a
+  daemon answers. Only when none does are the files on this machine read. Either
+  way it offers the sessions that ran in the project root or beneath it, newest
+  first, else those of every other workspace with `fell_back_global: true`.
+  Unless `include_all` is set they are chats, and the others are counted by kind
+  (`HiddenCounts`). Whose chat a record is comes from the shared
+  `ocean_core::classify_session`, and the `[FLAG]` tags stripped from titles read
+  from files and from resumed history come from `ocean_core::clients::is_flag`;
+  keep no list of client names or flags here.
+- In those files, a user row that is a runtime note (`is_runtime_note`, the rule
+  of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
+  message or a history row. A message that carries
+  `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
+- `--session` (`resolve`) matches an id or its prefix against the names of the
+  session files and reads only the files that match.
+- Those files are the daemon's own store: `sessions_dir()` is the daemon config
+  dir (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
+  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::config_dir_from`) plus
+  `sessions`. Never join `$HOME/.config/ocean-rs` directly — with a config-dir
+  override set the TUI would report "session not found" or list another
+  profile's sessions, and with no `HOME` it fell back to a relative path.
+- `ocean --continue` / `-c` (conflicting with `--session` / `OCEAN_SESSION`)
+  resumes the first session of that list via `resume_initial_session`, or falls
   back to the normal startup chooser (`launch_open = true`) with an ephemeral
   bottom-row notice (`"no previous interactive session found"`) set after the
-  splash via `App::set_notice`. A saved user row that is a runtime note
-  (`is_runtime_note`, the rule of `ocean_protocol::Message::is_runtime_note`)
-  never becomes a title, a counted message or a history row. `discover` keeps
-  interactive records only. `discover_for_resume` (and its
-  injected-store twin `discover_for_resume_in`) shares the same
-  `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
-  keeps interactive records only unless `include_all` is set, returns
-  in-root matches newest-first with `fell_back_global: false`, and falls back
-  to matching sessions from other workspaces newest-first with
-  `fell_back_global: true` when the current root has no matching sessions.
-  The resume picker calls `discover_for_resume` off the input thread.
-  `/resume` opens this picker (`Action::OpenResume`); `/sessions` still
-  focuses the session rail. Typing filters rows by title, cwd, or an id
+  splash via `App::set_notice`.
+- `/resume` opens the resume picker (`Action::OpenResume`); `/sessions` focuses
+  the session rail, which lists its sessions when it is shown and on `r`. In the
+  picker, typing filters rows by title, cwd, or an id
   prefix (`matches_resume_query`); Backspace widens the list, and Esc
   clears a non-empty query before it closes the picker. `Ctrl+a` toggles
   `include_all` (`^a all` / `^a interactive`); `Ctrl+r` refreshes.
@@ -178,17 +176,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   completion whose workspace or `include_all` does not match the open
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
-  or a global fallback is active, and an empty fallback does not claim
-  a session. The default view also appends hidden counts from the disk scan
-  (`13 foreman threads, 2,187 factory runs hidden`; `HiddenCounts` in
-  `ResumeDiscovery`, empty for the daemon list, which cannot count them).
+  or a global fallback is active, and an empty fallback does not claim that
+  the sessions are missing from this workspace. The default view also appends the
+  hidden counts (`13 foreman threads, 2,187 factory runs hidden`).
   Show-all orders rows chats, foreman, factory (by `owner/repo`), headless via
   `ocean_core::classify_session` (`group_sessions`) and tags each row
-  (`[factory owner/repo]`). Display only. `latest_interactive` classifies through
-  `ocean_core::is_interactive_session` with `Session.user_messages`
-  (legacy `None` records need 2+ real user messages; any cwd under
-  `*/factory/worktrees/*` is headless regardless of client type).
-  the sessions are missing from this workspace. A non-empty session list
+  (`[factory owner/repo]`). Display only. A non-empty session list
   with no filter hits shows `no matching sessions`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
@@ -338,6 +331,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   that is no longer open is dropped. A typed goal goes into the prompt history,
   so ↑ brings back one the daemon refused. Verify
   `cargo test --locked -p ocean-tui goal`.
+- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+  (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
+  kept here. A new command of this kind is a `Topic` and an `Answer`, not another
+  overlay. A failed request is shown in the panel, and the answer to a closed
+  panel is dropped. A number that the provider did not count carries `~`. Long
+  lines wrap, because a cut patch would be misread. Verify
+  `cargo test --locked -p ocean-tui inspect`.
+- `/handoff [what is next]` has the daemon write a handover of the open session.
+  In a chat without a session it puts a first message into the composer that
+  continues from the workspace's newest handover, and does not send it. Verify
+  `cargo test --locked -p ocean-tui hand`.
+- Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
   `Usage`, and daemon-wide `Workflow`; domain projections keep their real schemas

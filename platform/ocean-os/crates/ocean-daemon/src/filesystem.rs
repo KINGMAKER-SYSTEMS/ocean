@@ -213,8 +213,8 @@ fn file_ids(
 }
 
 /// True when the file name of `path` is one that conventionally holds
-/// credentials, so the fs endpoints must neither serve nor list it. Matching is
-/// case-insensitive.
+/// credentials, so the fs endpoints must neither serve nor list it, and a
+/// session diff names it without its content. Matching is case-insensitive.
 pub(super) fn is_private_path(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;

@@ -72,8 +72,10 @@ async fn respond(State(records): State<Records>, request: Request) -> axum::resp
         shared()
     } else if path == "/v1/rooms/persistent/local/snapshot" {
         json!({"room":{"id":"local","name":"Local","participants":[{"id":"owner","display_name":"Owner","kind":"human"}]},"access":{"state":"local"}})
+    } else if path == "/v1/rooms/persistent/old-daemon/transcript" {
+        json!({"ok":true,"closed":false,"transcript":[{"seq":0,"author_id":"peer","body":"The oldest message"}],"has_more":true,"next_seq":0})
     } else if path.ends_with("/transcript") {
-        json!({"ok":true,"closed":false,"transcript":[{"seq":31,"author_id":"peer","body":"A real reply","thread_parent_seq":21,"session_id":"session-1"}],"has_more":true,"next_seq":31})
+        json!({"ok":true,"closed":false,"transcript":[{"seq":31,"author_id":"peer","body":"A real reply","thread_parent_seq":21,"session_id":"session-1"}],"has_more":true,"prev_seq":31,"next_seq":null})
     } else if path.ends_with("/messages") {
         json!({"ok":true,"message":{"seq":32,"author_id":"daemon-owner","body":body["body"]},"triggers_fired":[]})
     } else if path.ends_with("/participants") {
@@ -277,29 +279,42 @@ async fn human_mutations_send_no_claimed_identity_and_reject_extra_authority() {
 }
 
 #[tokio::test]
-async fn transcript_uses_supported_forward_cursor_and_keeps_session_thread_links() {
+async fn a_room_reads_from_its_newest_messages_and_pages_both_ways() {
     let f = fixture().await;
-    let value = call_tool(
-        &f.daemon,
-        "ocean_room_read",
-        json!({"room":"team","after_seq":30,"limit":10}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(value["next_seq"], 31);
-    assert_eq!(value["transcript"][0]["thread_parent_seq"], 21);
-    assert_eq!(value["transcript"][0]["session_id"], "session-1");
+    let read = |args: Value| call_tool(&f.daemon, "ocean_room_read", args);
+    let newest = read(json!({"room":"team"})).await.unwrap();
+    assert_eq!(newest["prev_seq"], 31);
+    assert_eq!(newest["transcript"][0]["thread_parent_seq"], 21);
+    assert_eq!(newest["transcript"][0]["session_id"], "session-1");
+    read(json!({"room":"team","before_seq":31,"limit":10}))
+        .await
+        .unwrap();
+    read(json!({"room":"team","after_seq":0})).await.unwrap();
+    assert!(read(json!({"room":"team","before_seq":31,"after_seq":0}))
+        .await
+        .is_err());
+    let asked = f.records.lock().unwrap();
     assert_eq!(
-        f.records.lock().unwrap()[0].1,
-        "/v1/rooms/persistent/team/transcript?limit=10&after_seq=30"
+        asked.iter().map(|record| &record.1).collect::<Vec<_>>(),
+        [
+            "/v1/rooms/persistent/team/transcript?limit=20&tail=true",
+            "/v1/rooms/persistent/team/transcript?limit=10&before_seq=31",
+            "/v1/rooms/persistent/team/transcript?limit=20&after_seq=0",
+        ]
     );
-    assert!(call_tool(
-        &f.daemon,
-        "ocean_room_read",
-        json!({"room":"team","before_seq":30})
-    )
-    .await
-    .is_err());
+}
+
+#[tokio::test]
+async fn the_oldest_messages_are_never_passed_off_as_the_newest() {
+    let f = fixture().await;
+    for (args, readable) in [
+        (json!({"room":"old-daemon"}), false),
+        (json!({"room":"old-daemon","before_seq":9}), false),
+        (json!({"room":"old-daemon","after_seq":0}), true),
+    ] {
+        let read = call_tool(&f.daemon, "ocean_room_read", args.clone()).await;
+        assert_eq!(read.is_ok(), readable, "{args}");
+    }
 }
 
 #[tokio::test]

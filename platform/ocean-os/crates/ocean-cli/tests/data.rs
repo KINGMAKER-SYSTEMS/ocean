@@ -167,6 +167,25 @@ fn doctor_names_what_is_wrong_and_shows_no_secret() {
     assert_eq!(logins["status"], "warn");
     assert!(logins["fix"].as_str().unwrap().contains("/login"));
 
+    // A mistake switches off one thing, and is shown without its value.
+    ocean.write(
+        "ocean.toml",
+        "[copies]\nsecond_disk = 5\n[mcp]\nsecret = 1\n",
+    );
+    let (doctor, _) = ocean.doctor();
+    let all = doctor["checks"].as_array().unwrap().iter();
+    let settings: Vec<_> = all
+        .filter(|finding| finding["check"] == "settings")
+        .map(|finding| (&finding["status"], finding["message"].as_str().unwrap()))
+        .collect();
+    let [(status, disk), (_, other)] = settings[..] else {
+        panic!("{doctor}");
+    };
+    assert_eq!(status, "warn");
+    assert!(disk.starts_with("copies, line 2: "), "{disk}");
+    assert!(other.starts_with("mcp, line 4: "), "{other}");
+    assert!(!other.contains("secret"), "{other}");
+
     // Everything breaks that can.
     let newer = rusqlite::Connection::open(ocean.data("rooms.db")).unwrap();
     newer.pragma_update(None, "user_version", 9).unwrap();

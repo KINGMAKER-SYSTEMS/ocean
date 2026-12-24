@@ -345,7 +345,7 @@ pub(crate) fn skill_roots(
         return ocean_longhouse::SkillRoots::default();
     };
     let mut roots = ocean_longhouse::SkillRoots::for_cwd(cwd);
-    let config = ocean_agent::DaemonConfig::load(config_dir).unwrap_or_default();
+    let config = ocean_agent::Settings::load(config_dir).config;
     add_project_skills(
         &mut roots,
         std::path::Path::new(cwd),

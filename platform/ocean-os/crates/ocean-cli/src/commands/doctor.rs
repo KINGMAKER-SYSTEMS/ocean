@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
+use ocean_agent::Settings;
 use ocean_store::places::{self, Places};
 use ocean_store::snapshot::{finished, last_check, refuse_unfinished_restore};
 use serde::Serialize;
@@ -135,9 +136,9 @@ fn local() -> Result<Vec<Finding>> {
         disk(&places),
         copies(&places),
         logins(),
-        settings(&places.config),
         databases(&places.config),
     ];
+    findings.extend(settings(&places));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     findings.extend(jobs::check());
     Ok(findings)
@@ -157,7 +158,8 @@ fn answers(url: &str, health: &Result<Value>) -> Finding {
             return fail(
                 CHECK,
                 format!("no answer at {url}: {}", error.root_cause()),
-                "run `ocean`, which starts it, and see its log if that fails",
+                "run `ocean`, which starts it. If it does not start, the file that its \
+                 output goes to says why, under launchd /private/tmp/ocean-daemon.log",
             )
         }
     };
@@ -169,9 +171,19 @@ fn answers(url: &str, health: &Result<Value>) -> Finding {
         warn(
             CHECK,
             format!("runs at {url} and reports {}", problems.join(", ")),
-            "docs/OPERATIONS.md explains the codes, and its log has the reason",
+            format!(
+                "docs/OPERATIONS.md explains the codes, and {} has the reason",
+                log()
+            ),
         )
     }
+}
+
+/// The daemon writes a log of its own when its output goes to a file.
+fn log() -> String {
+    let log = places().map(|places| places.state.join("logs/daemon.log"));
+    let log = log.ok().filter(|log| log.is_file());
+    log.map_or("its log".to_owned(), |log| log.display().to_string())
 }
 
 /// What `main` has more than `revision`. The second page has no list of changed
@@ -355,34 +367,27 @@ fn logins() -> Finding {
     ok(CHECK, Vec::from_iter(ready).join(", "))
 }
 
-fn settings(config: &Path) -> Finding {
+/// What a daemon that starts now would leave out. No finding quotes the file.
+fn settings(places: &Places) -> Vec<Finding> {
     const CHECK: &str = "settings";
-    let Err(error) = ocean_agent::DaemonConfig::load(config) else {
-        return ok(CHECK, "ocean.toml is correct or not there");
-    };
-    let what = match error.downcast_ref::<toml::de::Error>() {
-        // Its own text shows the whole line, and a setting can be a key.
-        Some(error) => {
-            let text = fs::read_to_string(config.join("ocean.toml")).unwrap_or_default();
-            let before = error.span().and_then(|span| text.get(..span.start));
-            let line = before.map(|before| before.matches('\n').count() + 1);
-            let line = line.map(|line| format!(", line {line}"));
-            format!(
-                "ocean.toml{}: {}",
-                line.unwrap_or_default(),
-                error.message()
-            )
-        }
-        None => format!("{error:#}"),
-    };
-    fail(
-        CHECK,
-        format!(
-            "{}; Ocean runs without your settings",
-            what.replace('\n', " ")
-        ),
-        format!("correct {}", config.join("ocean.toml").display()),
-    )
+    let problems = Settings::at_next_start(&places.config, &places.state).problems;
+    if problems.is_empty() {
+        return vec![ok(CHECK, "ocean.toml is correct or not there")];
+    }
+    let file = places.config.join("ocean.toml");
+    let fix = format!("correct {} and restart the daemon", file.display());
+    problems
+        .iter()
+        .map(|problem| {
+            if problem.refuses_turns {
+                fail(CHECK, format!("{problem}; no turn starts"), &fix)
+            } else if problem.section == "ocean.toml" {
+                fail(CHECK, problem.to_string(), &fix)
+            } else {
+                warn(CHECK, problem.to_string(), &fix)
+            }
+        })
+        .collect()
 }
 
 fn databases(config: &Path) -> Finding {

@@ -162,6 +162,8 @@ mod tests {
         ] {
             assert!(command(args).is_some(), "{args:?}");
         }
+        assert!(command(&["ocean", "hooks", "add", "tell-me"]).is_some());
+        assert!(command(&["ocean", "notify"]).is_some());
     }
 
     #[test]

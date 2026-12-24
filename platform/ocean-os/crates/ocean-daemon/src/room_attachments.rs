@@ -69,7 +69,6 @@ use axum::{
 };
 use chrono::Utc;
 use ocean_core::{RoomKey, RoomParticipantKind};
-use ocean_store::RoomStore;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -374,16 +373,14 @@ fn forged_author_response(
     key: &RoomKey,
     claimed: &str,
 ) -> Option<(StatusCode, Json<serde_json::Value>)> {
-    let claimed_kind = with_rooms(state, |store| store.get(key))
+    let claimed_kind = with_rooms(state, |store| store.load_room(key, false))
         .ok()
-        .and_then(|rec| {
-            rec.and_then(|rec| {
-                rec.room
-                    .participants
-                    .iter()
-                    .find(|p| p.id == claimed)
-                    .map(|p| p.kind)
-            })
+        .flatten()
+        .and_then(|room| {
+            room.participants
+                .iter()
+                .find(|p| p.id == claimed)
+                .map(|p| p.kind)
         });
     matches!(
         claimed_kind,
@@ -470,9 +467,7 @@ pub(super) async fn room_upload_attachment(
     // filesystem. It is NOT the authority — the store re-checks room-open and
     // roster inside its own transaction, so a room closing mid-upload still
     // fails correctly and leaves nothing but a blob we unlink below.
-    let room_known = with_rooms(&state, |store| store.get(&key))
-        .map(|rec| rec.is_some())
-        .unwrap_or(false);
+    let room_known = with_rooms(&state, |store| store.is_open(&key)).unwrap_or(false);
     if !room_known {
         return super::persistent_rooms::room_not_open((
             StatusCode::NOT_FOUND,
@@ -1255,6 +1250,7 @@ mod tests {
     use super::*;
     use crate::tests::fake_convene_state;
     use http_body_util::BodyExt;
+    use ocean_store::RoomStore;
 
     /// One open room with a Human and an Agent on the roster. Written straight
     /// through the store rather than over the join route: these tests are about

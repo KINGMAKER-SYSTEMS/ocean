@@ -203,11 +203,12 @@ async fn voice_stt_falls_back_to_openai_on_xai_5xx_and_transport_error() {
         assert_eq!((xai.hits(), oai.hits()), (1, 1));
         assert!(logs.contains("provider=\"openai\""), "logs: {logs}");
     }
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_url = format!("http://{}/v1/stt", closed.local_addr().unwrap());
-    drop(closed);
+    // Bound but not listening: it refuses connections, and no other test can get its port.
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refusing_url = format!("http://{}/v1/stt", refusing.local_addr().unwrap());
     let oai = oai_srv(StatusCode::OK, r#"{"text":"after transport error"}"#).await;
-    let (st, j, logs) = post_wav(keys, &closed_url, &oai.url).await;
+    let (st, j, logs) = post_wav(keys, &refusing_url, &oai.url).await;
     assert_eq!(
         (st, j),
         (StatusCode::OK, json!({"text": "after transport error"}))

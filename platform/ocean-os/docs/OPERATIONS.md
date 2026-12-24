@@ -86,7 +86,7 @@ The exit code is 0, 1 for a warning or 2 for a failure.
 | `disk` | A warning below 5 GB of free space, a failure below 1 GB |
 | `copies` | When the last [copy](#copies) was checked, what it could not read, and an unfinished restore |
 | `logins` | The names of the providers that this terminal has a login for |
-| `settings` | Mistakes in `ocean.toml`, with the line but not its content |
+| `settings` | What in `ocean.toml` is [not in effect](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml), one line for each, without its content |
 | `databases` | Their versions, and whether they can be read |
 | `jobs` | launchd or systemd jobs with `ocean` in their name whose program is gone or that ended with an error |
 
@@ -391,7 +391,8 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it.
+record, `/health` and the daemon log show it. The same is true for a background
+process once its call has returned.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -410,8 +411,9 @@ keep_children = ["~/projects"] # every item directly in it is kept
 ```
 
 Use absolute paths or paths that start with `~/`. An entry that is neither is
-ignored and mentioned in the health reason. When the file cannot be read, the
-built-in protection applies and the reason says so.
+left out and mentioned in the health reason. When the file is not TOML, the
+lists of the last good copy apply and the reason says so. See
+[Mistakes in `ocean.toml`](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml).
 
 To turn the guard off, start the daemon with `OCEAN_DELETE_GUARD=off`. The
 daemon logs a warning, and `/health` reports `off`. Setting it inside a command
@@ -535,7 +537,12 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
+
+Nothing else in the state folder is copied. The log and the reports of the
+watchdog are about this computer and stay where they are after a restore. The
+last good `ocean.toml` in `settings/` is a copy itself, and the next start with a
+correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.
@@ -620,7 +627,7 @@ For a single file, `gunzip -c "$copy/ocean.toml.gz"` prints it.
 
 The copies do not help when the disk itself breaks. To have the newest one on
 another disk as well, name a folder there in `<config_dir>/ocean.toml`, a separate
-one for each Ocean. No restart is needed.
+one for each Ocean, and restart the daemon.
 
 ```toml
 [copies]
@@ -641,12 +648,13 @@ the data. That is how it notices that the second disk is not connected.
 ### When a copy fails
 
 `problems` in `/health` then has a code, and the daemon log has the reason. The
-code disappears after the next round that works.
+code disappears after the next round that works. A mistake in `[copies]` is in
+`settings_problems` instead.
 
 | Code | Meaning |
 |---|---|
 | `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
-| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the setting is wrong. |
+| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
 
 ### Databases from a newer Ocean
 
@@ -769,12 +777,19 @@ curl -fsS http://127.0.0.1:4780/health
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
 
+A process that an agent left in the background survives a restart. But if it
+prints to the log that Ocean keeps for it, and not to a file of its own, nobody
+reads its output any more: it gets an error when it prints, which ends most
+programs.
+
 Inspect service state and logs:
 
 ```bash
 launchctl print "gui/$(id -u)/dev.risingtides.ocean-daemon"
-tail -n 200 /private/tmp/ocean-daemon.log
+tail -n 200 ~/.local/state/ocean/logs/daemon.log
 ```
+
+If the daemon does not start, its reason is in `/private/tmp/ocean-daemon.log`.
 
 Use the actual plist/script paths if local configuration differs; the tracked
 installer and `ops/README.md` are authoritative.
@@ -881,7 +896,7 @@ There are no room or federation counters on `/metrics` yet. Until there are:
 - `outbox` on the snapshot: pending rows that age while the state is `live`
   mean the sender is not being confirmed. The ordered SSE stream is the only
   confirmation rail; a ledger 201 never is.
-- The daemon log (`/private/tmp/ocean-daemon.log`) carries the bridge's
+- The daemon log (`~/.local/state/ocean/logs/daemon.log`) carries the bridge's
   reconnects and refusals under the `room_federation` module; jittered
   reconnects cap at 60 s.
 - Presence follows the SSE lease: a disconnect downgrades every projected
@@ -1080,8 +1095,8 @@ hosted lanes.
 
 ## Recovery rules
 
-- If `/health` fails, inspect launchd state and the daemon error log before
-  restarting repeatedly.
+- If `/health` fails, inspect launchd state and the daemon log before restarting
+  repeatedly. The reason for a failed start is in `/private/tmp/ocean-daemon.log`.
 - If the daemon reports a repository cwd, fix the service working directory;
   do not bypass the startup guard with `OCEAN_ALLOW_REPO_CWD=1`.
 - If a surface appears stale, compare the daemon revision and client revision;
