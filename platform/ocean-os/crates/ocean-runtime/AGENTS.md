@@ -39,6 +39,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `round_retry.rs` is the one rule for sending a failed round again. It reads
   `Error::failure()`, and a new attempt starts from the same provider context
   with every completed Ocean tool round.
+  Behind a hub it reads the class that the hub reports, so both sides agree.
   Never: after native tool activity, after any delta on a `native-cli` route, or
   for a spent quota or balance, a rejected login, a model outside the plan,
   refused content or a busy local model, not even in the last round.
@@ -46,7 +47,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   after a rate limit or overload in an attempt that had shown output. Whitespace
   deltas are not visible output.
   A rate limit, overload or failed connection before any output is sent again
-  after 500 ms and 1 second, unless a request loop has already given up on it.
+  after 500 ms and 1 second, unless a request loop has already given up on it. A
+  connection that closes before any answer is a failed connection
+  (`is_request()`), not a dropped stream.
   When the turn has a finished round and `wait_helps`, three more attempts follow
   after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
   an earlier attempt of the round was cut off. Native routes do not wait this

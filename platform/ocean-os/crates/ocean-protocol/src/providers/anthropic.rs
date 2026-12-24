@@ -199,9 +199,8 @@ fn note_input_transformations(model: &str, transformations: &[Value]) {
 /// Anthropic accounts created on or after 2026-08-31, reject the request when
 /// that history has changed. Ocean changes it between requests: the system
 /// prompt carries the git branch and commit and is rebuilt every turn, the
-/// final round of a turn appends a budget notice to it and withdraws the
-/// tools, the oldest messages are dropped when the window fills, and recent
-/// memories and re-read instructions move it too.
+/// oldest messages are dropped when the window fills, and recent memories and
+/// re-read instructions move it too.
 ///
 /// Accounts the check is not enforced on let the block through, and the model
 /// keeps that reasoning. On the subscription route the binding beta alone

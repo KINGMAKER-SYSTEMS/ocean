@@ -90,7 +90,11 @@ impl RoundRetry {
             AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => {
                 return self.replay("provider total ceiling", None)
             }
-            AgentError::Provider(Error::Http(_) | Error::StreamDropped(_)) => {
+            AgentError::Provider(Error::StreamDropped(_)) => {
+                return self.replay("stream dropped", None)
+            }
+            // A request error means that no answer came at all.
+            AgentError::Provider(Error::Http(error)) if !error.is_request() => {
                 return self.replay("stream dropped", None)
             }
             // Another copy would only queue behind the work already on that
@@ -199,6 +203,14 @@ mod tests {
         })
     }
 
+    /// The same without a request loop, as from a hub that is restarting.
+    async fn refused_connection() -> AgentError {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        AgentError::Provider(reqwest::get(url).await.unwrap_err().into())
+    }
+
     fn first_round() -> RoundRetry {
         RoundRetry::new(false, false)
     }
@@ -219,9 +231,13 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn long_waits_are_for_finished_rounds_only() {
-        for error in [overloaded(), refused(429, "slow down")] {
+    #[tokio::test]
+    async fn long_waits_are_for_finished_rounds_only() {
+        for error in [
+            overloaded(),
+            refused(429, "slow down"),
+            refused_connection().await,
+        ] {
             assert_eq!(waits(first_round(), &error), [500, 1_000]);
             assert_eq!(
                 waits(later_round(), &error),
@@ -348,9 +364,9 @@ mod tests {
 
     /// An outage that cuts off a reply also refuses the attempts after it. They
     /// show nothing, so finished rounds are still worth the wait.
-    #[test]
-    fn what_follows_a_replay_can_be_waited_out() {
-        for error in [offline(), overloaded()] {
+    #[tokio::test]
+    async fn what_follows_a_replay_can_be_waited_out() {
+        for error in [offline(), overloaded(), refused_connection().await] {
             let mut retry = later_round();
             retry.after(&dropped(), true, false).expect("one replay");
             let next = retry.after(&error, false, false).expect("a long wait");

@@ -579,10 +579,11 @@ transcripts by session id.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
-  log line. When every login is refused, the refusal of the one that is back
-  first reaches the turn and cross-provider failover applies as before. While
-  every login rests, a request goes to that one, so a turn that waits for a
-  limit to lift waits for the right login. Native CLI routes and single
+  log line. When no ready login takes a request, it goes to the resting login
+  that is back first, once if a ready one was asked before it. When that one
+  refuses too, the refusal of the login that is back first reaches the turn and
+  cross-provider failover applies as before, so a turn that waits for a limit to
+  lift waits for the right login. Native CLI routes and single
   logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
   sub-second rounding, and daemon-wide shared-state reporting. Verify with
   `cargo test --locked -p ocean-agent --lib account_pool`.

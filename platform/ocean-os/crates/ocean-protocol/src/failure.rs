@@ -6,14 +6,16 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{reset_secs, Error};
+use crate::providers::hub::HubRefusal;
 use crate::providers::native_cli::{ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT};
 use crate::retry::NEVER;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     /// Too many requests for now.
     RateLimited,
@@ -57,7 +59,7 @@ impl FailureClass {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub class: FailureClass,
     /// Time until the limit lifts, when the provider stated it.
@@ -120,6 +122,9 @@ impl Error {
 
 /// [`Error::failure`] for an HTTP error response.
 pub(crate) fn classify(status: u16, body: &str) -> Failure {
+    if let Some(refusal) = HubRefusal::read(body) {
+        return refusal.failure;
+    }
     let json = serde_json::from_str::<Value>(body).ok();
     let class = json
         .as_ref()

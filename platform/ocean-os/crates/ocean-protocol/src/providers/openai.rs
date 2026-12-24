@@ -542,7 +542,10 @@ fn convert_messages(
     dynamic_declarations: &[crate::types::DynamicToolDeclaration],
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
-    let local = local_provider(&model.provider, &model.base_url);
+    let own_server = matches!(
+        model.provider.as_str(),
+        "mesh" | "ollama" | "llama-cpp" | "openai-compatible"
+    );
     let replay_kimi_reasoning = model.supports_dynamic_tools();
     let replay_deepseek_reasoning = model.provider == "deepseek";
     let mut out: Vec<Value> = Vec::new();
@@ -561,12 +564,13 @@ fn convert_messages(
         }
         match m {
             Message::User { content, .. } => {
-                // The chat templates of some local models (Gemma, Mistral Nemo)
+                // The chat templates of some open models (Gemma, Mistral Nemo)
                 // refuse a user message right after a tool result, and the
-                // server then fails the request. There a note joins the result.
+                // server then fails the request. Any server that the operator
+                // chose can run one, so there a note joins the result.
                 let result = out
                     .last_mut()
-                    .filter(|row| local && m.is_runtime_note() && row["role"] == "tool");
+                    .filter(|row| own_server && m.is_runtime_note() && row["role"] == "tool");
                 if let Some(result) = result {
                     let output = result["content"].as_str().unwrap_or_default();
                     let note: String = content.iter().filter_map(Content::as_text).collect();
@@ -4429,7 +4433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_note_joins_the_tool_result_on_local_routes_only() {
+    fn a_runtime_note_joins_the_tool_result_unless_the_provider_is_known() {
         let sent_after_a_tool_result = |provider: &str, base_url: &str, row: Message| {
             let model = Model::openai_compat(provider, "m", base_url, 32_768, 2_048);
             let call = Content::ToolCall {
@@ -4461,14 +4465,20 @@ mod tests {
         };
         let note = || Message::runtime_note("3 more rounds.");
         let local = "http://localhost/v1";
-        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+        for (provider, base_url) in [
+            ("ollama", local),
+            ("llama-cpp", local),
+            ("mesh", local),
+            ("openai-compatible", local),
+            ("openai-compatible", "https://models.example/v1"),
+        ] {
             assert_eq!(
-                sent_after_a_tool_result(provider, local, note()),
+                sent_after_a_tool_result(provider, base_url, note()),
                 [(
                     json!("tool"),
                     json!("output\n\n[Ocean runtime: 3 more rounds.]")
                 )],
-                "{provider}"
+                "{provider} at {base_url}"
             );
         }
         assert_eq!(

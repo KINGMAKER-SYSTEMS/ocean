@@ -12713,8 +12713,8 @@ done
                     } if !signature.is_empty()
                 )
             });
-            // The system prompt changes between the requests: the edit Ocean
-            // makes on a turn's final round.
+            // The system prompt changes between the requests, as it does
+            // between two turns when a commit was made.
             let edited = ocean_protocol::Context {
                 system_prompt: Some("You are a terse assistant. Reply in uppercase words.".into()),
                 messages: vec![

@@ -532,6 +532,84 @@ async fn refused_content_inside_the_stream_is_sent_once() {
     }
 }
 
+/// A server that restarts closes connections without an answer. No request loop
+/// sees that, with or without a hub, and finished rounds are worth the wait.
+#[tokio::test]
+async fn a_request_without_an_answer_is_sent_again_like_a_failed_connection() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = |content: Content, stop| {
+        let event = done(vec![content], stop);
+        format!("{}\n", serde_json::to_string(&event).unwrap())
+    };
+    let call = Content::ToolCall {
+        id: "echo-1".into(),
+        name: "echo".into(),
+        arguments: json!({}),
+        thought_signature: None,
+    };
+    let sse = |choice: Value| format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [choice]}));
+    for (api, first, last) in [
+        (
+            "ocean-hub",
+            hub(call, StopReason::ToolUse),
+            hub(Content::text("recovered"), StopReason::Stop),
+        ),
+        (
+            "openai-completions",
+            sse(
+                json!({"delta": {"tool_calls": [{"index": 0, "id": "echo-1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}),
+            ),
+            sse(json!({"delta": {"content": "recovered"}, "finish_reason": "stop"})),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = turn_of(40);
+        cfg.model = Model::openai_gpt_4o_mini();
+        cfg.model.api = api.into();
+        cfg.model.base_url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.stream_options.api_key = Some("synthetic-key".into());
+        let tool = Arc::new(EchoTool::default());
+        let cfg = cfg.with_tools(vec![tool.clone()]);
+        let server = async {
+            for reply in [Some(first), None, None, Some(last)] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                if let Some(body) = reply {
+                    socket.write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes()).await.unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let turn =
+            async { tokio::join!(ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)), server) };
+        let (run, ()) = tokio::time::timeout(Duration::from_secs(30), turn)
+            .await
+            .expect("the turn asks four times");
+        let run = run.unwrap_or_else(|error| panic!("{api}: {error}"));
+        assert!(
+            matches!(run.messages.last(), Some(Message::Assistant(answer))
+                if answer.content[0].as_text() == Some("recovered")),
+            "{api}"
+        );
+        assert_eq!(tool.0.load(Ordering::SeqCst), 1, "{api}");
+        let retries: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetrying {
+                    reason, delay_ms, ..
+                } => Some((reason, delay_ms)),
+                _ => None,
+            })
+            .collect();
+        let failed = |delay| ("connection failed".to_string(), delay);
+        assert_eq!(retries, [failed(500), failed(1_000)], "{api}");
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Interruption {
     Silence,

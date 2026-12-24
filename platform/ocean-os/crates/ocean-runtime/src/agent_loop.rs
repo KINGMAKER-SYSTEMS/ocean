@@ -1355,10 +1355,7 @@ pub async fn run_agent_with_history(
                         "provider round failed; retrying"
                     );
                     if next.single_request {
-                        options.retry_config = Some(ocean_protocol::retry::RetryConfig {
-                            max_attempts: 1,
-                            ..options.effective_retry_config().clone()
-                        });
+                        options.send_once();
                     }
                     // Announce the wait so the operator knows why the answer
                     // is delayed.

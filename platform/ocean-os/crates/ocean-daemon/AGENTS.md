@@ -281,6 +281,8 @@ target.
   401 for a missing/invalid operator bearer (503 when no operator key is
   configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
   `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
+  provider's refusal is a 502 `HubRefusal` (`ocean-protocol`), which says what it
+  means and whether waiting helps; a busy local model keeps its 503. A
   client disconnect cancels the upstream call; no request context or credential
   is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
   that fills a 1,000,000-token window is larger than Axum's 2 MiB default.

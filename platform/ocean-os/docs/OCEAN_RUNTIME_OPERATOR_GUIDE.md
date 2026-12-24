@@ -282,6 +282,8 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 
 A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. Before the first finished round another provider can take the turn, so Ocean does not wait long. After it, failover would repeat tool effects, so waiting is the only way to keep the work. Halt ends a wait at once.
 
+With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait. After a long wait the hub sends one request too. A hub older than this rule reports every refusal as an overload, so update the hub first.
+
 #### Spent accounts are not retried
 
 `crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper nor the round retry sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.

@@ -292,6 +292,14 @@ impl StreamOptions {
             None => crate::retry::retry_config(),
         }
     }
+
+    /// Send one request, without the request loop's own repeats.
+    pub fn send_once(&mut self) {
+        self.retry_config = Some(crate::retry::RetryConfig {
+            max_attempts: 1,
+            ..self.effective_retry_config().clone()
+        });
+    }
 }
 
 /// Model descriptor — analogous to the Model<TApi> interface in ocean-protocol.

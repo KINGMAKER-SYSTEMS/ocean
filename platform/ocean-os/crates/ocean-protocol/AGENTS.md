@@ -16,7 +16,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `ocean-hub` client. The client sends the operator key only as bearer auth,
   keeps the destination separate from the upstream API and base URL,
   parses bounded NDJSON events without following redirects, and treats EOF
-  before `Done`/`Error` as a dropped stream. Verify with
+  before `Done`/`Error` as a dropped stream. When the provider behind the hub
+  refuses a request, the hub answers 502 with a `HubRefusal`: the `Failure` it
+  read, and how many requests it sent if it gave up repeating them.
+  `failure::classify` and the client read that body, so a refusal means the same
+  on both sides. The provider's text and status never cross. `max_attempts` in the
+  request can lower the hub's own number of attempts. Verify with
   `cargo test -p ocean-protocol hub`.
 
 - `session_goal.rs` defines the frame of the session goal block that
@@ -146,9 +151,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - A runtime note (`Message::runtime_note`) is advice from the runtime to the
   model inside a turn, saved as a user message with a fixed wrapper.
   `Message::is_runtime_note` is the one test for it; whatever reads saved rows
-  must not show or count a note as something a person sent. On a local route
-  (`local_provider`) `convert_messages` adds it to the tool result before it,
-  because the chat templates of some local models refuse a user message there.
+  must not show or count a note as something a person sent. On a server that the
+  operator chose (`ollama`, `llama-cpp`, `mesh` and `openai-compatible` at any
+  address) `convert_messages` adds it to the tool result before it, because the
+  chat templates of some open models refuse a user message there.
   Verify with `cargo test --locked -p ocean-protocol --lib runtime_note`.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - Ollama reads MiMo V2 tool arguments only as `<parameter=...>` tags and drops
