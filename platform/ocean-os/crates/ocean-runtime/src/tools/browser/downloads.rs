@@ -45,6 +45,7 @@ impl AgentTool for BrowserEnableDownloadsTool {
             let dir = given(&args, "dir").map(std::path::Path::new);
             let browser = self.ctx.lazy.get().await?;
             let folder = browser.set_download_dir(dir).await;
+            // Exempt from BrowserActivity: this changes a setting in memory.
             Ok(AgentToolResult::text(
                 match folder.map_err(|e| e.to_string())? {
                     Some(folder) => format!("downloads go to {}", folder.display()),
@@ -73,7 +74,8 @@ impl AgentTool for BrowserDownloadsTool {
     fn description(&self) -> &str {
         "List what this browser has downloaded: name, url, state (in_progress, \
          completed, canceled, failed) and, when the file is there, its `path`; \
-         otherwise `problem` says why. Waits up to 30 seconds for downloads that are \
+         otherwise `problem` says why. `dropped` counts older ones that are no longer \
+         listed. Waits up to 30 seconds for downloads that are \
          still running; call it again for longer ones, or when one that you just \
          started is not listed yet. Copy a file that is to stay: `folder` is emptied \
          of files older than seven days."

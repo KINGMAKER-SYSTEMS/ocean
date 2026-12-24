@@ -6,19 +6,23 @@
 //! while the Chromium backend is replaced by the OceanWebKit browser host.
 //!
 //! **Permission contract:** actuation tools (navigate, click, type, key, eval_js,
-//! tab open/switch/close, capture start, enable-downloads) are permission-gated.
-//! Read-only perception/inspect (read_page, screenshot, console, network, scroll)
-//! and the read-only shell listers are permission-free.
+//! tab open/switch/close, enable-downloads) are permission-gated. Read-only
+//! perception/inspect (read_page, screenshot, console, network, scroll), the
+//! network capture and the read-only shell listers are permission-free. The shared
+//! browser is also a person's, so there the reads only reach tabs that Ocean opened,
+//! switched to, acted on or had as its active one, and starting the capture, which
+//! listens to every tab, is gated.
 //!
 //! **BrowserActivity contract:** every tool that performs a *live browser action*
 //! (a CDP round-trip to the running Chrome) emits a `BrowserActivity { active: true }`
 //! side-effect so the daemon can drive the side-panel handoff. This includes the
 //! read-only-but-live tool `browser_list_tabs` (enumerates tabs over CDP).
 //!
-//! Three tools are *exempt* because they read what is already in memory with no CDP
-//! round-trip — the live action that brought it there already flagged activity:
+//! Four tools are *exempt* because they only touch what is in memory, with no CDP
+//! round-trip:
 //!   - `browser_captured_requests` and `browser_response_body` (the network capture)
 //!   - `browser_downloads` (the list of downloads)
+//!   - `browser_enable_downloads` (where those that complete go)
 //!
 //! **Tab contract:** every tool that acts on a page takes an optional `tab`, an id
 //! from `browser_list_tabs`, and otherwise acts on the active tab. The table in
@@ -850,6 +854,24 @@ impl BrowserToolCtx {
             None => Ok(BrowserHandle::clone(&browser)),
         }
     }
+
+    /// The same for a tool that asks for no permission. In the shared browser the
+    /// tabs that Ocean never used are a person's own.
+    async fn page_to_read(&self, args: &Value) -> Result<BrowserHandle, String> {
+        if let (true, Some(tab)) = (self.is_shared(), given(args, "tab")) {
+            if !self.lazy.get().await?.has_driven(&TabId(tab.to_string())) {
+                return Err(format!(
+                    "tab {tab} is not one that Ocean has used, and a person uses this \
+                     browser too; browser_switch_tab asks for permission to go there"
+                ));
+            }
+        }
+        self.page(args).await
+    }
+
+    fn is_shared(&self) -> bool {
+        self.lazy.inner.cfg.is_shared()
+    }
 }
 
 /// An optional text argument. Models fill one that they do not need with "".
@@ -870,6 +892,13 @@ fn tab_parameter() -> Value {
 #[cfg(not(feature = "legacy-chromium"))]
 #[derive(Clone)]
 pub struct BrowserToolCtx;
+
+#[cfg(not(feature = "legacy-chromium"))]
+impl BrowserToolCtx {
+    fn is_shared(&self) -> bool {
+        false
+    }
+}
 
 /// Build a text result that also flags browser activity for the handoff.
 #[cfg(feature = "legacy-chromium")]

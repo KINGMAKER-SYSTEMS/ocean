@@ -131,6 +131,43 @@ fn serve() -> String {
     site
 }
 
+/// In the browser that a person uses too, their tabs are not read without a
+/// permission: only by way of a tool that asks for it.
+async fn a_person_s_tab_is_left_alone(provider: &BrowserProvider, profile: &Path, site: &str) {
+    let tools = provider.tools(&SessionContext::default()).await;
+    let port = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
+    let port = port.lines().next().unwrap();
+    let new = format!("http://127.0.0.1:{port}/json/new?{site}/form");
+    let opened = reqwest::Client::new().put(new).send().await.unwrap();
+    let opened: Value = opened.json().await.unwrap();
+    let theirs = json!({ "tab": opened["id"] });
+    let id = opened["id"].as_str().unwrap();
+    let by = Instant::now() + Duration::from_secs(10);
+    // Chrome reports the new tab a moment later.
+    while !call(&tools, "browser_list_tabs", json!({}))
+        .await
+        .unwrap()
+        .contains(id)
+    {
+        assert!(Instant::now() < by, "{opened}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for tool in ["read_page", "screenshot", "console", "network", "scroll"] {
+        let refused = call(&tools, &format!("browser_{tool}"), theirs.clone()).await;
+        let refused = refused.expect_err(tool);
+        assert!(refused.contains("browser_switch_tab"), "{tool}: {refused}");
+    }
+    let asks = |name: &str| {
+        let tool = tools.iter().find(|tool| tool.name() == name);
+        tool.unwrap().requires_permission()
+    };
+    assert!(asks("browser_switch_tab") && asks("browser_capture_network"));
+    let switch = json!({ "tab_id": opened["id"] });
+    call(&tools, "browser_switch_tab", switch).await.unwrap();
+    let read = call(&tools, "browser_read_page", theirs).await.unwrap();
+    assert!(read.contains("Form words"), "{read}");
+}
+
 /// A profile whose Chrome puts downloads into `downloads`.
 fn profile(dir: &Path, downloads: &Path) {
     let preferences = json!({ "download": { "default_directory": downloads } });
@@ -238,6 +275,7 @@ async fn every_browser_answers_alike() {
     let path = root.join("downloads/file.csv");
     assert_eq!(file["path"], path.to_str().unwrap());
     assert_eq!(content(&file), "a,b\n");
+    a_person_s_tab_is_left_alone(&shared, &root.join("shared"), &site).await;
     drop(shared);
 
     profile(&root.join("seed"), &root.join("leased"));

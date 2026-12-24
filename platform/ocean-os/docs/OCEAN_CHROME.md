@@ -64,13 +64,20 @@ All exposed to the agent, permission-gated except the read-only ones:
 | `browser_eval_js` | ✅ prompts | Run JS in the page |
 | `browser_console` | read-only | Recent console output |
 | `browser_network` | read-only | Recent network requests (resource timings) |
-| `browser_capture_network` | read-only | Keep the requests of every tab from now on, with their text and JSON |
+| `browser_capture_network` | prompts in the shared browser | Keep the requests of every tab from now on, with their text and JSON |
 | `browser_captured_requests`, `browser_response_body` | read-only | List those requests; read what one brought back |
 | `browser_downloads` | read-only | The files the browser has downloaded, with their paths. Waits up to 30 seconds for those still running |
 | `browser_enable_downloads` | ✅ prompts | Put files into another folder than the usual one |
 
 Every tool that acts on a page takes an optional `tab`, an id from
 `browser_list_tabs`. Without it the tool acts on the active tab.
+
+The shared browser (the default) is also yours, so your own tabs stay behind a
+prompt. A read-only tool only reaches a tab that Ocean opened, switched to, acted
+on or had as its active one; for any other it answers that `browser_switch_tab`,
+which prompts, goes there. Starting a network capture prompts, because it keeps
+what every tab loads. In a private or a leased browser every tab is Ocean's, and
+neither rule applies.
 
 Perception is **hybrid**: prefer `browser_read_page` (cheap, precise); when it
 reports `visual_hint: true` (canvas/video) or isn't enough, use

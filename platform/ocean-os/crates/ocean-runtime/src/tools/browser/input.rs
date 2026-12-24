@@ -176,7 +176,7 @@ impl AgentTool for BrowserScrollTool {
         {
             let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(600.0);
-            let browser = self.ctx.page(&args).await?;
+            let browser = self.ctx.page_to_read(&args).await?;
             let before = page_state(&browser, None).await;
             browser.scroll_by(dx, dy).await.map_err(|e| e.to_string())?;
             Ok(result_with_delta(&browser, None, before, format!("scrolled ({dx},{dy})")).await)

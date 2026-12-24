@@ -36,7 +36,8 @@ impl AgentTool for BrowserCaptureNetworkTool {
         })
     }
     fn requires_permission(&self) -> bool {
-        false
+        // It listens to all tabs, and some of the shared browser are a person's.
+        self.ctx.is_shared()
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]

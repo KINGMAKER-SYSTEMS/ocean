@@ -76,7 +76,7 @@ impl AgentTool for BrowserConsoleTool {
         {
             let out = self
                 .ctx
-                .page(&args)
+                .page_to_read(&args)
                 .await?
                 .read_console()
                 .await
@@ -115,7 +115,7 @@ impl AgentTool for BrowserNetworkTool {
         {
             let out = self
                 .ctx
-                .page(&args)
+                .page_to_read(&args)
                 .await?
                 .read_network()
                 .await

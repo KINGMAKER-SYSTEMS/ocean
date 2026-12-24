@@ -28,7 +28,7 @@ impl AgentTool for BrowserReadPageTool {
         json!({
             "type": "object",
             "properties": {
-                "from": { "type": "string", "description": "The `next` of an earlier answer. Without it the page is read anew, which ends the refs of the reading before" },
+                "from": { "type": "string", "description": "The `next` of an earlier answer. Without it the page is read anew, which ends the refs of the tab's reading before" },
                 "find": { "type": "string", "description": "Return only the elements and places in the text with these words, in any case. Repeat it when you go on with `from`" },
                 "tab": super::tab_parameter()
             }
@@ -48,7 +48,7 @@ impl AgentTool for BrowserReadPageTool {
             let budget = ocean_browser::read_budget(self.ctx.context_window);
             let read = self
                 .ctx
-                .page(&args)
+                .page_to_read(&args)
                 .await?
                 .read_page(&budget, request)
                 .await
@@ -98,7 +98,7 @@ impl AgentTool for BrowserScreenshotTool {
                 .unwrap_or(false);
             let shot = self
                 .ctx
-                .page(&args)
+                .page_to_read(&args)
                 .await?
                 .screenshot(full, MAX_TOOL_RESULT_IMAGE_BYTES)
                 .await
