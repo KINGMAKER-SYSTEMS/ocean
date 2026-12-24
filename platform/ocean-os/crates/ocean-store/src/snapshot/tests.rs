@@ -182,18 +182,20 @@ fn a_change_in_the_same_moment_as_the_copy_is_not_missed() {
 /// happen between listing the folder and opening the file.
 #[test]
 fn a_replaced_file_is_listed_with_its_own_size_and_time() {
-    let ocean = Ocean::new();
-    ocean.write("a.json", "old", -60);
-    let listed = fs::metadata(ocean.data("a.json")).unwrap();
-    ocean.write("a.json.tmp", "longer", 0);
-    fs::rename(ocean.data("a.json.tmp"), ocean.data("a.json")).unwrap();
+    let mut ocean = Ocean::new();
+    ocean.write("ocean.toml", "copied", -60);
+    let before = Before::read(&ocean.copy(0)).unwrap();
+    ocean.write("ocean.toml", "old", 5);
+    let listed = fs::metadata(ocean.data("ocean.toml")).unwrap();
+    ocean.write("ocean.toml.tmp", "longer", 10);
+    fs::rename(ocean.data("ocean.toml.tmp"), ocean.data("ocean.toml")).unwrap();
 
     let folder = ocean.folder.path().join("copy");
-    let mut draft = Draft::new(folder, Before::default(), at(0), &|| false);
-    let path = ocean.data("a.json");
-    draft.file("a.json", &path, &listed).unwrap();
-    let entry = &draft.files["a.json"];
-    assert_eq!((entry.size, entry.modified), (6, at(0)));
+    let mut draft = Draft::new(folder, before, at(15), &|| false);
+    let path = ocean.data("ocean.toml");
+    draft.file("ocean.toml", &path, &listed).unwrap();
+    let entry = &draft.files["ocean.toml"];
+    assert_eq!((entry.size, entry.modified), (6, at(10)));
 }
 
 #[test]
@@ -392,6 +394,33 @@ fn a_name_that_cannot_be_used_does_not_stop_the_others() {
         let copy = round.copy.unwrap();
         assert_eq!(unpacked(&copy, "sessions/chat.json"), chat.as_bytes());
         assert_eq!(list(&copy).len(), 2);
+    }
+}
+
+#[test]
+fn of_two_items_with_one_place_the_copies_keep_the_first() {
+    for (first, second) in [("notes", "notes.gz/page"), ("notes.gz/page", "notes")] {
+        let mut ocean = Ocean::new();
+        ocean.write(&format!("agents/{first}"), "first", -60);
+        let copy = ocean.copy(0);
+        ocean.write(&format!("agents/{second}"), "second", -60);
+        for minutes in [15, 30] {
+            let round = ocean.round(minutes);
+            assert_eq!(round.copy.as_ref(), Some(&copy), "nothing can be added");
+            assert_eq!(round.problems.len(), 1, "{:?}", round.problems);
+            assert!(round.problems[0].starts_with(&format!("agents/{second}: ")));
+        }
+        ocean.write("ocean.toml", "", 40);
+        let copy = ocean.round(45).copy.unwrap();
+        assert_eq!(names(&copy.join("agents")), ["notes.gz"]);
+        assert_eq!(unpacked(&copy, &format!("agents/{first}")), b"first");
+
+        let gone = ocean.data("agents").join(first.split('/').next().unwrap());
+        fs::remove_dir_all(&gone)
+            .or_else(|_| fs::remove_file(&gone))
+            .unwrap();
+        let copy = ocean.copy(60);
+        assert_eq!(unpacked(&copy, &format!("agents/{second}")), b"second");
     }
 }
 

@@ -124,6 +124,7 @@ fn restore_asks_before_it_replaces_anything() {
     let replaced = Path::new(line.unwrap().split_once(" in ").unwrap().1);
     let before = fs::read_to_string(replaced.join("sessions/work/chat.json"));
     assert_eq!(before.unwrap(), "new");
+    assert!(text.contains("leaves out logins, keys, links"), "{text}");
 }
 
 #[test]
@@ -180,6 +181,48 @@ fn doctor_names_what_is_wrong_and_shows_no_secret() {
     let (_, text) = ocean.run(&["doctor"], "");
     assert!(!text.contains("hunter2-secret"), "{text}");
     assert!(!doctor.to_string().contains("hunter2-secret"), "{doctor}");
+}
+
+/// As a power cut in the middle of a write leaves a database: with a journal that
+/// only a program that may write can roll back.
+#[test]
+fn doctor_does_not_advise_a_restore_for_a_database_that_the_daemon_repairs() {
+    let ocean = Ocean::copied();
+    let elsewhere = ocean.0.path().join("memory.sqlite");
+    let memory = rusqlite::Connection::open(&elsewhere).unwrap();
+    memory
+        .execute_batch(
+            "CREATE TABLE notes (text); INSERT INTO notes VALUES ('kept');
+             PRAGMA cache_size = 1; BEGIN;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO notes SELECT hex(zeroblob(500)) FROM n;",
+        )
+        .unwrap();
+    for end in ["", "-journal"] {
+        let from = format!("{}{end}", elsewhere.display());
+        fs::copy(from, ocean.data(&format!("memory.sqlite{end}"))).unwrap();
+    }
+
+    let (doctor, _) = ocean.doctor();
+    let databases = finding(&doctor, "databases");
+    assert_eq!(databases["status"], "warn", "{doctor}");
+    let fix = databases["fix"].as_str().unwrap();
+    assert!(fix.contains("start the daemon"), "{doctor}");
+
+    let memory = rusqlite::Connection::open(ocean.data("memory.sqlite")).unwrap();
+    let rows: i64 = memory
+        .query_row("SELECT count(*) FROM notes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    let (doctor, _) = ocean.doctor();
+    assert_eq!(finding(&doctor, "databases")["status"], "ok", "{doctor}");
+
+    ocean.write("memory.sqlite", "not a database");
+    let (doctor, _) = ocean.doctor();
+    let databases = finding(&doctor, "databases");
+    assert_eq!(databases["status"], "fail", "{doctor}");
+    let fix = databases["fix"].as_str().unwrap();
+    assert!(fix.contains("put back a copy"), "{doctor}");
 }
 
 /// A job whose program was removed, as the service manager of this system knows it.

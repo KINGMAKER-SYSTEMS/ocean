@@ -52,7 +52,7 @@ pub(super) fn build_turn_system_prompt(
     let mut prompt = assemble_system_prompt(
         Some(cwd),
         client_type,
-        assistants_root().as_deref(),
+        Some(&assistants_root(config_dir)),
         memory_db,
         &config.project_compatibility,
         Some(&serving_route_line(route)),
@@ -482,26 +482,10 @@ pub fn surface_dir(client_type: Option<&str>) -> &'static str {
 /// turn time so a surface's role/SOPs/limits can be hot-reconfigured
 /// without a Rust rebuild. Override with `OCEAN_ASSISTANTS_DIR`; default is
 /// `assistants/` under the Ocean config dir.
-fn assistants_root() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("OCEAN_ASSISTANTS_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    // Mirror the daemon's config-dir resolution (XDG / ~/.config/ocean-rs).
-    dirs_config_dir().map(|c| c.join("assistants"))
-}
-
-fn dirs_config_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("ocean-rs"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("ocean-rs"))
+fn assistants_root(config_dir: &Path) -> PathBuf {
+    std::env::var_os("OCEAN_ASSISTANTS_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| config_dir.join("assistants"), PathBuf::from)
 }
 
 /// Prefer an on-disk surface profile for this `client_type` over the
@@ -1042,6 +1026,24 @@ mod tests {
         assert!(!prompt.contains("nested compatibility"));
         fs::remove_file(path).unwrap();
         assert!(!prompt_at(&nested_cwd).contains("nested compatibility"));
+    }
+
+    /// Also with `OCEAN_CONFIG_DIR`, so that Oceans with separate config folders
+    /// have separate profiles, and a copy of the folder has them.
+    #[test]
+    fn a_turn_reads_the_surface_profile_from_its_own_config_folder() {
+        let config = TempDir::new().unwrap();
+        let profile = config.path().join("assistants/TUI");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("system.md"), "profile of this Ocean").unwrap();
+        let prompt = build_turn_system_prompt(
+            config.path().to_str().unwrap(),
+            Some("tui"),
+            config.path(),
+            PromptMemoryContext::None,
+            &prompt_route(ProviderId::Fake, "fake-ok"),
+        );
+        assert!(prompt.contains("profile of this Ocean"));
     }
 
     #[test]

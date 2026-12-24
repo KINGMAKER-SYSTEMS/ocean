@@ -107,6 +107,6 @@ fn confirmed(ready: &Ready) -> anyhow::Result<bool> {
 fn report(restored: &Restored) {
     println!("The data is from the copy {} now.", restored.copy);
     println!("The data from before is in {}", restored.replaced.display());
-    println!("A copy leaves out logins, keys and the .git folder of an agent: take those of your agents from there.");
+    println!("A copy leaves out logins, keys, links and .git folders: if an agent, a skill or a chat misses one, take it from there.");
     println!("Start the daemon.");
 }

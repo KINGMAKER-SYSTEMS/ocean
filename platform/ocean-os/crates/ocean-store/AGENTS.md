@@ -178,13 +178,16 @@ transaction; top-level scheduled output still enforces the daily post cap.
 
 `src/places.rs` says where the data and its copies are. Its list of items is all
 that a restore brings back, so a new file or database of the config folder belongs
-there unless it holds logins or keys. The daemon's `copies.rs` says when to copy.
+there, unless it holds logins or keys, opens a door or can be made again. What stays
+out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says when to copy.
 
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
 - Chats are replaced by a rename, so size and time come from the open file.
 - Never open a live database with `std::fs` in the daemon's process: closing it
   drops SQLite's locks. `metadata` is fine.
+- Of two items that need the same name in a copy, the one that the copies have
+  keeps it, and the other one is reported in every round.
 - What cannot be read keeps its last good version and is reported. What cannot be
   written ends the round, removes `partial` and leaves the older copies.
 - `snapshot/restore.rs` puts a copy back. The rename of the folder `restore` into

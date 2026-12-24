@@ -522,12 +522,18 @@ folder, `$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`. The code stands for
 the path of the config folder, because several daemons can share a state folder.
 Only your account can read the copies.
 
+Nothing deletes the copies of a config folder that is gone, because that is when you
+need them. So give a daemon with a temporary config folder its own state folder too,
+with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
+
 | Copied | Not copied |
 |---|---|
 | Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `operator.key`, `*.pem` and `*.env` |
-| `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Extensions and their settings |
+| `skills`, and `assistants` with what each client tells the model | Extensions and their settings |
+| `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
-| `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and the `.git` folder of an agent |
+| `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself |
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.
@@ -567,8 +573,8 @@ systemctl --user stop ocean-daemon                                 # Linux
 `--use` shows what it will replace and waits for a typed `yes`. The present data
 moves to `replaced-<time>` in the state folder, and only then the data from the copy
 takes its place. Nothing is deleted. What the copy does not have stays where it is.
-A copy leaves out the logins and the `.git` folder of an agent: take them from
-`replaced-<time>/agents`. Then start the daemon again:
+A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
+chat misses one, take it from `replaced-<time>`. Then start the daemon again:
 
 ```bash
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist
@@ -593,10 +599,11 @@ cp -Rp "$copy" ~/.config/ocean-rs
 gunzip -r ~/.config/ocean-rs
 ```
 
-Then bring back what a copy leaves out, such as logins, extensions and
+Then bring back what a copy leaves out, such as logins, extensions, links and
 `chrome-profile`, from `~/ocean-rs-before`. When `OCEAN_DB_PATH`,
-`OCEAN_TITLES_DB_PATH` or `OCEAN_AGENTS_DIR` is set, move that item to its place;
-`room-attachments` belongs beside `rooms.db`.
+`OCEAN_TITLES_DB_PATH`, `OCEAN_AGENTS_DIR`, `OCEAN_ASSISTANTS_DIR` or
+`OCEAN_SKILLS_DIR` is set, move that item to its place; `room-attachments` belongs
+beside `rooms.db`.
 
 For a single file, `gunzip -c "$copy/ocean.toml.gz"` prints it.
 
@@ -959,13 +966,16 @@ restores a database without them. The gate remains open until a new
    (cd "$rooms_rehearsal_dir" && \
      env -u OCEAN_FEDERATION_URL -u OCEAN_FEDERATION_OWNER_TOKEN \
        -u OCEAN_TITLES_DB_PATH -u OCEAN_PLUGINS_DIR \
+       XDG_STATE_HOME="$rooms_rehearsal_dir/state" \
        OCEAN_CONFIG_DIR="$rooms_rehearsal_dir/candidate-config" \
        OCEAN_DB_PATH="$rooms_rehearsal_dir/candidate-config/rooms.db" \
        OCEAN_BIND=127.0.0.1:18791 OCEAN_UNSUPERVISED=1 \
        "$candidate_bin")
    ```
 
-   Keep this process in its own terminal. Only the copied `rooms.db` enters the
+   Keep this process in its own terminal. `XDG_STATE_HOME` keeps the
+   [copies](#copies) that it makes of the rehearsal data, room tokens included,
+   inside the rehearsal directory. Only the copied `rooms.db` enters the
    isolated config root; no production config file is imported. Federation,
    title-database, and plugin-directory overrides are explicitly removed from
    the rehearsal process even if the operator shell exported them, so copied
@@ -989,6 +999,7 @@ restores a database without them. The gate remains open until a new
    (cd "$rooms_rehearsal_dir" && \
      env -u OCEAN_FEDERATION_URL -u OCEAN_FEDERATION_OWNER_TOKEN \
        -u OCEAN_TITLES_DB_PATH -u OCEAN_PLUGINS_DIR \
+       XDG_STATE_HOME="$rooms_rehearsal_dir/state" \
        OCEAN_CONFIG_DIR="$rooms_rehearsal_dir/rollback-config" \
        OCEAN_DB_PATH="$rooms_rehearsal_dir/rollback-config/rooms.db" \
        OCEAN_BIND=127.0.0.1:18792 OCEAN_UNSUPERVISED=1 \

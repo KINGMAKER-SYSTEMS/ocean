@@ -17,7 +17,8 @@ pub struct Places {
     /// The copies of this Ocean.
     pub copies: PathBuf,
     /// What a copy holds and a restore brings back. Logins, keys, environment
-    /// files, extensions and the browser profile are not in it.
+    /// files, extensions, the browser profile and which devices may come in are
+    /// not in it.
     pub items: Vec<Source>,
 }
 
@@ -28,6 +29,8 @@ impl Places {
         let items = vec![
             in_config("sessions", Kind::Folder),
             source("agents", agents(config), Kind::FilteredFolder),
+            source("assistants", assistants(config), Kind::FilteredFolder),
+            source("skills", skills(config), Kind::FilteredFolder),
             in_config("artifacts", Kind::Folder),
             source("room-attachments", room_attachments(config), Kind::Folder),
             source(ROOMS_DATABASE, rooms_database(config), Kind::Database),
@@ -38,6 +41,9 @@ impl Places {
             in_config("projects.json", Kind::File),
             in_config("member.toml", Kind::File),
             in_config("devices.toml", Kind::File),
+            in_config("permission_mode_pref", Kind::File),
+            in_config("yolo_pref", Kind::File),
+            in_config("last_model", Kind::File),
         ];
         Ok(Self {
             config: config.to_owned(),
@@ -49,18 +55,41 @@ impl Places {
 }
 
 /// Each config folder has its own copies, in a folder that is named after its
-/// path.
+/// path without links.
 fn copies(state: &Path, config: &Path) -> Result<PathBuf> {
-    let config: PathBuf = std::path::absolute(config)?.components().collect();
+    let config = without_links(config)?;
     let name = config.file_name().unwrap_or_default().to_string_lossy();
     let hash = Sha256::digest(config.as_os_str().as_encoded_bytes());
     let hash = format!("{hash:x}");
     Ok(state.join("copies").join(format!("{name}-{}", &hash[..8])))
 }
 
+/// Also for a folder that is gone: only the folders above it that are there can be
+/// links.
+fn without_links(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut above = path.ancestors();
+    let resolved = above.find_map(|there| {
+        let rest = path.strip_prefix(there).ok()?;
+        Some(there.canonicalize().ok()?.join(rest))
+    });
+    Ok(resolved.unwrap_or(path).components().collect())
+}
+
 /// `$OCEAN_AGENTS_DIR`, else `agents` in the config folder.
 pub fn agents(config: &Path) -> PathBuf {
     set("OCEAN_AGENTS_DIR").unwrap_or_else(|| config.join("agents"))
+}
+
+/// What each client tells the model: `$OCEAN_ASSISTANTS_DIR`, else `assistants` in
+/// the config folder.
+fn assistants(config: &Path) -> PathBuf {
+    set("OCEAN_ASSISTANTS_DIR").unwrap_or_else(|| config.join("assistants"))
+}
+
+/// `$OCEAN_SKILLS_DIR`, else `skills` in the config folder.
+fn skills(config: &Path) -> PathBuf {
+    set("OCEAN_SKILLS_DIR").unwrap_or_else(|| config.join("skills"))
 }
 
 /// `$OCEAN_DB_PATH`, else `rooms.db` in the config folder.
@@ -79,7 +108,8 @@ pub fn room_attachments(config: &Path) -> PathBuf {
 }
 
 fn set(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).map(PathBuf::from)
+    let value = std::env::var_os(name).filter(|value| !value.is_empty());
+    value.map(PathBuf::from)
 }
 
 /// Makes this process the only one on the data of `config`, until the file is
@@ -116,6 +146,23 @@ mod tests {
         assert!(name("/home/ada/.config/ocean-rs").starts_with("ocean-rs-"));
         assert_eq!(name("/data/ocean"), name("/data//ocean/"));
         assert_ne!(name("/data/ocean"), name("/other/ocean"));
+    }
+
+    /// A restore and a daemon can have the path in different forms.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_folder_has_the_same_copies_through_a_link_and_when_it_is_gone() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("disk/ocean");
+        fs::create_dir_all(&config).unwrap();
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(home.path().join("disk"), &link).unwrap();
+        let of = |config: &Path| copies(Path::new("/state"), config).unwrap();
+        let expected = of(&config);
+        assert_eq!(of(&link.join("ocean")), expected);
+        fs::remove_dir(&config).unwrap();
+        assert_eq!(of(&config), expected);
+        assert_eq!(of(&link.join("ocean")), expected);
     }
 
     #[test]

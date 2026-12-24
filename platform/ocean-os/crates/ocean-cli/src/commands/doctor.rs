@@ -397,6 +397,7 @@ fn databases(config: &Path) -> Finding {
         ),
     ];
     let mut versions = Vec::new();
+    let mut unfinished = Vec::new();
     for (path, supported) in databases {
         if !path.exists() {
             continue;
@@ -411,6 +412,7 @@ fn databases(config: &Path) -> Finding {
                 )
             }
             Ok(version) => versions.push(format!("{name} {version}")),
+            Err(error) if to_roll_back(&error) => unfinished.push(name.into_owned()),
             Err(error) => {
                 return fail(
                     CHECK,
@@ -420,10 +422,23 @@ fn databases(config: &Path) -> Finding {
             }
         }
     }
+    if !unfinished.is_empty() {
+        return warn(
+            CHECK,
+            format!("a crash interrupted a change of {}", unfinished.join(", ")),
+            "start the daemon, which repairs it",
+        );
+    }
     if versions.is_empty() {
         return ok(CHECK, "there is none yet");
     }
     ok(CHECK, format!("versions: {}", versions.join(", ")))
+}
+
+/// True when the first program that may write to the database repairs it.
+fn to_roll_back(error: &rusqlite::Error) -> bool {
+    let code = error.sqlite_error().map(|error| error.extended_code);
+    code == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
 }
 
 #[cfg(test)]

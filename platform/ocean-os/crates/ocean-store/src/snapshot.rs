@@ -232,7 +232,10 @@ struct Draft<'a> {
     /// Those of `files` that the copy before does not have as they are now. The
     /// others are linked at the end, so that a round without changes writes
     /// nothing.
-    new: BTreeSet<String>,
+    changed: BTreeSet<String>,
+    /// Files of which the copy before has no version. They come last, because one
+    /// of them can need the place of a file that is already in the copies.
+    added: Vec<(String, PathBuf)>,
     problems: Vec<String>,
 }
 
@@ -249,7 +252,8 @@ impl<'a> Draft<'a> {
             now,
             stop,
             files: BTreeMap::new(),
-            new: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            added: Vec::new(),
             problems: Vec::new(),
         }
     }
@@ -323,19 +327,25 @@ impl<'a> Draft<'a> {
         if !listed.is_file() {
             return Ok(());
         }
-        let modified = DateTime::<Utc>::from(listed.modified()?);
-        let same = |old: &&Entry| {
-            old.size == listed.len()
-                && old.modified == modified
-                && old.executable == executable(listed)
+        let Some(old) = self.before.entry(name) else {
+            self.added.push((name.to_owned(), path.to_owned()));
+            return Ok(());
         };
+        let modified = DateTime::<Utc>::from(listed.modified()?);
+        let same = old.size == listed.len()
+            && old.modified == modified
+            && old.executable == executable(listed);
         // A file that changed just before it was read can change again without
         // its time showing it. Such a file is read once more.
         let settled = modified + TICK <= self.before.list.started;
-        if let Some(old) = self.before.entry(name).filter(same).filter(|_| settled) {
+        if same && settled {
             self.files.insert(name.to_owned(), old.clone());
             return Ok(());
         }
+        self.read(name, path)
+    }
+
+    fn read(&mut self, name: &str, path: &Path) -> Result<()> {
         // Chats are replaced by a rename, so the open file may be another one
         // than the listed one. Its own time is the one that counts.
         match File::open(path).and_then(|file| Ok((file.metadata()?, file))) {
@@ -397,7 +407,7 @@ impl<'a> Draft<'a> {
                 .and_then(|file| file.set_modified(modified.into()).map(|()| file))
                 .and_then(|file| file.sync_all())
                 .with_context(|| format!("writing {}", to.display()))?;
-            self.new.insert(name.to_owned());
+            self.changed.insert(name.to_owned());
         }
         let entry = Entry {
             size,
@@ -479,23 +489,29 @@ impl<'a> Draft<'a> {
         Ok(Some(version))
     }
 
-    /// Links what did not change and writes the list. `false` when the copy
-    /// would hold the same as the one before.
+    /// Links what did not change, packs what was added and writes the list.
+    /// `false` when the copy would hold the same as the one before.
     fn complete(&mut self) -> Result<bool> {
-        if self.new.is_empty() && self.files.len() == self.before.list.files.len() {
+        let before = self.before.list.files.len();
+        if self.added.is_empty() && self.changed.is_empty() && self.files.len() == before {
             return Ok(false);
         }
-        ensure!(!self.files.is_empty(), "all of the data is gone");
-        let mut list = List {
-            started: self.now,
-            files: BTreeMap::new(),
-        };
+        let mut files = BTreeMap::new();
         for (name, entry) in std::mem::take(&mut self.files) {
-            if self.new.contains(&name) || self.link(&name)? {
-                list.files.insert(name, entry);
+            if self.changed.contains(&name) || self.link(&name)? {
+                files.insert(name, entry);
             }
         }
-        write_list(&self.folder, &list)?;
+        for (name, path) in std::mem::take(&mut self.added) {
+            self.read(&name, &path)?;
+            files.extend(self.files.remove_entry(&name));
+        }
+        if self.changed.is_empty() && files.len() == before {
+            return Ok(false);
+        }
+        ensure!(!files.is_empty(), "all of the data is gone");
+        let started = self.now;
+        write_list(&self.folder, &List { started, files })?;
         Ok(true)
     }
 

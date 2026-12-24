@@ -196,14 +196,19 @@ fn a_copy_has_all_of_the_data_and_no_login_or_key() {
         "agents/scout/agent.toml",
         "agents/scout/notes.gz",
         "artifacts/chat/output",
+        "assistants/TUI/system.md",
         "devices.toml",
+        "last_model",
         "member.toml",
         "ocean.toml",
+        "permission_mode_pref",
         "projects.json",
         "room-attachments/room/picture",
         // The chats of a project in `/home/ada/shop.env`.
         "sessions/-home-ada-shop.env/chat.json",
         "sessions/work/chat.json",
+        "skills/review/SKILL.md",
+        "yolo_pref",
     ];
     for name in data {
         ocean.write(name, "content");
@@ -213,9 +218,11 @@ fn a_copy_has_all_of_the_data_and_no_login_or_key() {
         "agents/scout/.git/config",
         "agents/scout/auth.json",
         "agents/scout/mail.env",
+        "assistants/TUI/.env",
         "auth.json",
         "chrome-profile/Default/Cookies",
         "codex-auth.json",
+        "device-door.json",
         "extensions/mail/settings.json",
         "federation.env",
         "operator.key",
