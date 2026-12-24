@@ -505,6 +505,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("rooms.db");
         let old = Connection::open(&path).unwrap();
+        // Every version keeps the file in WAL. Openers that all had to change it
+        // to that would not wait for each other.
+        apply_durability_pragmas(&old).unwrap();
         old.execute_batch(ddl).unwrap();
         for id in 1..=2 {
             first_insert(&old, id);

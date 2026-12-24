@@ -12,4 +12,4 @@ Merged main three times, because it moved while a merge was tested. A turn that 
 
 The new `TurnEnd` hooks are told that a turn was `interrupted` when the daemon died under it, whether or not Ocean resumes it. A resumed turn then tells its own end.
 
-One daemon test had looked for a device's two-digit number in a log and found it in a date. The correction came with main: the test now skips times.
+One daemon test had looked for a device's two-digit number in a log and found it in a date. The correction came with main: the test now skips times. A test of this branch failed now and then too. It opened an older message table four times at once, in a file that was not in WAL as every real one is, and openers that all have to change that do not wait for each other. The file of the test is in WAL now: 0 of 1000 runs failed, and 841 of 1000 without the change.
