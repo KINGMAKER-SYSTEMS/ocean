@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::{
     config::{ProjectCompatibility, ProjectSource},
@@ -84,6 +86,19 @@ fn project_grants(config_dir: &Path) -> Vec<ProjectCompatibility> {
         tracing::warn!(%problem, "a project setting is not in effect");
     }
     settings.config.project_compatibility
+}
+
+/// Name the tools the agent is meant to have whose servers were never reached.
+pub(crate) fn append_missing_tools(prompt: &mut String, missing: &BTreeSet<String>) {
+    if missing.is_empty() {
+        return;
+    }
+    let names: Vec<_> = missing.iter().map(|name| format!("`{name}`")).collect();
+    prompt.push_str(&format!(
+        "\n## Tools missing from this turn\nTheir servers have not connected yet: {}. If the \
+         task needs one of them, say that it is missing.\n",
+        names.join(", ")
+    ));
 }
 
 pub(crate) fn append_turn_model_context(
@@ -483,7 +498,6 @@ mod tests {
             credential: None,
             account_id: None,
         })
-        .unwrap()
     }
 
     #[test]

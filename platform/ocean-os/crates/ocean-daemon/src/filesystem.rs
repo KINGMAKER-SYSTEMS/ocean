@@ -41,7 +41,7 @@ const PRIVATE_FOLDERS: &[&str] = &[
 /// state with the devices' keys.
 fn own_folders() -> Vec<std::path::PathBuf> {
     std::iter::once(ocean_agent::config_dir_from_env())
-        .chain(crate::device_actions::state_dir())
+        .chain(ocean_providers::default_state_dir())
         .collect()
 }
 

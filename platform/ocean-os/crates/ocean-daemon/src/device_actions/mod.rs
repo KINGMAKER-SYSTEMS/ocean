@@ -5,7 +5,7 @@ mod execution;
 mod registry;
 mod ssh;
 
-pub(super) use execution::{admitted_device_tool, owner_action, state_dir};
+pub(super) use execution::{admitted_device_tool, owner_action};
 pub(super) use registry::{split_grant, DeviceRegistry};
 
 /// A host key that no machine has, in the form `devices.toml` needs.

@@ -13,15 +13,21 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
+use reqwest::header::{HeaderMap, HeaderValue};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{ready, Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::backoff::Backoff;
+use crate::client::McpUnavailable;
+use crate::jsonrpc::{parse_frame, Incoming};
 
 /// Transport-level failures, modeled explicitly so callers can fail fast on a
 /// connection problem instead of swallowing it as a generic warning. Today the
@@ -31,20 +37,20 @@ use tokio::task::JoinSet;
 ///
 /// Implemented by hand (rather than via `thiserror`) so the crate keeps its
 /// lean dependency set — there is exactly one variant today.
+///
+/// Like every error of this module it leaves out the address and the command,
+/// which may hold a key. Errors reach the model and the status route.
 #[derive(Debug)]
 pub enum McpTransportError {
-    /// The HTTP transport could not establish a connection to the configured
-    /// endpoint (DNS, refused, TLS, timeout, or — until the HTTP transport is
-    /// fully built out — that it is not yet reachable). Carries the endpoint and
-    /// the underlying reason for diagnostics.
-    HttpConnectionFailed { endpoint: String, reason: String },
+    /// The HTTP transport cannot be set up for the configured endpoint.
+    HttpConnectionFailed { reason: String },
 }
 
 impl std::fmt::Display for McpTransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            McpTransportError::HttpConnectionFailed { endpoint, reason } => {
-                write!(f, "MCP HTTP connection to `{endpoint}` failed: {reason}")
+            McpTransportError::HttpConnectionFailed { reason } => {
+                write!(f, "MCP HTTP connection failed: {reason}")
             }
         }
     }
@@ -82,21 +88,6 @@ async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
     String::from_utf8(bytes).context("MCP HTTP response body was not valid UTF-8")
 }
 
-/// End of the first line in `bytes` (the position just past its LF, CR or
-/// CRLF). None when `bytes` holds no complete line. A CR in the last position
-/// is not a line end: the LF that would turn it into a CRLF may be the first
-/// byte of the next chunk.
-fn first_line_end(bytes: &[u8]) -> Option<usize> {
-    match bytes.iter().position(|&b| b == b'\n' || b == b'\r')? {
-        at if bytes[at] == b'\n' => Some(at + 1),
-        // CR LF is one line end; a CR followed by anything else ends the line
-        // by itself, at the CR.
-        at if bytes.get(at + 1) == Some(&b'\n') => Some(at + 2),
-        at if at + 1 == bytes.len() => None,
-        at => Some(at + 1),
-    }
-}
-
 /// Forwards only complete SSE lines, holding an unfinished line until its end
 /// of line arrives. `eventsource-stream` reparses its whole retained buffer on
 /// every chunk and keeps an unterminated line forever, so a long `data:` line
@@ -104,25 +95,19 @@ fn first_line_end(bytes: &[u8]) -> Option<usize> {
 /// the line length, on the runtime's worker thread). Each line reaches that
 /// parser once, complete, so its buffer never holds a partial line.
 ///
-/// Line ends follow the SSE grammar: LF, CR or CRLF, whichever comes first. A CR
-/// in the last position of a chunk is not a line end yet — the LF that would
-/// make it a CRLF may be the first byte of the next chunk — so it is held with
-/// the line until the next chunk's first byte settles it. At end of stream that
-/// CR is a line end on its own.
+/// Every line end of the SSE grammar (LF, CR or CRLF) is forwarded at once, as
+/// one LF. The parser waits for the byte after a CR, which would hold back an
+/// event that ends in CR CR for as long as the server stays quiet.
 ///
-/// Each item carries the lines one upstream chunk settles; concatenated, the
-/// items are every byte through the last line end, and nothing after it. An
-/// unfinished line at end of stream is dropped, as the SSE parser would drop it.
+/// Each item carries the lines one upstream chunk completes. An unfinished line
+/// at end of stream is dropped, as the SSE parser would drop it.
 struct CompleteLines<S> {
     stream: S,
     /// Start of the unfinished line still in progress, none of it parsed yet.
     partial: Vec<u8>,
-    /// `partial` ends in a CR that may be the first byte of a CRLF. A CR alone
-    /// ends a line, but CR LF is a single line end, so the CR is held until the
-    /// next chunk's first byte settles which it is.
-    pending_cr: bool,
-    /// The upstream stream ended and the held line was released or dropped.
-    done: bool,
+    /// The last byte was a CR. It has ended its line already; an LF right after
+    /// it belongs to that same line end.
+    after_cr: bool,
 }
 
 impl<S> CompleteLines<S> {
@@ -130,56 +115,30 @@ impl<S> CompleteLines<S> {
         Self {
             stream,
             partial: Vec::new(),
-            pending_cr: false,
-            done: false,
+            after_cr: false,
         }
     }
 
-    /// Settle the lines in `bytes`. The complete prefix, with the line held
-    /// before it, goes to `ready`; the unfinished tail is kept as the line in
-    /// progress. Nothing is ready when no line ends.
-    fn split_complete(&mut self, bytes: &[u8], ready: &mut Vec<u8>) -> bool {
-        let mut finished = 0;
-        let mut line_ended = false;
-        // The held CR ends its line either way; only a following LF joins it.
-        if self.pending_cr {
-            if let Some(first) = bytes.first() {
-                self.pending_cr = false;
-                line_ended = true;
-                if *first == b'\n' {
-                    finished = 1;
+    /// The lines that `bytes` completes, if any. The unfinished tail is kept as
+    /// the line in progress.
+    fn split_complete(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut complete = 0;
+        for &byte in bytes {
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            match byte {
+                b'\n' if after_cr => {}
+                b'\n' | b'\r' => {
+                    self.partial.push(b'\n');
+                    complete = self.partial.len();
                 }
+                _ => self.partial.push(byte),
             }
         }
-        while let Some(end) = first_line_end(&bytes[finished..]) {
-            finished += end;
-            line_ended = true;
+        if complete == 0 {
+            return None;
         }
-        // A trailing CR is never consumed above: hold it for the next chunk.
-        if bytes.last() == Some(&b'\r') {
-            self.pending_cr = true;
-        }
-        if !line_ended {
-            self.partial.extend_from_slice(bytes);
-            return false;
-        }
-        ready.extend_from_slice(&self.partial);
-        self.partial.clear();
-        ready.extend_from_slice(&bytes[..finished]);
-        self.partial.extend_from_slice(&bytes[finished..]);
-        true
-    }
-    /// End of stream. A held CR ends its line, which is complete and released;
-    /// any other unfinished line is dropped, as the SSE parser would drop it.
-    fn finish(&mut self, ready: &mut Vec<u8>) -> bool {
-        let complete = std::mem::take(&mut self.pending_cr);
-        if !complete {
-            self.partial.clear();
-            return false;
-        }
-        ready.extend_from_slice(&self.partial);
-        self.partial.clear();
-        true
+        let tail = self.partial.split_off(complete);
+        Some(std::mem::replace(&mut self.partial, tail))
     }
 }
 
@@ -191,29 +150,15 @@ where
     type Item = Result<Vec<u8>, E>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            return Poll::Ready(None);
-        }
-        let mut ready = Vec::new();
         loop {
-            match Pin::new(&mut this.stream).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if this.split_complete(chunk.as_ref(), &mut ready) {
-                        return Poll::Ready(Some(Ok(ready)));
+            match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
+                Some(Ok(chunk)) => {
+                    if let Some(lines) = self.split_complete(chunk.as_ref()) {
+                        return Poll::Ready(Some(Ok(lines)));
                     }
                 }
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
-                Poll::Ready(None) => {
-                    // A line the final CR completed is released once; an
-                    // unfinished line is dropped, as the SSE parser would.
-                    this.done = true;
-                    if !this.finish(&mut ready) {
-                        return Poll::Ready(None);
-                    }
-                    return Poll::Ready(Some(Ok(ready)));
-                }
-                Poll::Pending => return Poll::Pending,
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+                None => return Poll::Ready(None),
             }
         }
     }
@@ -228,8 +173,9 @@ pub trait Transport: Send + Sync {
     async fn send_with_timeout(&mut self, json_line: &str, _timeout: Duration) -> Result<()> {
         self.send(json_line).await
     }
-    /// Submit a notification and acknowledge completion, not just submission.
-    /// Background transports transfer the sender to their tracked I/O task.
+    /// Submit a line and acknowledge completion, not just submission.
+    /// Background transports transfer the sender to their tracked I/O task and
+    /// drop the work when the receiver is gone.
     async fn send_with_ack(
         &mut self,
         json_line: &str,
@@ -240,13 +186,16 @@ pub trait Transport: Send + Sync {
         let acknowledgement = result
             .as_ref()
             .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("{error:#}"));
+            .map_err(|error| McpUnavailable(format!("{error:#}")).into());
         let _ = ack.send(acknowledgement);
         result
     }
     /// Read the next JSON line. `Ok(None)` means the peer closed the stream
     /// (EOF) — i.e. the server exited.
     async fn recv(&mut self) -> Result<Option<String>>;
+    /// The handshake settled on this protocol version. With `listen` the server
+    /// announces changes to its tools.
+    fn negotiated(&mut self, _version: &str, _listen: bool) {}
     /// Best-effort shutdown. For stdio: close stdin, then terminate the child.
     async fn close(&mut self) -> Result<()>;
 }
@@ -257,7 +206,11 @@ pub trait Transport: Send + Sync {
 /// reserves stderr for server logging).
 pub struct StdioTransport {
     child: Child,
-    stdin: ChildStdin,
+    /// Lines for the task that owns stdin. A server busy with one call may not
+    /// read for minutes, and meanwhile its answers must still be taken.
+    lines: mpsc::UnboundedSender<StdioLine>,
+    /// That task. It ends early only when the server no longer takes input.
+    writer: JoinHandle<()>,
     stdout: BufReader<ChildStdout>,
     /// Bytes consumed from stdout that don't yet form a complete line. Persisted
     /// across `recv` calls: `read_until` is NOT cancellation-safe, and the I/O
@@ -267,6 +220,28 @@ pub struct StdioTransport {
     /// that owned the response. Keeping the partial line here lets the next
     /// `recv` resume exactly where the cancelled one left off.
     pending: Vec<u8>,
+}
+
+type StdioLine = (String, Option<oneshot::Sender<Result<()>>>);
+
+async fn write_lines(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<StdioLine>) {
+    while let Some((mut line, ack)) = lines.recv().await {
+        line.push('\n');
+        let written = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        };
+        let result = written
+            .await
+            .map_err(|e| McpUnavailable(format!("MCP stdio write failed: {e}")).into());
+        let failed = result.is_err();
+        if let Some(ack) = ack {
+            let _ = ack.send(result);
+        }
+        if failed {
+            return;
+        }
+    }
 }
 
 /// Pop the first complete line (up to and including the next `\n`) out of
@@ -282,11 +257,44 @@ fn try_take_line(pending: &mut Vec<u8>) -> Option<Result<String>> {
     Some(String::from_utf8(line).context("MCP server sent invalid UTF-8"))
 }
 
+/// What a server program gets of the daemon's own environment, which holds
+/// secrets. It gets anything else only when its `env` names it.
+const BASIC_ENV: [&str; 28] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    // Windows.
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
 impl StdioTransport {
-    /// Spawn `command` with `args` and `env` (each `(name, value)` set on the
-    /// child only). The parent environment is inherited so the server can see
-    /// PATH etc.; the explicit `env` entries are the secrets resolved by name
-    /// from the daemon's process env — they are NOT logged here.
+    /// Spawn `command` with `args`, a basic environment and `env` (each
+    /// `(name, value)` set on the child only). The explicit `env` entries are the
+    /// secrets resolved by name — they are NOT logged here.
     pub fn spawn(command: &str, args: &[String], env: &[(String, String)]) -> Result<Self> {
         Self::spawn_with_scope(command, args, env, None)
     }
@@ -302,19 +310,23 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .env_clear()
             .kill_on_drop(true);
 
-        if let Some(root) = project {
-            cmd.current_dir(root).env_clear().stderr(Stdio::null());
+        match project {
+            Some(root) => {
+                cmd.current_dir(root).stderr(Stdio::null());
+            }
+            None => {
+                let basic = |name| Some((name, std::env::var_os(name)?));
+                cmd.envs(BASIC_ENV.into_iter().filter_map(basic));
+            }
         }
 
         let mut child = cmd
             .envs(env.iter().cloned())
             .spawn()
-            .with_context(|| match project {
-                Some(_) => "spawn project MCP server".into(),
-                None => format!("spawn MCP server `{command}`"),
-            })?;
+            .context(McpUnavailable("the program could not be started".into()))?;
 
         let stdin = child.stdin.take().context("MCP child stdin not captured")?;
         let stdout = child
@@ -322,30 +334,37 @@ impl StdioTransport {
             .take()
             .context("MCP child stdout not captured")?;
 
+        let (lines, queued) = mpsc::unbounded_channel();
         Ok(Self {
             child,
-            stdin,
+            lines,
+            writer: tokio::spawn(write_lines(stdin, queued)),
             stdout: BufReader::new(stdout),
             pending: Vec::new(),
         })
+    }
+
+    fn queue(&self, json_line: &str, ack: Option<oneshot::Sender<Result<()>>>) -> Result<()> {
+        self.lines
+            .send((json_line.to_owned(), ack))
+            .ok()
+            .context("MCP server takes no more input")
     }
 }
 
 #[async_trait]
 impl Transport for StdioTransport {
     async fn send(&mut self, json_line: &str) -> Result<()> {
-        self.stdin.write_all(json_line.as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(())
+        self.queue(json_line, None)
     }
 
-    async fn send_with_timeout(&mut self, json_line: &str, timeout: Duration) -> Result<()> {
-        // If a blocked write timed out partway through a frame, the client
-        // closes the connection instead of following it with another frame.
-        tokio::time::timeout(timeout, self.send(json_line))
-            .await
-            .context("MCP stdio write timed out")?
+    async fn send_with_ack(
+        &mut self,
+        json_line: &str,
+        _timeout: Duration,
+        ack: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        self.queue(json_line, Some(ack))
     }
 
     async fn recv(&mut self) -> Result<Option<String>> {
@@ -367,10 +386,13 @@ impl Transport for StdioTransport {
             // drop of this future (the io-task select! choosing an outbound send)
             // leaves the consumed bytes in place for the next `recv` to resume.
             let cap = (MAX_MESSAGE_BYTES + 1).saturating_sub(self.pending.len() as u64);
-            let n = (&mut self.stdout)
-                .take(cap)
-                .read_until(b'\n', &mut self.pending)
-                .await?;
+            let mut limited = (&mut self.stdout).take(cap);
+            let n = tokio::select! {
+                // What the server still said comes before the end of its input.
+                biased;
+                read = limited.read_until(b'\n', &mut self.pending) => read?,
+                _ = &mut self.writer => bail!("MCP server takes no more input"),
+            };
             if n == 0 {
                 // EOF. Surface a trailing newline-less line once, then None.
                 if self.pending.is_empty() {
@@ -390,9 +412,6 @@ impl Transport for StdioTransport {
     }
 
     async fn close(&mut self) -> Result<()> {
-        // Closing stdin signals the server to shut down (per the MCP stdio
-        // lifecycle). kill_on_drop handles the hard stop if it lingers.
-        let _ = self.stdin.shutdown().await;
         self.child
             .kill()
             .await
@@ -417,36 +436,63 @@ impl Transport for StdioTransport {
 ///   way, every JSON-RPC message in the response is pushed onto the inbound
 ///   queue. A notification/response we send gets `202 Accepted` with no body —
 ///   nothing is queued, matching stdio (where a notification draws no reply).
-///   Send acknowledges submission, not the round trip. POST failures are queued
-///   as local JSON-RPC errors for the matching request id; notification failures
-///   are logged unless a completion acknowledgement was requested. That sender
-///   is completed by the tracked POST, so initialized waits for acceptance. Each
-///   POST is bounded by the client's timeout (30s by default),
-///   and all remaining POSTs are aborted on close or drop.
+///   Send acknowledges submission, not the round trip. `send_with_ack` reports
+///   how the POST ended: a failure, or a reply that ended without the answer,
+///   is an error for that caller alone. Without an ack a failure is logged. Each
+///   POST is bounded by the caller's time limit and aborted when that caller is
+///   gone, and all remaining POSTs are aborted on close or drop.
 /// - `recv()` pops the next queued message. `Ok(None)` means the transport was
 ///   closed (the client's I/O task is shutting down).
+/// - When the server announces changes to its tools, one GET stream stays open
+///   for them after the handshake. A server without such a stream says 405.
+///
+/// ## Redirects
+///
+/// Followed only within the configured origin, and never with a login in the
+/// address or in a header: arguments, the session id and the login are for that
+/// server alone.
 ///
 /// ## Session id
 ///
 /// The server **MAY** assign an `Mcp-Session-Id` on the `initialize` response.
 /// If it does, we capture it and echo it on every subsequent request, as the
-/// spec requires. A `404` to a request carrying a session id means the session
-/// was terminated server-side; we fail the matching request without retrying
-/// or automatically reinitializing the session.
-#[derive(Debug)]
+/// spec requires, next to the negotiated `MCP-Protocol-Version`. A `404` to a
+/// request carrying a session id means the session was terminated server-side;
+/// it fails with [`SessionEnded`]. A new session needs a new transport.
 pub struct HttpTransport {
     poster: HttpPoster,
     inbound_rx: mpsc::UnboundedReceiver<String>,
     posts: JoinSet<()>,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for HttpTransport {
+    /// Says nothing of the address and the headers, which may hold a login.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 struct HttpPoster {
     client: reqwest::Client,
-    endpoint: String,
-    session_id: Arc<Mutex<Option<String>>>,
+    endpoint: reqwest::Url,
+    /// See [`private_words`].
+    private: Arc<[String]>,
+    session: Arc<Mutex<Session>>,
     inbound_tx: mpsc::UnboundedSender<String>,
 }
+
+/// What the handshake settled for all later requests.
+#[derive(Clone, Debug, Default)]
+struct Session {
+    id: Option<String>,
+    version: Option<String>,
+    listen: bool,
+}
+
+/// How much longer to read a reply that has already given the answer. Most
+/// servers end it at once, and reading to the end keeps the connection usable.
+const ANSWERED_GRACE: Duration = Duration::from_secs(2);
 
 impl HttpTransport {
     /// Construct a streamable-HTTP transport for `endpoint`. Validates the URL is
@@ -457,47 +503,46 @@ impl HttpTransport {
     /// dead endpoint surfaces there as a POST error, which folds into the
     /// provider's unavailable path.
     pub async fn connect(endpoint: &str) -> Result<Self, McpTransportError> {
-        Self::connect_with_redirects(endpoint, true).await
+        Self::open(endpoint, HeaderMap::new(), true)
     }
 
-    pub(crate) async fn connect_with_redirects(
+    /// Connect with `headers` on every request. They hold a login, so then no
+    /// redirect is followed.
+    pub(crate) fn open(
         endpoint: &str,
-        allow_redirects: bool,
+        headers: HeaderMap,
+        follow_redirects: bool,
     ) -> Result<Self, McpTransportError> {
-        let endpoint = endpoint.trim().to_string();
+        let failed = |reason: String| McpTransportError::HttpConnectionFailed { reason };
+        let endpoint = endpoint.trim();
         if endpoint.is_empty() {
-            return Err(McpTransportError::HttpConnectionFailed {
-                endpoint,
-                reason: "no endpoint URL configured".to_string(),
-            });
+            return Err(failed("no endpoint URL configured".into()));
         }
         // Reject anything that isn't an http(s) URL up front, with the same typed
         // error — a `command`-style value (e.g. `npx`) in an http server entry is
         // a config mistake we want to name loudly, not POST to.
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(McpTransportError::HttpConnectionFailed {
-                endpoint: endpoint.clone(),
-                reason: "endpoint must be an http:// or https:// URL".to_string(),
-            });
-        }
-
-        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
-        if !allow_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
-        let client = builder
+        let url = reqwest::Url::parse(endpoint)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| failed("endpoint must be an http:// or https:// URL".into()))?;
+        let private = private_words(&url, &headers);
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(redirect_policy(
+                &url,
+                follow_redirects && headers.is_empty(),
+            ))
+            .default_headers(headers)
             .build()
-            .map_err(|e| McpTransportError::HttpConnectionFailed {
-                endpoint: endpoint.clone(),
-                reason: format!("could not build HTTP client: {e}"),
-            })?;
+            .map_err(|e| failed(format!("could not build HTTP client: {e}")))?;
 
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Ok(Self {
             poster: HttpPoster {
                 client,
-                endpoint,
-                session_id: Arc::new(Mutex::new(None)),
+                endpoint: url,
+                private,
+                session: Arc::default(),
                 inbound_tx,
             },
             inbound_rx,
@@ -515,40 +560,100 @@ impl HttpTransport {
         while self.posts.try_join_next().is_some() {}
         let poster = self.poster.clone();
         let line = json_line.to_owned();
+        let sent = serde_json::from_str::<Incoming>(json_line).ok();
+        let handshake_ends = sent.as_ref().and_then(|sent| sent.method.as_deref())
+            == Some("notifications/initialized");
         self.posts.spawn(async move {
-            let result = tokio::time::timeout(timeout, poster.post_line(&line))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(anyhow::Error::new(error).context("MCP HTTP POST timed out"))
-                });
-            if let Some(ack) = ack {
-                let _ = ack.send(result);
-                return;
-            }
-            if let Err(error) = result {
-                // A failed POST belongs only to its request, not every waiter
-                // sharing this transport. Route it through the same id registry.
-                let message = format!("{error:#}");
-                let status = http_failure_status(&error);
-                let id = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("id").cloned());
-                if let Some(id) = id {
-                    let _ = poster.inbound_tx.send(
-                        serde_json::json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "error": { "code": -32603, "message": message,
-                                       "data": status.map(|status| serde_json::json!({"http_status": status})) }
-                        })
-                        .to_string(),
-                    );
-                } else {
-                    tracing::warn!(%message, "MCP HTTP notification POST failed");
+            let post = async {
+                let answered = tokio::time::timeout(timeout, poster.post_line(&line))
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(anyhow::Error::new(error).context("MCP HTTP POST timed out"))
+                    })?;
+                let is_request =
+                    sent.is_some_and(|sent| sent.id.is_some() && sent.method.is_some());
+                if is_request && !answered {
+                    return Err(McpUnavailable(
+                        "MCP server ended its reply without an answer; the request may have run"
+                            .into(),
+                    )
+                    .into());
                 }
+                Ok(())
+            };
+            let accepted = match ack {
+                Some(mut ack) => {
+                    let result = tokio::select! {
+                        // Whoever waited for this is gone.
+                        _ = ack.closed() => return,
+                        result = post => result,
+                    };
+                    let accepted = result.is_ok();
+                    let _ = ack.send(result);
+                    accepted
+                }
+                None => {
+                    let result = post.await;
+                    if let Err(error) = &result {
+                        tracing::warn!(error = %format!("{error:#}"), "MCP HTTP POST failed");
+                    }
+                    result.is_ok()
+                }
+            };
+            if handshake_ends && accepted && poster.session().listen {
+                poster.listen().await;
             }
         });
     }
 }
+
+/// See the redirect rules on [`HttpTransport`].
+fn redirect_policy(endpoint: &reqwest::Url, allow: bool) -> reqwest::redirect::Policy {
+    use reqwest::redirect::Policy;
+    let login = !endpoint.username().is_empty() || endpoint.password().is_some();
+    if login || !allow {
+        return Policy::none();
+    }
+    let origin = endpoint.origin();
+    Policy::custom(move |attempt| {
+        if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else if attempt.url().origin() == origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// The parts of an address and its headers that may be a key. An error page
+/// likes to repeat what was asked for.
+fn private_words(endpoint: &reqwest::Url, headers: &HeaderMap) -> Arc<[String]> {
+    const SHORTEST_KEY: usize = 8;
+    let headers = headers.values().filter_map(|value| value.to_str().ok());
+    let words = headers
+        .chain([endpoint.path()])
+        .chain(endpoint.query())
+        .chain(endpoint.password())
+        .flat_map(|text| text.split(['/', '&', '=', ' ']));
+    words
+        .filter(|word| word.len() >= SHORTEST_KEY)
+        .map(str::to_string)
+        .collect()
+}
+
+/// The server no longer knows the session this request belonged to, so it did
+/// not run the request.
+#[derive(Debug)]
+pub(crate) struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the MCP server ended the session")
+    }
+}
+
+impl std::error::Error for SessionEnded {}
 
 #[derive(Debug)]
 struct HttpResponseStatus(reqwest::StatusCode);
@@ -570,39 +675,85 @@ pub(crate) fn http_failure_status(error: &anyhow::Error) -> Option<i64> {
     .then_some(503)
 }
 
+/// Whether this failure says that the server is away or turns Ocean away, and
+/// not that it was slow or disliked one request.
+pub(crate) fn turned_away(error: &anyhow::Error) -> bool {
+    error.is::<reqwest::Error>() || http_failure_status(error).is_some()
+}
+
 impl HttpPoster {
+    fn session(&self) -> Session {
+        self.session.lock().unwrap().clone()
+    }
+
+    /// Give a request the marks of the session it belongs to.
+    fn in_session(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        session: &Session,
+    ) -> reqwest::RequestBuilder {
+        if let Some(id) = &session.id {
+            request = request.header("Mcp-Session-Id", id);
+        }
+        if let Some(version) = &session.version {
+            request = request.header("MCP-Protocol-Version", version);
+        }
+        request
+    }
+
     /// POST one JSON-RPC line and route every JSON-RPC message in the response
     /// onto the inbound queue. Handles both response shapes the spec permits:
     /// a single `application/json` body, or a `text/event-stream` (SSE) of one
-    /// or more messages.
-    async fn post_line(&self, line: &str) -> Result<()> {
-        let mut req = self
-            .client
-            .post(&self.endpoint)
+    /// or more messages. True when one of them answers this line.
+    async fn post_line(&self, line: &str) -> Result<bool> {
+        let sent = serde_json::from_str::<Incoming>(line).ok();
+        let opens_session =
+            sent.as_ref().and_then(|sent| sent.method.as_deref()) == Some("initialize");
+        let id = sent.and_then(|sent| sent.id).and_then(|id| id.as_u64());
+        // Only an answer ends the wait for one; other messages come before it.
+        let answers = |frame: &str| {
+            id.is_some_and(|id| {
+                parse_frame(frame).is_ok_and(|messages| {
+                    messages
+                        .iter()
+                        .any(|message| message.is_response() && message.matches_id(id))
+                })
+            })
+        };
+        let session = self.session();
+
+        let resp = self
+            .in_session(self.client.post(self.endpoint.clone()), &session)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
-            .body(line.to_string());
-
-        // Echo the negotiated session id on every request after initialize.
-        if let Some(sid) = self.session_id.lock().await.clone() {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-
-        let resp = req
+            .body(line.to_string())
             .send()
             .await
-            .with_context(|| format!("POST to MCP endpoint `{}`", self.endpoint))?;
+            .map_err(reqwest::Error::without_url)
+            .context("the request to the MCP server failed")?;
 
         let status = resp.status();
 
-        // A terminated session: the client must start a fresh one. We don't
-        // auto-reinitialize mid-stream; fail the request visibly instead.
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND && session.id.is_some() {
+            return Err(anyhow::Error::new(SessionEnded).context(HttpResponseStatus(status)));
+        }
+        if status.is_redirection() {
+            let target = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|target| self.endpoint.join(target.to_str().ok()?).ok())
+                .map(|target| target.origin())
+                .filter(|origin| *origin != self.endpoint.origin())
+                .map_or_else(
+                    || "another address of its own".into(),
+                    |origin| origin.ascii_serialization(),
+                );
             return Err(anyhow::anyhow!(
-                "MCP HTTP session was terminated by the server (404); request failed"
+                "it redirects to {target}, which Ocean does not follow; if that is right, \
+                 configure the address it redirects to"
             )
             .context(HttpResponseStatus(status)));
         }
@@ -616,72 +767,153 @@ impl HttpPoster {
             })?;
         }
         if !status.is_success() {
-            let body = read_http_body(resp)
+            let mut body = read_http_body(resp)
                 .await
                 .with_context(|| HttpResponseStatus(status))?;
+            for word in self.private.iter() {
+                body = body.replace(word, "***");
+            }
             return Err(anyhow::anyhow!("{body}").context(HttpResponseStatus(status)));
         }
 
-        // Capture (or refresh) the session id the server assigned. Per spec this
-        // arrives on the initialize response, but accepting it on any response is
-        // harmless and robust.
-        if let Some(sid) = resp
-            .headers()
-            .get("Mcp-Session-Id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-        {
-            *self.session_id.lock().await = Some(sid);
+        if opens_session {
+            *self.session.lock().unwrap() = Session {
+                id: resp
+                    .headers()
+                    .get("Mcp-Session-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+                ..Session::default()
+            };
         }
 
         // `202 Accepted` (no content) is the spec's answer to a notification or a
         // response we sent — nothing to queue.
         if status == reqwest::StatusCode::ACCEPTED {
-            return Ok(());
+            return Ok(false);
         }
 
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if content_type.contains("text/event-stream") {
-            // SSE: each `data:` event is one JSON-RPC message. The stream ends
-            // when the server closes it after sending the request's response.
-            // Bound the entire reply, not just completed events: the parser
-            // buffers partial lines/events internally. Completed events are
-            // delivered immediately, without waiting for the stream to close.
-            let mut received = 0u64;
-            let bounded = resp.bytes_stream().map(move |chunk| {
-                let chunk = chunk.context("reading MCP SSE response body")?;
-                received += chunk.len() as u64;
-                check_response_size(received)?;
-                Ok::<_, anyhow::Error>(chunk)
-            });
-            let mut events = CompleteLines::new(bounded).eventsource();
-            while let Some(event) = events.next().await {
-                let event = event.context("reading MCP SSE event")?;
-                let data = event.data;
-                if data.trim().is_empty() {
-                    continue;
-                }
-                // Drop only if the client (and its inbound queue) is gone.
-                if self.inbound_tx.send(data).is_err() {
-                    break;
-                }
-            }
-        } else {
+        if !is_event_stream(&resp) {
             // Single JSON body (the common case for a stateless server).
             let body = read_http_body(resp).await?;
+            let answered = answers(&body);
             if !body.trim().is_empty() {
                 let _ = self.inbound_tx.send(body);
             }
+            return Ok(answered);
         }
 
-        Ok(())
+        // SSE: each `data:` event is one JSON-RPC message. The stream ends
+        // when the server closes it after sending the request's response.
+        // Bound the entire reply, not just completed events: the parser
+        // buffers partial lines/events internally. Completed events are
+        // delivered immediately, without waiting for the stream to close.
+        let mut events = sse_events(resp, Arc::default());
+        let mut answered = false;
+        loop {
+            let event = if answered {
+                match tokio::time::timeout(ANSWERED_GRACE, events.next()).await {
+                    Ok(Some(Ok(event))) => event,
+                    // Nothing after the answer can change it.
+                    _ => break,
+                }
+            } else {
+                match events.next().await {
+                    Some(event) => event?,
+                    None => break,
+                }
+            };
+            answered = answered || answers(&event.data);
+            // Drop only if the client (and its inbound queue) is gone.
+            if !self.deliver(event.data) {
+                break;
+            }
+        }
+        Ok(answered)
     }
+
+    /// Queue one SSE event for the client. False when the client is gone.
+    fn deliver(&self, data: String) -> bool {
+        data.trim().is_empty() || self.inbound_tx.send(data).is_ok()
+    }
+
+    /// Keep the GET stream of this session open, on which the server announces
+    /// changes. Ends when the server offers none or ended the session; the next
+    /// request then finds that out for itself.
+    async fn listen(&self) {
+        let mut last_event = None;
+        let mut backoff = Backoff::default();
+        loop {
+            let opened = Instant::now();
+            match self.listen_once(&mut last_event).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::debug!(error = %format!("{error:#}"), "MCP event stream broke off")
+                }
+            }
+            tokio::time::sleep(backoff.next(opened.elapsed())).await;
+        }
+    }
+
+    /// One GET stream, from its start to its end. False when the server has
+    /// none to offer.
+    async fn listen_once(&self, last_event: &mut Option<HeaderValue>) -> Result<bool> {
+        let mut request = self
+            .in_session(self.client.get(self.endpoint.clone()), &self.session())
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(id) = last_event.clone() {
+            // The server may send what we missed since then.
+            request = request.header("Last-Event-ID", id);
+        }
+        let resp = request.send().await.map_err(reqwest::Error::without_url)?;
+        let status = resp.status();
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            bail!(HttpResponseStatus(status));
+        }
+        if !status.is_success() || !is_event_stream(&resp) {
+            tracing::debug!(%status, "MCP server offers no event stream");
+            return Ok(false);
+        }
+        // This stream has no end, so the limit is on what one event may hold.
+        let received = Arc::new(AtomicU64::new(0));
+        let mut events = sse_events(resp, received.clone());
+        while let Some(event) = events.next().await {
+            let event = event?;
+            received.store(0, Ordering::Relaxed);
+            if !event.id.is_empty() {
+                *last_event = HeaderValue::from_str(&event.id).ok();
+            }
+            if !self.deliver(event.data) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn is_event_stream(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_lowercase().contains("text/event-stream"))
+}
+
+/// The events of an SSE reply. `received` counts its bytes; at the message limit
+/// the stream fails, unless the reader sets the count back.
+fn sse_events(
+    resp: reqwest::Response,
+    received: Arc<AtomicU64>,
+) -> impl Stream<Item = Result<eventsource_stream::Event>> + Unpin {
+    let bounded = resp.bytes_stream().map(move |chunk| {
+        let chunk = chunk.context("reading MCP SSE response body")?;
+        let size = chunk.len() as u64;
+        check_response_size(received.fetch_add(size, Ordering::Relaxed) + size)?;
+        Ok::<_, anyhow::Error>(chunk)
+    });
+    CompleteLines::new(bounded)
+        .eventsource()
+        .map(|event| event.context("reading MCP SSE event"))
 }
 
 #[async_trait]
@@ -712,18 +944,24 @@ impl Transport for HttpTransport {
         Ok(self.inbound_rx.recv().await)
     }
 
+    fn negotiated(&mut self, version: &str, listen: bool) {
+        let mut session = self.poster.session.lock().unwrap();
+        session.version = Some(version.to_string());
+        session.listen = listen;
+    }
+
     async fn close(&mut self) -> Result<()> {
         // Best-effort: tell the server to drop the session (spec: HTTP DELETE
         // with the session id). Failure is ignored — the connection is going
         // away regardless.
         self.posts.abort_all();
-        if let Some(sid) = self.poster.session_id.lock().await.clone() {
+        let session = self.poster.session();
+        if session.id.is_some() {
+            let request = self.poster.client.delete(self.poster.endpoint.clone());
             let _ = self
                 .poster
-                .client
-                .delete(&self.poster.endpoint)
+                .in_session(request, &session)
                 .timeout(Duration::from_secs(5))
-                .header("Mcp-Session-Id", sid)
                 .send()
                 .await;
         }
@@ -771,6 +1009,20 @@ mod tests {
         assert!(!status.success());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_does_not_read_is_still_heard() {
+        // More than a pipe holds, to a server that never reads and then speaks.
+        let args = ["-c".into(), "sleep 0.2; echo '{}'; sleep 60".into()];
+        let mut transport = StdioTransport::spawn("/bin/sh", &args, &[]).unwrap();
+        let heard = tokio::time::timeout(Duration::from_secs(10), async {
+            transport.send(&"x".repeat(1024 * 1024)).await.unwrap();
+            transport.recv().await.unwrap()
+        });
+        assert_eq!(heard.await.unwrap().as_deref(), Some("{}"));
+        transport.close().await.unwrap();
+    }
+
     #[test]
     fn http_failure_status_uses_transport_metadata() {
         for status in [
@@ -812,7 +1064,7 @@ mod tests {
             Json(req): Json<Value>,
         ) -> axum::response::Response {
             match req["method"].as_str().unwrap() {
-                "initialize" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"serverInfo":{"name":"fixture"}}})).into_response(),
+                "initialize" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fixture"}}})).into_response(),
                 "notifications/initialized" => {
                     state.entered.notify_one();
                     state.release.notified().await;
@@ -989,7 +1241,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = read_fixture_request(socket).await;
-            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fixture"}}}"#;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fixture"}}}"#;
             socket.get_mut().write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
             ).as_bytes()).await.unwrap();
@@ -1109,7 +1361,7 @@ mod tests {
         framing: ReplyFraming,
         body: Vec<u8>,
         hold_open: bool,
-    ) -> (Result<()>, HttpTransport) {
+    ) -> (Result<bool>, HttpTransport) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let framing_header = match framing {
@@ -1358,7 +1610,12 @@ mod tests {
         let client =
             Arc::new(McpClient::new(Box::new(transport)).with_timeout(Duration::from_millis(500)));
         let slow_client = client.clone();
-        let slow = tokio::spawn(async move { slow_client.call_tool("silent", json!({})).await });
+        let slow = tokio::spawn(async move {
+            let limit = Duration::from_millis(500);
+            slow_client
+                .call_tool("silent", json!({}), tokio::time::Instant::now() + limit)
+                .await
+        });
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
             .unwrap();
@@ -1423,7 +1680,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_post_timeout_fails_matching_id_and_cancels_request() {
+    async fn http_post_timeout_fails_its_caller_and_cancels_request() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1436,24 +1693,21 @@ mod tests {
         let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
             .await
             .unwrap();
+        let (ack, result) = oneshot::channel();
         transport
-            .send_with_timeout(
+            .send_with_ack(
                 r#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#,
                 Duration::from_millis(100),
+                ack,
             )
             .await
             .unwrap();
-        let raw = tokio::time::timeout(Duration::from_secs(2), transport.recv())
+        let error = tokio::time::timeout(Duration::from_secs(2), result)
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
-        let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(response["id"], 42);
-        assert!(response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("timed out"));
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -1528,72 +1782,43 @@ mod tests {
     }
 
     #[test]
-    fn first_line_end_finds_each_line_end_shape() {
-        // No bytes and no terminator are both "no complete line yet".
-        assert_eq!(first_line_end(b""), None);
-        assert_eq!(first_line_end(b"abc"), None);
-        // LF, CRLF and a lone CR each end the first line just past their bytes.
-        assert_eq!(first_line_end(b"ab\ncd"), Some(3));
-        assert_eq!(first_line_end(b"ab\r\ncd"), Some(4));
-        assert_eq!(first_line_end(b"ab\rcd"), Some(3));
-        // A line end at the very start.
-        assert_eq!(first_line_end(b"\n"), Some(1));
-        assert_eq!(first_line_end(b"\r\n"), Some(2));
-        // The first end wins; later ends belong to the next line.
-        assert_eq!(first_line_end(b"a\n\r\n"), Some(2));
-    }
-
-    #[test]
-    fn first_line_end_holds_a_trailing_cr_for_its_possible_lf() {
-        // A CR in the last byte of a chunk is not a line end yet: the LF that
-        // would turn it into a CRLF may be the first byte of the next chunk.
-        assert_eq!(first_line_end(b"ab\r"), None);
-        // Once that LF arrives, the same line ends just past the CRLF.
-        assert_eq!(first_line_end(b"ab\r\n"), Some(4));
-    }
-
-    #[test]
     fn split_complete_holds_an_unfinished_line_until_its_end_arrives() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"da", &mut ready));
-        assert!(ready.is_empty());
+        assert_eq!(lines.split_complete(b""), None);
+        assert_eq!(lines.split_complete(b"da"), None);
         assert_eq!(lines.partial, b"da");
-        assert!(lines.split_complete(b"ta\n", &mut ready));
-        assert_eq!(ready, b"data\n");
+        assert_eq!(lines.split_complete(b"ta\n").unwrap(), b"data\n");
         assert!(lines.partial.is_empty());
     }
 
     #[test]
     fn split_complete_counts_a_crlf_split_across_chunks_once() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"a\r", &mut ready));
-        assert!(ready.is_empty());
-        assert!(lines.pending_cr);
-        assert!(lines.split_complete(b"\nb", &mut ready));
-        assert_eq!(ready, b"a\r\n");
+        // The CR ends the line; the LF that follows it later ends no other.
+        assert_eq!(lines.split_complete(b"a\r").unwrap(), b"a\n");
+        assert_eq!(lines.split_complete(b""), None);
+        assert_eq!(lines.split_complete(b"\nb"), None);
         assert_eq!(lines.partial, b"b");
-        assert!(!lines.pending_cr);
+        // Only one LF belongs to the CR: the next one ends a line of its own.
+        assert_eq!(lines.split_complete(b"\r").unwrap(), b"b\n");
+        assert_eq!(lines.split_complete(b"\n\n").unwrap(), b"\n");
     }
 
     #[test]
     fn split_complete_treats_a_lone_cr_at_a_chunk_boundary_as_a_line_end() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(!lines.split_complete(b"a\r", &mut ready));
-        assert!(lines.split_complete(b"b\n", &mut ready));
-        assert_eq!(ready, b"a\rb\n");
+        assert_eq!(lines.split_complete(b"a\r").unwrap(), b"a\n");
+        assert_eq!(lines.split_complete(b"b\n").unwrap(), b"b\n");
         assert!(lines.partial.is_empty());
-        assert!(!lines.pending_cr);
     }
 
     #[test]
     fn split_complete_releases_every_line_in_a_chunk_and_keeps_the_tail() {
         let mut lines = CompleteLines::<()>::new(());
-        let mut ready = Vec::new();
-        assert!(lines.split_complete(b"one\ntwo\r\nthree\rtail", &mut ready));
-        assert_eq!(ready, b"one\ntwo\r\nthree\r");
+        assert_eq!(
+            lines.split_complete(b"one\ntwo\r\nthree\r\rtail").unwrap(),
+            b"one\ntwo\nthree\n\n"
+        );
         assert_eq!(lines.partial, b"tail");
     }
 
@@ -1612,33 +1837,24 @@ mod tests {
                 vec!["data: {\"a\"", ":1}\n", "\ndata: 2\n\n"],
                 vec!["data: {\"a\":1}\n", "\ndata: 2\n\n"],
             ),
-            // CRLF split across chunks: the lone trailing CR is held back
-            // until the LF arrives, so it never becomes a line end of its own.
-            // Each item is what one chunk settles, so the held line and the
-            // CR LF that ends it travel together.
+            // CRLF split across chunks: the CR ends the line at once, and the
+            // LF that opens the next chunk adds no blank line.
             (
                 vec!["data: 1\r", "\n\r", "\ndata: 2\r\n"],
-                vec!["data: 1\r\n", "\r\ndata: 2\r\n"],
+                vec!["data: 1\n", "\n", "data: 2\n"],
             ),
-            // CR-delimited lines: a CR followed by a non-LF byte ends its line
-            // at the CR. One chunk settles all three lines, so one item.
             (
                 vec!["data: 1\rdata: 2\r", "\ndata: 3\r\r"],
-                vec!["data: 1\rdata: 2\r\ndata: 3\r\r"],
+                vec!["data: 1\ndata: 2\n", "data: 3\n\n"],
             ),
-            // A CR-delimited event split across chunks: the trailing CR is
-            // held, and the next chunk's lone CR ends the blank line. The
-            // complete event is delivered while the stream is still open.
-            (vec!["data: 1\r", "\r"], vec!["data: 1\r\r"]),
-            // The held CR resolved as a line end of its own by the next line.
+            // CR-delimited lines: a CR no LF follows is a line end too.
+            (vec!["data: 1\r", "\r"], vec!["data: 1\n", "\n"]),
             (
                 vec!["data: 1\r", "data: 2\r"],
-                vec!["data: 1\r", "data: 2\r"],
+                vec!["data: 1\n", "data: 2\n"],
             ),
             // EOF with an unfinished line: the stream simply ends.
             (vec!["data: 1\ndata"], vec!["data: 1\n"]),
-            // EOF settles a held CR: the line it ends was complete.
-            (vec!["data: 1\r"], vec!["data: 1\r"]),
         ] {
             let lines: Vec<String> = CompleteLines::new(stream::iter(
                 chunks
@@ -1655,16 +1871,17 @@ mod tests {
     #[tokio::test]
     async fn complete_lines_delivers_cr_delimited_event_before_stream_closes() {
         use futures_util::stream;
-        // The regression: a CR ending the `data:` line in one chunk and the
-        // CR ending the blank line in the next. Neither chunk holds a line end
-        // on its own, so the complete event used to stay withheld until EOF.
+        // The server ends an event with CR CR and then stays quiet: neither the
+        // end of the stream nor another byte ever comes.
         let chunks = ["data: 1\r", "\r"];
-        let events = CompleteLines::new(stream::iter(
-            chunks
-                .into_iter()
-                .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
-        ))
-        .chain(stream::pending())
+        let events = CompleteLines::new(
+            stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
+            )
+            .chain(stream::pending()),
+        )
         .eventsource();
         tokio::pin!(events);
         let event = tokio::time::timeout(Duration::from_secs(1), events.next())
@@ -1742,10 +1959,14 @@ mod tests {
             err.to_string().contains("http:// or https://"),
             "got: {err}"
         );
-        match err {
-            McpTransportError::HttpConnectionFailed { endpoint, .. } => {
-                assert_eq!(endpoint, "npx");
-            }
+    }
+
+    #[tokio::test]
+    async fn an_address_is_judged_by_its_scheme_and_not_quoted() {
+        assert!(HttpTransport::connect("HTTP://127.0.0.1/mcp").await.is_ok());
+        for address in ["ftp://user:hunter2@a.test", "HTTP://user:hunter2@:x"] {
+            let error = HttpTransport::connect(address).await.unwrap_err();
+            assert!(!format!("{error:?} {error}").contains("hunter2"));
         }
     }
 
@@ -1838,8 +2059,7 @@ mod tests {
         .await;
         let err = transport.poster.post_line("{}").await.unwrap_err();
         assert!(
-            err.to_string()
-                .contains("500 Internal Server Error: diagnostic"),
+            format!("{err:#}").contains("500 Internal Server Error: diagnostic"),
             "{err:#}"
         );
     }
@@ -1975,10 +2195,7 @@ mod tests {
         assert_eq!(v["result"]["serverInfo"]["name"], "mock-http");
 
         // The session id from the initialize response is captured for reuse.
-        assert_eq!(
-            t.poster.session_id.lock().await.clone(),
-            Some("test-session-123".to_string())
-        );
+        assert_eq!(t.poster.session().id, Some("test-session-123".to_string()));
 
         // A notification draws no queued reply (202, no body).
         t.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -1992,39 +2209,5 @@ mod tests {
         let line = t.recv().await.unwrap().expect("a tools/list response");
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["result"]["tools"][0]["name"], "echo");
-    }
-
-    #[tokio::test]
-    async fn http_transport_surfaces_404_as_terminated_session() {
-        // A server that always 404s a request → the transport reports the session
-        // terminated rather than hanging.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-            }
-        });
-        let mut t = HttpTransport::connect(&format!("http://{addr}/mcp"))
-            .await
-            .unwrap();
-        t.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
-            .await
-            .unwrap();
-        let raw = tokio::time::timeout(Duration::from_secs(2), t.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(reply["id"], 1);
-        assert!(reply["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("terminated"));
     }
 }

@@ -27,7 +27,7 @@ use toml_edit::{
 
 use crate::{
     config::{
-        validate_server, BrowserSection, DaemonConfig, DeleteGuardSection, McpSection,
+        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
         OffshoreSection, ProjectCompatibility, ProjectMcpApproval, VoiceSection, VoiceSttConfig,
         VoiceTtsConfig, WebSearchConfig,
     },
@@ -37,8 +37,9 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 12] = [
+const SECTIONS: [&str; 13] = [
     "browser",
+    "copies",
     "delete_guard",
     "hooks",
     "mcp",
@@ -51,6 +52,7 @@ const SECTIONS: [&str; 12] = [
     "voice",
     "web_search",
 ];
+const MCP_SERVER: &str = "mcp.server";
 const PROJECT_COMPATIBILITY: &str = "project_compatibility";
 const PROJECT_MCP: &str = "project_mcp";
 /// With any value but `continue`, a hook that has to be able to stop a turn.
@@ -61,6 +63,8 @@ const ON_FAILURE: &str = "on_failure";
 pub struct Settings {
     pub config: DaemonConfig,
     pub problems: Vec<SettingsProblem>,
+    /// Where [`load_and_keep`](Self::load_and_keep) keeps the copy.
+    pub(crate) state_dir: Option<PathBuf>,
 }
 
 /// Something in `ocean.toml` that is not in effect. It never quotes the file,
@@ -76,6 +80,12 @@ pub struct SettingsProblem {
     pub refuses_turns: bool,
 }
 
+impl SettingsProblem {
+    pub(crate) fn is_about_tool_servers(&self) -> bool {
+        ["mcp", MCP_SERVER].contains(&self.section.as_str())
+    }
+}
+
 impl fmt::Display for SettingsProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.section)?;
@@ -89,21 +99,31 @@ impl fmt::Display for SettingsProblem {
 impl Settings {
     /// Read the file as it is now. Without a file every section has its default.
     pub fn load(config_dir: &Path) -> Self {
-        Self::load_at_start(config_dir, None)
+        Self::load_from(config_dir, None, false)
+    }
+
+    /// What a daemon that starts now has in effect. Writes nothing.
+    pub fn at_next_start(config_dir: &Path, state_dir: &Path) -> Self {
+        Self::load_from(config_dir, Some(state_dir), false)
     }
 
     /// [`load`](Self::load), and keep a copy of the file in `state_dir`. When
     /// the file is not TOML, the last copy that was takes its place. It does not
     /// approve projects: that may be what the owner has just taken out.
-    pub fn load_at_start(config_dir: &Path, state_dir: Option<&Path>) -> Self {
+    pub fn load_and_keep(config_dir: &Path, state_dir: Option<&Path>) -> Self {
+        Self::load_from(config_dir, state_dir, true)
+    }
+
+    fn load_from(config_dir: &Path, state_dir: Option<&Path>, keep_copy: bool) -> Self {
         let copy = state_dir.map(|state_dir| copy_path(config_dir, state_dir));
         let copied = copy.as_ref().and_then(|copy| fs::read(copy).ok());
         let text = read(config_dir);
         let (cause, line) = match text.as_deref().map(parse) {
-            Ok(Ok(settings)) => {
-                if let (Some(copy), Ok(text)) = (&copy, &text) {
+            Ok(Ok(mut settings)) => {
+                if let (true, Some(copy), Ok(text)) = (keep_copy, &copy, &text) {
                     keep(copy, copied.as_deref(), text);
                 }
+                settings.state_dir = state_dir.map(Path::to_owned);
                 return settings;
             }
             Ok(Err(line)) => ("not valid TOML", line),
@@ -129,6 +149,7 @@ impl Settings {
         };
 
         let mut settings = copied.map(|(settings, _)| settings).unwrap_or_default();
+        settings.state_dir = state_dir.map(Path::to_owned);
         settings.config.project_compatibility.clear();
         settings.config.project_mcp.clear();
         for problem in &mut settings.problems {
@@ -163,6 +184,11 @@ impl Settings {
             [FILE, TOP_LEVEL, "hooks"].contains(&section) || section.starts_with("hooks.")
         };
         self.problems.iter().filter(about_hooks).cloned().collect()
+    }
+
+    /// What is wrong with the whole file, if nothing of it can be used.
+    pub(crate) fn broken(&self) -> Option<&SettingsProblem> {
+        self.problems.iter().find(|problem| problem.section == FILE)
     }
 
     /// What can keep a project's own instructions, commands, skills and tool
@@ -226,7 +252,11 @@ pub(crate) fn parse(text: &[u8]) -> Result<Settings, Option<usize>> {
     let config = reader.config();
     let mut problems = reader.problems;
     problems.sort_by_key(|problem| problem.line);
-    Ok(Settings { config, problems })
+    Ok(Settings {
+        config,
+        problems,
+        state_dir: None,
+    })
 }
 
 struct Reader<'d> {
@@ -242,15 +272,8 @@ impl<'d> Reader<'d> {
         self.check_names("mcp", &["server"]);
         self.check_names("delete_guard", &["protect", "keep_children"]);
 
-        let servers = self.occurrences("mcp.server", ["name"]);
-        let server = self.list("mcp.server", |_, server: &McpServerConfig| {
-            validate_server(server)?;
-            ensure!(
-                servers.get(&[Some(server.name.as_str())]) == Some(&1),
-                "another server has this `name`"
-            );
-            Ok(())
-        });
+        let servers = self.occurrences(MCP_SERVER, ["name"]);
+        let mcp = self.servers(&servers);
         let roots = self.occurrences(PROJECT_COMPATIBILITY, ["root"]);
         let grants = self.list(PROJECT_COMPATIBILITY, |_, grant: &ProjectCompatibility| {
             grant.validate()?;
@@ -310,16 +333,43 @@ impl<'d> Reader<'d> {
             offshore: self.table("offshore", OffshoreSection::validate),
             browser: self.table_or_default("browser", BrowserSection::validate),
             web_search: self.table("web_search", |search: &WebSearchConfig| {
-                search.validate(&server)
+                search.validate(&mcp.server)
             }),
             delete_guard: DeleteGuardSection {
                 protect: self.list("delete_guard.protect", guarded),
                 keep_children: self.list("delete_guard.keep_children", guarded),
             },
-            mcp: McpSection { server },
+            copies: self.table("copies", |_: &CopiesSection| Ok(())),
+            mcp,
             project_compatibility: grants,
             project_mcp,
         }
+    }
+
+    /// `names` is how many entries have each name.
+    fn servers(&mut self, names: &HashMap<[Option<&str>; 1], usize>) -> McpSection {
+        let mut section = McpSection::default();
+        for entry in self.items(MCP_SERVER) {
+            let server = self.read(MCP_SERVER, entry, |server: &McpServerConfig| {
+                server.check()?;
+                ensure!(
+                    names.get(&[Some(server.name.as_str())]) == Some(&1),
+                    "another server has this `name`"
+                );
+                Ok(())
+            });
+            if let Some(server) = server {
+                section.server.push(server);
+                continue;
+            }
+            let name = entry.get("name").and_then(Item::as_str);
+            let name = name.filter(|name| ocean_mcp::is_server_name(name));
+            if let (Some(name), Some(problem)) = (name, self.problems.last()) {
+                let reason = problem.reason.clone();
+                section.refused.insert(name.to_owned(), reason);
+            }
+        }
+        section
     }
 
     fn hooks(&mut self, event: HookEvent) -> Vec<HookCommand> {
@@ -431,13 +481,18 @@ impl<'d> Reader<'d> {
         section: &str,
         mut check: impl FnMut(&Item, &T) -> Result<()>,
     ) -> Vec<T> {
+        self.items(section)
+            .filter_map(|entry| self.read(section, entry, |value| check(entry, value)))
+            .collect()
+    }
+
+    /// Every entry of a list.
+    fn items(&mut self, section: &str) -> impl Iterator<Item = &'d Item> {
         let list = self.find(section);
         if let Some(item) = list.filter(|item| !item.is_array() && !item.is_array_of_tables()) {
             self.problem(section, "", item, None, "expected a list");
         }
         entries(list)
-            .filter_map(|entry| self.read(section, entry, |value| check(entry, value)))
-            .collect()
     }
 
     /// How many entries of a list, usable or not, share their text for `keys`.
@@ -619,7 +674,7 @@ protect = ["/srv/data"]
         }
 
         fn start(&self) -> Settings {
-            Settings::load_at_start(&self.config(), Some(&self.0.path().join("state")))
+            Settings::load_and_keep(&self.config(), Some(&self.0.path().join("state")))
         }
 
         /// `GOOD` with a project the owner trusts.
@@ -732,11 +787,13 @@ match = ["silent"]
                 "hooks.TurnEnd",
             ),
             ("[[mcp.server]]\nname = \"a__b\"", "mcp.server"),
+            ("[[mcp.server]]\nname = \"a\"", "mcp.server"),
             ("[[project_mcp]]\nroot = 1", "project_mcp"),
             (
                 "[[project_compatibility]]\nroot = 1",
                 "project_compatibility",
             ),
+            ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -791,6 +848,44 @@ match = ["silent"]
         assert_eq!(settings.problems.len(), 2);
         assert_good(&settings);
         assert_eq!(settings.config.mcp.server.len(), 1);
+        let refused = &settings.config.mcp.refused;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused["a"], "another server has this `name`");
+    }
+
+    #[test]
+    fn a_refused_server_is_known_by_its_name_if_that_can_be_used() {
+        let settings = parsed(
+            r#"
+[[mcp.server]]
+name = "written-out"
+url = "https://tools.example/mcp"
+headers = { Private = "Bearer private" }
+
+[[mcp.server]]
+name = "typed"
+args = "private"
+
+[[mcp.server]]
+name = "private__name"
+command = "x"
+
+[[web_search.providers]]
+name = "primary"
+adapter = "brave_mcp"
+server = "typed"
+"#,
+        );
+        let mcp = &settings.config.mcp;
+        assert!(mcp.server.is_empty() && settings.config.web_search.is_none());
+        let names: Vec<_> = mcp.refused.keys().collect();
+        assert_eq!(names, ["typed", "written-out"]);
+        assert_eq!(mcp.refused["typed"], "wrong type, expected a list");
+        assert!(mcp.refused["written-out"].contains("tools.env"));
+        assert_eq!(settings.problems.len(), 4);
+        for line in lines(&settings) {
+            assert!(!line.to_lowercase().contains("private"), "{line}");
+        }
     }
 
     #[test]
@@ -873,6 +968,13 @@ match = ["silent"]
         assert!(settings.config.project_mcp.is_empty());
         // It is still there after another start.
         assert_good(&folders.start());
+        // Asking what a start would do keeps no copy.
+        fs::write(folders.config().join(FILE), "[roles]").unwrap();
+        let state = folders.0.path().join("state");
+        let next = Settings::at_next_start(&folders.config(), &state);
+        assert!(next.problems.is_empty() && next.config.roles.is_empty());
+        fs::write(folders.config().join(FILE), "[roles").unwrap();
+        assert_good(&Settings::at_next_start(&folders.config(), &state));
 
         let settings = folders.start_with("[roles]\nfast = 'other'");
         assert_eq!(settings.problems, []);
@@ -898,7 +1000,7 @@ match = ["silent"]
         let other = folders.0.path().join("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join(FILE), "[roles").unwrap();
-        let settings = Settings::load_at_start(&other, Some(&state));
+        let settings = Settings::load_and_keep(&other, Some(&state));
         assert!(settings.config.hooks.stop.is_empty());
     }
 

@@ -102,7 +102,7 @@ pub(crate) fn take_over_output() {
 
 /// The private folder for the daemon's log and its reports.
 pub(crate) fn folder() -> io::Result<PathBuf> {
-    let logs = crate::device_actions::state_dir()
+    let logs = ocean_providers::default_state_dir()
         .ok_or_else(|| io::Error::other("there is no state folder"))?
         .join("logs");
     DirBuilder::new()
