@@ -41,47 +41,101 @@ invocation remains deferred; catalog metadata grants no execution authority.
 Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
 and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
 
-## Device action registry validation (#588, #599, #597)
+## Device actions (#526)
 
-`src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
-fixed argv templates and typed arguments. Its crate-visible loader and exact
-grant lookup support `room_agent_authority.rs`. Room tool execution uses that
-registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
-Before constructing argv, the registry rejects argument slot values that start
-with `-`, even if the declared enum or pattern permits them. The argv template
-sets the positions of fixed command words and the binding-supplied requester.
-Binding projections always include `device_action_grants` (empty or effective
-registry-backed operator grants). Package previews publish the same additive list
-as eligible declarations only; the nested binding retains held grants. Neither
-projection includes SSH aliases, identity paths or argv. The daemon-generated
-`room_wire_fixtures` test writes empty and populated preview and binding
-responses to `tests/fixtures/room-wire/`. The populated fixtures show two
-eligible declarations in the preview and one operator-held grant in the binding.
-Missing/invalid registry authority and unrequested or unknown grants fail closed.
-The operator reference is `../../docs/DEVICE_ACTIONS.md`; the inert
-`../../docs/devices.toml.example` is loaded by the focused
-`checked_in_device_example_loads_through_production_registry` test, which checks
-all eight action contracts without transport or live device calls.
-The SSH transport explicitly enables public-key authentication and disables
-password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
-argv fixture also pins no-agent/no-multiplexing and normal host verification.
-The shell stub emits JSON through a constant `printf` format so the fixture is
-portable across `/bin/sh` implementations while retaining the complete argv
-assertion.
-The Unix SSH tests cover alias syntax and length, lossy stderr decoding and
-its 2048-character limit, and shell quoting of individual remote words.
-Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
-Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
-and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
+`src/device_actions/` and `src/device_actions.rs` run agreed actions on other
+machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 
-Device attempt audit payloads (#601) contain only input kind, up to 16
-checked ASCII argument-name slugs, and an omission flag (1136 serialized bytes
-maximum); values and argv never reach ledger or Room audit content. Reasons
-are attached only at dispatch and serialized only for settled non-refusals.
-Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
+- `registry.rs` takes daemon-owned `devices.toml` whole or not at all. A
+  `RegistryError` names the device, the action and the broken rule, never a value
+  from the file. The pure half of a run lives here too: argument rules, the fixed
+  argv with the requester that Ocean fills in, and `read_output`, which passes on
+  only the declared fields of an answer.
+- `ssh.rs` starts ssh with fixed options and one device's settings: one identity
+  through `-o IdentityFile=`, which unlike `-i` has no fallback to a person's own
+  keys, and one host key in a known-hosts file that Ocean writes. Every remote word
+  is quoted. An `Err` means that no action ran. If ssh ends without an exit code,
+  its login line decides between "nothing ran" and "nobody knows". `check_limits`
+  sends a harmless command that no gate allows before the first action after a start
+  or an edit, and daily; only a clear refusal after a login by key passes. A
+  connection that breaks before the answer is `connection_lost`, not a failed check.
+- `device_actions.rs` authorizes, reserves, runs and records one attempt, for a Room
+  agent (`Caller::Room`) or for `POST /v1/devices/{device}/actions/{action}`
+  (`Caller::Owner`: reading actions only, no Room line). The device hears the
+  package name or `owner`; the ledger keeps the member ID.
+- What a machine prints on stderr reaches only the daemon log. Nothing a machine
+  says reaches the ledger or a Room.
+- Binding projections always include `device_action_grants` (empty or effective
+  registry-backed operator grants). Package previews publish the same additive
+  list as eligible declarations only; the nested binding retains held grants.
+  Neither includes a host, account, host key, identity path or argv. The
+  daemon-generated `room_wire_fixtures` test pins empty and populated responses in
+  `tests/fixtures/room-wire/`.
+- The audit payload (#601) has only the input kind, up to 16 checked ASCII argument
+  names and an omission flag (1136 serialized bytes at most). A reason is attached
+  only at dispatch and serialized only for attempts that were sent.
+- Every attempt is reserved in the durable ledger after `check_limits` and before the
+  action is sent (#602), against bounded snapshots per requester and grant; legacy
+  rows are streamed once. An attempt that did not run gives its use back and starts
+  no cooldown. `pending` counts writing actions only: one that a crash cut off blocks
+  the next until a person clears it as the reference says. Without an absolute Ocean
+  state path the ledger falls back to the daemon's config folder.
+- A stopped turn drops the whole call. `AttemptGuard` then records what may have
+  happened: `not_known_whether_it_ran` for a writing action from the moment its ssh
+  starts, with or without a login.
+- Tests put a script in the place of ssh (`ssh::fake::FakeSsh`). None may contact a
+  machine. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_`.
 
-Quota admission (#602) uses bounded durable per-key snapshots beside the audit
-ledger; streamed legacy migration retains usage and unfinished-dispatch fences.
+## Connected devices
+
+`src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
+`joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
+through, `tailnet.rs` the way to that port, `routes.rs` the owner's routes. They
+are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
+actions). Both use paths under `/v1/devices` and the folder `devices/` in the
+state folder: `devices.json` and `devices.lock` belong here, `keys/` and
+`known_hosts/` to device actions.
+
+- `devices/devices.json` in the state folder is read for every question and
+  changed only under `devices.lock`, because all Oceans of one user share it.
+  A file that cannot be read whole, or that has a newer `version`, connects
+  nobody and is never written over. Entries of another `kind` and unknown fields
+  are saved as they were.
+- The list has only the SHA-256 of a device's secret. The number that a device
+  shows is told to that device alone. Never put it in a log, an event, an error
+  or an answer to the owner.
+- The code and the waiting request are only in memory. They use `Instant`; the
+  dates in the file use the wall clock.
+- `Devices::remove` first takes the entry out of the list and then cancels the
+  device's token. It holds the lock that `Devices::check` takes, so no request
+  can get a token in between.
+- The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
+  with `POST /v1/devices/access`. A start opens it again only if
+  `device-door.json` in the config directory says that it was open. That file is
+  not in the state folder: another Ocean of the same user would open the door too.
+  It is removed once Tailscale no longer leads to this Ocean's door. Without it,
+  turning access off changes nothing, because the port can be another Ocean's.
+  With it, turning access off always takes the way in Tailscale away, also if this
+  door could not open because another program has the port. That program can be
+  another Ocean, which then says `on` until access is turned on there again. It
+  can also be one that must not be reachable from the network, so do not leave
+  the way there.
+- It serves `daemon_routes` behind its own checks, without the layers of the
+  owner's port. A route is closed to devices until `RULES` names it. Before you
+  add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
+  because an agent's file can hold keys for its programs.
+- A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
+  a device. It gets the `DeviceCaller` extension, which no request on the owner's
+  port has.
+- What a device has open ends when the device is removed, when its time is over
+  and when the door closes.
+- `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
+  else has it. Tests use the fake `Tailnet` in `door/tests.rs`. Never run
+  `tailscale` in a test.
+- `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
+  older Ocean could not read it.
+
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::`.
 
 ## Debug adapter snapshots (OMP IDE04)
 
@@ -678,7 +732,7 @@ target.
   carry it into Agent for direct turns and admitted persistent Room turns.
 - Session behavior lives in `ocean-agent`; route changes must not create a separate session model.
 - `extension_lifecycle.rs` is the metadata-only Stage A lifecycle authority: it owns deterministic source adaptation, synchronous registered-project classification, globally ordered non-blocking publication, bounded correlation, request-scoped exactly-once terminal authority, cleanup, and boot-local count/byte retention. `main.rs` wires only the nine ratified authoritative producers; `session_stopped` remains schema-only. This boundary must not gain process launch, transport, registry mutation, routes, persistence, Observatory coupling, or content-bearing fields.
-- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, routes, CLI or live supervision. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
+- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; startup recovery and the change routes are its only callers. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling, for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns the writer, the change routes and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
 - `GET /v1/extensions` and `GET /v1/extensions/{id}/status` are credential-free
   reads that start and probe nothing. List reads one coherent generation and
   names its `state_revision`; status reads only the supervisor's in-memory
@@ -686,6 +740,16 @@ target.
   by package. Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
+- `POST /v1/extensions/install` and `POST /v1/extensions/{id}/trust`, `/enable`
+  and `/disable` are the only routes that change extensions, and only a terminal
+  on this machine may use them: they need the operator key, a loopback peer, a
+  loopback `Host` and no mark of a relaying proxy. A plain TCP forward leaves none,
+  so behind one only the key decides. `main` serves the router with
+  `into_make_service_with_connect_info` for that; without a known peer they
+  refuse. After a commit the answer waits for the supervisor: 200 when its
+  services are as committed, otherwise 202. `AppState::extension_changes` tracks
+  every change. A client that hangs up does not end one, and
+  `stop_extension_host` waits up to 10 s for them while it stops the services.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve
   the frozen digest encoding, descriptor traversal, and byte/count/depth limits.
   The Unix small-stack regression isolates its worker in a bounded subprocess:
@@ -700,7 +764,33 @@ target.
   Issue #44 owns this two-file reader/devlog repair and synthetic type/replacement
   fixtures. That entry admission repair preserves digest/schema/lock/platform
   behavior and adds no registry writer, marker creation, journal or routes.
-- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
+- `extension_service.rs` is the Stage A2a–A2b macOS/Linux supervisor: exact acknowledged native services, strict hello/ready stdio, immutable activation scope/epoch and replay floor, bounded replay/live data plus coalesced prioritized controls, and a fixed-size delivered-sequence ACK ledger. Ready/reset/replay attach shares one cancellation-aware deadline and drains legal child frames concurrently; event ACK eligibility begins only after a successful complete write, with an exact in-flight ACK buffered but non-authoritative until then. Caller-owned frame-prefix storage makes fragmented child frames lossless across `select!` cancellation. At the full live ACK window, event dequeue pauses while child frames receive a bounded prioritized drain opportunity; only a genuinely undrained window fails the connection. Heartbeat timeout begins only after a successful ping write. Restart/backoff/circuit history survives scope-only epoch changes and resets only on disable→enable, any other recorded package reset except a disable that leaves another scope on, trusted digest change, stable-health reset, or daemon restart. It preserves A2a's descriptor/file-id-bound executable and assigned roots, `env_clear` plus explicit ordinary/`env:` secret bindings, typed post-ready failure causes, bounded structurally redacted stderr counters, descriptor-relative temp cleanup accounting and retry ownership, retained-leader generation-safe group cleanup, and one immediate bounded exceptional-authority retry in the managed production task. Exceptional cleanup aborts/bounds stderr collection before returning authority; the managed owner retains a still-failed process/temp root for later reconciliation or shutdown, and supervisor shutdown executes cleanup ownership instead of abort-detaching it. Project reconciliation is checked and must complete epoch/filter/reap work before success. `extension_service_unsupported.rs` reprojects common validated authority on project changes, remains non-probing `unsupported_platform`, and opens no secret, assigned root, or process. Neither supervisor owns registry mutation, routes, durable replay, package acquisition, or child-originated commands.
+- One task runs every supervisor pass from one queue, for project and registry
+  changes alike. A pass reports the registry revision it read, also when nothing
+  is enabled there, and replaces only services whose own descriptor or package
+  generation changed: a change to one package never restarts another.
+  `reconcile_registry` brings the services to a committed revision and answers
+  for one package. It records that package's reset (disable, trust, update or
+  remove) before it queues, so disable and enable without a pass in between
+  still end the old activation. The change routes call it after every commit, and
+  after a refusal that shows a registry which no pass has read yet.
+- Every wait of the supervisor has a limit, so no service and no change can block
+  it for good. A pass waits up to `RECONCILE_TIMEOUT` for a registry that a change
+  holds, and up to `STOP_TIMEOUT` for a service that it asked to stop. A service
+  that takes longer stays owned, makes its package incomplete, and is not waited
+  for again. Services listen to a child of the supervisor's cancellation, so a
+  shutdown reaches them while a pass waits; `shutdown` waits up to
+  `SUPERVISOR_SHUTDOWN_TIMEOUT` for the supervisor.
+- `spawn_service` must not use `pre_exec` on macOS. With it, std forks and waits on
+  a status pipe that a service started at the same moment can inherit, and that
+  start then blocks its thread for the other service's whole life.
+- A service owns its package from its spawn until its `CleanupProof` is
+  `Proven`. A task that died, or a cleanup that never succeeds, keeps the package
+  refused for update and remove until the daemon restarts. A pass counts from
+  before its registry read until it ends. The registry writer reads both facts
+  as one `ServiceActivity` snapshot while it holds the exclusive lock, and
+  refuses a running pass with `reconciliation_in_progress`; a package that is
+  stopped then stays stopped until the writer is done.
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
@@ -1085,12 +1175,6 @@ target.
   registered routes, matching banner/operator reference, required AppState and
   request fixtures, and meaningful original Room fixtures. No ordinary provider,
   session, prompt or authentication implementation is replaced.
-- `device_actions.rs` reserves each attempt in the durable ledger before SSH.
-  The ledger falls back to the daemon's persistent config directory when no
-  absolute Ocean state path can be resolved. Cooldown checks use both the live
-  reservation for the requester and grant across Rooms and the recorded
-  settlement time. Verify with
-  `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions:: -- --test-threads=1`.
 - Verification: original operator/package/admission, registration linearization
   and audit rollback, activation/owner-kind/cross-Room/digest/slot refusal,
   generation-scoped history/resources/output, cancellation/close/permission,
@@ -1412,9 +1496,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 - `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
   endpoint statuses, the file error envelope, capped reads, and the private
-  credential names that `/v1/fs/file` refuses (403, present or missing) and
+  credential names and folders, among them the daemon's own config and state
+  folders, that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`).
+  (`is_private_path`, `PrivateFolders`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or
@@ -1545,7 +1630,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `tests/model_load/mesh.rs` — mesh-peer routes, `/api/tags` probe and
   post-probe status and shared local/peer root conflict fixtures → `src/model_load.rs`.
 
-- `src/extension_registry/` — internal A3a local registry transactions, recovery, retention and in-file synthetic fixtures → `src/extension_registry/AGENTS.md`
+- `src/extension_registry/` — everything that changes extensions: the registry transactions, recovery and retention, the change routes, and their fixtures → `src/extension_registry/AGENTS.md`
 - `tests/windows-portability/` — isolated source-inclusion cross-build for the actual Windows registry reader and unsupported supervisor → `tests/windows-portability/AGENTS.md`
 
 - `tests/fixtures/bedrock-room-events/{room-event-actions.json,vendored-from.json}`

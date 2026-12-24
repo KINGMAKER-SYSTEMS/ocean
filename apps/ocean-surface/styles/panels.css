@@ -137,7 +137,7 @@
    Shared controls, fields, and scroll treatments
    ═══════════════════════════════════════════════════════════════════ */
 
-:is(.sessions-panel__close, .rooms-panel__close) {
+:is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close) {
   appearance: none;
   display: inline-grid;
   place-items: center;
@@ -156,7 +156,7 @@
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 
-:is(.sessions-panel__close, .rooms-panel__close):hover {
+:is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close):hover {
   background: var(--bg-elevated);
   color: var(--fg);
 }
@@ -165,19 +165,19 @@
    The pseudo-element sits behind content and captures taps, leaving focus rings
    and hover states fully intact. */
 @media (pointer: coarse) {
-  :is(.sessions-panel__close, .rooms-panel__close) {
+  :is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close) {
     position: relative;
   }
-  :is(.sessions-panel__close, .rooms-panel__close)::after {
+  :is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close)::after {
     content: '';
     position: absolute;
     inset: -8px; /* 28px + 16px = 44px */
   }
 }
 
-:is(.sessions-panel__close, .rooms-panel__close, .sessions-panel__new-btn, .sessions-item,
-   .sessions-group__more, .rooms-panel__create-input, .rooms-panel__create-btn,
-   .rooms-policy__row input[type="checkbox"],
+:is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close,
+   .sessions-panel__new-btn, .sessions-item, .sessions-group__more,
+   .rooms-panel__create-input, .rooms-panel__create-btn, .rooms-policy__row input[type="checkbox"],
    .rooms-policy__cron, .rooms-item, .room-stage__join, .room-stage__leave, .room-stage__back,
    .room-stage__addagent-toggle, .rooms-addagent__input,
    .rooms-mention-hint__chip, .rooms-composer__input, .rooms-composer__send):focus-visible {
@@ -185,7 +185,8 @@
   box-shadow: var(--focus-ring);
 }
 
-:is(.sessions-panel__close, .rooms-panel__close, .sessions-panel__new-btn, .sessions-item,
+:is(.sessions-panel__close, .rooms-panel__close, .ocean-device-notice__close,
+   .sessions-panel__new-btn, .sessions-item,
    .rooms-panel__create-btn, .rooms-item, .room-stage__join, .room-stage__leave, .room-stage__back,
    .room-stage__addagent-toggle,
    .rooms-mention-hint__chip, .rooms-composer__send):active {

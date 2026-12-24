@@ -1,0 +1,288 @@
+//! The saved list: `devices/devices.json` in Ocean's state folder.
+//!
+//! The file is read for every question and never kept in memory. So a change
+//! counts at once, also one made by another Ocean that this user runs.
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use super::{joining::Request, sha256};
+use crate::{room_agent_authority::ApiError, room_operator::constant_time_eq};
+
+/// The layout of the file. One with a higher number is left alone.
+const VERSION: u64 = 1;
+const PHONE: &str = "phone";
+const MAX_DEVICES: usize = 32;
+pub(super) const MAX_NAME_CHARS: usize = 40;
+
+/// A device ends this long after it joined, or after `IDLE` without use.
+pub(super) const LIFE: TimeDelta = TimeDelta::days(90);
+const IDLE: TimeDelta = TimeDelta::days(30);
+/// `last_seen_at` may be this old, so that not every request writes the file.
+const SEEN_STEP: TimeDelta = TimeDelta::hours(1);
+
+pub(super) struct List {
+    folder: PathBuf,
+}
+
+/// What the file says. Whatever this Ocean does not know is saved again as it
+/// was: devices of another kind and other fields.
+struct Saved {
+    phones: Vec<Device>,
+    others: Vec<Value>,
+    rest: Map<String, Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Device {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) kind: String,
+    /// May send messages and start work, beyond reading and answering.
+    pub(super) send: bool,
+    secret_sha256: String,
+    pub(super) sign_in: String,
+    pub(super) created_at: DateTime<Utc>,
+    pub(super) last_seen_at: DateTime<Utc>,
+    pub(super) ends_at: DateTime<Utc>,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+impl Device {
+    fn ended(&self, now: DateTime<Utc>) -> bool {
+        now >= self.ends_at || now - self.last_seen_at >= IDLE
+    }
+}
+
+impl Saved {
+    fn from_file(file: Value) -> serde_json::Result<Self> {
+        let mut rest: Map<String, Value> = serde_json::from_value(file)?;
+        let devices = rest.remove("devices").unwrap_or_default();
+        let devices: Vec<Value> = serde_json::from_value(devices)?;
+        let (phones, others) = devices
+            .into_iter()
+            .partition(|device| device["kind"] == PHONE);
+        Ok(Self {
+            phones: serde_json::from_value(Value::Array(phones))?,
+            others,
+            rest,
+        })
+    }
+
+    fn into_file(self) -> serde_json::Result<Value> {
+        let phones = self.phones.iter().map(serde_json::to_value);
+        let devices = phones.chain(self.others.into_iter().map(Ok));
+        let devices: Vec<Value> = devices.collect::<Result<_, _>>()?;
+        let mut file = self.rest;
+        file.insert("devices".to_string(), devices.into());
+        Ok(file.into())
+    }
+
+    fn phone(&mut self, id: &str) -> Result<&mut Device, ApiError> {
+        self.phones
+            .iter_mut()
+            .find(|device| device.id == id)
+            .ok_or_else(|| ApiError::not_found("unknown_device"))
+    }
+
+    /// `name` for the device `id`; if another device has it, `name 2` and so on.
+    fn free_name(&self, name: &str, id: &str) -> String {
+        let mut free = name.to_string();
+        let mut number = 2;
+        while self
+            .phones
+            .iter()
+            .any(|device| device.id != id && device.name == free)
+        {
+            let end = format!(" {number}");
+            let start = name.chars().take(MAX_NAME_CHARS - end.len());
+            free = start.chain(end.chars()).collect();
+            number += 1;
+        }
+        free
+    }
+}
+
+impl List {
+    pub(super) fn new(state_dir: &Path) -> Self {
+        Self {
+            folder: state_dir.join("devices"),
+        }
+    }
+
+    pub(super) fn connected(&self, now: DateTime<Utc>) -> Result<Vec<Device>, ApiError> {
+        let mut phones = self.read()?.phones;
+        phones.retain(|device| !device.ended(now));
+        Ok(phones)
+    }
+
+    /// The connected device that has this secret and uses this sign-in.
+    pub(super) fn check(&self, secret: &str, sign_in: &str, now: DateTime<Utc>) -> Option<Device> {
+        let hash = sha256(secret);
+        let mut device = self.connected(now).ok()?.into_iter().find(|device| {
+            constant_time_eq(device.secret_sha256.as_bytes(), hash.as_bytes())
+                && device.sign_in == sign_in
+        })?;
+        if now - device.last_seen_at >= SEEN_STEP {
+            device.last_seen_at = now;
+            // Only this date is lost if it cannot be saved.
+            let _ = self.change(now, |saved| {
+                saved.phone(&device.id)?.last_seen_at = now;
+                Ok(())
+            });
+        }
+        Some(device)
+    }
+
+    pub(super) fn add(
+        &self,
+        request: &Request,
+        name: &str,
+        send: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Device, ApiError> {
+        self.change(now, |saved| {
+            // The same yes can come again after a save that failed at its end.
+            saved.phones.retain(|device| device.id != request.id);
+            if saved.phones.len() + saved.others.len() >= MAX_DEVICES {
+                return Err(ApiError::conflict("too_many_devices"));
+            }
+            let device = Device {
+                id: request.id.clone(),
+                name: saved.free_name(name, &request.id),
+                kind: PHONE.to_string(),
+                send,
+                secret_sha256: request.secret_sha256.clone(),
+                sign_in: request.sign_in.clone(),
+                created_at: now,
+                last_seen_at: now,
+                ends_at: now + LIFE,
+                rest: Map::new(),
+            };
+            saved.phones.push(device.clone());
+            Ok(device)
+        })
+    }
+
+    pub(super) fn update(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        send: Option<bool>,
+        now: DateTime<Utc>,
+    ) -> Result<Device, ApiError> {
+        self.change(now, |saved| {
+            let name = name.map(|name| saved.free_name(name, id));
+            let device = saved.phone(id)?;
+            if let Some(name) = name {
+                device.name = name;
+            }
+            if let Some(send) = send {
+                device.send = send;
+            }
+            Ok(device.clone())
+        })
+    }
+
+    pub(super) fn remove(&self, id: &str, now: DateTime<Utc>) -> Result<Device, ApiError> {
+        self.change(now, |saved| {
+            let device = saved.phone(id)?.clone();
+            saved.phones.retain(|kept| kept.id != id);
+            Ok(device)
+        })
+    }
+
+    /// Read, change and save as one step, without the devices that have ended.
+    /// The lock keeps another Ocean from saving in between: that could bring a
+    /// removed device back.
+    fn change<T>(
+        &self,
+        now: DateTime<Utc>,
+        change: impl FnOnce(&mut Saved) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let not_saved = |error: io::Error| {
+            tracing::warn!(path = %self.path().display(), %error, "the device list was not saved");
+            ApiError::internal("device_list_not_saved")
+        };
+        let _lock = self.lock().map_err(not_saved)?;
+        let mut saved = self.read()?;
+        saved.phones.retain(|device| !device.ended(now));
+        let changed = change(&mut saved)?;
+        self.save(saved).map_err(not_saved)?;
+        Ok(changed)
+    }
+
+    /// No file is an empty list. A file that this Ocean cannot read whole is
+    /// refused: then nobody is connected, and nothing is written over it.
+    fn read(&self) -> Result<Saved, ApiError> {
+        let file = match std::fs::read(self.path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                json!({ "version": VERSION, "devices": [] })
+            }
+            Err(_) => Value::Null,
+        };
+        let version = file["version"].as_u64();
+        let code = if version > Some(VERSION) {
+            "device_list_from_newer_ocean"
+        } else {
+            match Saved::from_file(file) {
+                Ok(saved) if version == Some(VERSION) => return Ok(saved),
+                _ => "device_list_unreadable",
+            }
+        };
+        tracing::warn!(path = %self.path().display(), code, "no device is connected");
+        Err(ApiError::service_unavailable(code))
+    }
+
+    fn save(&self, saved: Saved) -> io::Result<()> {
+        write_private(&self.folder, "devices", &saved.into_file()?)
+    }
+
+    /// Held until the returned file is dropped.
+    fn lock(&self) -> io::Result<File> {
+        std::fs::create_dir_all(&self.folder)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &self.folder,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        let lock = private_file().open(self.folder.join("devices.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        Ok(lock)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.folder.join("devices.json")
+    }
+}
+
+/// Replace `<name>.json` in `folder` as one step, readable by its owner only.
+pub(super) fn write_private(folder: &Path, name: &str, contents: &Value) -> io::Result<()> {
+    let temporary = folder.join(format!("{name}.tmp"));
+    let mut file = private_file().truncate(true).open(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(contents)?)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, folder.join(format!("{name}.json")))?;
+    // Without this a power cut could bring the old file back.
+    #[cfg(unix)]
+    File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// A file that only its owner can read.
+fn private_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}

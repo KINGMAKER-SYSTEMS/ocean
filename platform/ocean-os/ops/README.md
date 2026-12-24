@@ -102,27 +102,36 @@ python3 ops/ocean_eval.py resume "$run_dir"
 The built-in suite deliberately scores one pass and one failure. A run returns
 0 when every case passes, 1 for a scored failure, 2 for an error, timeout, or
 interrupted case, and 130 when the runner is interrupted. `results.json`
-records the pinned commit, candidate binary digest, selected model and profile,
-scores, and artifact paths. Each completed case records the daemon revision,
-session and turn identifiers, scoped SSE trace, binary-capable Git patch
-including unignored new files, and test output.
+records the pinned commit, candidate binary digest, selected model, profile and
+search engine, scores, and artifact paths. Each completed case records the
+daemon revision, session and turn identifiers, scoped SSE trace, binary-capable
+Git patch including unignored new files, and test output. `tools.jsonl` holds
+the tool definitions of each request that the scripted model received, one
+request per line.
 
 - `--endpoint scripted` selects the bundled local OpenAI-compatible
-  `openai-compatible/qa01-scripted` model. Its deterministic write must receive
-  normal daemon permission for the exact fixture arguments. `--endpoint fake`
+  `openai-compatible/qa01-scripted` model. It answers with the one tool call of
+  the case. A write must receive normal daemon permission for the exact fixture
+  arguments; a read-only call needs none. `--endpoint fake`
   selects the daemon's diagnostic `fake-ok` model, which runs without tools.
   `--model` may explicitly select the model for the chosen endpoint.
 - `--profile` forwards `cli`, `tui`, `acp-zed`, or `surface-web` as the
   daemon client type. `--timeout` bounds each case attempt, including startup,
   turn collection, and verification. The default is 30 seconds.
+- `--search-engine classic` or `native` starts the daemon with that
+  `OCEAN_SEARCH_ENGINE`; without the option the daemon uses its default. The
+  engine that ran is in the trace, as `search.engine` in the `metadata_json`
+  of the `grep` result.
 - The runner starts and verifies a fresh loopback-only daemon for each case.
   Config, databases, temporary files, and credential lookups are isolated from
   the operator profile. The only accepted cost budget is `--max-cost-usd 0`.
   Paid provider evaluation requires a separate opt-in integration.
 - `--suite path/to/suite.json --repo path/to/checkout` selects a trusted local
   fixture. Follow [smoke.json](eval-fixtures/smoke.json) for the schema. Pin
-  a full SHA-1 commit and define each case's prompt, verifier argv, and scripted
-  relative write. The runner fetches the pinned commit into its own Git
+  a full SHA-1 commit and define each case's prompt, verifier argv, and either a
+  scripted relative write or a scripted call of `glob`, `grep`, `ls` or `read`,
+  such as `"call": {"name": "grep", "arguments": {"pattern": "pending"}}`. The
+  runner fetches the pinned commit into its own Git
   repository, where each case gets a fresh detached worktree. Use trusted
   repositories, binaries, and verifier commands.
 - Resume uses the saved inputs and retains completed results. It can score a

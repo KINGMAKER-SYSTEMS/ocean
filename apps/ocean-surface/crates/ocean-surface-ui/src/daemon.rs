@@ -1400,8 +1400,8 @@ impl PermissionView {
 /// The control-plane event envelope on `/v1/events`. Unlike `/v1/agent/events`
 /// (which streams `AgentTurnEvent` and serializes only the inner event), this
 /// stream serializes the FULL `EventEnvelope`, so `permission_id` / `session_id`
-/// ride alongside the flattened `OceanEvent`. We only model the two permission
-/// frames; every other `type` falls into `Other` and is ignored.
+/// ride alongside the flattened `OceanEvent`. We only model the frames in
+/// [`CONTROL_EVENT_NAMES`]; every other `type` falls into `Other` and is ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlEvent {
@@ -1427,8 +1427,35 @@ enum ControlEvent {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// Not about one session, so every open page shows it.
+    DeviceChange {
+        what: DeviceChangeKind,
+        name: String,
+        sign_in: String,
+    },
     #[serde(other)]
     Other,
+}
+
+/// The SSE names of the frames [`ControlEvent`] models.
+const CONTROL_EVENT_NAMES: [&str; 3] =
+    ["permission_request", "permission_decision", "device_change"];
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceChangeKind {
+    Waiting,
+    Connected,
+    Removed,
+}
+
+fn device_change_line(what: DeviceChangeKind, name: &str, sign_in: &str) -> String {
+    let happened = match what {
+        DeviceChangeKind::Waiting => "A device asks to connect",
+        DeviceChangeKind::Connected => "Device connected",
+        DeviceChangeKind::Removed => "Device removed",
+    };
+    format!("{happened}: {name}, signed in as {sign_in}")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2250,6 +2277,8 @@ pub struct Daemon {
     /// carry the same detail inline (design doc §3 Failure surfaces). The view
     /// shows the tooltip only while `status` equals the stored concise string.
     pub status_detail: RwSignal<Option<(String, String)>>,
+    /// The last thing that happened to a connected device, until dismissed.
+    pub device_notice: RwSignal<Option<String>>,
     pub cwd: RwSignal<String>,
     /// Whether the proxy reports a usable xAI key (voice STT/TTS available).
     /// Rendered independently of the SSE `status` string so it isn't clobbered
@@ -2879,6 +2908,7 @@ impl Daemon {
             session_id: RwSignal::new(None),
             status: RwSignal::new("disconnected".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -2978,6 +3008,7 @@ impl Daemon {
             session_id: RwSignal::new(None),
             status: RwSignal::new("dummy".into()),
             status_detail: RwSignal::new(None),
+            device_notice: RwSignal::new(None),
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
@@ -3583,12 +3614,13 @@ impl Daemon {
     }
 
     /// Subscribe to the daemon's control stream `/v1/events` for permission
-    /// frames, scoped to `active_session_id` and the current SSE `generation`.
+    /// frames, scoped to `active_session_id` and the current SSE `generation`,
+    /// and for changes to the connected devices.
     ///
     /// `EventSource` delivers frames by their `event:` name, so we subscribe to
-    /// `permission_request` and `permission_decision` by name (the same per-name
-    /// pattern the agent stream uses). The control stream is NOT session-scoped
-    /// server-side, so we drop any frame whose envelope `session_id` isn't ours.
+    /// each of [`CONTROL_EVENT_NAMES`] (the same per-name pattern the agent
+    /// stream uses). The control stream is NOT session-scoped server-side, so we
+    /// drop any permission frame whose envelope `session_id` isn't ours.
     /// When gating is off the daemon never emits these, so this stream just sits
     /// idle — no behavior change for the ungated path.
     fn connect_permission_stream(&self, active_session_id: String, generation: u64) {
@@ -3600,6 +3632,7 @@ impl Daemon {
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
         let decision_authority = self.decision_authority;
+        let device_notice = self.device_notice;
         // Handle for the post-reconnect reconciliation: a reopened control
         // stream has a gap, so a permission_request/decision emitted while it was
         // down is gone. Reconcile the durable /v1/permissions registry after each
@@ -3638,7 +3671,7 @@ impl Daemon {
 
                 let mut subs = Vec::new();
                 let mut sub_err = false;
-                for name in ["permission_request", "permission_decision"] {
+                for name in CONTROL_EVENT_NAMES {
                     match es.subscribe(name) {
                         Ok(s) => subs.push(s),
                         Err(_) => {
@@ -3717,6 +3750,15 @@ impl Daemon {
                     let Ok(evt) = serde_json::from_str::<ControlEvent>(&data) else {
                         continue;
                     };
+                    if let ControlEvent::DeviceChange {
+                        what,
+                        name,
+                        sign_in,
+                    } = &evt
+                    {
+                        device_notice.set(Some(device_change_line(*what, name, sign_in)));
+                        continue;
+                    }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
                     let authority = decision_authority.get_untracked();
                     apply_control_event(&evt, &active_session_id, pending, tombstones, &authority);
@@ -7981,7 +8023,7 @@ fn apply_control_event(
                 tombstone_permission(tombstones, id);
             }
         }
-        ControlEvent::Other => {}
+        ControlEvent::DeviceChange { .. } | ControlEvent::Other => {}
     }
 }
 
@@ -11937,6 +11979,43 @@ mod tests {
         .to_string();
         let evt: ControlEvent = serde_json::from_str(&data).unwrap();
         assert!(matches!(evt, ControlEvent::PermissionDecision { .. }));
+    }
+
+    #[test]
+    fn a_device_change_is_heard_and_reads_as_one_line() {
+        assert!(CONTROL_EVENT_NAMES.contains(&"device_change"));
+        for (what, line) in [
+            (
+                "waiting",
+                "A device asks to connect: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "connected",
+                "Device connected: iPhone, signed in as ana@example.com",
+            ),
+            (
+                "removed",
+                "Device removed: iPhone, signed in as ana@example.com",
+            ),
+        ] {
+            let data = serde_json::json!({
+                "id": "evt-3",
+                "at": "2026-12-23T00:00:00Z",
+                "type": "device_change",
+                "what": what,
+                "name": "iPhone",
+                "sign_in": "ana@example.com"
+            })
+            .to_string();
+            match serde_json::from_str(&data).unwrap() {
+                ControlEvent::DeviceChange {
+                    what,
+                    name,
+                    sign_in,
+                } => assert_eq!(device_change_line(what, &name, &sign_in), line),
+                other => panic!("expected DeviceChange, got {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -43,6 +43,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.
+- `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
+  never has to read it. It has no number, code or secret.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks
   a `context_tokens` reading taken before a failure or a turn-limit stop;
   consumers must not present a marked reading as the final request.

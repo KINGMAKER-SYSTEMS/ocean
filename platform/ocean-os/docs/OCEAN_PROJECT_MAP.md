@@ -102,6 +102,7 @@ permission, session, provider, or tool authority.
 | Service | Default | Owner |
 | --- | --- | --- |
 | Ocean daemon | `127.0.0.1:4780` | `ocean-os` |
+| Door for connected devices | closed; `127.0.0.1:4783` once the owner opens it | `ocean-os` |
 | Standalone Longhouse direction | `127.0.0.1:4781` | `ocean-os` / extension boundary |
 | Surface proxy/dev app | `0.0.0.0:8790` | `ocean-surface` |
 | Bedrock service | deployment-defined; local default `:8080` | private `ocean-bedrock` |

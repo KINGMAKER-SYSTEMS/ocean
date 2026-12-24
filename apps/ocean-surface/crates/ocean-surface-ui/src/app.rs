@@ -8,7 +8,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::components::{PermissionPrompts, PinnedRail};
+use crate::components::{DeviceNotice, PermissionPrompts, PinnedRail};
 use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
@@ -2490,6 +2490,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // a fresh clone wherever the component is mounted without moving the main
     // `daemon` out of scope.
     let daemon_for_perms = StoredValue::new(daemon.clone());
+    let device_notice = daemon.device_notice;
 
     // Voice → text: drop the transcript into the composer and submit it via the
     // voice send path, which tags the turn `client_type="leo-voice"` so the
@@ -2919,6 +2920,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     </Show>
                 </div>
             </header>
+
+            <DeviceNotice notice=device_notice />
 
             <Show when=native_offline>
                 <crate::model_control::NativeStartup status=daemon_shell_status compact=native_connected_once.get_untracked() />

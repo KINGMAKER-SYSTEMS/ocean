@@ -2180,6 +2180,26 @@ pub enum OceanEvent {
         call_id: String,
         duration_ms: u64,
     },
+
+    /// A device asks to connect, was let in, or was removed. Sent live only,
+    /// never stored. The number the device shows is not in it.
+    DeviceChange {
+        what: DeviceChangeKind,
+        /// The device's own label until the owner gives it a name.
+        name: String,
+        /// The account the device uses on the private network.
+        sign_in: String,
+    },
+}
+
+/// What happened to a device in [`OceanEvent::DeviceChange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceChangeKind {
+    /// It used a code and waits for the owner's yes.
+    Waiting,
+    Connected,
+    Removed,
 }
 
 /// Value of [`EventEnvelope::origin`] marking an envelope as the legacy-bus
@@ -3106,6 +3126,32 @@ mod tests {
             let json = serde_json::to_value(&event).unwrap();
             let roundtrip: OceanEvent = serde_json::from_value(json).unwrap();
             assert_eq!(roundtrip, event);
+        }
+    }
+
+    #[test]
+    fn device_change_wire_shape_is_stable() {
+        for (what, wire) in [
+            (DeviceChangeKind::Waiting, "waiting"),
+            (DeviceChangeKind::Connected, "connected"),
+            (DeviceChangeKind::Removed, "removed"),
+        ] {
+            let event = OceanEvent::DeviceChange {
+                what,
+                name: "iPhone".into(),
+                sign_in: "ana@example.com".into(),
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "type": "device_change",
+                    "what": wire,
+                    "name": "iPhone",
+                    "sign_in": "ana@example.com",
+                })
+            );
+            assert_eq!(serde_json::from_value::<OceanEvent>(json).unwrap(), event);
         }
     }
 
