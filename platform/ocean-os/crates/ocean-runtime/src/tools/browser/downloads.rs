@@ -77,8 +77,10 @@ impl AgentTool for BrowserDownloadsTool {
          otherwise `problem` says why. `dropped` counts older ones that are no longer \
          listed. Waits up to 30 seconds for downloads that are \
          still running; call it again for longer ones, or when one that you just \
-         started is not listed yet. Copy a file that is to stay, do not move it: \
-         `folder` is Ocean's, and files older than seven days are deleted from it."
+         started is not listed yet. In the shared browser each call can ask the \
+         person first. Unless you chose `folder` yourself, it is Ocean's: copy a \
+         file that is to stay, do not move it, for files older than seven days are \
+         deleted there."
     }
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": {} })

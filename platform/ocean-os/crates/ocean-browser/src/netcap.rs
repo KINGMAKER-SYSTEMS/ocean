@@ -340,9 +340,9 @@ impl Log {
         let entry = entry.ok_or("this capture does not have that request (any more)")?;
         Err(match (entry.seen.state, entry.seen.body) {
             (_, Some(Body::Kept)) => return Ok(entry.text.clone()),
-            (RequestState::Loading, _) if entry.seen.status.is_some() => {
-                "the answer has arrived, but not to its end: the page is still reading it, \
-                 or never will"
+            (RequestState::Loading, _) if entry.seen.status.is_some() && !entry.asked => {
+                "its answer has not come to the end yet; try again, but not for long: \
+                 it stays so when the page never reads it"
                     .into()
             }
             (RequestState::Loading, _) => "it is still loading; try again".into(),
@@ -676,6 +676,9 @@ mod tests {
             sent(&mut log, id, &format!("https://site.test/{id}"), json!({}));
         }
         assert!(answered(&mut log, "json", "application/ld+json", 7));
+        // Chrome is being asked for the body now.
+        let coming = log.text_of(&format!("{}-1", log.id)).unwrap_err();
+        assert_eq!(coming, "it is still loading; try again");
         log.body(
             "json",
             Some(&json!({ "body": "{\"a\":1}", "base64Encoded": false })),
@@ -738,7 +741,7 @@ mod tests {
         let answer = json!({ "requestId": "slow", "response": { "status": 200 } });
         event(&mut log, "", "Network.responseReceived", &answer);
         let unread = log.text_of(&format!("{}-7", log.id)).unwrap_err();
-        assert!(unread.contains("not to its end"), "{unread}");
+        assert!(unread.contains("never reads it"), "{unread}");
     }
 
     #[test]

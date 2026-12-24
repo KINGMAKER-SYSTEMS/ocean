@@ -170,7 +170,8 @@ context**, not a new transport or protocol.
 `browser_console`, `browser_network`, `browser_scroll`) stay **ungated**; mutating tools
 (`browser_navigate`, `browser_click`, `browser_type`, `browser_key`, `browser_eval_js`) stay
 **permission-gated** via `requires_permission()`. In the shared browser the read tools only
-reach tabs that Ocean has used, and starting a network capture is gated too.
+reach tabs that Ocean has used, and starting a network capture and listing the downloads
+are gated too.
 
 **Manifest escalation map.** Each Chrome permission a phase forces is a user-visible escalation —
 defer each until the phase that needs it:
