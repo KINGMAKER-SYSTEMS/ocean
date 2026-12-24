@@ -304,19 +304,28 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         assert!(!stored.contains("fixture rate limit"));
 
         // The same holds for the turn's message and its saved row.
-        let message: Value = client
-            .get(format!(
-                "{base}/v1/messages/{}",
-                ack["message_id"].as_str().unwrap()
-            ))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let message_id = ack["message_id"].as_str().unwrap();
+        // The message has ended once the turn has given its session up.
+        let message = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let message: Value = client
+                    .get(format!("{base}/v1/messages/{message_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if message["state"] != "running" {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the message should end");
         assert_eq!(message["state"], "failed", "{message}");
         assert_eq!(message["result"]["error"], error, "{message}");
         let saved: String = rusqlite::Connection::open(root.join("config/rooms.db"))

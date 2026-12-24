@@ -258,7 +258,8 @@ target.
   before `DurableTurnGuard` records the turn, and settled under the same lease
   through `DurableTurnGuard::finish_message` or its abandoned path. Admission
   refuses only before the session file records the turn, and a refusal deletes the
-  row, or ends it when the turn was to be resumed.
+  row, or ends it when the turn was to be resumed. While that is not saved, the
+  next daemon could still run the turn, so the answer is `message_lookup_failed`.
   Failed writes stay in memory, are retried after 1 to 60 seconds and count as
   `message_writes_pending` in `/health`.
   A row whose admission unwound is settled as failed when `RunningMessage` is
@@ -269,7 +270,7 @@ target.
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
   a turn that was certainly cut off or never started. The saved request is the
-  right to do so: a turn sent with `on_restart: "stop"` has none, and resuming
+  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
   nothing. The resumed turn has no caller, so its permission policy is
@@ -282,8 +283,11 @@ target.
   message comes from the request list while that has it. A request held with
   `after` and `wait` listens to one `Notify` and reads again, and never polls.
   The permission hook of the turn notifies, and so does dropping the settled
-  `RunningMessage`, which the turn task does last: a waiting caller finds the
-  request list final and the session free. Resuming a row notifies as well.
+  `RunningMessage`, which the turn task does last: a caller finds the request list
+  final and the session free. Until then `SessionMessages::unfinished` has the
+  message, and every read shows it as `running`, whoever woke the caller. The same
+  map tells a cancel which turn to stop, so that a turn without a `message_id` is
+  cancelled without touching the table. Resuming a row notifies as well.
   Whatever else changes a `rev` has to do the same. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
   routes.

@@ -38,7 +38,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `resume` leaves such a row alone. `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
   result in one update, and the first final state of a row stays. `list` never
-  reads requests or results. `clean_up` leaves rows that are still `running`. Add
+  reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still `running`. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.

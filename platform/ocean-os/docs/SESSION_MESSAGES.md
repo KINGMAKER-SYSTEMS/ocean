@@ -141,7 +141,7 @@ room.
 | The same request with the same id gets the first answer and starts nothing. Another request with that id is refused. This holds for as long as Ocean keeps the message | `built` |
 | A refused turn leaves no message, so its id can be used again | `built` |
 | A task gets one result. It is saved while the turn still holds the session | `built` |
-| A restart resumes a task at most once, with the settings of its request | `built` |
+| A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that | `built` |
 | Only a saved request to cancel counts as somebody's wish | `built` |
 | A result reaches the sending session at least once, or is marked `undelivered`. After a crash it can come twice, under the same id | `planned` |
 
@@ -222,8 +222,8 @@ guesses. The time that a task waits for an answer does not count against it.
 | Ocean stops before the message is saved | Nothing ran. The sender sends the same request again | `built` |
 | The answer to the sender is lost | The same request, or `GET /v1/messages/{id}`, gives the first answer | `built` |
 | The table cannot be written | The turn is refused with 503. It never runs unsaved | `built` |
-| Ocean stops after saving the message, before the session file has the turn | In a new session the turn starts after the restart, unless it was sent with `on_restart: "stop"`. In a session that existed before, nothing tells whether it ran, so it ends as `interrupted` with `unknown_outcome` | `built` |
-| Ocean stops during the turn, in a crash or a planned restart | The turn is resumed once. With `on_restart: "stop"`, or after an earlier resume, it ends as `interrupted` | `built` |
+| Ocean stops after saving the message, before the session file has the turn | The turn ends as `interrupted`. With `on_restart: "resume"` it starts instead, if it was to create its session and the message is less than a day old. In any other case nothing tells whether it ran, and the reason is `unknown_outcome` | `built` |
+| Ocean stops during the turn, in a crash or a planned restart | The turn ends as `interrupted`. With `on_restart: "resume"` it is resumed instead, but only once | `built` |
 | Ocean stops after the turn, before its message says so | The next start takes the end from the session file | `built` |
 | The end of a turn cannot be saved | It stays in memory and is tried again. `/health` counts it in `message_writes_pending` | `built` |
 | The daemon is too old for a field | It ignores the field and does not echo it. `session_messages` in `/health` says what it knows | `built` |

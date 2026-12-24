@@ -267,17 +267,28 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
             );
         }
 
+        // The message has ended once the turn has given its session up.
+        let message = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let message: Value = client
+                    .get(format!("{base}/v1/messages/{turn_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if message["state"] != "running" {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the message should end");
         // Stopped at a limit is still `done`; the stop reason tells the caller.
-        let message: Value = client
-            .get(format!("{base}/v1/messages/{turn_id}"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
         assert_eq!(message["state"], "done", "{message}");
         assert_eq!(message["reason"], Value::Null, "{message}");
         let result = &message["result"];

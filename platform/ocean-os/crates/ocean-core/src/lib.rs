@@ -263,6 +263,15 @@ impl PromptResponse {
             _ => self.stop_reason.clone(),
         })
     }
+
+    /// The stop reason that a [`Self::saved_failure`] came from.
+    pub fn saved_stop_reason(failure: &str) -> &str {
+        if failure.starts_with("provider returned an error (status ") {
+            "provider_rejected"
+        } else {
+            failure
+        }
+    }
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.
@@ -2398,17 +2407,21 @@ mod tests {
     }
 
     #[test]
-    fn prompt_response_saved_failure_never_has_the_provider_body() {
+    fn prompt_response_saved_failure_has_the_reason_but_never_the_provider_body() {
         let body = "provider returned an error (status 429): private body";
         let mut response = failure_response(Some(body), body);
         response.code = Some(429);
-        response.stop_reason = "provider_rejected".into();
-        assert_eq!(
-            response.saved_failure().as_deref(),
-            Some("provider returned an error (status 429)")
-        );
-        response.stop_reason = "provider_error".into();
-        assert_eq!(response.saved_failure().as_deref(), Some("provider_error"));
+        for (reason, saved) in [
+            (
+                "provider_rejected",
+                "provider returned an error (status 429)",
+            ),
+            ("provider_error", "provider_error"),
+        ] {
+            response.stop_reason = reason.into();
+            assert_eq!(response.saved_failure().as_deref(), Some(saved));
+            assert_eq!(PromptResponse::saved_stop_reason(saved), reason);
+        }
         response.ok = true;
         assert_eq!(response.saved_failure(), None);
     }

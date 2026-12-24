@@ -336,7 +336,7 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 Two additional SQLite databases live alongside sessions and the config dir:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs it holds the request too, so that a restart can resume it, unless the caller sent `on_restart: "stop"`.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 
 ### Federated-room Bedrock bridge
@@ -581,9 +581,9 @@ The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
-unwind, and then exits, so a stuck turn can't hang shutdown. Of these turns, one
-that was sent with a `message_id` is resumed once by the next daemon, unless its
-caller sent `on_restart: "stop"`; any other stays cancelled. See
+unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
+resumes those of them that were sent with `on_restart: "resume"`, once. The others
+do not run again. See
 [When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)

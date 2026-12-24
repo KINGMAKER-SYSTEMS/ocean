@@ -325,8 +325,8 @@ async fn message_id_of_a_finished_turn_is_answered_the_same_after_a_kill() {
 }
 
 /// A restart cuts a turn off at the model, by a kill or by a shutdown that does
-/// not wait for it. Its row gets one more turn with the same settings, or none
-/// when its caller asked for that. A second restart ends it.
+/// not wait for it. Its row gets one more turn with the same settings when its
+/// caller asked for that, and none otherwise. A second restart ends it.
 #[cfg(unix)]
 #[tokio::test]
 async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
@@ -389,6 +389,39 @@ async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
                 "{case}"
             );
         }
+    }
+}
+
+/// A shutdown stops many turns at once, each somewhere between two answers of
+/// the model. Wherever that was, the next daemon resumes every one of them.
+#[cfg(unix)]
+#[tokio::test]
+async fn message_id_of_a_turn_that_is_shut_down_between_model_rounds_is_resumed() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    env.stub.set(StubMode::Working);
+    let ids: Vec<_> = (0..12).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let request = serde_json::json!({
+            "message_id": id,
+            "on_restart": "resume",
+            "prompt": format!("soak-turn-{n}"),
+            "cwd": harness.root,
+            "client_type": "test",
+        });
+        let (status, answer) = harness.post_turn(&request).await;
+        assert_eq!(status, 202, "{answer}");
+    }
+    env.stub.wait_hits(3 * ids.len()).await;
+    env.daemon.shut_down().await;
+    env.stub.set(StubMode::Normal);
+    env.daemon.respawn().await;
+    for (n, id) in ids.iter().enumerate() {
+        let message = harness.ended_message(id).await;
+        assert_eq!(message["state"], "done", "{message}");
+        assert_eq!(message["attempt"], 2, "{message}");
+        let reply = format!("reply:soak-turn-{n}\n");
+        assert_eq!(message["result"]["text"], reply, "{message}");
     }
 }
 

@@ -626,6 +626,8 @@ pub enum StubMode {
     Unloaded = 3,
     /// Hold every request until the mode changes (simulated sleep).
     Paused = 4,
+    /// Ask for another command in every answer, so that a turn never ends.
+    Working = 5,
 }
 
 #[derive(Default)]
@@ -678,6 +680,7 @@ impl StubControl {
             2 => StubMode::Error,
             3 => StubMode::Unloaded,
             4 => StubMode::Paused,
+            5 => StubMode::Working,
             _ => StubMode::Normal,
         }
     }
@@ -724,7 +727,7 @@ fn sse_chunk(content: &str) -> Bytes {
 
 async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Response {
     *control.0.asked_for.lock().unwrap() = json!([request["model"], request["reasoning_effort"]]);
-    control.0.hits.fetch_add(1, Ordering::SeqCst);
+    let hit = control.0.hits.fetch_add(1, Ordering::SeqCst);
     let mut mode = control.mode();
     while mode == StubMode::Paused {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -743,6 +746,25 @@ async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Respo
         )
             .into_response(),
         StubMode::Freeze => std::future::pending().await,
+        StubMode::Working => {
+            // The default limit is 200 model rounds.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let arguments = json!({"command": format!("echo {hit}")}).to_string();
+            let call = json!({"choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{hit}"),
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": arguments},
+                }]},
+                "finish_reason": "tool_calls",
+            }]});
+            (
+                [("Content-Type", "text/event-stream")],
+                format!("data: {call}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        }
         StubMode::Error => (
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After", "0")],

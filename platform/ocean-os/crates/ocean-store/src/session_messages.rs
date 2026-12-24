@@ -33,6 +33,8 @@ const SESSION_MESSAGES_DDL: &str = "
     );
     CREATE INDEX IF NOT EXISTS session_messages_running
         ON session_messages (turn_id) WHERE state = 'running';
+    CREATE INDEX IF NOT EXISTS session_messages_created
+        ON session_messages (created_ms);
 ";
 
 /// The columns that the first version of the table did not have.
@@ -41,6 +43,16 @@ const ADDED_COLUMNS: [(&str, &str); 3] = [
     ("body", "TEXT"),
     ("cancel_ms", "INTEGER"),
 ];
+
+/// The newest rows, without their requests and results.
+const LIST: &str = "
+    SELECT id, body_hash, from_label, to_session, state, reason, turn_id,
+           attempt, created_ms, started_ms, finished_ms, NULL AS result,
+           NULL AS body, cancel_ms
+    FROM session_messages
+    WHERE (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
+    ORDER BY created_ms DESC, rowid DESC LIMIT ?3
+";
 
 /// Create the table, or add what an earlier version of it did not have.
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -238,14 +250,7 @@ impl SessionMessageStore {
         state: Option<SessionMessageState>,
         limit: u32,
     ) -> Result<Vec<SessionMessage>> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, body_hash, from_label, to_session, state, reason, turn_id,
-                    attempt, created_ms, started_ms, finished_ms, NULL AS result,
-                    NULL AS body, cancel_ms
-             FROM session_messages
-             WHERE (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
-             ORDER BY created_ms DESC, rowid DESC LIMIT ?3",
-        )?;
+        let mut statement = self.conn.prepare(LIST)?;
         let session = session.map(|id| id.to_string());
         let state = state.map(SessionMessageState::as_str);
         let rows = statement.query_map(params![session, state, limit], |row| Ok(read_row(row)))?;
@@ -254,22 +259,15 @@ impl SessionMessageStore {
             .collect()
     }
 
-    /// Save that a caller wants the turn with this id cancelled, and return its
-    /// row. The turn goes by the id of its row, or by its own once it was
-    /// resumed. `None` when no unfinished turn has the id.
-    pub fn cancel(&self, turn_id: RequestId, now: i64) -> Result<Option<SessionMessage>> {
-        let mut statement = self.conn.prepare(
+    /// Save that a caller wants the turn of an unfinished row cancelled. The
+    /// time of the first cancel stays.
+    pub fn cancel(&self, id: RequestId, now: i64) -> Result<()> {
+        self.conn.execute(
             "UPDATE session_messages SET cancel_ms = coalesce(cancel_ms, ?2)
-             WHERE state = 'running' AND (id = ?1 OR turn_id = ?1)
-             RETURNING *",
+             WHERE id = ?1 AND state = 'running'",
+            params![id.to_string(), now],
         )?;
-        // Read to the end, so a failure to commit is not lost.
-        let rows =
-            statement.query_map(params![turn_id.to_string(), now], |row| Ok(read_row(row)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .next()
-            .transpose()
+        Ok(())
     }
 
     /// Give an unfinished row another turn, for the request it holds. That uses
@@ -568,25 +566,24 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_is_noted_once_for_an_unfinished_turn_under_either_id() {
+    fn a_cancel_is_noted_once_and_only_for_an_unfinished_turn() {
         let store = SessionMessageStore::open_in_memory().unwrap();
-        let mut row = message(1, SessionMessageState::Running);
-        row.body = Some("{}".into());
-        store.insert(&row).unwrap();
-        store
-            .insert(&message(2, SessionMessageState::Done))
-            .unwrap();
-        let second_turn = RequestId::from_u128(11);
-        assert!(store.resume(row.id, second_turn, 2_000).unwrap());
-        assert_eq!(store.cancel(RequestId::from_u128(2), 5).unwrap(), None);
-        assert_eq!(store.cancel(RequestId::from_u128(3), 5).unwrap(), None);
-        assert_eq!(store.get(row.id).unwrap().unwrap().cancel_ms, None);
-
-        for (asked, now) in [(row.id, 5), (second_turn, 6)] {
-            let cancelled = store.cancel(asked, now).unwrap().unwrap();
-            assert_eq!((cancelled.id, cancelled.turn_id), (row.id, second_turn));
-            assert_eq!(cancelled.cancel_ms, Some(5));
-            assert_eq!(store.get(row.id).unwrap(), Some(cancelled));
+        let rows = [
+            message(1, SessionMessageState::Running),
+            message(2, SessionMessageState::Running),
+            message(3, SessionMessageState::Done),
+        ];
+        for row in &rows {
+            store.insert(row).unwrap();
+        }
+        let [mut asked, other, done] = rows;
+        for now in [5, 6] {
+            store.cancel(asked.id, now).unwrap();
+            store.cancel(done.id, now).unwrap();
+        }
+        asked.cancel_ms = Some(5);
+        for row in [asked, other, done] {
+            assert_eq!(store.get(row.id).unwrap(), Some(row));
         }
     }
 
@@ -613,7 +610,7 @@ mod tests {
         let state = SessionMessageState::Failed;
         store.finish(ended.id, state, None, None, 5).unwrap();
         let cancelled = insert(4, Some("{}"));
-        store.cancel(cancelled.id, 5).unwrap().unwrap();
+        store.cancel(cancelled.id, 5).unwrap();
         for id in [without.id, ended.id, cancelled.id, turn(5)] {
             assert!(!store.resume(id, turn(12), 3_000).unwrap());
         }
@@ -679,6 +676,22 @@ mod tests {
     }
 
     #[test]
+    fn the_list_does_not_sort_the_table() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let mut explain = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST}"))
+            .unwrap();
+        let none = None::<&str>;
+        let plan = explain.query_map(params![none, none, 200], |step| step.get("detail"));
+        let plan: Vec<String> = plan.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            plan,
+            ["SCAN session_messages USING INDEX session_messages_created"]
+        );
+    }
+
+    #[test]
     fn clean_up_clears_old_texts_removes_old_rows_and_keeps_unfinished_ones() {
         let store = SessionMessageStore::open_in_memory().unwrap();
         for (id, finished_ms) in [(1, 99), (2, 100), (3, 199), (4, 200)] {
@@ -696,7 +709,7 @@ mod tests {
         }
         // Not finished, however old it is.
         let mut running = message(5, SessionMessageState::Running);
-        running.body = Some("{}".into());
+        (running.body, running.created_ms) = (Some("{}".into()), 1);
         store.insert(&running).unwrap();
         // Ended by an older daemon, which does not know the request.
         let mut older = message(6, SessionMessageState::Failed);

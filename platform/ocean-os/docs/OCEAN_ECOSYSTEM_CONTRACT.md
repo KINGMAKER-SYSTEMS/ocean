@@ -107,9 +107,9 @@ POST /v1/agent/turns
                                           #   mutate the runtime's global thinking_level)
     "message_id": "<uuid>",               # optional; the caller's own id for this turn,
                                           #   so a repeated request never runs twice
-    "on_restart": "stop",                 # optional, only with a message_id; what a daemon
-                                          #   restart does with the turn: "resume" it once
-                                          #   (the default) or "stop" it
+    "on_restart": "resume",               # optional, only with a message_id; what a daemon
+                                          #   restart does with the turn: "stop" it (the
+                                          #   default) or "resume" it once
     "model_id": "claude-opus-4-7" }       # optional; per-turn / per-session model override
                                           #   (OCEAN-36). Drives this turn only, leaving the
                                           #   runtime's global model selection untouched, so
@@ -155,7 +155,9 @@ again, also after a daemon restart:
 A daemon that starts looks at every turn with a `message_id` that the one before
 it left unfinished, before it accepts requests. A turn that had ended keeps its
 outcome. A turn that was cut off, by a crash or by a shutdown that did not wait
-for it, is resumed once, or ends when its caller sent `"on_restart": "stop"`:
+for it, ends as `interrupted`, and its caller decides how to go on. Ocean resumes
+it, once, only when the caller sent `"on_restart": "resume"`. A caller that does
+not send the field therefore never gets a second turn that it did not start:
 
 - A resumed turn is one more turn in the same session, with the model, thinking
   level, turn limit and agent of the request. It is told that the daemon
@@ -165,20 +167,21 @@ for it, is resumed once, or ends when its caller sent `"on_restart": "stop"`:
 - Nobody is there to answer a resumed turn, so whatever needs an approval is
   denied at once. It never waits for a permission.
 - `interrupted` with the reason `daemon_restarted` means that a restart ended the
-  turn: it was sent with `stop`, it had been resumed before, or it could not be
-  resumed. That includes a request whose pictures had not reached the session
+  turn: it was sent without `resume`, it had been resumed before, or it could not
+  be resumed. That includes a request whose pictures had not reached the session
   yet, because Ocean does not save them anywhere else.
 - `interrupted` with the reason `unknown_outcome` means that Ocean cannot tell
-  how far the turn got, such as when the session has a newer turn. Check the
-  session before you send the work again under a new id.
+  how far the turn got, such as when the session has a newer turn, or when the
+  daemon was away for a day or more and finds no session. Check the session before
+  you send the work again under a new id.
 - A turn that was cancelled is never resumed. `POST /v1/requests/{id}/cancel`
   takes the `message_id` as well as the `turn_id`, also while the turn waits to
   be resumed. The reason is `cancelled`, or `by_ocean` when no caller had asked
   for it.
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
-without the pictures, the `decision_token` and the `client_context`. With `stop`
-it never stores the request.
+without the pictures, the `decision_token` and the `client_context`. Without
+`resume` it never stores the request.
 
 Send `on_restart` and `create_if_missing` only when `GET /health` reports
 `session_messages` of `3` or more. The reply echoes `on_restart` when it was
@@ -224,15 +227,19 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   asks for a permission, and when a permission is no longer pending. Always send
   the `rev` of the last answer, so that a caller who can do nothing about it is
   held again. A daemon that shuts down answers held requests at once.
-- Every state but `running` is final. The state is Ocean's own verdict: a turn
+- Every state but `running` is final. A turn is `running` until its session is
+  free, so the session's next turn can be sent at once. The state is Ocean's own verdict: a turn
   that stopped at its round limit is `done` with `stop_reason` `max_turns`, and
   one that kept repeating the same step is `done` with `repeat`. What that means
   is up to the caller.
 - `text` is all that the agent said in the turn. Of more than 32 KiB only the
   end is kept, and `truncated` is true. The session has the whole text.
+- After a restart has resumed the turn, `text`, `usage`, `model_rounds` and
+  `wall_ms` cover only the second turn. What the first one used is not in them.
 - `error` is the message that `GET /v1/requests` shows. A provider's own error
   text is never saved, so after an hour or a restart `error` is only the kind of
-  failure, such as `provider returned an error (status 429)`.
+  failure, such as `provider returned an error (status 429)`. `reason` is a short
+  code, such as `provider_rejected`, and stays the same.
 - `result` is cleared 7 days after the turn. It is also null when Ocean stopped
   before it had saved the result. The session still has the text.
 - After 90 days the message is removed, and its id would start a new turn. An
@@ -241,7 +248,9 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   message: ask again.
 
 `GET /v1/messages?session=<id>&state=<state>&limit=<n>` lists messages, newest
-first and at most 200, without `rev`, `question`, `permissions` and `result`.
+first and at most 200, without `rev`, `question`, `permissions` and `result`. It
+shows them as they are saved, so a turn can be final here a moment before its
+session is free.
 All three parameters are optional.
 
 ### Events of note

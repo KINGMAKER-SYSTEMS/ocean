@@ -3135,8 +3135,7 @@ async fn cancel_request(
     State(state): State<AppState>,
     Path(request_id): Path<RequestId>,
 ) -> Json<RequestControlResponse> {
-    let messages = &state.session_messages;
-    let Some(turn_id) = messages.cancel(request_id, &state.requests).await else {
+    let Some(turn_id) = state.session_messages.cancel(request_id).await else {
         return Json(RequestControlResponse {
             ok: true,
             request_id,
@@ -7263,7 +7262,7 @@ pub(crate) async fn agent_turn_admission(
     };
 
     // Save the caller's message row before the turn exists anywhere else.
-    let running_message = match &message {
+    let mut running_message = match &message {
         None => None,
         Some(message) => match message.record(&prompt_req, &state.runtime).await {
             Ok(running) => Some(running),
@@ -7282,10 +7281,19 @@ pub(crate) async fn agent_turn_admission(
     ) {
         Ok(durable) => durable,
         Err(reason) => {
-            if let Some(message) = running_message {
-                message.refuse().await;
-            }
-            return refused(StatusCode::INTERNAL_SERVER_ERROR, reason);
+            let settled = match &mut running_message {
+                Some(message) => message.refuse().await,
+                None => true,
+            };
+            drop(session_lease);
+            return if settled {
+                refused(StatusCode::INTERNAL_SERVER_ERROR, reason)
+            } else {
+                refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    session_messages::LOOKUP_FAILED,
+                )
+            };
         }
     };
     durable.message = running_message;
