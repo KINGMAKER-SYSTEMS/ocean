@@ -9,6 +9,7 @@ use std::path::Path;
 const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-agent/src/lib.rs", 1),
     ("ocean-agent/src/session/mod.rs", 1),
+    ("ocean-cli/src/commands/notify.rs", 1),
     ("ocean-context/src/replay.rs", 1),
     ("ocean-context/src/seams.rs", 2),
     ("ocean-context/src/treesitter.rs", 1),
@@ -22,7 +23,8 @@ const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-daemon/src/room_profile.rs", 1),
     ("ocean-daemon/src/startup.rs", 2),
     ("ocean-daemon/src/voice_realtime_codex.rs", 2),
-    ("ocean-hooks/src/lib.rs", 1),
+    ("ocean-daemon/src/watchdog.rs", 2),
+    ("ocean-hooks/src/process.rs", 1),
     ("ocean-lsp/src/client.rs", 1),
     ("ocean-mcp/src/transport.rs", 1),
     ("ocean-plugin/src/transport.rs", 1),
@@ -102,7 +104,9 @@ fn starts(source: &str) -> usize {
                 }
             });
         } else if !code.starts_with("//") {
-            count += code.matches("Command::new(").count();
+            // `HookCommand::new` is something else.
+            let start = |(at, _): &(usize, &str)| !code[..*at].ends_with(char::is_alphanumeric);
+            count += code.match_indices("Command::new(").filter(start).count();
         }
     }
     count
@@ -115,6 +119,7 @@ fn tests_and_comments_do_not_count() {
 fn start() {
     Command::new("one");
     std::process::Command::new("two");
+    HookCommand::new("not a program");
 }
 #[cfg(test)]
 use std::process::Command;

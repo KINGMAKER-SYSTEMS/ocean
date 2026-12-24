@@ -21,8 +21,8 @@ use crate::daemon::Daemon;
 use crate::icons::WaveBadge;
 use crate::live_output::LiveCall;
 use crate::model::{Block, Role, ToolStatus};
-use crate::room_work_card::elapsed_label;
 use crate::older::{OlderRows, ReadBack};
+use crate::room_work_card::elapsed_label;
 
 /// A single live-activity descriptor from the reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
