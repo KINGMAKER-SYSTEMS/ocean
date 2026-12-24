@@ -2,10 +2,12 @@
 //! `App::update` and each component's `update` consume them. Nothing mutates
 //! state outside of an action.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, ThinkingLevel};
-use ocean_core::{RequestId, SessionGoal, SessionGoalUpdate};
+use ocean_core::{HandoffFile, RequestId, SessionGoal, SessionGoalUpdate};
+
+use super::inspect;
 
 /// An operator answer to an interactive component card, posted to the daemon
 /// as a component event.
@@ -197,6 +199,15 @@ pub enum Action {
         session_id: AgentSessionId,
         update: Option<SessionGoalUpdate>,
         result: Result<Option<SessionGoal>, String>,
+    },
+    /// `/handoff [note]` — write a handover of the bound session. In a new
+    /// chat, start it from the newest one in the workspace instead.
+    Handoff(String),
+    /// The daemon's answer to a [`Action::Handoff`] run in `session_id`.
+    HandoffFinished {
+        session_id: Option<AgentSessionId>,
+        note: String,
+        result: Result<Option<HandoffFile>, String>,
     },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
@@ -410,12 +421,13 @@ pub enum Action {
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/lsp` — open the language-server panel for the active workspace
-    /// (detected servers + install/ready state).
-    OpenLsp,
-    /// The async `GET /v1/lsp` fetch came back.
-    LspLoaded {
-        servers: Vec<crate::shell::client::LspServer>,
+    /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
+    /// ask the daemon what it shows.
+    Inspect(inspect::Topic),
+    /// The daemon's answer for the panel opened as number `request`.
+    InspectLoaded {
+        request: u64,
+        answer: Result<Arc<inspect::Answer>, String>,
     },
     /// `/image [path]` — open the full-screen image viewer on `path` (bare =
     /// the newest image referenced in the chat). The raw path is resolved

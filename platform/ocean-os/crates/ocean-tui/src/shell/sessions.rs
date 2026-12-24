@@ -295,7 +295,7 @@ impl HiddenCounts {
     }
 }
 
-fn group_digits(n: usize) -> String {
+pub(crate) fn group_digits(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -1882,7 +1882,7 @@ mod tests {
             "id": id_factory_worktree,
             "updated_ms": 8_500_000u64,
             "client_type": "tui",
-            "cwd": "/Users/ada/factory/worktrees/ocean/1712",
+            "cwd": "/srv/factory/worktrees/ocean/1712",
             "workspace_root": &other_workspace,
             "title": "Agent worktree tui session",
             "messages": [

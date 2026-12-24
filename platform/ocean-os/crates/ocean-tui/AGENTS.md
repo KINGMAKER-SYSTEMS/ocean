@@ -326,6 +326,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   that is no longer open is dropped. A typed goal goes into the prompt history,
   so ↑ brings back one the daemon refused. Verify
   `cargo test --locked -p ocean-tui goal`.
+- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+  (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
+  kept here. A new command of this kind is a `Topic` and an `Answer`, not another
+  overlay. A failed request is shown in the panel, and the answer to a closed
+  panel is dropped. A number that the provider did not count carries `~`. Long
+  lines wrap, because a cut patch would be misread. Verify
+  `cargo test --locked -p ocean-tui inspect`.
+- `/handoff [what is next]` has the daemon write a handover of the open session.
+  In a chat without a session it puts a first message into the composer that
+  continues from the workspace's newest handover, and does not send it. Verify
+  `cargo test --locked -p ocean-tui hand`.
+- Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
   `Usage`, and daemon-wide `Workflow`; domain projections keep their real schemas

@@ -22,9 +22,10 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_core::{
-    CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
-    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
-    PermissionsResponse, RequestId, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
+    CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
+    PermissionDecision, PermissionDecisionRequest, PermissionId, PermissionMode,
+    PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse, RequestId,
+    RulesFile, SessionDiff, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -1514,6 +1515,10 @@ fn rejection_reason(body: &str) -> Option<String> {
     Some(out)
 }
 
+fn too_old(command: &str) -> String {
+    format!("this daemon does not support {command} yet; update and restart it")
+}
+
 /// Preserve explicit daemon provider authority; bare input uses catalog aliases.
 /// Custom ids (including multi-slash routes like `mesh/hf.co/org/repo:Q4@host`
 /// or `openrouter/anthropic/claude-...`) and legacy responses remain compatible.
@@ -1840,6 +1845,42 @@ impl DaemonClient {
             .map_err(|error| error.to_string())
     }
 
+    /// Send what `command` asks of the daemon and take the value at `pointer`
+    /// out of the answer. An older daemon lacks the route or the value.
+    async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        request: reqwest::RequestBuilder,
+        pointer: &str,
+    ) -> Result<T, String> {
+        const UNREADABLE: &str = "could not read the daemon's answer";
+        let response = request
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "the daemon took too long to answer"
+                } else {
+                    "could not reach daemon"
+                }
+            })?;
+        let status = response.status();
+        let body = response.text().await.map_err(|_| UNREADABLE)?;
+        if !status.is_success() {
+            return Err(match rejection_reason(&body) {
+                Some(reason) => reason,
+                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
+                None => format!("the daemon answered {status}"),
+            });
+        }
+        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
+        let value = answer
+            .pointer_mut(pointer)
+            .ok_or_else(|| too_old(command))?;
+        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+    }
+
     /// Read the session goal, or change it, and return it as the daemon now has
     /// it. A change while a turn runs is refused by the daemon, not retried.
     pub async fn session_goal(
@@ -1847,7 +1888,6 @@ impl DaemonClient {
         session_id: AgentSessionId,
         update: Option<&SessionGoalUpdate>,
     ) -> Result<Option<SessionGoal>, String> {
-        const TOO_OLD: &str = "this daemon does not support /goal yet; update and restart it";
         let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base);
         let request = match update {
             Some(update) => self
@@ -1856,31 +1896,66 @@ impl DaemonClient {
                 .json(&serde_json::json!({ "goal": update })),
             None => self.http.get(url),
         };
-        let response = request
-            .timeout(Duration::from_secs(20))
-            .send()
+        self.ask("/goal", request, "/goal")
             .await
-            .map_err(|_| "could not reach daemon".to_string())?;
-        let accepted = response.status().is_success();
-        let body = response
-            .text()
-            .await
-            .map_err(|_| "could not read the daemon's answer".to_string())?;
-        if !accepted {
-            return Err(match rejection_reason(&body) {
-                Some(reason) if reason == "invalid_request" => TOO_OLD.into(),
-                Some(reason) if reason == SESSION_ACTIVE_OPERATION => {
+            .map_err(|error| match error.as_str() {
+                // What an older daemon says of a key it does not know.
+                "invalid_request" => too_old("/goal"),
+                SESSION_ACTIVE_OPERATION => {
                     "the session is busy; try again when the turn ends".into()
                 }
-                Some(reason) => reason,
-                None => "daemon rejected the goal".into(),
-            });
-        }
-        // A daemon without goals answers the read without a `goal` key.
-        let config: serde_json::Value =
-            serde_json::from_str(&body).map_err(|_| "invalid session goal response".to_string())?;
-        let goal = config.get("goal").ok_or(TOO_OLD)?;
-        serde_json::from_value(goal.clone()).map_err(|_| "invalid session goal response".into())
+                _ => error,
+            })
+    }
+
+    /// `GET /v1/sessions/{id}`: what filled the model's window at the session's
+    /// latest answer, if that was measured.
+    pub async fn session_context(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Option<ContextBreakdown>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/sessions/{session_id}", self.base))
+            .query(&[("limit", 1)]);
+        self.ask("/context", request, "/session/context").await
+    }
+
+    /// `GET /v1/sessions/{id}/diff`: what the session changed in its folder.
+    pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
+        let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
+        self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
+    pub async fn rules(&self, cwd: &str) -> Result<Vec<RulesFile>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/agent/rules", self.base))
+            .query(&[("cwd", cwd), ("client_type", "tui")]);
+        self.ask("/rules", request, "/files").await
+    }
+
+    /// `POST /v1/sessions/{id}/handoff`: write a handover of the session.
+    pub async fn write_handoff(
+        &self,
+        session_id: AgentSessionId,
+        note: Option<String>,
+    ) -> Result<HandoffFile, String> {
+        let request = self
+            .http
+            .post(format!("{}/v1/sessions/{session_id}/handoff", self.base))
+            .json(&HandoffRequest { note });
+        self.ask("/handoff", request, "/handoff").await
+    }
+
+    /// `GET /v1/agent/handoff`: the newest handover in the workspace of `cwd`.
+    pub async fn latest_handoff(&self, cwd: &str) -> Result<Option<HandoffFile>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/agent/handoff", self.base))
+            .query(&[("cwd", cwd)]);
+        self.ask("/handoff", request, "/handoff").await
     }
 
     /// Persist a title on the daemon-owned session and return the authoritative
@@ -2054,17 +2129,12 @@ impl DaemonClient {
 
     /// `GET /v1/lsp?cwd=<workspace>` — language servers relevant to the
     /// workspace + their install/ready state, for the `/lsp` panel.
-    pub async fn lsp(&self, cwd: &str) -> Result<LspResponse, String> {
-        self.http
+    pub async fn lsp(&self, cwd: &str) -> Result<Vec<LspServer>, String> {
+        let request = self
+            .http
             .get(format!("{}/v1/lsp", self.base))
-            .query(&[("cwd", cwd)])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.to_string())?
-            .json::<LspResponse>()
-            .await
-            .map_err(|e| e.to_string())
+            .query(&[("cwd", cwd)]);
+        self.ask("/lsp", request, "/servers").await
     }
 
     // ── persistent rooms (board projection surface) ──────────────────────
@@ -2339,13 +2409,6 @@ pub struct LspServer {
     pub extensions: Vec<String>,
     #[serde(default)]
     pub ready: bool,
-}
-
-/// Response shape of `GET /v1/lsp`.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct LspResponse {
-    #[serde(default)]
-    pub servers: Vec<LspServer>,
 }
 
 /// Pull the `id:` line out of one SSE frame (for Last-Event-ID replay).
@@ -3635,12 +3698,37 @@ pub(crate) mod tests {
         (request_line, body)
     }
 
+    /// A daemon that gives one prepared answer, a status and a body, to each
+    /// request. The task ends with the requests.
+    pub(crate) async fn prepared_daemon(
+        answers: Vec<(&'static str, String)>,
+    ) -> (
+        DaemonClient,
+        tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_http_request(&mut socket).await);
+                let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length:");
+                let reply = format!("{head} {}\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        (client, server)
+    }
+
     /// The daemon's list alone fills the picker: a page of rows for one project,
     /// else for every other one, with what it left out.
     #[tokio::test]
     async fn resume_sessions_lists_one_project_or_else_every_other() {
-        use tokio::io::AsyncWriteExt;
-
         let id = |n: u128| uuid::Uuid::from_u128(n).to_string();
         let row = |n: u128, root: &str, updated_ms: u64| {
             serde_json::json!({
@@ -3662,21 +3750,8 @@ pub(crate) mod tests {
             page(&[], None),
             page(&[row(3, "/elsewhere", 5)], None),
         ];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for body in replies {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                requests.push(read_http_request(&mut socket).await.0);
-                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
-                let reply = format!("{head} {}\r\n\r\n{body}", body.len());
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            }
-            requests
-        });
-
-        let client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        let replies = replies.map(|body| ("200 OK", body));
+        let (client, server) = prepared_daemon(replies.to_vec()).await;
         let found = client.resume_sessions(Path::new("/w/app"), false).await;
         let found = found.unwrap();
         assert!(!found.fell_back_global);
@@ -3694,7 +3769,10 @@ pub(crate) mod tests {
         assert_eq!(found.sessions[0].id, id(3));
 
         let sent = server.await.unwrap();
-        let sent: Vec<_> = sent.iter().map(|line| line.split(' ').nth(1)).collect();
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|(line, _)| line.split(' ').nth(1))
+            .collect();
         assert_eq!(
             sent,
             [
