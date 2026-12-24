@@ -142,5 +142,18 @@ class LicenseInventoryTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+class PolicyAlignmentTest(unittest.TestCase):
+    def test_release_policy_accepts_every_deny_license(self):
+        # cargo-about fails closed: each license deny.toml allows (including
+        # per-crate exceptions) must also be accepted by packaging/about.toml.
+        about = tomllib.loads((PACKAGING / "about.toml").read_text())
+        deny = tomllib.loads((PACKAGING.parent / "deny.toml").read_text())
+        allowed = set(deny["licenses"]["allow"])
+        for exception in deny["licenses"].get("exceptions", []):
+            allowed.update(exception["allow"])
+        missing = sorted(allowed - set(about["accepted"]))
+        self.assertEqual(missing, [])
+
+
 if __name__ == "__main__":
     unittest.main()
