@@ -606,6 +606,7 @@ impl ToolOutputBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
     use ocean_agent_sdk::{AgentTurnId, AgentTurnStatus, ToolCallId, ToolResult};
     use tokio::sync::broadcast::error::TryRecvError;
 
@@ -639,7 +640,9 @@ mod tests {
     /// What a reader has got so far, as `(offset, chunk)`.
     fn waiting(reader: &mut (impl Stream<Item = AgentTurnEvent> + Unpin)) -> Vec<(u64, String)> {
         let mut pieces = Vec::new();
-        while let Some(Some(event)) = futures::FutureExt::now_or_never(reader.next()) {
+        // Otherwise Tokio pauses the reader after 128 of them.
+        let mut next = || tokio::task::unconstrained(reader.next()).now_or_never();
+        while let Some(Some(event)) = next() {
             let AgentTurnEvent::ToolCallChunk { offset, chunk, .. } = event else {
                 panic!("only pieces");
             };
