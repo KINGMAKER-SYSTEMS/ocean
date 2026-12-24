@@ -12,29 +12,35 @@
 //! A turn that its caller sent with a `message_id` continues on its row in
 //! `session_messages.rs` instead, on the same path but with its own settings.
 //! That module decides whether it may run again; nobody answers its permission
-//! prompts.
+//! prompts. When admission refuses it, its row ends as interrupted like every
+//! turn that is not resumed, and its session goes on saying the same.
 //!
 //! What is never continued:
 //! - Room work cards (their Room membership/binding cannot be revalidated
 //!   here; the sweep owes them nothing and they keep the interrupted outcome).
 //! - A continuation that was itself interrupted (the sweep owes it nothing).
-//! - A session whose record moved on (cancelled, completed, newer turn), whose
-//!   model no longer routes, or whose non-strict named agent no longer
-//!   resolves. Those are refused, logged, and the owed record is cleared so the
-//!   sweep's visible interrupted outcome stands. There is no retry.
+//! - A session whose record moved on (cancelled, completed, newer turn). The
+//!   owed record is cleared and the outcome the session shows stands.
+//! - A turn admission refuses, for example because its named agent no longer
+//!   resolves or its model no longer routes. It ends as failed with the reason,
+//!   in the session and as a `turn_finished` event.
+//!
+//! Each refusal is logged. There is no retry.
 //!
 //! Nothing starts once the daemon shuts down. What is still owed then stays
 //! saved for the next daemon.
 
 use axum::Json;
 use ocean_agent::SessionOperationLease;
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus,
+};
 use ocean_core::{PendingContinuation, RequestId, SessionId};
 use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    agent_turn_admission, core_sid,
+    agent_turn_admission, core_sid, emit_agent,
     session_messages::{MessageClaim, Owed},
     AppState,
 };
@@ -83,7 +89,7 @@ pub(crate) fn continuation_prompt(context: &str, full_request: bool) -> String {
 pub(crate) enum ContinuationOutcome {
     /// Admitted as this turn.
     Continued(AgentTurnId),
-    /// Not continued; the reason is a short stable code.
+    /// Not continued, for this reason.
     Refused(String),
 }
 
@@ -181,7 +187,7 @@ pub(crate) async fn continue_after_restart(
             ContinuationOutcome::Refused(reason) => tracing::warn!(
                 %session_id,
                 reason = reason.as_str(),
-                "interrupted turn left interrupted; restart continuation refused"
+                "restart continuation refused"
             ),
         }
         outcomes.push((session_id, outcome));
@@ -198,7 +204,7 @@ async fn continue_one(
     let permit = match state.turn_limiter.clone().acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => {
-            clear_refused(state, session_id, owed).await;
+            clear_refused(state, session_id, owed.request_id, None).await;
             return ContinuationOutcome::Refused("turn_limiter_closed".into());
         }
     };
@@ -211,7 +217,7 @@ async fn continue_one(
         tokio::task::spawn_blocking(move || {
             let verdict = recheck_owed(&state, &lease, &owed);
             if verdict.is_err() {
-                clear_owed(&state, &lease, &owed);
+                clear_owed(&state, &lease, owed.request_id, None);
             }
             (lease, verdict)
         })
@@ -221,7 +227,7 @@ async fn continue_one(
         Ok((lease, Ok(()))) => lease,
         Ok((_, Err(reason))) => return ContinuationOutcome::Refused(reason.into()),
         Err(_) => {
-            clear_refused(state, session_id, owed).await;
+            clear_refused(state, session_id, owed.request_id, None).await;
             return ContinuationOutcome::Refused("recheck_failed".into());
         }
     };
@@ -240,16 +246,58 @@ async fn continue_one(
     match admit(state, request, permit, lease, None, owed.request_id).await {
         Ok(turn_id) => ContinuationOutcome::Continued(turn_id),
         Err(reason) => {
-            clear_refused(state, session_id, owed).await;
+            fail_interrupted(state, session_id, owed.request_id, &reason).await;
             ContinuationOutcome::Refused(reason)
         }
     }
 }
 
-async fn clear_refused(state: &AppState, session_id: SessionId, owed: PendingContinuation) {
+/// End the interrupted turn as failed because admission refused to continue it.
+async fn fail_interrupted(
+    state: &AppState,
+    session_id: SessionId,
+    interrupted: RequestId,
+    reason: &str,
+) {
+    let error = Some(format!("not continued after the daemon restart: {reason}"));
+    if !clear_refused(state, session_id, interrupted, error.clone()).await {
+        return;
+    }
+    let session_id = AgentSessionId(session_id);
+    emit_agent(
+        &state.events,
+        &state.agent_events,
+        session_id,
+        AgentTurnEvent::TurnFinished {
+            session_id,
+            turn_id: AgentTurnId(interrupted),
+            status: AgentTurnStatus::Failed,
+            error,
+            stop_reason: None,
+            model_rounds: None,
+            wall_ms: None,
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+            context_usage: None,
+        },
+    );
+}
+
+async fn clear_refused(
+    state: &AppState,
+    session_id: SessionId,
+    interrupted: RequestId,
+    failure: Option<String>,
+) -> bool {
     let lease = state.runtime.session_operation(session_id).await;
     let state = state.clone();
-    let _ = tokio::task::spawn_blocking(move || clear_owed(&state, &lease, &owed)).await;
+    tokio::task::spawn_blocking(move || clear_owed(&state, &lease, interrupted, failure))
+        .await
+        .unwrap_or(false)
 }
 
 /// Validate the settled marker and the outstanding record under the lease.
@@ -282,13 +330,20 @@ fn recheck_owed(
     Ok(())
 }
 
-fn clear_owed(state: &AppState, lease: &SessionOperationLease, owed: &PendingContinuation) {
-    if let Err(error) = state
+/// Whether the continuation was still owed and is cleared now.
+fn clear_owed(
+    state: &AppState,
+    lease: &SessionOperationLease,
+    interrupted: RequestId,
+    failure: Option<String>,
+) -> bool {
+    state
         .runtime
-        .clear_pending_continuation_with_lease(lease, owed.request_id)
-    {
-        tracing::warn!(interrupted_request_id = %owed.request_id, %error, "could not clear owed restart continuation");
-    }
+        .clear_pending_continuation_with_lease(lease, interrupted, failure)
+        .unwrap_or_else(|error| {
+            tracing::warn!(interrupted_request_id = %interrupted, %error, "could not clear owed restart continuation");
+            false
+        })
 }
 
 #[cfg(test)]

@@ -282,9 +282,15 @@ impl DaemonClient {
                     "POST {url} (is the Ocean daemon running on {}?)",
                     self.base_url
                 )
-            })?
-            .error_for_status()
-            .context("daemon rejected the turn")?;
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let refusal: serde_json::Value = resp.json().await.unwrap_or_default();
+            let reason = refusal["error"]
+                .as_str()
+                .map_or_else(|| status.to_string(), str::to_owned);
+            anyhow::bail!("daemon rejected the turn: {reason}");
+        }
 
         resp.json::<AgentTurnResponse>()
             .await

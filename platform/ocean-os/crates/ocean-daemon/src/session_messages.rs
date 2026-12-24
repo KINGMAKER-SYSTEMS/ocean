@@ -404,7 +404,8 @@ impl SessionMessages {
                 continue;
             }
             let lease = runtime.session_operation(session_id).await;
-            if let Err(error) = runtime.clear_pending_continuation_with_lease(&lease, turn_id) {
+            let cleared = runtime.clear_pending_continuation_with_lease(&lease, turn_id, None);
+            if let Err(error) = cleared {
                 tracing::warn!(message_id = %turn_id, %error, "could not clear the continuation of a message");
             }
         }
@@ -1670,6 +1671,11 @@ mod tests {
         assert_eq!(fixture.post(&body).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(fixture.row(id).await, None);
 
+        let mut body = fixture.body(id);
+        body["agent"] = json!("vanished");
+        assert_eq!(fixture.post(&body).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(fixture.row(id).await, None);
+
         let runtime = &fixture.state.runtime;
         let (session, _, _) = runtime.create_session(".", None).unwrap();
         let mut body = fixture.body(id);
@@ -2882,6 +2888,35 @@ mod tests {
             let sessions = fixture.state.runtime.list_sessions(None).unwrap();
             assert!(sessions.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_turn_whose_agent_is_gone_is_interrupted_in_its_session_too() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let agents = fixture.dir.path().join("agents");
+        write_agent_fixture(&agents, "painter", "tools = ['write']", None);
+        let id = Uuid::new_v4();
+        let body = with(fixture.resumable(id), json!({"agent": "painter"}));
+        let first = fixture.start_waiting(&body).await;
+        let session: Uuid = serde_json::from_value(first["session_id"].clone()).unwrap();
+        std::fs::remove_dir_all(&agents).unwrap();
+
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        take_up(fixture.state.clone(), owed).await;
+        let row = fixture.ended_row(id).await;
+        assert_eq!(row.state, SessionMessageState::Interrupted);
+        assert_eq!(row.reason.as_deref(), Some(DAEMON_RESTARTED));
+        let detail = fixture.state.runtime.session_detail(session).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("interrupted"));
+        assert_eq!(detail.last_turn_error.as_deref(), Some(DAEMON_RESTARTED));
+        assert_eq!(fixture.turns_started(), 0);
+        let (status, again) = fixture
+            .post(&with(body, json!({"message_id": Uuid::new_v4()})))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(again.error.unwrap().starts_with("named_agent_unavailable"));
     }
 
     #[tokio::test]

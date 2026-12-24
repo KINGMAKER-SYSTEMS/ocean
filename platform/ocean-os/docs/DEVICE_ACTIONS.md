@@ -84,7 +84,10 @@ authorization.
    authentication with the dedicated identity, agent and multiplexing disabled,
    and normal host-key checks. Unknown and changed host keys must fail.
 5. List exact `device:<device>:<action>` entries in the package's `agent.toml`
-   `capabilities`, for example `device:example_device:status`. The preview lists
+   `capabilities`, for example `device:example_device:status`. The list limits
+   direct turns too, and a device grant gives them no tool: also list what they
+   need, for example `builtin:read`. `ocean agents lint` reports a list that
+   leaves a direct turn without tools. The preview lists
    eligible `device_action_grants`. The Room operator explicitly approves each
    grant on the binding. Binding details list held grants. Both views omit SSH
    aliases, identity paths and argv. [Room authority](../crates/ocean-daemon/src/room_agent_authority.rs)

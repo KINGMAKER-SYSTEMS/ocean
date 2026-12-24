@@ -169,7 +169,9 @@ not send the field therefore never gets a second turn that it did not start:
 - `interrupted` with the reason `daemon_restarted` means that a restart ended the
   turn: it was sent without `resume`, it had been resumed before, or it could not
   be resumed. That includes a request whose pictures had not reached the session
-  yet, because Ocean does not save them anywhere else.
+  yet, because Ocean does not save them anywhere else, and a turn whose agent is
+  gone. The daemon log says why, and so does the refusal when you send the work
+  again under a new id.
 - `interrupted` with the reason `unknown_outcome` means that Ocean cannot tell
   how far the turn got, such as when the session has a newer turn, or when the
   daemon was away for a day or more and finds no session. Check the session before
@@ -331,7 +333,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `POST` | `/v1/rooms/persistent/{key}/messages` | Append one chat message (`{ author_kind?, author_id?, body, thread_parent_seq? }`), then evaluate the trigger policy against its @-mentions; in a federated room the daemon enqueues the post to its outbox and answers 202. | Roster-asserted author: a `human` post is authored as the daemon owner (who must be on the roster), a `bot` post names `author_id` (403 `author_not_in_roster`); `agent` and `system` are daemon-only kinds (403 `forged_author_kind`); federated posts ride the daemon-held room bearer |
 | `POST` | `/v1/rooms/persistent/{key}/invites` | Mint a federated invite `{ recipient_name?, ttl_minutes? }`, registering a Local room with Bedrock first. | Daemon-held room bearer; a Local room without a credential registers with `OCEAN_FEDERATION_OWNER_TOKEN` (503 `federation_unavailable` when unset), which then becomes that room's stored bearer; neither is ever surface-submitted |
 | `POST` | `/v1/rooms/persistent/invites/redeem` | Redeem `{ code }` restart-safely and self-join the room its scope resolves to; raw access projection plus `room_key`. | The invite `code` IS the grant; the minted room bearer stays in the daemon |
-| `POST` | `/v1/rooms/persistent/{key}/members/agents` | Register this daemon's safe local agent descriptors `{ agent_names }` with the room's federation peer. | Daemon-held room bearer (409 `federation_conflict` for a room without a credential, 403 `federation_forbidden` when revoked) |
+| `POST` | `/v1/rooms/persistent/{key}/members/agents` | Register this daemon's safe local agent descriptors `{ agent_names }` with the room's federation peer. An agent folder that does not load answers 400 `agent_unresolved` with the reason. | Daemon-held room bearer (409 `federation_conflict` for a room without a credential, 403 `federation_forbidden` when revoked) |
 | `GET` | `/v1/rooms/persistent/{key}/board` | Project the room transcript into a card board. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/transcript` | Read one bounded transcript page (`?after_seq=N&limit=M`) with `next_seq`/`has_more`; a soft-closed room is served as an audit read. | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/artifacts` | Record what the room produced as a task, decision or note, with a System transcript line in the same transaction. | Roster-asserted `author_id` (403 `forged_artifact_author` for an Agent or System identity, 403 off-roster) |
