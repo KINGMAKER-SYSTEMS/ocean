@@ -6,8 +6,8 @@ runtime. None of them embed agent logic, provider credentials, or session
 authority — those live in the daemon. This guide documents the three seams where
 ocean-agents and the daemon meet:
 
-1. **Surface-profile loading** — how the daemon picks up an assistant's
-   `system.md` at runtime, preferring it over its compiled-in seed prompt.
+1. **What an agent is told about its client** — how the daemon picks the text
+   about who reads a chat, and how an operator replaces it.
 2. **Submitting turns** — how an assistant/courier gets work onto the daemon
    (`POST /v1/agent/turns`, or the router's `POST /v1/prompt`).
 3. **Consuming events** — how a client reads the result back over the
@@ -16,69 +16,39 @@ ocean-agents and the daemon meet:
 The daemon listens on `127.0.0.1:4780` by default (`OCEAN_BIND` to override);
 clients resolve it via `OCEAN_DAEMON_URL` (default `http://127.0.0.1:4780`).
 
-> **Verified against code.** The route table, struct fields, and the
-> `client_type → flag` map below were read from `ocean-os` at
-> `crates/ocean-daemon/src/main.rs`, `crates/ocean-core/src/lib.rs` and
-> `clients.rs`, and `crates/ocean-agent/src/lib.rs`, and from this repo's
+> **Verified against code.** The route table, struct fields, and the client
+> texts below were read from `ocean-os` at `crates/ocean-daemon/src/main.rs`,
+> `crates/ocean-core/src/lib.rs` and `clients.rs`, and
+> `crates/ocean-agent/src/client_text.rs`, and from this repo's
 > `couriers/hub/router.py`. If they drift, the Rust source is authoritative.
 
 ---
 
-## 1. Surface-profile loading
+## 1. What an agent is told about its client
 
-Ocean OS stamps every turn with a **surface flag** derived from the turn's
-`client_type`, and — via `build_system_prompt → append_client_type →
-load_surface_profile` — **prefers an on-disk `assistants/<DIR>/system.md` over
-its compiled-in seed const** when that file is present and non-empty. This makes
-a surface profile **editable data, hot-reconfigurable without a daemon rebuild**:
-edit the `system.md`, and the next turn on that surface loads it.
+A turn's `client_type` names the program that sent it. Ocean OS keeps every name
+it knows in one table, `ocean_core::clients`, and each row holds a short text:
+who reads the chat, on what screen, and what that screen draws. The text is the
+"Current client" section of the turn's system prompt. A name without a row gets
+"This client is new to Ocean. Use plain text."
 
-### The `client_type → flag` map
+### Replacing a text
 
-The map is owned by Ocean OS in `ocean_core::clients`. A client's flag is also
-the directory name the daemon looks up under the assistants root:
+A client with a flag in that table, such as `TUI` for `tui` or `WEB` for
+`surface-web`, can be given another text without a rebuild. The daemon looks for
+`<root>/<FLAG>/system.md`, where the root is
 
-| `client_type`                     | Surface flag / dir | Profile path                   |
-|-----------------------------------|--------------------|--------------------------------|
-| `surface-extension`               | `BRWSR`            | `assistants/BRWSR/system.md`   |
-| `tui`                             | `TUI`              | `assistants/TUI/system.md`     |
-| `surface-web`                     | `WEB`              | `assistants/WEB/system.md`     |
-| `surface-tauri`                   | `TAURI`            | `assistants/TAURI/system.md`   |
-| `cli`                             | `CLI`              | `assistants/CLI/system.md`     |
-| `leo-voice`                       | `VOX`              | `assistants/VOX/system.md`     |
-| `acp-zed`                         | `ACP`              | `assistants/ACP/system.md`     |
-| `surface-slack`                   | `SLACK`            | `assistants/SLACK/system.md`   |
-| `surface-canvas`                  | `CNVS`             | `assistants/CNVS/system.md`    |
-| `surface-mobile`                  | `MOBL`             | `assistants/MOBL/system.md`    |
-| *(anything else)*                 | `?`                | *(no lookup; seed const used)* |
+1. `$OCEAN_ASSISTANTS_DIR`, if set and non-empty;
+2. otherwise `assistants/` in the daemon's configuration folder.
 
-No `client_type` resolves to `GUI`: `surface-gpui` and `surface-native` have no
-row there, so they resolve to `"?"` like any other unknown value. This package
-publishes no `assistants/TAURI/` profile, so `surface-tauri` uses the seed. An
-unknown `client_type` resolves to `"?"`, for which the daemon skips the file
-lookup entirely and falls back to its seed prompt.
+A file that is not empty takes the place of the whole text from the next turn
+on. Clients with the flag `?` have no file.
 
-### Where the daemon reads from
+The session detail, `GET /v1/sessions/{id}`, says in `client_profile` which text
+the most recent turn used: the client's name, `built-in` or `file`, and the
+first eight digits of the text's SHA-256.
 
-The assistants root is resolved in this order (`ocean-agent::assistants_root`):
-
-1. `$OCEAN_ASSISTANTS_DIR`, if set and non-empty.
-2. Otherwise `assistants/` under the Ocean config dir
-   (`$XDG_CONFIG_HOME/ocean-rs/assistants` or `~/.config/ocean-rs/assistants`).
-
-To wire **this repo's** profiles into a running daemon, point
-`OCEAN_ASSISTANTS_DIR` at this repo's `assistants/` directory (or symlink it into
-the config dir). The lookup path is then `<root>/<DIR>/system.md`.
-
-### Fallback behavior
-
-The compiled-in seed consts in `ocean-agent` stay as **seed + graceful
-fallback**. The file wins when present; when a surface has no authored profile
-here yet, the daemon uses the seed. So adding a new authored surface = drop a
-`assistants/<DIR>/system.md` — no daemon rebuild, no router edits. See
-[`assistants/README.md`](../assistants/README.md) for the registry and the
-phased delivery roadmap (R3: `bonzai` + `SLACK`; R4: `CNVS`/`MOBL`/`VOX`/`BRWSR`;
-R5: `ACP`/`TUI`/`WEB`/`GUI`/`CLI` graduate from seeds to files).
+This package publishes no such files.
 
 ---
 
@@ -102,7 +72,7 @@ session first, then post turns scoped to that `session_id`. Body
 | `cwd`            | `string`   | Working directory for the turn.                                     |
 | `session_id`     | `string?`  | The session this turn belongs to. Omitted ⇒ the daemon mints one.   |
 | `project_id`     | `string?`  | When set, the daemon binds the turn to the project's `workspace_root`. |
-| `client_type`    | `string?`  | The originating surface — drives the surface flag and profile lookup in §1. |
+| `client_type`    | `string?`  | The program that sends the turn — decides the flag and the text in §1. |
 | `guidance`       | `string[]?`| Optional guidance hints (e.g. active-tab context).                  |
 | `thinking_level` | `string?`  | Per-turn reasoning-effort override.                                 |
 | `model_id`       | `string?`  | Per-session / per-turn model override.                              |
@@ -110,9 +80,8 @@ session first, then post turns scoped to that `session_id`. Body
 The POST returns metadata only (`turn_id`, `session_id`, `status`); the reply
 text, tool calls, and ids arrive over the SSE stream (§3).
 
-> **Set `client_type`.** It is what makes §1 work — without it the turn resolves
-> to `"?"` and the daemon uses a generic seed prompt instead of the surface's
-> authored profile.
+> **Set `client_type`.** It is what makes §1 work — without it the agent is told
+> nothing about who reads its answer.
 
 ### `POST /v1/prompt` — the lower-level prompt API
 
@@ -157,10 +126,7 @@ tool calls, permission requests, and turn completion. Scoping is mandatory:
 ## End-to-end shape
 
 ```
-                  surface profile (this repo)
-            assistants/<DIR>/system.md  ──prefer──┐
-                                                  ▼
-client_type ──► flag ──► load_surface_profile ──► system prompt
+client_type ──► its row in ocean_core::clients ──► system prompt
      │
      ▼
 POST /v1/agent/turns { prompt, cwd, session_id, client_type, ... }
@@ -174,7 +140,6 @@ GET /v1/agent/events?session_id=<id>  ──► AgentTurnEvent stream (scoped)
 
 ## See also
 
-- [`assistants/README.md`](../assistants/README.md) — the assistant registry
-  (`assistants/<DIR>/system.md` + `_shared/`) and the phased roadmap.
+- [`assistants/README.md`](../assistants/README.md) — the named assistants.
 - [`AGENTS.md`](../AGENTS.md) — the repo agent index (couriers + assistants).
 - ocean-os `docs/OCEAN_ECOSYSTEM_CONTRACT.md` — the canonical session contract.

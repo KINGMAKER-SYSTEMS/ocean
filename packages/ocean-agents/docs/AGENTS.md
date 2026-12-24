@@ -3,7 +3,7 @@
 ## Purpose
 
 Keep public package architecture, cross-repository routing, build registration,
-and daemon interaction guidance aligned with executable manifests and profiles.
+and daemon interaction guidance aligned with executable manifests and code.
 
 ## Ownership
 
@@ -21,11 +21,10 @@ and daemon interaction guidance aligned with executable manifests and profiles.
   for live public package inventory.
 - Do not claim project-map parity unless verified across maintained copies.
 - Keep local Markdown links valid.
-- Record meaningful work in root `events.md`.
+- Record meaningful work in a new file in the root `events/` folder.
 
 ## Verification
 
-- `make assistants-check`
 - `python3 couriers/hub/router.py list`
 - Check every changed Markdown link target.
 
@@ -35,4 +34,4 @@ and daemon interaction guidance aligned with executable manifests and profiles.
 
 ## PR completion note
 
-- Daemon interaction guidance follows `ocean_core::clients`, SDK request types and the courier router: `surface-tauri` maps to `TAURI` (seed fallback without a packaged profile), and couriers send `prompt` with stable session fields.
+- Daemon interaction guidance follows `ocean_core::clients`, SDK request types and the courier router: the client table owns each client's flag and text, and couriers send `prompt` with stable session fields.
