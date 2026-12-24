@@ -67,6 +67,8 @@ impl BrowserHandle {
     pub async fn start_netcap(&self, cap: usize) -> Result<()> {
         use chromiumoxide::cdp::browser_protocol::network::{EnableParams, EventResponseReceived};
 
+        // Held to the end, so that a capture never starts on a closed browser.
+        let mut current = self.netcap.lock().await;
         let page = self.active_page().await?;
         // Turn on the Network domain so responseReceived events flow.
         page.execute(EnableParams::default())
@@ -96,7 +98,7 @@ impl BrowserHandle {
             }
         });
 
-        *self.netcap.lock().await = Some(capture);
+        *current = Some(capture);
         Ok(())
     }
 

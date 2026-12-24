@@ -672,9 +672,7 @@ impl<H: PoolHandle> BrowserPool<H> {
 
     async fn shutdown_all(&self) {
         let all: Vec<Arc<SessionSlot<H>>> = self.slots().drain().map(|(_, slot)| slot).collect();
-        for slot in all {
-            slot.close().await;
-        }
+        futures::future::join_all(all.iter().map(|slot| slot.close())).await;
         if let Some(remote) = &self.remote {
             remote.release_all().await;
         }
@@ -2190,7 +2188,7 @@ mod remote_pool_tests {
         .expect("headless Chrome starts");
         let profile = pool_browser.profile_dir().expect("isolated profile");
         assert!(profile.is_dir());
-        let cdp_ws_url = pool_browser.websocket_address().await;
+        let cdp_ws_url = pool_browser.websocket_address().to_string();
         let pool = MockPool::start(move |_| {
             let mut lease = lease_json(1);
             lease["cdp_ws_url"] = json!(cdp_ws_url);

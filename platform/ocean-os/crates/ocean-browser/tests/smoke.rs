@@ -199,3 +199,109 @@ async fn a_key_press_never_types_its_name() {
     assert_eq!(h.eval_js(value).await.unwrap(), "\"caf\u{e9}!\"");
     h.close().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn a_closed_browser_forgets_what_it_captured() {
+    let root = std::env::temp_dir().join(format!("ocean-smoke-closed-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("page.html"), "<p>captured").unwrap();
+    let h = BrowserHandle::launch_isolated(
+        LaunchConfig {
+            profile_dir: Default::default(),
+            profile_directory: None,
+            extension_dir: None,
+            chrome_executable: None,
+            headless: true,
+            port: 0,
+        },
+        Some(root.clone()),
+        None,
+    )
+    .await
+    .expect("launch");
+    let profile = h.profile_dir().unwrap();
+    // A second client recognises a real Chrome by its profile.
+    assert!(ocean_browser::launch::attach_running_dir(&profile)
+        .await
+        .is_some());
+    h.start_netcap(10).await.unwrap();
+    h.enable_downloads(Some(root.join("downloads")))
+        .await
+        .unwrap();
+    h.navigate(&format!("file://{}", root.join("page.html").display()))
+        .await
+        .unwrap();
+    assert_eq!(h.captured_requests().await.len(), 1);
+
+    let other = h.clone();
+    futures::join!(h.close(), other.close());
+    assert!(!profile.exists());
+    assert!(h.captured_requests().await.is_empty());
+    assert!(matches!(
+        h.start_netcap(10).await,
+        Err(BrowserError::Closed)
+    ));
+    assert!(matches!(
+        h.enable_downloads(None).await,
+        Err(BrowserError::Closed)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What a daemon that was killed leaves: a Chrome on a private profile.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn the_next_ocean_ends_the_chrome_of_a_killed_one() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("ocean-smoke-left-{}", std::process::id()));
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let profile = root.join(format!("ocean-chrome-{}-1a-0", gone.id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let cfg = LaunchConfig {
+        profile_dir: profile.clone(),
+        profile_directory: None,
+        extension_dir: None,
+        chrome_executable: None,
+        headless: true,
+        port: 0,
+    };
+    let chrome = chromiumoxide::detection::default_executable(Default::default()).unwrap();
+    let mut chrome = Command::new(chrome)
+        .args(cfg.to_args())
+        .arg("--no-sandbox")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if profile.join("DevToolsActivePort").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(chrome.try_wait().unwrap().is_none());
+
+    ocean_browser::remove_leftovers(&root);
+
+    assert!(!profile.exists());
+    assert_eq!(chrome.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let name = profile.to_string_lossy().into_owned();
+    let still_there = || {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten();
+        processes
+            .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
+            .any(|line| String::from_utf8_lossy(&line).contains(&name))
+    };
+    for _ in 0..100 {
+        if !still_there() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!still_there(), "a helper of Chrome is left");
+    std::fs::remove_dir_all(root).unwrap();
+}

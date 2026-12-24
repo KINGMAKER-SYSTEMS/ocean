@@ -8,6 +8,8 @@ use thiserror::Error;
 pub enum BrowserError {
     #[error("chrome could not be launched: {0}")]
     Launch(String),
+    #[error("this browser was closed; try again to open a new one")]
+    Closed,
     #[error("no active page/tab")]
     NoPage,
     #[error("navigation failed: {0}")]
@@ -47,6 +49,7 @@ mod tests {
 
     #[test]
     fn transient_variants_are_retryable() {
+        assert!(BrowserError::Closed.retryable());
         assert!(BrowserError::NoPage.retryable());
         assert!(BrowserError::Navigation("net error".into()).retryable());
         assert!(BrowserError::Cdp("target closed".into()).retryable());

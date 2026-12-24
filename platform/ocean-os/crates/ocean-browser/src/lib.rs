@@ -12,9 +12,16 @@ pub mod error;
 pub mod keys;
 #[cfg(feature = "legacy-chromium")]
 pub mod launch;
+#[cfg(all(
+    feature = "legacy-chromium",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod leftovers;
 #[cfg(feature = "legacy-chromium")]
 pub mod netcap;
 pub mod perception;
+#[cfg(feature = "legacy-chromium")]
+mod process;
 #[cfg(feature = "legacy-chromium")]
 pub mod shell;
 
@@ -23,6 +30,11 @@ pub use downloads::{DownloadInfo, DownloadState};
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
 pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, TempProfileDir};
+#[cfg(all(
+    feature = "legacy-chromium",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use leftovers::remove_leftovers;
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
 pub use perception::{read_budget, ElementRef, PageRead, ReadBudget, Screenshot};
@@ -51,8 +63,7 @@ use tokio::sync::Mutex;
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone)]
 pub struct BrowserHandle {
-    inner: Arc<Mutex<LaunchedChrome>>,
-    profile_dir: Option<std::path::PathBuf>,
+    chrome: Arc<LaunchedChrome>,
     page: Arc<Mutex<Option<Page>>>,
     /// Active network capture (opt-in via `start_netcap`). None until started.
     netcap: Arc<Mutex<Option<netcap::NetCapture>>>,
@@ -86,8 +97,7 @@ impl BrowserHandle {
 
     fn from_chrome(chrome: LaunchedChrome) -> Self {
         Self {
-            profile_dir: chrome.profile_dir().map(std::path::Path::to_path_buf),
-            inner: Arc::new(Mutex::new(chrome)),
+            chrome: Arc::new(chrome),
             page: Arc::new(Mutex::new(None)),
             netcap: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(None)),
@@ -97,27 +107,37 @@ impl BrowserHandle {
     /// The private profile directory of an isolated launch (`None` for the
     /// shared-profile and connected modes).
     pub fn profile_dir(&self) -> Option<std::path::PathBuf> {
-        self.profile_dir.clone()
+        self.chrome.profile_dir().map(std::path::Path::to_path_buf)
     }
 
     /// The DevTools websocket URL this handle is connected to.
-    pub async fn websocket_address(&self) -> String {
-        self.inner.lock().await.browser.websocket_address().clone()
+    pub fn websocket_address(&self) -> &str {
+        self.chrome.websocket_address()
     }
 
-    /// End this browser: kill the Chrome this handle launched and delete its
-    /// private profile. Later calls on the handle fail and `is_alive` is false.
+    /// End this browser for good, on every clone of the handle: the connection,
+    /// the Chrome this handle launched, its private profile, and what was
+    /// captured. See [`LaunchedChrome::close`] for who waits for what.
     pub async fn close(&self) {
-        self.page.lock().await.take();
-        self.inner.lock().await.close().await;
+        let ended = self.chrome.close();
+        let forget = async {
+            // Calls in flight hold these locks, but fail now that the connection
+            // is gone.
+            self.page.lock().await.take();
+            self.netcap.lock().await.take();
+            self.downloads.lock().await.take();
+        };
+        futures::join!(ended, forget);
     }
 
     /// Quick health check: can we reach the browser over CDP?
     /// Returns false if the websocket/process is gone, allowing callers to
     /// drop this handle and re-launch fresh.
     pub async fn is_alive(&self) -> bool {
-        let chrome = self.inner.lock().await;
-        chrome.browser.pages().await.is_ok()
+        match self.chrome.browser() {
+            Ok(browser) => browser.pages().await.is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Get (or create) the active page.
@@ -129,13 +149,13 @@ impl BrowserHandle {
                 return Ok(p.clone());
             }
         }
-        let chrome = self.inner.lock().await;
+        let browser = self.chrome.browser()?;
         // Prefer an EXISTING real tab — the window the user is actually looking
         // at — over spawning a fresh blank one. This is what stops the agent
         // from opening a brand-new window every turn: when you chat from the
         // side panel, you're already in a browser, so drive that browser's tab.
         // We skip the extension's own pages (chrome-extension://) and devtools.
-        let existing = match chrome.browser.pages().await {
+        let existing = match browser.pages().await {
             Ok(pages) => {
                 // Prefer the tab the user is actually LOOKING AT, not an arbitrary
                 // one. `document.hasFocus()` is true only for the focused tab in
@@ -173,8 +193,7 @@ impl BrowserHandle {
         };
         let page = match existing {
             Some(p) => p,
-            None => chrome
-                .browser
+            None => browser
                 .new_page("about:blank")
                 .await
                 .map_err(|e| BrowserError::Cdp(e.to_string()))?,
@@ -386,24 +405,20 @@ impl BrowserHandle {
     // underlying chromiumoxide Browser. These are crate-internal seams so tab
     // control and page-level tools share one notion of "the active tab".
 
-    /// Snapshot every open page. `chromiumoxide::Browser` isn't `Clone`, so the
-    /// shell can't hold a handle to it — instead we briefly lock `inner`, pull
-    /// the live `Vec<Page>` (pages *are* cloneable), and release. All shell tab
-    /// operations work off that snapshot.
+    /// Snapshot every open page. All shell tab operations work off that
+    /// snapshot.
     pub(crate) async fn snapshot_pages(&self) -> Result<Vec<Page>> {
-        let chrome = self.inner.lock().await;
-        chrome
-            .browser
+        self.chrome
+            .browser()?
             .pages()
             .await
             .map_err(|e| BrowserError::Cdp(e.to_string()))
     }
 
-    /// Open a new page at `url` (locks `inner` briefly). Returns the page.
+    /// Open a new page at `url`. Returns the page.
     pub(crate) async fn new_page(&self, url: &str) -> Result<Page> {
-        let chrome = self.inner.lock().await;
-        chrome
-            .browser
+        self.chrome
+            .browser()?
             .new_page(url)
             .await
             .map_err(|e| BrowserError::Cdp(e.to_string()))

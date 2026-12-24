@@ -1175,6 +1175,14 @@ async fn main() -> anyhow::Result<()> {
     // Before anything can run a shell command.
     startup::install_delete_guard(&session_config_dir, short_revision());
 
+    // Before this process starts its first browser.
+    #[cfg(all(
+        feature = "legacy-chromium",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _ = tokio::task::spawn_blocking(|| ocean_browser::remove_leftovers(&std::env::temp_dir()))
+        .await;
+
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(

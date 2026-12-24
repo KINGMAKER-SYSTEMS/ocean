@@ -286,6 +286,8 @@ impl BrowserHandle {
         let dir = dir.unwrap_or_else(default_download_dir);
         std::fs::create_dir_all(&dir).map_err(|e| BrowserError::Cdp(e.to_string()))?;
 
+        // Held to the end, so that tracking never starts on a closed browser.
+        let mut current = self.downloads.lock().await;
         let page = self.active_page().await?;
         let params = SetDownloadBehaviorParams::builder()
             .behavior(SetDownloadBehaviorBehavior::Allow)
@@ -343,7 +345,7 @@ impl BrowserHandle {
             }
         });
 
-        *self.downloads.lock().await = Some(tracker);
+        *current = Some(tracker);
         Ok(dir)
     }
 
