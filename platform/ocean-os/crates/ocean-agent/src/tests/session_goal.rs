@@ -208,16 +208,10 @@ async fn goal_updates_persist_without_moving_the_model_pin() {
 async fn goal_survives_compaction() {
     let (rt, _) = compact_runtime(
         "goal-compact",
-        vec![
-            AssistantMessageEvent::TextDelta {
-                content_index: 0,
-                delta: "summary".into(),
-            },
-            AssistantMessageEvent::Done {
-                reason: StopReason::Stop,
-                message: scripted_assistant(""),
-            },
-        ],
+        vec![AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: scripted_assistant("summary"),
+        }],
     );
     let (id, _) = seeded_session(&rt, (0..6).map(|_| big_user(200)).collect());
     assert!(update(&rt, id, set("ship it")).await);
