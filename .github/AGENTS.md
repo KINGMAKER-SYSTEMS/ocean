@@ -55,9 +55,11 @@ Root GitHub Actions builds for the public Ocean monorepo.
   All processes and profile markers are fixture-owned. This is installer-process
   evidence, not provider inference, interactive GUI or coworker acceptance.
 - `build-scope.py` decides which jobs a change can affect: `ocean`, `surface` and
-  `installers`. What one component compiles from the other's folder (a path
-  dependency, `#[path]`, `include_str!`) counts for both. `test-build-scope.py`
-  checks it, and runs the real step of `ci.yml` on a small repository.
+  `installers`. What one component compiles or its tests read from the other's
+  folder counts for both: a quoted `../` path, from the file's folder or from
+  its package's, and the workspace manifest behind `workspace = true`.
+  `test-build-scope.py` checks it, and runs the real step of `ci.yml` on a small
+  repository.
 - `run-script-tests.py` lists every script test with its folder and command, by
   the job that runs it, and fails when Git holds one that is not listed. Add a
   new `test_*.py`, `test-*.sh` or `*.test.mjs` there.
@@ -115,7 +117,9 @@ Root GitHub Actions builds for the public Ocean monorepo.
   `#[allow]` with its reason on the item. `cargo deny` checks licenses, bans and
   sources everywhere, and advisories on main and in manual runs: a new advisory
   appears without any commit. A red main then says what to update;
-  `platform/ocean-os/deny.toml` holds the exceptions and why.
+  `platform/ocean-os/deny.toml` holds the exceptions and why. Do it at once:
+  until main is green again there is no automatic release, no daemon updates
+  itself, and each push to main builds everything since the last green commit.
 - Surface's native tests read the daemon's source (event names, browser keys,
   room fixtures), so `surface-linux` runs for a change on either side.
 - No suite filters or skips a test, and a failure does not hide the next one
@@ -125,7 +129,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
-- Documentation-only changes run only `rules`. Changes to `.github/` or shared root build inputs run everything; embedded source Markdown counts as code.
+- Documentation-only changes run only `rules`, except a document that Rust code names (`docs/<name>.md"`, or a folder below `docs`): a test compares it with the code, so it counts as code. Changes to `.github/` or shared root build inputs run everything; embedded source Markdown counts as code.
 - The installer and updater tests take minutes, so they run on main and for changes under `platform/ocean-os/` in `ops/`, `deploy/` or `packaging/`.
 - Surface builds the real Trunk web bundle, proxy, Tauri executable and VSCode
   extension. The native shell consumes that generated bundle.

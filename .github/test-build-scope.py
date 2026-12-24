@@ -23,23 +23,31 @@ class Selection(unittest.TestCase):
         self.assertEqual({name for name, on in scope.build_scope([path]).items() if on}, set(names), path)
 
     def test_documents_select_nothing(self):
-        for path in ('AGENTS.md', 'events.md', 'events/2026-01-01-0000-x.md', 'platform/ocean-os/docs/ARCHITECTURE.md',
+        for path in ('AGENTS.md', 'events.md', 'events/2026-01-01-0000-x.md', 'platform/ocean-os/docs/OPERATIONS.md',
                      f'{SURFACE}/AGENTS.md', 'packages/ocean-agents/assistants/bonzai/profile.json'):
             self.assertSelects(path)
 
     def test_markdown_inside_source_is_code(self):
         self.assertSelects(f'{PLATFORM}/ocean-agent/src/prompt.md', 'ocean')
 
+    def test_a_document_that_a_test_reads_is_code(self):
+        for path in ('ARCHITECTURE.md', 'OCEAN_RUNTIME_OPERATOR_GUIDE.md',    # by include_str!
+                     'examples/agents/researcher/instructions.md'):           # by its folder
+            self.assertSelects(f'platform/ocean-os/docs/{path}', 'ocean')
+        self.assertSelects(f'{SURFACE}/docs/OCEAN_ROOMS_PRODUCT.md', 'surface')
+
     def test_components_are_independent(self):
         self.assertSelects(f'{PLATFORM}/ocean-agent/src/lib.rs', 'ocean')
         self.assertSelects(f'{SURFACE}/vscode-extension/package-lock.json', 'surface')
+        self.assertSelects(f'{SURFACE}/crates/ocean-surface-ui/src/daemon.rs', 'surface')
 
     def test_what_the_other_component_links_selects_both(self):
         for path in (f'{PLATFORM}/ocean-providers/src/lib.rs',      # ocean-tauri
                      f'{PLATFORM}/ocean-observatory/src/lib.rs',    # the proxy
                      f'{PLATFORM}/ocean-core/src/speech.rs',        # the web client, by #[path]
                      f'{SURFACE}/crates/ocean-surface-proxy/src/lib.rs',  # the daemon's tests
-                     f'{SURFACE}/extension/manifest.json'):         # the daemon, by include_str!
+                     f'{SURFACE}/extension/manifest.json',          # the daemon, by include_str!
+                     'platform/ocean-os/Cargo.toml'):               # by `workspace = true` in what Surface links
             self.assertSelects(path, 'ocean', 'surface')
 
     def test_daemon_source_that_only_surface_tests_read_needs_no_mac_build(self):
@@ -99,6 +107,12 @@ class WorkflowStep(unittest.TestCase):
         self.assertEqual(self.run_step('pull_request', self.green), self.NONE)
         self.commit({'platform/ocean-os/a.rs': ''})
         self.assertEqual(self.run_step('pull_request', self.green), {**self.NONE, 'ocean': 'true'})
+
+    def test_a_path_joined_to_the_package_folder_is_a_link(self):
+        base = self.commit({'platform/ocean-os/crates/a/Cargo.toml': '', 'apps/ocean-surface/b/c.rs': '',
+                            'platform/ocean-os/crates/a/tests/all/d.rs': 'join("../../../../apps/ocean-surface/b")'})
+        self.commit({'apps/ocean-surface/b/c.rs': 'changed'})
+        self.assertEqual(self.run_step('pull_request', base), {**self.ALL, 'installers': 'false'})
 
     def test_a_file_moved_out_of_a_component_counts_there(self):
         base = self.commit({'platform/ocean-os/a.rs': 'fn main() {}\n' * 9})

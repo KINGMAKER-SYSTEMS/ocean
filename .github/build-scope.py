@@ -1,5 +1,6 @@
 """Select what a change can affect. When this fails, the workflow builds everything."""
 import os
+import pathlib
 import posixpath
 import re
 import subprocess
@@ -13,37 +14,66 @@ def under(path, folder):
     return path == folder or path.startswith(folder + '/')
 
 
+def grep(*args):
+    """The lines `git grep` finds in the checkout, as (file, line)."""
+    found = subprocess.run(['git', 'grep', '-F', *args], stdout=subprocess.PIPE)
+    if found.returncode > 1:
+        raise RuntimeError('git grep failed')
+    return [line.partition(':')[::2] for line in found.stdout.decode(errors='replace').splitlines()]
+
+
+def package(file):
+    """The folder of the nearest Cargo.toml, where `CARGO_MANIFEST_DIR` points."""
+    folder = posixpath.dirname(file)
+    while folder and not os.path.exists(f'{folder}/Cargo.toml'):
+        folder = posixpath.dirname(folder)
+    return folder
+
+
 def links(component):
     """What a component compiles from outside its folder, and what that links in turn.
 
-    A link is a quoted `../` path in a manifest or in Rust code: a path dependency, `#[path]` or `include_str!`.
+    A link is a quoted `../` path in a manifest or in Rust code: a path dependency, `#[path]` or `include_str!`. The
+    component's own tests also read paths joined to `CARGO_MANIFEST_DIR`; those of a package it links do not run with
+    it. A package with a `workspace = true` key also links its workspace's manifest.
     """
     found, unread = set(), [component]
     while unread:
-        lines = subprocess.run(['git', 'grep', '-F', '"../', '--', unread.pop()], stdout=subprocess.PIPE)
-        if lines.returncode > 1:
-            raise RuntimeError('git grep failed')
-        for line in lines.stdout.decode(errors='replace').splitlines():
-            file, _, code = line.partition(':')
+        for file, code in grep('-e', '"../', '-e', 'workspace = true', '--', unread.pop()):
             if not file.endswith(('/Cargo.toml', '.rs')):
                 continue
-            for target in LINK.findall(code):
-                path = posixpath.normpath(posixpath.join(posixpath.dirname(file), target))
-                if not under(path, component) and path not in found:
+            folders = {posixpath.dirname(file)}
+            if under(file, component):
+                folders.add(package(file))
+            targets = {posixpath.normpath(posixpath.join(folder, target))
+                       for target in LINK.findall(code) for folder in folders}
+            if 'workspace = true' in code:
+                targets |= {f'{folder}/Cargo.toml' for folder in COMPONENTS.values() if under(file, folder)}
+            for path in targets - found:
+                if not under(path, component) and not path.startswith('..'):
                     found.add(path)
                     unread.append(path)
     return found
+
+
+def only_read_by_people(path):
+    """Whether a file is documentation that no Rust code names, by itself or by a folder below `docs`."""
+    if path.endswith('/AGENTS.md') or path in ('AGENTS.md', 'events.md'):
+        return True
+    if not path.endswith('.md'):
+        return False
+    _, docs, name = f'/{path}'.partition('/docs/')
+    if not docs:
+        return '/' not in path
+    names = [name, *map(str, pathlib.PurePosixPath(name).parents)][:-1]
+    return not grep(*(arg for name in names for arg in ('-e', f'docs/{name}"')), '--', '*.rs')
 
 
 def build_scope(paths):
     scope = dict.fromkeys([*COMPONENTS, 'installers'], False)
     inputs = {name: {folder, *links(folder)} for name, folder in COMPONENTS.items()}
     for path in paths:
-        # Only repository documentation is exempt. Embedded Markdown under
-        # source/profile directories still counts as a build input.
-        if not path or path.endswith('/AGENTS.md') or path in ('AGENTS.md', 'events.md'):
-            continue
-        if path.endswith('.md') and ('/docs/' in path or path.startswith('docs/') or '/' not in path):
+        if not path or only_read_by_people(path):
             continue
         if path.startswith(('.github/', '.cargo/')) or '/' not in path:
             return dict.fromkeys(scope, True)
