@@ -38,7 +38,7 @@ fn files_with_the_title(folder: &Path, found: &mut Vec<String>) {
 }
 
 #[tokio::test]
-async fn the_title_of_a_host_session_stays_in_the_answer() {
+async fn the_titles_of_host_sessions_stay_in_the_answer() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let home = root.join("home");
