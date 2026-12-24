@@ -94,8 +94,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   newline is the difference. The same input must give the same text, because the
   repeat guard compares results.
   Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
-- `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
-  refuses a call missing a `required` property of the tool's own schema before
+- `src/tool_hints.rs` builds advisory feedback only. Its `closest_names` is the
+  shared "did you mean" lookup; `ocean-agent` uses it for `agent.toml` keys.
+  Phase 1 of the agent loop refuses a call missing a `required` property of the tool's own schema before
   any preview or permission check; nothing is filled in. An unknown tool name
   keeps the plain `unknown tool: <name>` result (no rename, no execution, no
   permission check) and may add one advisory line naming up to three close
@@ -149,7 +150,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   final comparison and rename. Cancellation before publication drops the staged
   file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
-- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry; glob must also check non-matching entries, not just yielded matches. Within a file, `Classic` grep checks before every line, and `Native` before every 64 KiB, or every line where one is longer, and at every match. `Native` lists the folder first and checks every 128 entries there. In-flight OS calls remain non-interruptible.
 - Grep, glob and ls own their bounded record windows in
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
@@ -163,6 +164,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate callers with `cargo test --locked -p ocean-runtime --lib tools::grep`,
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
+- `BuiltinProvider::with_search_engine` chooses what searches for `grep`:
+  `Classic` in `src/tools/grep.rs`, the default, or `Native` in
+  `src/tools/native_search.rs`, on `ocean-search`. Result windows and time limit
+  are the same for both. `Native` must be no less strict than `Classic` about
+  which files it may read. All sessions share the daemon, so one search holds at
+  most 250,000 lines and 32 MiB of found text in memory, and a search that hangs
+  holds up no other. Only `Native` has the options `glob`, `context`,
+  `ignore_case` and `output`, shows paths inside the session folder relative to
+  it, and counts the files it skipped. A match with its context is one record. A
+  record takes at most half a page, or a large one would hide the matches after
+  it; recovery keeps it whole. Tests in `grep.rs` freeze both tool definitions.
+  This crate does not read `OCEAN_SEARCH_ENGINE`; `ocean-agent` does. Validate
+  with `cargo test --locked -p ocean-runtime --lib tools::native_search`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
   The lexical output contract for [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358)
   intentionally omits interior `.` components after the first wildcard: with
@@ -390,10 +404,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
 
-- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
-  on the same folders and records every difference. `ocean-search` is a
-  dev-dependency for this test only. A change to either side that alters a
-  recorded result updates its case. Run
+- `tests/search_parity.rs` runs `grep` with both engines on the same folders and
+  lists every accepted difference. Random folders and patterns look for others;
+  `PROPTEST_CASES=60000` makes them look longer. A change to either engine that
+  alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
   `real_folder` test replays a private list of searches; keep that list out of

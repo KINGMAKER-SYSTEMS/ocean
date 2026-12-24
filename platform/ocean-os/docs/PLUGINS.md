@@ -59,7 +59,9 @@ before any invocation approval.
 This workflow targets the shipped `plugin.toml` subprocess tool contract.
 The [`ocean-extension.toml` package and service lifecycle](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md)
 follows its own staged approval. The [A3b decisions](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md)
-still require operator rulings.
+are made: a terminal on the daemon's machine can install, trust, enable and
+disable these packages, as [Changing extensions](OCEAN_RUNTIME_OPERATOR_GUIDE.md#changing-extensions)
+describes.
 
 ## Shipped plugin: Ocean Subagents
 

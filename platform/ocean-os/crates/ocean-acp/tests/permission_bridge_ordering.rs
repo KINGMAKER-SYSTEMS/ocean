@@ -127,6 +127,7 @@ async fn agent_turn(
         tool: "fs_write".into(),
         reason: "write /proj/out.txt".into(),
         args: serde_json::json!({ "path": "/proj/out.txt" }),
+        person_required: true,
     });
     env.session_id = Some(state.session_id);
     env.request_id = Some(state.turn_id);
@@ -215,10 +216,10 @@ async fn agent_turn(
 async fn decide(
     State(state): State<Arc<MockState>>,
     Path(_id): Path<String>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Json<Value> {
     if let Some(tx) = state.decision.lock().await.take() {
-        let _ = tx.send(true);
+        let _ = tx.send(body["decision"] == "allow" && body["by_person"] == true);
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -526,8 +527,8 @@ async fn synchronous_submit_failure_does_not_hang() {
     .expect("must NOT hang on a synchronous submit failure");
 
     let err = outcome.expect_err("a 400 reject must surface as a failed turn");
-    assert!(
-        err.contains("submit failed"),
-        "failure should come from the submit arm, got: {err}"
+    assert_eq!(
+        err,
+        "submit failed: daemon rejected the turn: cwd resolves outside the session workspace"
     );
 }

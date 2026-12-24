@@ -207,9 +207,9 @@ pub struct AgentSession {
     /// Turn that is currently running in this session, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<AgentTurnId>,
-    /// Surface that last steered this session (e.g. `surface-extension`,
-    /// `surface-web`). Recorded per turn by the runtime; surfaced here so
-    /// clients can render which surface owns the session.
+    /// The client this session belongs to
+    /// ([`ocean_core::clients::chat_client`]), so clients can render which
+    /// surface owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
 }
@@ -340,34 +340,33 @@ pub struct AgentTurnRequest {
     /// client steer by project id without re-resolving directory paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<uuid::Uuid>,
-    /// Identifies the client surface so the agent can tailor responses.
-    /// Known values include "tui", "surface-web", "surface-tauri",
-    /// "surface-extension", "cli", and "leo-voice".
+    /// Names the client that sends the turn, so the agent can tailor responses.
+    /// [`ocean_core::clients::CLIENTS`] lists the names Ocean knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Named folder-as-agent to run this turn (OCEAN folder-as-agent). When set,
     /// the daemon resolves `<agents_root>/<agent>/` and composes that agent's
     /// `instructions.md` as the turn's system prompt, overriding the surface
-    /// profile. `None` (the default, and every existing client) keeps today's
-    /// surface-profile behavior unchanged. Discover names via `GET /v1/agents`.
+    /// profile. A name that does not resolve is refused (400
+    /// `named_agent_unavailable`). `None` or a blank name keeps the
+    /// surface-profile behavior. Discover names via `GET /v1/agents`.
     /// See `docs/specs/folder-as-agent.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Require a resolved named agent with a nonempty exact tool ceiling.
-    /// Missing/invalid policies and unsupported subprocess capabilities refuse
-    /// admission; zero available tool matches refuse execution. This is not
-    /// caller authentication or a per-member grant. Omission keeps legacy behavior.
+    /// Require a named agent with a nonempty exact tool ceiling. A missing name
+    /// or tool list and unsupported subprocess capabilities refuse admission;
+    /// zero available tool matches refuse execution. This is not caller
+    /// authentication or a per-member grant. Omission drops these rules.
     /// Requires a supporting daemon: older servers may ignore this additive field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_named_agent: bool,
     /// Run this turn on the requested model or fail: never on another provider,
     /// whatever failover the daemon or the named agent allows. The failure is
     /// the provider's own error. Another login of the same provider may still
-    /// serve the turn. A blank `model_id`, an unknown `role` or, without either,
-    /// an `agent` that does not resolve is refused. The rule also holds when the
-    /// daemon continues the turn after a restart. Omission keeps normal
-    /// failover. `GET /v1/models` reports `exact_model: true` on a daemon that
-    /// honors it; older ones ignore it.
+    /// serve the turn. A blank `model_id` or an unknown `role` is refused. The
+    /// rule also holds when the daemon continues the turn after a restart.
+    /// Omission keeps normal failover. `GET /v1/models` reports
+    /// `exact_model: true` on a daemon that honors it; older ones ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_model: bool,
     /// Per-turn reasoning effort override. When set, the daemon applies this
@@ -526,9 +525,8 @@ pub struct AgentSessionCreateRequest {
     /// create-then-PATCH acknowledgement gap before the first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Identifies the client surface so the agent can tailor responses on the
-    /// first turn. Known values include "tui", "surface-web",
-    /// "surface-tauri", "surface-extension", "cli", and "leo-voice".
+    /// Names the client the session belongs to, one of
+    /// [`ocean_core::clients::CLIENTS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
 }
@@ -575,7 +573,7 @@ pub struct AgentSessionSummary {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<AgentOwningProject>,
-    /// Client surface that created/drove the session, when known.
+    /// The client the session belongs to, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Display category from `ocean_core::classify_session`

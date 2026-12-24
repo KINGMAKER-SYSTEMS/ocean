@@ -58,12 +58,24 @@
   </head>
   <body>
     <script>
-      // --- Google Maps / Places UI Kit glue for the agent's `map` component ---
-      // The WASM MapView calls window.oceanRenderMap(...). We lazily bootstrap
-      // the Maps JS API once (with the key from /api/config), then render the
-      // requested mode into the component's container using Places UI Kit web
-      // components, and relay selections back to the agent via onEvent.
+      // The agent's `map` and `video` cards show text an agent chose, so they are
+      // built from elements: a value becomes an attribute or a text node, never
+      // HTML.
       (function () {
+        function element(tag, attributes = {}, ...children) {
+          const node = document.createElement(tag);
+          for (const [name, value] of Object.entries(attributes)) {
+            node.setAttribute(name, value);
+          }
+          node.append(...children);
+          return node;
+        }
+
+        // --- Google Maps / Places UI Kit glue for the `map` component ---
+        // The WASM MapView calls window.oceanRenderMap(...). We lazily bootstrap
+        // the Maps JS API once (with the key from /api/config), then render the
+        // requested mode into the component's container using Places UI Kit web
+        // components, and relay selections back to the agent via onEvent.
         let mapsReady = null; // Promise, set on first use
 
         function loadMaps(key) {
@@ -109,7 +121,9 @@
           try { props = JSON.parse(propsJson || "{}"); } catch (e) {}
           const el = document.getElementById(containerId);
           if (!el) return;
-          if (!key) { el.innerHTML = '<div class="ocean-map__loading">map key not configured</div>'; return; }
+          const notice = (text) =>
+            el.replaceChildren(element("div", { class: "ocean-map__loading" }, text));
+          if (!key) { notice("map key not configured"); return; }
 
           try {
             await loadMaps(key);
@@ -119,7 +133,7 @@
               google.maps.importLibrary("places"),
             ]);
           } catch (e) {
-            el.innerHTML = '<div class="ocean-map__loading">map failed to load</div>';
+            notice("map failed to load");
             return;
           }
 
@@ -131,14 +145,12 @@
             else mode = "markers";
           }
 
-          el.innerHTML = ""; // clear loading/prev
+          el.replaceChildren(); // clear loading/prev
 
           if (mode === "place" && props.place_id) {
-            const details = document.createElement("gmp-place-details");
-            details.innerHTML =
-              `<gmp-place-details-place-request place="${props.place_id}"></gmp-place-details-place-request>` +
-              `<gmp-place-all-content></gmp-place-all-content>`;
-            el.appendChild(details);
+            el.append(element("gmp-place-details", {},
+              element("gmp-place-details-place-request", { place: props.place_id }),
+              element("gmp-place-all-content")));
             return;
           }
 
@@ -182,18 +194,17 @@
           });
 
           if (mode === "search") {
-            const search = document.createElement("gmp-place-search");
-            search.setAttribute("selectable", "");
-            search.setAttribute("orientation", "vertical");
+            const search = element("gmp-place-search", { selectable: "", orientation: "vertical" });
             if (props.query) {
-              search.innerHTML =
-                `<gmp-place-all-content></gmp-place-all-content>` +
-                `<gmp-place-text-search-request text-query="${(props.query + "").replace(/"/g, "&quot;")}" max-result-count="10"></gmp-place-text-search-request>`;
+              search.append(
+                element("gmp-place-all-content"),
+                element("gmp-place-text-search-request", {
+                  "text-query": props.query, "max-result-count": 10,
+                }));
             } else if (props.nearby) {
-              const n = props.nearby;
-              search.innerHTML =
-                `<gmp-place-all-content></gmp-place-all-content>` +
-                `<gmp-place-nearby-search-request max-result-count="10"></gmp-place-nearby-search-request>`;
+              search.append(
+                element("gmp-place-all-content"),
+                element("gmp-place-nearby-search-request", { "max-result-count": 10 }));
             }
             search.addEventListener("gmp-select", (ev) => {
               const place = ev.place || {};
@@ -212,10 +223,19 @@
             innerMap && innerMap.fitBounds(bounds);
           }
         };
-      })();
 
-      // --- TikTok / Instagram video embeds for the `video` component ---
-      (function () {
+        // --- TikTok / Instagram video embeds for the `video` component ---
+
+        // The browser's own reading of an address decides whose site it is on.
+        function isOn(site, url) {
+          try {
+            const { protocol, hostname } = new URL(url);
+            return protocol === 'https:' && (hostname === site || hostname.endsWith(`.${site}`));
+          } catch (e) {
+            return false;
+          }
+        }
+
         function loadScript(src, opts = {}) {
           return new Promise((resolve) => {
             // Some social embed scripts (notably TikTok) only scan the document
@@ -242,21 +262,27 @@
         window.oceanRenderSocialVideo = async function (containerId, platform, url) {
           const el = document.getElementById(containerId);
           if (!el) return;
-          const rawUrl = (url || '').trim();
-          const safe = rawUrl.replace(/"/g, '&quot;');
+          if (!isOn(`${platform}.com`, url)) { el.textContent = url; return; }
+          const link = element('a', { target: '_blank', rel: 'noopener', href: url }, url);
 
           if (platform === 'tiktok') {
-            // Extract the numeric video id if present for a cleaner embed.
-            const m = rawUrl.match(/\/video\/(\d+)/);
-            const vid = m ? m[1] : '';
-            el.innerHTML =
-              `<blockquote class="tiktok-embed" cite="${safe}"${vid ? ` data-video-id="${vid}"` : ''} style="max-width:605px;min-width:280px;margin:0 auto;">` +
-              `<section><a target="_blank" rel="noopener" href="${safe}">${safe}</a></section></blockquote>`;
+            const quote = element('blockquote', {
+              class: 'tiktok-embed',
+              cite: url,
+              style: 'max-width:605px;min-width:280px;margin:0 auto;',
+            }, element('section', {}, link));
+            // The numeric video id, if the address has one, gives a cleaner embed.
+            const id = url.match(/\/video\/(\d+)/);
+            if (id) quote.setAttribute('data-video-id', id[1]);
+            el.replaceChildren(quote);
             await loadScript('https://www.tiktok.com/embed.js', { reload: true });
           } else if (platform === 'instagram') {
-            el.innerHTML =
-              `<blockquote class="instagram-media" data-instgrm-permalink="${safe}" data-instgrm-version="14" style="margin:0;max-width:540px;width:100%;">` +
-              `<a href="${safe}">${safe}</a></blockquote>`;
+            el.replaceChildren(element('blockquote', {
+              class: 'instagram-media',
+              'data-instgrm-permalink': url,
+              'data-instgrm-version': 14,
+              style: 'margin:0;max-width:540px;width:100%;',
+            }, link));
             await loadScript('https://www.instagram.com/embed.js');
             if (window.instgrm && window.instgrm.Embeds) {
               window.instgrm.Embeds.process();

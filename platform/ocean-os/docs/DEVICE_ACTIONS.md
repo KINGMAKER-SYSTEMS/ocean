@@ -1,152 +1,177 @@
-# Room device actions
+# Device actions
 
-**Default off.** The daemon implements grant admission, fixed argv validation,
-dedicated-key SSH and local auditing. The [inert example](devices.toml.example)
-is schema test data. Keep it out of live daemon configuration. Its unconfigured
-SSH name and nonexistent key and gate paths require no host inventory,
-usernames or credentials. Device-side interfaces and deployment are pending.
+Ocean can run a few agreed actions on another machine over SSH, for example ask
+it for its status. Each machine gets a key of its own, and on the machine that
+key starts one program, the gate, and nothing else. An agent picks an action by
+name. It never writes a command.
 
-## Daemon registry
+Nothing is set up by default. Ocean's computer needs macOS or Linux and OpenSSH
+8.7 or later.
 
-The daemon reads `devices.toml` beside `member.toml` and `rooms.db` in its runtime
-config directory. Check the running daemon's environment for `OCEAN_CONFIG_DIR`,
-then `$XDG_CONFIG_HOME/ocean-rs`, then `$HOME/.config/ocean-rs` (Windows can
-fall back to `USERPROFILE`). A missing, unreadable or invalid file leaves no
-device grants available. The daemon accepts the registry as a unit.
+## Connect a machine
 
-The [registry parser](../crates/ocean-daemon/src/device_actions/registry.rs)
-rejects unknown fields and duplicate action or argument names.
+1. On Ocean's computer, make a key for this machine only. It has no passphrase,
+   because nobody is there to type one.
 
-- `[devices.<id>]` requires `ssh_alias`, `identity_file` and at least one
-  `[[devices.<id>.actions]]` entry. IDs, aliases, action names and argument
-  names use 1–64 lowercase ASCII letters, digits, underscores or hyphens.
-  `identity_file` begins with `/` and contains neither `..` nor control characters.
-  Parsing checks the path syntax only.
-- Each action requires `name` and `argv`. Use a fixed first word and exactly one
-  `"--requester", "{requester}"` pair. The daemon fills it with the binding's
-  agent member ID. Each other slot occupies one whole word, such as `"{phone}"`,
-  and must be declared and used exactly once. The agent supplies values only.
-- `reason_required` and `writes` default to false. Set both for mutations. Every
-  write requires positive `daily_cap` (up to 10,000) and `cooldown_minutes` (up
-  to 527,040). Read actions can also set limits.
-- Each `[[devices.<id>.actions.arg]]` needs a `name` and exactly one rule:
-  `pattern`, `one_of`, or inclusive integer `min` and `max`. Regexes match
-  the whole value and allow up to 512 bytes with no leading `^`, trailing
-  `$` or surrounding whitespace. Enums take 1–64 unique nonempty strings,
-  each up to 128 bytes using ASCII alphanumerics or `- _ . / + @ =`.
-  Optional `max_chars` is 1–4,096 and defaults to 4,096. Supply every declared
-  argument as a string, including integers. Invocation rejects undeclared
-  arguments and empty, overlong, control-containing or leading-`-` values.
-- Limits are 256 KiB per file, 64 devices, 128 actions per device, 64 argv
-  words and 32 arguments per action, and 1,024 characters per fixed word.
+   ```sh
+   mkdir -p -m 700 ~/.local/state/ocean/devices/keys
+   ssh-keygen -t ed25519 -N '' -C ocean-box -f ~/.local/state/ocean/devices/keys/box
+   ```
 
-## Example contracts and pending interfaces
+   Ocean's file routes refuse everything in `~/.local/state/ocean`.
 
-All eight actions use `example_device`, a fixed gate command and the injected
-requester. The write examples require a reason, cap usage at two per UTC day,
-and set a 60-minute cooldown.
+2. On the machine, install [the gate](#the-gate), here as
+   `/usr/local/bin/ocean-gate`. Then add the public key (`box.pub`) to
+   `~/.ssh/authorized_keys` of the account that Ocean will use. The limits stand in
+   front of the key, on the same line:
 
-| Action | Fixed subcommand and typed arguments | Pending device-side work |
-| --- | --- | --- |
-| `comfyui_restart` | `restart` | Supervised restart and safety/health checks |
-| `render_submit` | `submit --prompt {prompt}`, 1–500 characters | Bounded queue, workload allowlist and output handling |
-| `render_status` | `render-status --job {job}`, eight lowercase hex digits | Read-only job lookup |
-| `status` | `status` | Read-only health check |
-| `kill_switch` | `kill-switch --state {state}`, `on` or `off` | Interlock semantics and emergency-stop availability |
-| `phone_pause` | `phone-pause --phone {phone}`, integer string 1–4 | Rail/device mapping and transition validation |
-| `phone_resume` | `phone-resume --phone {phone}`, integer string 1–4 | Rail/device mapping and transition validation |
-| `request_post` | `request-post --request {request} --force {force}`, eight lowercase hex digits and string `false` or `true` | Reviewed request lookup, posting authorization and force policy |
+   ```text
+   restrict,command="/usr/local/bin/ocean-gate" ssh-ed25519 AAAA… ocean-box
+   ```
 
-Supply a nonblank `reason` without control characters when required. This is a
-top-level `device_action` field, capped at 500 characters by the tool and kept
-out of remote argv. The example's `force` is a required enum in `args`. Grants,
-permissions, reasons, caps and cooldowns apply to either value. Require explicit
-operator authorization before `force = "true"`. Live posting requires its own
-authorization.
+3. Read the machine's host key on the machine itself, so that Ocean can tell it
+   from an impostor:
 
-## Deployment prerequisites
+   ```sh
+   cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub
+   ```
 
-1. Obtain operator deployment approval after reviewing the runtime and each
-   device interface. The examples supply no gate or production readiness evidence.
-2. Verify Tailscale reachability, ACLs and DNS from the daemon host. The registry
-   alias must resolve directly. OpenSSH runs with `-F none`, so account selection
-   and connectivity must work without SSH-config `User`, `HostName`, port or proxy
-   overrides. The schema has no target username field.
-3. Provision a dedicated per-device identity with restrictive ownership and mode
-   on the daemon host. On the device, restrict its public key in `authorized_keys`
-   to a reviewed forced command (for example, OpenSSH `restrict` and `command=`
-   where supported). Disable PTY, forwarding (agent, port and X11) and user rc.
-   The gate must parse and allowlist the fixed command and arguments, enforce
-   device-side authorization, and reject unexpected input without evaluating
-   `SSH_ORIGINAL_COMMAND` as shell code.
-4. Verify the host key through a trusted channel and provision `known_hosts`
-   for the daemon's OS account. SSH uses public-key-only batch
-   authentication with the dedicated identity, agent and multiplexing disabled,
-   and normal host-key checks. Unknown and changed host keys must fail.
-5. List exact `device:<device>:<action>` entries in the package's `agent.toml`
-   `capabilities`, for example `device:example_device:status`. The preview lists
-   eligible `device_action_grants`. The Room operator explicitly approves each
-   grant on the binding. Binding details list held grants. Both views omit SSH
-   aliases, identity paths and argv. [Room authority](../crates/ocean-daemon/src/room_agent_authority.rs)
-6. Reapprove changed package contents against the new definition digest. Review
-   and reapprove changed device contracts before using them, even if the grant
-   ID is unchanged. The ordinary runtime permission mode still applies. In
-   Automatic mode, a tool that offers any write requires approval even for a
-   read call. The daemon rechecks binding authority before dispatch.
+4. Copy [devices.toml.example](devices.toml.example) to `devices.toml` in Ocean's
+   config folder and fill in the machine. That folder is `$OCEAN_CONFIG_DIR`, else
+   `$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`. An edit counts from the
+   next request or room turn.
 
-## Invocation, limits and audit
+5. Try it with your operator key. No room is needed:
 
-Use the offered `device_action` tool with `device`, `action`, declared string
-`args` and `reason` when required. A read call has the shape
-`{"device":"example_device","action":"status","args":{}}`. Use an approved real
-binding for operations and keep all calls on the Room tool path. The transport
-quotes each fixed argv word for OpenSSH. The forced command independently
-validates what arrives. [SSH transport](../crates/ocean-daemon/src/device_actions/ssh.rs)
+   ```sh
+   curl -sS -X POST http://127.0.0.1:4780/v1/devices/box/actions/status \
+     -H "X-Ocean-Operator: $(cat ~/.config/ocean-rs/operator.key)"
+   ```
 
-Quotas are per requester and exact grant across Rooms on this daemon. The
-daemon reserves a UTC-day slot durably before SSH. Cooldown blocks overlap and
-runs from the last settled dispatch. A failure or interruption can spend a slot.
-Unreadable quota state or failure to persist the reservation blocks dispatch.
-An unfinished reservation can block further calls even after the day rolls over.
-Keep the `device-quota-*.json` snapshots alongside the ledger.
+   ```json
+   {"ok":true,"status":"ok","result":"allowed","device":"box","action":"status",
+    "output":{"disks":[{"name":"/","free_gb":120.5}],"memory_free_gb":9,
+              "uptime_hours":700,"services":{"main":"running"}}}
+   ```
 
-The append-only local `device-actions.jsonl` lives under absolute
-`$XDG_STATE_HOME/ocean`, else absolute `$HOME/.local/state/ocean`, else the
-absolute default config directory. Reservation and outcome rows share an
-attempt ID. Rows include timestamp, requester, Room, target/grant, a bounded
-argument-name summary, result, status and duration. Validated reasons appear
-only on settled dispatch outcomes. The Room gets a best-effort summary without
-argument values, argv, reasons or device output. The tool returns bounded output
-to the caller. Keep secrets out of reasons.
-Settlement write failures are logged and can retain the dispatch fence.
-[Device action runtime](../crates/ocean-daemon/src/device_actions.rs)
+   This route runs only actions that read. Arguments and a reason go in the body:
+   `{"args":{"disk":"/"},"reason":"…"}`.
 
-SSH has a 30-second deadline and a 64 KiB limit per output stream. Cancellation,
-timeout or a dropped call terminates the local SSH process. Remote work may
-already have started or finished. The daemon does not retry. Verify remote
-state through an approved read path and involve the operator before any new
-write when the outcome is unknown.
+6. To let a room agent ask, list the grant in its package's `agent.toml`
+   (`capabilities = ["device:box:status"]`) and approve it for that agent in the
+   room. Ocean checks the approval again on every call. The list limits direct
+   turns too, and a device grant gives them no tool: also list what they need, for
+   example `builtin:read`. `ocean agents lint` reports a list that leaves a direct
+   turn without tools.
 
-### Device actions instruction snippet
+## The gate
 
-Add this guidance to an approved package's instructions. Tool authority comes
-from the Room binding.
+ssh starts the gate and hands it the wanted command as text in
+`SSH_ORIGINAL_COMMAND`, with every word in single quotes. This gate for Linux
+compares the whole text, so nothing in it can ever be run:
 
-```text
-## Device actions
-Use device_action with the exact granted device and action. Supply the listed
-arguments as strings and a concrete reason for every write. Leave requester
-to the daemon. Never fall back to shell or SSH. Pass force as "true" only with
-explicit operator authorization for that request. Use "false" otherwise when
-force is required. Respect caps and cooldowns.
-Report refusal or failure once. After a timeout or cancellation, treat the
-remote outcome as unknown. Check it with an approved read-only action and
-involve the operator before a new write. Never automatically retry.
+```sh
+#!/bin/sh
+case "$SSH_ORIGINAL_COMMAND" in
+  "'ocean-gate' 'status' '--requester' 'owner'") ;;
+  "'ocean-gate' 'status' '--requester' 'gardener'") ;;
+  *) echo '{"error":"refused"}'; exit 1 ;;
+esac
+export LC_ALL=C
+disk=$(df -Pk / | awk 'NR == 2 { printf "%.1f", $4 / 1048576 }')
+memory=$(awk '/^MemAvailable/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo)
+uptime=$(awk '{ printf "%d", $1 / 3600 }' /proc/uptime)
+if pgrep -x nginx >/dev/null; then main=running; else main=stopped; fi
+printf '{"disks":[{"name":"/","free_gb":%s}],"memory_free_gb":%s,"uptime_hours":%s,"services":{"main":"%s"}}\n' \
+  "$disk" "$memory" "$uptime" "$main"
 ```
 
-## Offline validation
+- `status` should report free disk, free memory, uptime and whether the main
+  service runs. Replace `nginx` with that service.
+- The word after `--requester` says who asks: `owner` for you, otherwise the
+  package name of the agent, here `gardener`. A gate that checks names must know
+  every one of them.
+- The answer is one JSON object on stdout, of at most 64 KiB and with no other text
+  around it. If it is not, the result has a `note` in place of `output`. What the
+  gate prints on stderr goes to Ocean's log only.
+- Refuse everything else with an exit code other than 0 and 255. ssh itself ends
+  with 255 when a connection breaks, so Ocean takes that for a broken connection.
+- A gate that reads arguments must split the text itself. Never hand it to `eval`
+  or to another shell.
 
-From `platform/ocean-os`, run
-`cargo test --locked -p ocean-daemon --bin ocean-daemon checked_in_device_example_loads_through_production_registry`.
-It loads the checked-in TOML through the production registry loader and checks
-all eight grants, argv, write limits and argument validation without invoking SSH.
+Ocean checks that the key really is limited before the first action after a start
+or an edit, and then daily. It logs in and sends `echo` with 32 random digits.
+Only a machine that refuses this gets the action, so expect one refused `echo` a
+day in the gate's log.
+
+## The file
+
+Ocean takes `devices.toml` whole or not at all. If it has a mistake, no machine can
+be used; the log and the route from step 5 then name the device, the action and
+the broken rule.
+
+| `[devices.<device>]` | |
+| --- | --- |
+| `host`, `user` | The machine's name or address, and the account there |
+| `port` | 22 if left out |
+| `host_key` | The machine's own key: type and base64 text, on one line |
+| `identity_file` | The absolute path of the key from step 1, without `..`, `%`, `$`, `~`, `"` or `\`. It must be a plain file that belongs to Ocean's account and that nobody else can read |
+
+| `[[devices.<device>.actions]]` | |
+| --- | --- |
+| `name` | The grant is then `device:<device>:<name>` |
+| `argv` | The words to send. The first one is fixed. `"--requester", "{requester}"` must be there once, and Ocean fills in who asks. `"{disk}"` stands for the argument `disk` and is always one whole word |
+| `output` | The fields of the answer that are passed on, for example `memory_free_gb`, `services.main`, or `disks.*.free_gb` for that field of every entry in a list. Numbers, true and false, and texts of up to 64 characters from `A-Za-z0-9 ._:/%+-` get through, and 32 entries of a list. Without `output`, only the exit code is passed on |
+| `writes` | `true` for an action that changes something. It then needs a cap and a cooldown |
+| `daily_cap`, `cooldown_minutes` | Uses per UTC day (1 to 10,000) and minutes between two uses (1 to 527,040). Each requester has its own count |
+| `reason_required` | `true` if the caller must say why. A reason is one line of up to 500 characters |
+
+| `[[devices.<device>.actions.arg]]` | |
+| --- | --- |
+| `name` | Used in `argv` as `{name}` |
+| `pattern`, `one_of`, or `min` and `max` | One rule: a regular expression for the whole value, a list of values, or a range of integers |
+| `max_chars` | 4,096 if left out, which is also the maximum |
+
+Names have 1 to 64 lowercase letters, digits, `-` or `_`, and do not start with
+`-`. All arguments are strings. None may be empty, start with `-` or contain a
+control character. A file may have 256 KiB, 64 devices, 128 actions per device,
+and 64 words and 32 arguments per action.
+
+## Results
+
+| Result | Meaning |
+| --- | --- |
+| `allowed` | The action ran and ended with exit code 0 |
+| `device_failed` | It ran and ended with `exit_code` |
+| `could_not_connect` | The action was not sent, and the use is not counted. The reason is `wrong_host_key` (another machine answered, or the machine has a new key), `key_refused` (`authorized_keys` does not have the key), `unreachable` (for example switched off) or `connection_lost` (the connection broke, or 30 seconds passed, before the machine had answered the test command; if this happens every time, the gate hangs or ends with 255) |
+| `machine_not_limited` | The machine did not clearly refuse the test command, so the action was not sent. Check the line in `authorized_keys`. Some networks answer port 22 themselves and skip that file, as Tailscale SSH does: turn that off for this machine, or use another port |
+| `not_known_whether_it_ran` | An action that writes was on its way or running when the connection broke, 30 seconds passed, or the turn was stopped. Look at the machine before anybody tries again |
+| `interrupted` | The same for an action that reads, or the turn was stopped before any action was sent. It can be asked again |
+| `key_missing`, `key_not_a_file`, `key_not_yours`, `key_open_to_others` | The key file breaks its rule, and ssh was not started |
+| `daily_cap_reached`, `cooldown_active` | The limit from the file. An action that writes also counts as still running if Ocean could not record its end, for example because the power went out. Look at the machine, then change `"pending":1` to `"pending":0` in the `device-quota-*.json` file that has it (see [Records](#records)) |
+| `ledger_unreadable`, `ledger_unwritable` | Ocean cannot count uses, so nothing ran |
+
+Every other refusal says in its own text what is wrong; nothing ran then either.
+
+Ocean never repeats an action by itself. The daemon log has what ssh and the
+machine printed on stderr, in the line `ssh to a device ended`, but never the
+answer from stdout.
+
+## Records
+
+Every attempt is written to `device-actions.jsonl` in the state folder
+(`$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`): the time, who asked, the
+room, the action, the names of the arguments, the reason, the result and the
+duration. A room agent's attempt also appears in its room, without the reason.
+Neither place gets argument values or anything the machine said. Keep secrets out
+of reasons. The `device-quota-*.json` files beside it hold the counts; keep them
+with the ledger.
+
+In the Automatic permission mode, an agent that may use any writing action waits
+for approval at each device call.
+
+## What this does not stop
+
+A program that runs under your account on Ocean's computer can read the keys and
+ask for the same actions. Agree only to actions you would accept from any such
+program, and let the gate itself limit the ones that matter.

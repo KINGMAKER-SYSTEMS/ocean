@@ -8,6 +8,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
+    clients::{self, HarnessProfile},
     ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
     PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
     SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
@@ -25,9 +26,9 @@ pub use ocean_providers::{
     known_models, known_models_with_readiness, KnownModel, ProviderEnv, ReadyModel,
 };
 use ocean_runtime::{
-    estimate_with_images, run_agent_with_history, AgentConfig, AgentError, AgentEvent,
-    BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
-    SessionContext, SharedTool,
+    estimate_with_images, run_agent_with_history, tools::grep::SearchEngine, AgentConfig,
+    AgentError, AgentEvent, BuiltinProvider, CapabilityProvider, CapabilityRegistry,
+    PermissionDecision, PermissionPolicy, SessionContext, SharedTool,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -236,9 +237,9 @@ impl std::error::Error for HistorySearchCapacityError {}
 /// projection. `config_revision > 0` proves at least one explicit config RPC
 /// mutation; revision zero covers both inherited new sessions and legacy files.
 /// Default `client_type` stamped on newly created sessions when the caller
-/// omits `client_type` (one-shot runs and headless API turns). Kept out of
-/// `system_prompt::surface_flag` and `append_client_type_from` so prompts
-/// and tool policy stay identical to an omitted client type.
+/// omits `client_type` (one-shot runs and headless API turns). Its row in
+/// `ocean_core::clients` keeps prompts and tool policy identical to an omitted
+/// client type.
 pub const HEADLESS_CLIENT_TYPE: &str = "headless";
 
 /// Normalize an optional `client_type` for a newly created session, falling
@@ -248,6 +249,26 @@ pub fn resolve_new_session_client_type(client_type: Option<String>) -> String {
         Some(value) if !value.trim().is_empty() => value,
         _ => HEADLESS_CLIENT_TYPE.to_string(),
     }
+}
+
+/// Settle both names of a turn from `sender`: save the one its chat has from now
+/// on and return the client the turn runs as. New sessions that omit
+/// `client_type` are tagged `"headless"` so `None` stays reserved for legacy
+/// session files.
+fn settle_client(
+    session: &mut session::Session,
+    created_new: bool,
+    sender: Option<&str>,
+) -> Option<String> {
+    if created_new {
+        session.client_type = Some(resolve_new_session_client_type(sender.map(str::to_owned)));
+        return sender.map(str::to_owned);
+    }
+    // A Room that posts in a person's chat leaves the name, so mark it here.
+    session.room_session |= sender == Some(TURN_ORIGIN_ROOM);
+    let chat = session.client_type.take();
+    session.client_type = clients::chat_client(chat.as_deref(), sender).map(str::to_owned);
+    clients::turn_client(chat.as_deref(), sender).map(str::to_owned)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,10 +440,10 @@ fn paginate_by_id<T>(
 /// `data:<mime>;base64,<body>` URL; the prefix is stripped so `Content::Image`
 /// holds only the base64 body it expects.
 /// Compose the surface-switch notice (Fix 3, TASK-65) prepended to a user turn
-/// when the session's steering surface changed since the last turn. It is emitted
-/// AHEAD of the per-turn `[FLAG]` so the model leads with an explicit
-/// adjust-your-rendering cue. `flag`/`from` are canonical [`system_prompt::
-/// surface_flag`] labels (the new and previous surfaces).
+/// when the flag of the session's steering surface changed since the last turn.
+/// It is emitted AHEAD of the per-turn `[FLAG]` so the model leads with an
+/// explicit adjust-your-rendering cue. `flag`/`from` are the
+/// [`clients::Client::flag`]s of the new and previous surfaces.
 ///
 /// Single source of truth for the notice text. The rigid lead-in
 /// `[surface switch: the user is now messaging you via [` is the exact anchor the
@@ -785,9 +806,9 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             state: Arc::new(RwLock::new(state)),
-            capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(
-                BuiltinProvider::with_artifact_state(&config_dir),
-            )])),
+            capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
+                &config_dir,
+            ))])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             browser_idle_secs: config::BrowserSection::default().idle_secs,
@@ -2710,29 +2731,9 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Persist a first admission under the caller's reserved session identity.
-    /// The dispatch path supplies the model route once provider selection runs.
-    pub fn record_new_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: &str,
-        client_type: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_new_provenanced_turn_started_with_lease(
-            lease,
-            request_id,
-            prompt,
-            cwd,
-            client_type,
-            None,
-            None,
-        )
-    }
-
-    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
-    /// exact-model turn and the marker origin.
+    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// turn of a session, which it creates under the caller's reserved id. The
+    /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
@@ -2741,6 +2742,8 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
@@ -2755,9 +2758,9 @@ impl AgentRuntime {
             session,
             request_id,
             prompt,
-            None,
-            None,
-            false,
+            Some(cwd.to_owned()),
+            agent,
+            agent_strict,
             exact_model,
             origin,
         )?;
@@ -2976,26 +2979,33 @@ impl AgentRuntime {
             .unwrap_or_default()
     }
 
-    /// Clear the restart continuation owed to a session once it has been
-    /// admitted (the successor's own marker replaces the settled one) or
-    /// refused. Under the session's operation lease, like every other write.
+    /// Clear the restart continuation owed to a session, under its operation
+    /// lease like every other write. A `failure` ends the interrupted turn as
+    /// failed for that reason; without one its outcome stands. False when the
+    /// continuation is no longer owed, and then nothing changes.
     pub fn clear_pending_continuation_with_lease(
         &self,
         lease: &SessionOperationLease,
         request_id: RequestId,
-    ) -> anyhow::Result<()> {
+        failure: Option<String>,
+    ) -> anyhow::Result<bool> {
         let mut session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
         if session
             .pending_continuation
             .as_ref()
-            .is_some_and(|pending| pending.request_id == request_id)
+            .is_none_or(|pending| pending.request_id != request_id)
         {
-            session.pending_continuation = None;
-            session.updated_ms = ocean_protocol::now_ms();
-            session::save(&self.config_dir, &session)?;
+            return Ok(false);
         }
-        Ok(())
+        session.pending_continuation = None;
+        if failure.is_some() {
+            session.last_turn_status = Some("failed".into());
+            session.last_turn_error = failure;
+        }
+        session.updated_ms = ocean_protocol::now_ms();
+        session::save(&self.config_dir, &session)?;
+        Ok(true)
     }
 
     /// Save terminal status using the same lease as the turn transcript.
@@ -3524,15 +3534,7 @@ impl AgentRuntime {
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
-        if created_new {
-            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
-        } else if let Some(ct) = req
-            .client_type
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            session.client_type = Some(ct.to_string());
-        }
+        settle_client(&mut session, created_new, req.client_type.as_deref());
 
         // Record what ACTUALLY ran in the separate effective fields, and any
         // failover reroute, so `GET /v1/sessions/{id}` reports the reroute.
@@ -3642,7 +3644,7 @@ impl AgentRuntime {
     #[tracing::instrument(name = "runtime.prompt", skip_all, fields(session_id = tracing::field::Empty))]
     async fn run_prompt(
         &self,
-        req: PromptRequest,
+        mut req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
@@ -3765,28 +3767,23 @@ impl AgentRuntime {
 
         // Surface identity (Fixes 1–3). The session remembers the surface it
         // was last steered from. Detect a switch (for example, from the desktop
-        // Surface to the Chrome extension) so the agent is told, then record
-        // the new surface on the session for next turn / resume. New sessions
-        // that omit `client_type` are tagged `"headless"` so `None` stays
-        // reserved for legacy session files.
+        // Surface to the Chrome extension) so the agent is told. The notice names
+        // flags only, so it is left out between clients that share one. From here
+        // on `req.client_type` is the client the turn runs as.
         let prev_surface = session.client_type.clone();
-        let explicit_client_type = req
-            .client_type
-            .as_deref()
-            .filter(|value| !value.trim().is_empty());
-        let surface_switched = matches!(
-            (prev_surface.as_deref(), explicit_client_type),
-            (Some(old), Some(new))
-                if old != new && (old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
-        );
-        if created_new {
-            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
-        } else if let Some(ct) = explicit_client_type {
-            session.client_type = Some(ct.to_string());
-        }
+        req.client_type = settle_client(&mut session, created_new, req.client_type.as_deref());
+        let flag_now = clients::client(session.client_type.as_deref()).flag;
+        let switched_from = prev_surface
+            .filter(|old| old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
+            .map(|old| clients::client(Some(&old)).flag)
+            .filter(|old| *old != flag_now);
+        let client = clients::client(req.client_type.as_deref());
+        let (client_text, client_profile) =
+            client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+        session.client_profile = client_profile;
         let native_cli = snapshot.model.api == "native-cli";
         let checkpoint_tools = !native_cli
-            && matches!(req.client_type.as_deref(), Some("tui" | "acp-zed"))
+            && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
 
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
@@ -3803,10 +3800,9 @@ impl AgentRuntime {
             session.next_goal_block()
         };
         let user_text = {
-            let flag = system_prompt::surface_flag(req.client_type.as_deref());
+            let flag = client.flag;
             let mut out = String::new();
-            if surface_switched {
-                let from = system_prompt::surface_flag(prev_surface.as_deref());
+            if let Some(from) = switched_from {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
@@ -4130,7 +4126,7 @@ impl AgentRuntime {
             // tools: absent here, but not typos.
             known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
             // Room-owned names this turn's room did not admit are still real.
-            if matches!(memory, PromptMemory::Room(_)) || authorized_capabilities.is_some() {
+            if !matches!(memory, PromptMemory::Operator) {
                 known_tools.extend(room_owned_tool_names().map(str::to_owned));
             }
             if let Err(error) = refuse_unknown_tools(
@@ -4171,7 +4167,7 @@ impl AgentRuntime {
         };
         let mut system_prompt = system_prompt::build_turn_system_prompt(
             &req.cwd,
-            req.client_type.as_deref(),
+            client_text.as_deref(),
             &self.config_dir,
             prompt_memory,
             snapshot,
@@ -4940,9 +4936,9 @@ pub struct PromptControl {
     pub model_id: Option<String>,
     /// Per-turn tool allowlist (folder-as-agent). When `Some` and non-empty, the
     /// turn's toolset is narrowed to tools whose `name()` is in the list — a
-    /// named agent's declared `agent.toml` `tools`/`capabilities`. `None` (every
-    /// non-folder turn) leaves the full registry toolset in force. A name no
-    /// tool source of the turn provides refuses the turn; it never widens.
+    /// named agent's declared `agent.toml` `tools`. `None` (every non-folder
+    /// turn) leaves the full registry toolset in force. A name no tool source of
+    /// the turn provides refuses the turn; it never widens.
     pub tool_allowlist: Option<Vec<String>>,
     /// Optional exact tool ceiling captured by daemon strict named-agent admission.
     /// Unlike the legacy allowlist, empty or zero-match policies fail closed.
@@ -4965,10 +4961,11 @@ pub struct PromptControl {
     /// unchanged. Fail-soft: a spec that can't spawn is warned and skipped, never
     /// breaking the turn.
     pub agent_capabilities: Option<(PathBuf, Vec<agentdir::SubprocessCapability>)>,
-    /// Immutable authorization snapshot computed by the daemon at admission.
-    /// `None` preserves ordinary-turn behavior; `Some`, including an empty
-    /// vector, is a security boundary applied after every built-in/dynamic
-    /// provider has been assembled so no later provider can widen the turn.
+    /// Immutable authorization snapshot computed by the daemon at admission: a
+    /// room's grant, or the `capabilities` of a named agent. `None` = no limit;
+    /// `Some`, including an empty vector, is a security boundary applied after
+    /// every built-in/dynamic provider has been assembled so no later provider
+    /// can widen the turn.
     pub authorized_capabilities: Option<Vec<String>>,
     /// Exact memory authority for this turn. Private and mutually exclusive so
     /// no caller can combine operator-global and Room memory tools.
@@ -5071,7 +5068,14 @@ fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
     use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
     !control.tools_disabled
         && matches!(control.memory, PromptMemory::Operator)
-        && control.authorized_capabilities.is_none()
+        && control
+            .authorized_capabilities
+            .as_deref()
+            .is_none_or(|limit| {
+                [CHECKPOINT, REWIND]
+                    .iter()
+                    .all(|name| capability_authorizes_tool(limit, name))
+            })
         && control.room_history.is_none()
         && control.room_resources.is_none()
         && control.room_mail.is_none()
@@ -5463,7 +5467,8 @@ impl PromptControl {
         self
     }
 
-    /// Apply a fail-closed capability snapshot after all providers are built.
+    /// Limit the turn to these capabilities, after all providers are built. An
+    /// empty list permits no tool.
     pub fn with_authorized_capabilities(mut self, capabilities: Vec<String>) -> Self {
         self.authorized_capabilities = Some(capabilities);
         self
@@ -5716,13 +5721,32 @@ fn browser_provider_config(
     }
 }
 
+/// The built-in tools, with the search engine that `OCEAN_SEARCH_ENGINE` names.
+fn builtin_provider(config_dir: &Path) -> BuiltinProvider {
+    let setting = std::env::var_os("OCEAN_SEARCH_ENGINE").unwrap_or_default();
+    BuiltinProvider::with_artifact_state(config_dir)
+        .with_search_engine(search_engine(&setting.to_string_lossy()))
+}
+
+fn search_engine(setting: &str) -> SearchEngine {
+    match setting.trim() {
+        "" | "classic" => SearchEngine::Classic,
+        // On Windows it would read files with the hidden attribute.
+        "native" if cfg!(unix) => SearchEngine::Native,
+        other => {
+            tracing::warn!("OCEAN_SEARCH_ENGINE={other:?} is not available here; using classic");
+            SearchEngine::Classic
+        }
+    }
+}
+
 async fn build_capability_registry(
     config_dir: &Path,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
     let mut providers: Vec<Arc<dyn CapabilityProvider>> =
-        vec![Arc::new(BuiltinProvider::with_artifact_state(config_dir))];
+        vec![Arc::new(builtin_provider(config_dir))];
 
     // Browser control. With the default-off `legacy-chromium` feature, Chrome
     // is launched lazily on the first turn that asks for tools (see
@@ -6986,7 +7010,10 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod client_names;
     mod context_checkpoint;
+    #[cfg(unix)]
+    mod search_engine;
     mod session_goal;
     #[cfg(unix)]
     mod web_search;
@@ -9537,28 +9564,18 @@ mod tests {
         assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
     }
 
-    /// The production constructor runs legacy migration before boot recovery.
-    /// It runs in a child process with a cleared env and a temp HOME, so the
-    /// constructor never reads real credentials or the real home.
+    /// Run one test in a child process with a cleared env and a temp HOME, so
+    /// that a constructor in it never reads real credentials or the real home.
     #[cfg(unix)]
-    #[test]
-    fn production_constructor_migrates_before_recovery() {
-        let fixture = tempfile::tempdir().unwrap();
-        let home = fixture.path().join("home");
-        let config_dir = fixture.path().join("config");
-        std::fs::create_dir_all(&home).unwrap();
+    fn run_constructor_probe(test: &str, folder: &Path, settings: &[(&str, &std::ffi::OsStr)]) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::production_constructor_migrates_before_recovery_child",
-                "--test-threads=1",
-            ])
+            .args(["--exact", test, "--test-threads=1"])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("TMPDIR", fixture.path())
+            .env("HOME", folder.join("home"))
+            .env("TMPDIR", folder)
             .env("OCEAN_MODEL", "fake-ok")
-            .env("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR", &config_dir)
+            .envs(settings.iter().copied())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9566,6 +9583,21 @@ mod tests {
             out.status.success() && stdout.contains("1 passed"),
             "child failed:\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The production constructor runs legacy migration before boot recovery.
+    #[cfg(unix)]
+    #[test]
+    fn production_constructor_migrates_before_recovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let config_dir = fixture.path().join("config");
+        std::fs::create_dir_all(&home).unwrap();
+        run_constructor_probe(
+            "tests::production_constructor_migrates_before_recovery_child",
+            fixture.path(),
+            &[("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR", config_dir.as_os_str())],
         );
         assert_eq!(
             std::fs::read_dir(&home).unwrap().count(),
@@ -17512,6 +17544,7 @@ done
     fn list_sessions_carries_client_type_cwd_and_user_count() {
         let config_dir = temp_config_dir("list-sessions-summary-fields");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+        let marker = ocean_core::CONTINUATION_MARKER;
 
         let mut s = session::Session::new(&model);
         s.workspace_root = Some("/tmp/project-a".into());
@@ -17521,6 +17554,12 @@ done
             Message::user_text("[TUI] first question"),
             Message::user_text("<environment_context>noise</environment_context>"),
             Message::user_text("second question"),
+            Message::user_text(format!("[TUI] {marker}\nIt restarted.")),
+            // How older daemons stored it: they renamed the chat.
+            Message::user_text(format!(
+                "{}[?] {marker}\nIt restarted.",
+                compose_surface_switch_notice("?", "TUI")
+            )),
         ];
         session::save(&config_dir, &s).unwrap();
 
@@ -17698,6 +17737,7 @@ pub mod project_instruction;
 mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
+mod client_text;
 mod system_prompt;
 
 #[cfg(test)]

@@ -139,10 +139,11 @@ Clients should ignore unrecognised `type` values to stay forward-compatible.
 > types are real and match the daemon; treat the transport scaffolding as a
 > sketch you adapt to your HTTP/SSE stack of choice.
 
-Integrations that rely on a named agent's exact tool ceiling must use a supporting
-daemon and send `require_named_agent: true` with `agent`. Missing/invalid/empty
-policies and subprocess declarations refuse admission; zero available matches
-refuse execution. Older daemons may ignore the additive field, so sending it is
+A turn whose `agent` does not resolve is refused. Integrations that rely on a
+named agent's exact tool ceiling must also use a supporting daemon and send
+`require_named_agent: true`. A missing name, an empty tool policy and subprocess
+declarations then refuse admission; zero available matches refuse execution.
+Older daemons may ignore the additive field, so sending it is
 not capability negotiation. The flag does not authenticate a member or isolate
 operator context. Existing clients default to `false`.
 
@@ -232,18 +233,27 @@ auto-approve), a mutating tool call **blocks** and the daemon emits a
 **`PermissionRequest`**. The blocked turn does not proceed until a decision is
 POSTed back.
 
-Two things to know that this crate's types do **not** cover, because permission
+What to know that this crate's types do **not** cover, because permission
 gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
 
 - The `PermissionRequest` arrives on the **legacy `OceanEvent` stream**
-  (`GET /v1/events`), as `OceanEvent::PermissionRequest { tool, reason, args }`,
-  with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
+  (`GET /v1/events`), as
+  `OceanEvent::PermissionRequest { tool, reason, args, person_required }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
   on `/v1/agent/events`. To answer permission prompts you subscribe to
   `/v1/events` in addition to `/v1/agent/events`.
 - You answer it with `POST /v1/permissions/{id}/decision`, body
-  [`ocean_core::PermissionDecisionRequest`] `{ permission_id, decision }`, where
-  `decision` is one of `allow`, `allow_session` (remember the choice for this
-  run), or `deny { reason? }`.
+  [`ocean_core::PermissionDecisionRequest`]
+  `{ permission_id, decision, decision_token, by_person }`. `decision` is one of
+  `allow`, `allow_session` (remember the choice for this run), or
+  `deny { reason? }`. `decision_token` is the secret the client sent with the
+  turn; without it the daemon answers 403.
+- When `person_required` is true, show the whole call
+  (`ocean_core::permission_details`) and send `allow` with `by_person: true` only
+  after a person said so. Any other allow, `allow_session` included, gets a 409
+  `needs_person` and the call keeps waiting.
+- A call can be settled without you, for example after ten minutes without an
+  answer. `OceanEvent::PermissionDecision` with its `permission_id` says so: close
+  the question.
 
 `crates/ocean-cli/src/main.rs` (`permission_bridge` + `post_decision`) is the
 reference implementation: it subscribes to `/v1/events` before submitting the

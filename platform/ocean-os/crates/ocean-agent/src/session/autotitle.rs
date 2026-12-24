@@ -9,7 +9,8 @@
 //! a task, so no paid call is ever made for them.
 
 use super::{
-    strip_continuation_preamble, strip_injected_turn_prep, truncate_title, Session, TitleSource,
+    clients, strip_continuation_preamble, strip_injected_turn_prep, truncate_title, Session,
+    TitleSource,
 };
 use ocean_protocol::{Content, Message};
 use ocean_providers::{model_routes_with_readiness, ModelTier, ProviderEnv};
@@ -24,33 +25,12 @@ const EXCERPT_MAX_CHARS: usize = 2000;
 /// Per-message excerpt budget.
 const EXCERPT_PER_MESSAGE_MAX_CHARS: usize = 400;
 
-/// Client surfaces a human watches, where a generated session title is useful.
-/// Everything else — factory workers, headless callers, one-shot CLI turns,
-/// rooms and daemon-internal sessions — is skipped entirely so no paid call is
-/// made for them.
-const INTERACTIVE_CLIENTS: &[&str] = &[
-    "tui",
-    "surface-web",
-    "surface-extension",
-    "surface-tauri",
-    "surface-slack",
-    "surface-canvas",
-    "surface-mobile",
-    "acp-zed",
-    "leo-voice",
-    "call-voice",
-];
-
-/// Whether sessions on this client surface get background titling at all.
-pub(crate) fn is_interactive_client(client_type: Option<&str>) -> bool {
-    matches!(client_type, Some(client) if INTERACTIVE_CLIENTS.contains(&client.trim()))
-}
-
 /// Pure trigger decision: fire on the first completed assistant reply and once
-/// more around turn six, but only for interactive sessions whose title source
+/// more around turn six, but only for a person's session whose title source
 /// is still [`TitleSource::Auto`]. A user-set title is never replaced, an
 /// untitled session has nothing to improve yet (its first-turn prompt echo
-/// marks it `auto` before this runs), and non-interactive clients never pay.
+/// marks it `auto` before this runs), and no paid call is made for a session
+/// nobody types in: factory workers, one-shot CLI turns, rooms.
 /// `completed_user_turns` is the persisted user-row count, i.e. completed
 /// turns.
 pub(crate) fn should_generate_title(
@@ -59,7 +39,7 @@ pub(crate) fn should_generate_title(
     completed_user_turns: usize,
 ) -> bool {
     title_source == Some(TitleSource::Auto)
-        && is_interactive_client(client_type)
+        && clients::client(client_type).person
         && (completed_user_turns == AUTO_TITLE_FIRST_TURN
             || completed_user_turns == AUTO_TITLE_REGENERATE_TURN)
 }
@@ -308,15 +288,12 @@ mod tests {
     }
 
     #[test]
-    fn interactive_surfaces_are_recognized() {
-        for client in [
-            "tui",
-            "surface-web",
-            "surface-tauri",
-            "acp-zed",
-            " leo-voice ",
-        ] {
-            assert!(is_interactive_client(Some(client)), "{client}");
+    fn sessions_a_person_types_or_speaks_in_get_a_title() {
+        for client in ["tui", "surface-web", "call-voice", "agentsworld-chat"] {
+            assert!(
+                should_generate_title(Some(client), Some(TitleSource::Auto), 1),
+                "{client}"
+            );
         }
     }
 

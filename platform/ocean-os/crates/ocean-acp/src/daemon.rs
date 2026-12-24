@@ -282,9 +282,15 @@ impl DaemonClient {
                     "POST {url} (is the Ocean daemon running on {}?)",
                     self.base_url
                 )
-            })?
-            .error_for_status()
-            .context("daemon rejected the turn")?;
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let refusal: serde_json::Value = resp.json().await.unwrap_or_default();
+            let reason = refusal["error"]
+                .as_str()
+                .map_or_else(|| status.to_string(), str::to_owned);
+            anyhow::bail!("daemon rejected the turn: {reason}");
+        }
 
         resp.json::<AgentTurnResponse>()
             .await
@@ -355,7 +361,8 @@ impl DaemonClient {
     /// Resolve a pending permission by id. Mirrors
     /// `POST /v1/permissions/{id}/decision`. `allow == true` sends `Allow`,
     /// otherwise `Deny { reason }`. This releases the daemon-side waiter the
-    /// agent loop is blocked on.
+    /// agent loop is blocked on. The bridge allows nothing by itself: an `Allow`
+    /// is the answer given in the editor, so it says that a person gave it.
     pub async fn decide_permission(
         &self,
         permission_id: uuid::Uuid,
@@ -375,6 +382,7 @@ impl DaemonClient {
             permission_id,
             decision,
             decision_token,
+            by_person: allow,
         };
         let url = format!(
             "{}/v1/permissions/{}/decision",

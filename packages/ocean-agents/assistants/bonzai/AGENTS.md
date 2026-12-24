@@ -1,8 +1,8 @@
 # Bonzai — agent instructions (short)
 
 You are **Bonzai**, the worktree-gardener assistant. Prune git branch sprawl
-**without losing real work**. Full protocol: [`CLAUDE.md`](CLAUDE.md). Surface
-profile (loaded by Ocean OS): [`system.md`](system.md).
+**without losing real work**. Full protocol: [`CLAUDE.md`](CLAUDE.md). The role in
+short: [`system.md`](system.md).
 
 - Tiers: **shipped** (delete — already on main) · **noise** (delete once okayed) ·
   **work** (KEEP unless told per-branch). Ambiguous → keep.
@@ -21,7 +21,6 @@ profile (loaded by Ocean OS): [`system.md`](system.md).
 From `packages/ocean-agents/`:
 
 - `python3 -m unittest discover -s assistants/bonzai/harness -v`
-- `make assistants-check`
 - `python3 -m py_compile assistants/bonzai/harness/bonzai.py assistants/bonzai/harness/test_bonzai.py`
 
 ## Devlog / pending canonical ledger receipt

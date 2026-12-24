@@ -14,6 +14,7 @@ use std::{
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -90,15 +91,13 @@ const MAX_SKILL_CHARS: usize = 8_000;
 /// Total skill text (characters) one turn may carry.
 const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
 
-/// The registry as it stands when a route reads it. An absent, unreadable or
-/// invalid `devices.toml` is an empty registry: no device grant is then
-/// grantable and no device action is available, which is the closed state.
+/// The registry as it stands when a route reads it. A `devices.toml` with a
+/// mistake counts as an empty one, and the log names the mistake: no device
+/// grant is then grantable and no device action is available, which is the
+/// closed state.
 fn live_device_registry(state: &AppState) -> DeviceRegistry {
     DeviceRegistry::load(state.runtime.config_dir()).unwrap_or_else(|error| {
-        tracing::warn!(
-            ?error,
-            "device registry refused; no device authority is grantable"
-        );
+        tracing::warn!(%error, "devices.toml refused; no device authority is grantable");
         DeviceRegistry::default()
     })
 }
@@ -219,6 +218,8 @@ pub(super) struct ResolvedPackage {
     fallback: Option<ocean_agent::agentdir::ModelFallback>,
     pub(super) root: std::path::PathBuf,
     pub(super) subprocess_capabilities: Vec<ocean_agent::agentdir::SubprocessCapability>,
+    /// `Some(false)` keeps the turn out of skip-all permissions.
+    pub(super) yolo: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +238,7 @@ pub(super) struct RoomAgentAdmission {
     pub(super) trigger: AdmissionTrigger,
     // Shared turn lifetime; capabilities never retain its execution permit.
     pub(super) operation_cancel: tokio_util::sync::CancellationToken,
-    /// The device registry as it stood at admission (#526). Aliases, keys and
+    /// The device registry as it stood at admission (#526). Machines, keys and
     /// argv stay fixed for the turn, so an operator edit mid-turn cannot change
     /// what a running turn sends; the next turn reads the edit.
     pub(super) device_registry: Arc<DeviceRegistry>,
@@ -418,10 +419,7 @@ fn capture_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit,
         .turn_limiter
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "room_turn_capacity",
-        })
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "room_turn_capacity"))
 }
 
 pub(super) fn resolve_package(package_id: &str) -> Result<ResolvedPackage, ApiError> {
@@ -465,7 +463,7 @@ fn resolve_captured_package(
             .config
             .subprocess_capabilities
             .iter()
-            .map(|capability| format!("subprocess:{}", capability.effective_name())),
+            .map(ocean_agent::agentdir::SubprocessCapability::capability),
     );
 
     let instructions_layer = definition.system_prompt().map(str::to_owned);
@@ -483,6 +481,7 @@ fn resolve_captured_package(
         fallback: definition.config.fallback,
         root: definition.root,
         subprocess_capabilities: definition.config.subprocess_capabilities,
+        yolo: definition.config.yolo,
     })
 }
 
@@ -496,6 +495,7 @@ fn map_package_resolve_error(error: ocean_agent::agentdir::ResolveError) -> ApiE
         }
         ocean_agent::agentdir::ResolveError::Config(_, _)
         | ocean_agent::agentdir::ResolveError::Io(_, _) => {
+            tracing::warn!(%error, "room agent folder does not load");
             ApiError::conflict("agent_package_unavailable")
         }
     }
@@ -1385,6 +1385,39 @@ impl ocean_runtime::PermissionPolicy for RoomPermissionPolicy {
         true
     }
     async fn check(&self, name: &str, args: &Value) -> ocean_runtime::PermissionDecision {
+        self.while_authorized(async {
+            let needed = self
+                .checked
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(name)
+                .copied()
+                .unwrap_or(true);
+            if needed {
+                self.inner.check(name, args).await
+            } else {
+                ocean_runtime::PermissionDecision::Allow
+            }
+        })
+        .await
+    }
+    async fn check_explicit(
+        &self,
+        name: &str,
+        preview: &Value,
+    ) -> ocean_runtime::PermissionDecision {
+        self.while_authorized(self.inner.check_explicit(name, preview))
+            .await
+    }
+}
+
+impl RoomPermissionPolicy {
+    /// `decision`, but only when the room turn holds its authority both before
+    /// it is asked for and after it is given.
+    async fn while_authorized(
+        &self,
+        decision: impl std::future::Future<Output = ocean_runtime::PermissionDecision> + Send,
+    ) -> ocean_runtime::PermissionDecision {
         use ocean_runtime::PermissionDecision as D;
         let refused = || D::Deny {
             reason: "room_request_authority_changed".into(),
@@ -1393,18 +1426,7 @@ impl ocean_runtime::PermissionPolicy for RoomPermissionPolicy {
             self.authority.cancel.cancel();
             return refused();
         }
-        let needed = self
-            .checked
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(name)
-            .copied()
-            .unwrap_or(true);
-        let decision = if needed {
-            self.inner.check(name, args).await
-        } else {
-            D::Allow
-        };
+        let decision = decision.await;
         if self.authority.is_current().ok() != Some(true) {
             self.authority.cancel.cancel();
             return refused();
@@ -2593,9 +2615,7 @@ pub(super) fn apply_admission_to_control(
         .package
         .subprocess_capabilities
         .iter()
-        .filter(|capability| {
-            effective.contains(format!("subprocess:{}", capability.effective_name()).as_str())
-        })
+        .filter(|capability| effective.contains(capability.capability().as_str()))
         .cloned()
         .collect::<Vec<_>>();
     // `tools = []` must disable every tool, including declared capabilities,
@@ -2652,48 +2672,51 @@ fn into_response(result: Result<(StatusCode, Value), ApiError>) -> (StatusCode, 
 pub(super) struct ApiError {
     status: StatusCode,
     code: &'static str,
+    message: Option<&'static str>,
 }
 
 impl ApiError {
-    pub(super) fn bad_request(code: &'static str) -> Self {
+    fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             code,
+            message: None,
         }
+    }
+
+    pub(super) fn bad_request(code: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code)
+    }
+
+    pub(super) fn unauthorized(code: &'static str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code)
     }
 
     pub(super) fn forbidden(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code,
-        }
+        Self::new(StatusCode::FORBIDDEN, code)
     }
 
     pub(super) fn not_found(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code,
-        }
+        Self::new(StatusCode::NOT_FOUND, code)
     }
 
     pub(super) fn conflict(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            code,
-        }
+        Self::new(StatusCode::CONFLICT, code)
     }
 
     pub(super) fn service_unavailable(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code,
-        }
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code)
     }
 
     pub(super) fn internal(code: &'static str) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
+    }
+
+    /// Tell the person who reads the answer what to do.
+    pub(super) fn saying(self, message: &'static str) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code,
+            message: Some(message),
+            ..self
         }
     }
 
@@ -2702,7 +2725,17 @@ impl ApiError {
     }
 
     pub(super) fn response(self) -> (StatusCode, Json<Value>) {
-        (self.status, Json(json!({"ok": false, "error": self.code})))
+        let mut body = json!({"ok": false, "error": self.code});
+        if let Some(message) = self.message {
+            body["message"] = message.into();
+        }
+        (self.status, Json(body))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.response().into_response()
     }
 }
 
@@ -2719,10 +2752,7 @@ impl From<OperatorAuthError> for ApiError {
             | OperatorAuthError::AmbientCredential
             | OperatorAuthError::ForeignOrigin => StatusCode::FORBIDDEN,
         };
-        Self {
-            status,
-            code: error.code(),
-        }
+        Self::new(status, error.code())
     }
 }
 
@@ -3049,6 +3079,7 @@ mod tests {
             fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
+            yolo: None,
         };
         let registry = DeviceRegistry::default();
         for ambient in [
@@ -3172,13 +3203,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
             config.path().join("devices.toml"),
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
+            crate::device_actions::test_devices(),
         )
         .unwrap();
         let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
@@ -3187,7 +3212,7 @@ argv = ["status", "--requester", "{requester}"]
             display_name: "Builder".into(),
             definition_digest: "sha256:test".into(),
             definition_revision: None,
-            requested_capabilities: vec!["device:studio:status".into()],
+            requested_capabilities: vec!["device:workbench:status".into()],
             instructions_layer: None,
             skills_layer: Vec::new(),
             tool_allowlist: None,
@@ -3195,8 +3220,9 @@ argv = ["status", "--requester", "{requester}"]
             fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
+            yolo: None,
         };
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         package
             .requested_capabilities
             .extend(GRANTABLE_ROOM_TOOLS.iter().map(|tool| tool.to_string()));
@@ -3236,10 +3262,10 @@ argv = ["status", "--requester", "{requester}"]
             "capability_not_requested"
         );
         for denied in [
-            "device:studio:missing",
+            "device:workbench:missing",
             "device:other:status",
-            "device:studio:status:extra",
-            "device:studio:*",
+            "device:workbench:status:extra",
+            "device:workbench:*",
             "payments",
             "account_creation",
             "publishing",
@@ -3493,6 +3519,33 @@ argv = ["status", "--requester", "{requester}"]
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ocean_runtime::PermissionDecision::AllowSession
         }
+        async fn check_explicit(&self, _: &str, _: &Value) -> ocean_runtime::PermissionDecision {
+            self.check("", &Value::Null).await
+        }
+    }
+
+    /// An always-ask call in a room reaches the policy that asks the owner, and
+    /// only while the turn holds its authority.
+    #[tokio::test]
+    async fn room_policy_passes_an_always_ask_question_on() {
+        use ocean_runtime::{PermissionDecision, PermissionPolicy as _};
+        let authority = operation_fixture();
+        let inner = std::sync::Arc::new(SessionAllowPolicy(std::sync::atomic::AtomicUsize::new(0)));
+        let policy = RoomPermissionPolicy {
+            authority: authority.clone(),
+            inner: inner.clone(),
+            checked: Default::default(),
+        };
+        assert_eq!(
+            policy.check_explicit("land_pr", &json!({})).await,
+            PermissionDecision::Allow
+        );
+        authority.cancel.cancel();
+        assert!(matches!(
+            policy.check_explicit("land_pr", &json!({})).await,
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

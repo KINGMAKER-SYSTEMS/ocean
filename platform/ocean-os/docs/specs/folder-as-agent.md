@@ -4,12 +4,11 @@
 
 ## Context
 
-Today Ocean derives an agent's identity from the **surface** it's invoked
-through: `client_type` (TUI/WEB/CLI/voice/…) maps to
-`assistants/<DIR>/system.md`, composed onto the compiled `BASE_SYSTEM_PROMPT`
-(`crates/ocean-agent/src/lib.rs`, `build_system_prompt_from` /
-`load_surface_profile_from`). There is no notion of a *named agent* with its own
-config, tools, skills, and child agents.
+Without a folder, all an agent is told besides the compiled `BASE_SYSTEM_PROMPT`
+is which **client** it speaks through: `client_type` (TUI/WEB/CLI/voice/…) finds a
+row in `ocean_core::clients`, and `crates/ocean-agent/src/client_text.rs` adds that
+row's text. A client is not a *named agent* with its own config, tools, skills,
+and child agents.
 
 The goal: make an agent a **folder on disk** — the way an eve.dev / Next.js app
 is a folder — Rust-native, read by the daemon, with identity derived from the
@@ -32,6 +31,9 @@ agents/
 Identity comes from the path: `agents/researcher/` IS the agent `researcher`.
 No `name`/`id` field is ever written in a file (matches eve's naming rule). A
 folder with neither `instructions.md` nor `agent.toml` is not an agent.
+
+An `agent.toml` with a key that Ocean does not know is refused, and the error
+names the nearest known key. `ocean agents lint` checks every folder.
 
 Implemented in `crates/ocean-agent/src/agentdir.rs`:
 
@@ -62,24 +64,29 @@ discovers more providers at runtime. Three sideload tiers, cheapest first:
 | 1b — subprocess *provider* | a whole agent CLI (`claude -p`, `codex exec`) as a model provider, deep mode | No | `docs/specs/subprocess-provider.md` |
 | 2 — WASM skill pack | compiled tools as `.wasm`, run in a `wasmtime` sandbox in-process | No | `ocean-plugin/src/lib.rs` (architected; `wasm` feature pending) |
 
-`agent.toml`'s `capabilities` field is the declared binding contract:
+`agent.toml`'s `capabilities` field limits what the agent's turns may use:
 
 ```toml
 model = "anthropic/claude-opus-4.8"
 description = "deep researcher"
-tools = ["web_fetch"]                 # tier 0 — built-in, by name
 capabilities = [
-  "builtin:web_fetch",                # tier 0
-  "mcp:linear",                       # configured MCP server (ocean-mcp)
-  "subprocess:./tools/scrape",        # tier 1 — sideloaded crate-as-binary
-  "wasm:./skills/extract.wasm",       # tier 2 — sideloaded sandboxed module
+  "builtin:read",                     # one tool by name; "read" works too
+  "mcp:linear",                       # every tool of one configured MCP server
+  "subprocess:scrape",                # every tool of one plugin
 ]
 ```
 
-`capabilities` is parsed and surfaced now; the resolver does **not** spawn
-anything. The daemon binds `builtin:`/`mcp:` against today's registry and wires
-`subprocess:`/`wasm:` as those `ocean-plugin` lanes land. The field is the
-contract, not a loader.
+A list with entries is the whole set: a tool it does not cover is not offered. The
+agent's own `[[subprocess_capability]]` tools need no entry. An omitted or empty
+list sets no limit. `tools` narrows as well, so a tool has to pass both. As with
+`tools`, a limited turn cannot run on a model that a native command-line tool
+serves. The field loads nothing.
+
+Room and device grants, such as `room_post` or `device:studio:status`, belong in the
+same list. A Room's owner approves them, and that approval limits the Room turn
+instead. They give a direct turn no tool, so a list of nothing else leaves it
+without tools. `ocean agents lint` reports such a list, and an entry it does not
+recognise.
 
 ## Why this split (agents = data, capabilities = crates)
 
@@ -101,15 +108,22 @@ daemon.
   `<config>/agents`), `GET /v1/agents` (returns summaries —
   `{name, description, model, skills, subagents}` — for a picker) and
   `GET /v1/agents/{name}` (full resolved def).
-- The `agent` field on `AgentTurnRequest`: when set, the named agent's
-  `instructions.md` is prepended as a steering layer on the turn (fail-open,
-  behavior-neutral when absent).
+- The `agent` field on `AgentTurnRequest`: when set, the turn runs as that agent,
+  with its `instructions.md` in the system prompt. A name that does not resolve
+  refuses the turn with 400 `named_agent_unavailable` before anything is saved. A
+  turn that was running when the daemon restarted ends as failed with the same
+  reason if its agent is gone. Without `agent`, or with a blank one, plain Ocean
+  runs.
 - A tested reference agent at `docs/examples/agents/researcher/` (resolved by the
   `shipped_example_agent_resolves` test) to copy-and-adapt.
 - Tool narrowing: a named agent's `tools` allowlist restricts the turn's toolset
   (a name no tool source of the turn provides refuses the turn; it never
   widens). `narrow_tools`, `refuse_unknown_tools` and the `tool_allowlist`
   channel on `PromptControl`.
+
+- Permissions: `yolo = false` keeps the agent's turns out of skip-all; they run in
+  automatic mode at most. `yolo = true` gives nothing, because only the daemon's
+  own permission mode can skip approvals, and `ocean agents lint` reports it.
 
 - Model-honoring: a named agent's `agent.toml` `model` drives the turn when the
   request didn't pin a `model_id`. An unresolvable package model falls back
@@ -133,8 +147,7 @@ daemon.
   `ocean-plugin` `SubprocessPlugin`s and merged into that turn's
   `CapabilityRegistry`, so the agent's declared tools become callable alongside
   the built-ins (namespaced `plugin__<name>__<tool>`, permission-gated). Each
-  entry is a concrete, launchable spec (distinct from the forward-declared
-  `capabilities` scheme-strings):
+  entry is a concrete, launchable spec:
 
   ```toml
   [[subprocess_capability]]
@@ -153,7 +166,7 @@ daemon.
 
 **Next (separate PRs):**
 
-1. Capability binding, remaining tiers: `builtin:`/`mcp:` scheme-strings against
-   today's registry; tier-2 `wasm:` sideloaded as that `ocean-plugin` lane lands.
+1. Capability binding, remaining tier: tier-2 WASM skill packs, sideloaded as that
+   `ocean-plugin` lane lands.
 2. Map eve-style gateway model ids (`anthropic/claude-opus-4.8`) to Ocean aliases
    so `agent.toml` `model` can accept either format.

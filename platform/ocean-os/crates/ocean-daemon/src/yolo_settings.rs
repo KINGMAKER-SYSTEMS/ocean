@@ -37,13 +37,48 @@ pub(super) struct PermissionPolicyInputs {
     pub(super) yolo_env: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static YOLO_ENV_HERE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `OCEAN_YOLO` for the test on this thread, until dropped. Most fixtures switch
+/// approvals off in the environment that all tests share, so a test that waits
+/// for an approval cannot rely on what it wrote there.
+#[cfg(test)]
+pub(super) struct YoloEnvHere;
+
+#[cfg(test)]
+impl YoloEnvHere {
+    pub(super) fn set(value: &'static str) -> Self {
+        YOLO_ENV_HERE.set(Some(value));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for YoloEnvHere {
+    fn drop(&mut self) {
+        YOLO_ENV_HERE.set(None);
+    }
+}
+
+fn yolo_env() -> Option<String> {
+    #[cfg(test)]
+    if let Some(value) = YOLO_ENV_HERE.get() {
+        return Some(value.to_owned());
+    }
+    env::var("OCEAN_YOLO").ok()
+}
+
 impl PermissionPolicyInputs {
     /// Resolve from `OCEAN_CONFIG_DIR` (via ocean-agent's config-dir chain) and
     /// `OCEAN_YOLO`, exactly as the daemon has always read them.
     pub(super) fn from_process_env() -> Self {
         Self {
             config_dir: ocean_agent::config_dir_from_env(),
-            yolo_env: env::var("OCEAN_YOLO").ok(),
+            yolo_env: yolo_env(),
         }
     }
 
@@ -188,6 +223,15 @@ impl PermissionPolicyInputs {
 /// process environment. See [`PermissionPolicyInputs::effective_mode`].
 pub(super) fn effective_permission_mode() -> PermissionMode {
     PermissionPolicyInputs::from_process_env().effective_mode()
+}
+
+/// [`effective_permission_mode`] for a turn of an agent whose `agent.toml` sets
+/// `yolo` to this. `false` caps the turn at automatic; an agent never raises it.
+pub(super) fn turn_permission_mode(agent_yolo: Option<bool>) -> PermissionMode {
+    match effective_permission_mode() {
+        PermissionMode::SkipAll if agent_yolo == Some(false) => PermissionMode::Automatic,
+        mode => mode,
+    }
 }
 
 pub(super) fn permission_env_override() -> Option<PermissionMode> {

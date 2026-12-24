@@ -9,11 +9,11 @@ A real Ocean tool plugin that lets an Ocean agent start and manage other Ocean a
 - `plugin__ocean-subagents__wait` — wait up to 20 seconds for progress.
 - `plugin__ocean-subagents__send` — continue a finished worker session.
 - `plugin__ocean-subagents__permissions` — inspect a child's pending permission requests.
-- `plugin__ocean-subagents__decide` — resolve a reviewed child permission through its bound secret.
+- `plugin__ocean-subagents__decide` — resolve a reviewed child permission through its bound secret. It cannot allow a call that needs a person.
 - `plugin__ocean-subagents__cancel` — cancel its active turn.
 - `plugin__ocean-subagents__list` — list durable runs.
 
-Every plugin call uses Ocean's existing permission gate. Every child has its own durable Ocean session. The fixed `ocean-subagent-worker` folder agent deliberately excludes the subagent plugin from the child's tool allowlist, preventing recursive fan-out. The daemon keeps every tool when the named agent does not resolve, when its allowlist is empty, or when its allowlist matches no tool that exists (names are exact), and it adds an agent's subprocess-capability tools after narrowing. So `spawn` and `send` first confirm the worker profile resolves, names at least one built-in tool every daemon has, names no subagent tool, and binds no subprocess capability, and refuse otherwise.
+Every plugin call uses Ocean's existing permission gate. Every child has its own durable Ocean session. The fixed `ocean-subagent-worker` folder agent deliberately excludes the subagent plugin from the child's tool allowlist, preventing recursive fan-out. The daemon refuses a turn whose agent does not resolve, but it keeps every tool for an agent without a tool allowlist, and it adds an agent's subprocess-capability tools after narrowing. So `spawn` and `send` first confirm the worker profile resolves, names at least one built-in tool every daemon has, names no subagent tool, and binds no subprocess capability, and refuse otherwise.
 
 ## Upgrade schema-1 state
 
@@ -46,6 +46,8 @@ Use the ocean-subagents plugin to start a reviewer for this repository. Wait for
 ```
 
 Approve the subagent plugin calls when Ocean asks. Child mutating tools remain separately permission-gated: Ocean first calls `permissions`, then calls `decide` with the reviewed permission id and matching tool name. The plugin binds each child turn to a private decision token and refuses cross-run or tool-name-mismatched decisions.
+
+A permission with `person_required: true` needs a person who saw the details, and a parent agent is not one. `decide` can deny it; an allow comes back as HTTP 409 `needs_person` and the call keeps waiting. Deny it and do that step in a session of your own. Ocean denies it after ten minutes.
 
 ## Runtime behavior
 

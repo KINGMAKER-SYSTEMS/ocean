@@ -54,9 +54,8 @@ CUSTODY_LOCK_NAME = ".custody.lock"
 # Dispatches whose outcome is unknown are held, not guessed or replayed. A hold
 # this old is reported as still unresolved; nothing clears it automatically.
 UNRESOLVED_NOTICE_AGE_SECONDS = 24 * 3600
-# Built-in tools every daemon build registers. The daemon keeps the full
-# toolset when an allowlist matches nothing, so the worker's allowlist must
-# name at least one of these for narrowing to be certain.
+# Built-in tools every daemon build registers. The worker's allowlist must name
+# at least one of these for narrowing to be certain.
 ALWAYS_PRESENT_TOOLS = frozenset(
     {"read", "ls", "grep", "glob", "bash", "edit", "write", "web_fetch"}
 )
@@ -974,11 +973,9 @@ class Subagents:
     def _require_worker_profile(self) -> None:
         """Refuse to start a child unless the fixed worker profile resolves.
 
-        The daemon keeps every tool, including this plugin, in three cases: the
-        named agent does not resolve, its allowlist is empty, or its allowlist
-        matches no tool that exists (names are exact, so `Read` or a typo
-        matches nothing). Tools from an agent's subprocess capabilities are
-        added after narrowing. Any of these would let a child delegate
+        The daemon keeps every tool, including this plugin, for an agent without
+        a tool allowlist, and adds the tools of an agent's subprocess
+        capabilities after narrowing. Either would let a child delegate
         recursively, so the guard has to fail closed here.
         """
         response = self.client.worker_agent()
@@ -1012,8 +1009,7 @@ class Subagents:
         if not ALWAYS_PRESENT_TOOLS.intersection(allowlist):
             raise PluginError(
                 f"subagent worker profile `{WORKER_AGENT}` names no built-in tool the daemon "
-                "always has, and the daemon keeps every tool when an allowlist matches "
-                "nothing; refusing to start a child that could delegate."
+                "always has; refusing to start a child that could delegate."
             )
         if config.get("subprocess_capability"):
             raise PluginError(

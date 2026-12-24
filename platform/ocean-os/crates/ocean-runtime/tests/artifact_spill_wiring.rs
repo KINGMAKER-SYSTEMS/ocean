@@ -22,6 +22,7 @@ use base64::Engine as _;
 use ocean_runtime::capability::{
     BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_HEAD_BYTES, SPILL_THRESHOLD_BYTES,
 };
+use ocean_runtime::tools::grep::SearchEngine;
 use ocean_runtime::tools::read::{MAX_ARTIFACT_RANGE_BYTES, MAX_ARTIFACT_READ_BYTES};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
@@ -109,6 +110,14 @@ fn durable_registry(root: &std::path::Path, payload: &str) -> CapabilityRegistry
             payload: payload.to_string(),
         }),
     ])
+}
+
+/// The built-in tools alone, once for each engine behind `grep`.
+fn search_registries(root: &std::path::Path) -> [CapabilityRegistry; 2] {
+    [SearchEngine::Classic, SearchEngine::Native].map(|engine| {
+        let builtin = BuiltinProvider::with_artifact_state(root).with_search_engine(engine);
+        CapabilityRegistry::new(vec![Arc::new(builtin)])
+    })
 }
 
 fn spill_path(shown: &str) -> String {
@@ -960,14 +969,15 @@ async fn filesystem_record_windows_recover_exact_order_after_restart() {
     let mut ctx = spill_ctx("filesystem-records");
     ctx.cwd = dir.path().to_owned();
     let mut pending = Vec::new();
-    {
-        let reg = durable_registry(state.path(), "");
+    // `native` shows a path in the session folder relative to it.
+    let shown_by_grep = [a.to_str().unwrap(), "a.txt"];
+    for (reg, shown) in std::iter::zip(search_registries(state.path()), shown_by_grep) {
         for (name, args, limit, expected) in [
             (
                 "grep",
                 json!({"pattern":"needle", "path":"a.txt"}),
                 "max_matches",
-                format!("{}:1:needle first\n{}:2:{long}\n", a.display(), a.display()),
+                format!("{shown}:1:needle first\n{shown}:2:{long}\n"),
             ),
             (
                 "glob",
@@ -1035,26 +1045,27 @@ async fn filesystem_record_windows_refuse_partial_capture() {
     }
     let mut ctx = spill_ctx("filesystem-quota");
     ctx.cwd = dir.path().into();
-    let reg = durable_registry(state.path(), "");
-    let grep = tool_named(&reg, &ctx, "grep").await;
-    let result = grep
-        .execute("quota", json!({"pattern":"needle", "max_matches":1}))
-        .await
-        .unwrap();
-    assert_eq!(result.details["records"]["total"], 3);
-    assert_eq!(result.details["records"]["overflow"], true);
-    assert_eq!(
-        result
-            .output_meta()
-            .unwrap()
-            .capture_failure
-            .as_ref()
-            .unwrap()
-            .reason,
-        "capture_quota"
-    );
-    assert!(body(&result).contains("capture incomplete"));
-    assert!(!body(&result).contains("artifact://"));
+    for reg in search_registries(state.path()) {
+        let grep = tool_named(&reg, &ctx, "grep").await;
+        let result = grep
+            .execute("quota", json!({"pattern":"needle", "max_matches":1}))
+            .await
+            .unwrap();
+        assert_eq!(result.details["records"]["total"], 3);
+        assert_eq!(result.details["records"]["overflow"], true);
+        assert_eq!(
+            result
+                .output_meta()
+                .unwrap()
+                .capture_failure
+                .as_ref()
+                .unwrap()
+                .reason,
+            "capture_quota"
+        );
+        assert!(body(&result).contains("capture incomplete"));
+        assert!(!body(&result).contains("artifact://"));
+    }
 }
 
 async fn registered_web_fetch(
