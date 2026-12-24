@@ -851,6 +851,11 @@ mod tests {
         assert_eq!(fixture.post(&body).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(fixture.row(id).await, None);
 
+        let mut body = fixture.body(id);
+        body["agent"] = json!("vanished");
+        assert_eq!(fixture.post(&body).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(fixture.row(id).await, None);
+
         let runtime = &fixture.state.runtime;
         let (session, _, _) = runtime.create_session(".", None).unwrap();
         let mut body = fixture.body(id);

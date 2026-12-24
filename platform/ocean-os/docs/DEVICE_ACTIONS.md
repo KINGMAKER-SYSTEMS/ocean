@@ -59,7 +59,10 @@ Nothing is set up by default. Ocean's computer needs macOS or Linux and OpenSSH
 
 6. To let a room agent ask, list the grant in its package's `agent.toml`
    (`capabilities = ["device:box:status"]`) and approve it for that agent in the
-   room. Ocean checks the approval again on every call.
+   room. Ocean checks the approval again on every call. The list limits direct
+   turns too, and a device grant gives them no tool: also list what they need, for
+   example `builtin:read`. `ocean agents lint` reports a list that leaves a direct
+   turn without tools.
 
 ## The gate
 
