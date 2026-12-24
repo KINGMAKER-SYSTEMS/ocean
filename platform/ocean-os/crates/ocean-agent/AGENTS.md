@@ -35,7 +35,7 @@ transcripts by session id.
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before any provider call or tool. The daemon has saved
   the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
-- `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
+- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd` and `Notification` hooks, always in a
   task of their own. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
@@ -44,6 +44,9 @@ transcripts by session id.
   and a new mistake in them is logged. The daemon calls `finish_turn_hooks`
   before it exits, because the end of the process kills them. The daemon gives each turn
   one `TurnNotices`, which its permission policy and the turn's event loop share.
+  It keeps when the turn was last heard, the tools at work and the open
+  questions; `turn_signs` shows them for a turn that runs. `SILENCE` there is the
+  one place that says what silent means, for the hooks and for `GET /v1/running`.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
@@ -505,8 +508,8 @@ transcripts by session id.
 - Desktop Surface guidance is exclusively `surface-tauri` and uses the shared
   Leptos component contract; do not add parallel desktop prompt families.
 - `src/session/index.rs` answers every question about all sessions at once from
-  `<config_dir>/session-index.db`: the list, history search, unfinished turns and
-  owed continuations. It is derived. The session files stay the only authority,
+  `<config_dir>/session-index.db`: the list, history search, unfinished turns,
+  owed continuations and last turns that ended badly (`session_overview`). It is derived. The session files stay the only authority,
   and saving, resuming, healing and GC never read it. Every read first walks the
   store and parses again only files whose time or size moved, so another writer,
   a restored backup or a deleted folder needs no notice, and a lost, damaged or

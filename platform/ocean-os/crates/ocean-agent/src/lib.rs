@@ -38,8 +38,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    FileEdits, Session as StoredSession, SessionGoalError, SessionWindow, SessionWork, TitleSource,
-    SESSION_GOAL_MAX_BYTES,
+    BadEnding, FileEdits, Session as StoredSession, SessionGoalError, SessionOverview,
+    SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,7 @@ pub mod advisor_activity;
 pub mod agentdir;
 mod context_record;
 mod durable;
+pub use durable::replace as replace_file;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -72,9 +73,10 @@ mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
+pub use ocean_hooks::turn::Outcome as TurnEnding;
 pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
-pub use turn_hooks::TurnNotices;
+pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
@@ -2327,6 +2329,11 @@ impl AgentRuntime {
     ) -> anyhow::Result<Vec<SessionSummary>> {
         let after = cursor.and_then(|cursor| SessionId::parse_str(cursor).ok());
         self.session_index.list(workspace_root, after)
+    }
+
+    /// The sessions with these ids, and every one whose last turn ended badly.
+    pub fn session_overview(&self, ids: &[SessionId]) -> anyhow::Result<SessionOverview> {
+        self.session_index.overview(ids)
     }
 
     /// Test-only observation: how often the session index and the resume load

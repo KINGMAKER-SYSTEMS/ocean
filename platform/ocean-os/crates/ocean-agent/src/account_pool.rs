@@ -48,9 +48,17 @@ const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
 /// credential, so replacing a token under the same label restores eligibility.
 #[derive(Default)]
 pub(crate) struct AccountCooldowns {
-    until: Mutex<HashMap<(String, String), Instant>>,
+    resting: Mutex<HashMap<(String, String), Rest>>,
     next_start: Mutex<HashMap<String, usize>>,
     rejected: Mutex<HashSet<(String, [u8; 32])>>,
+}
+
+/// Why and how long a login is left alone.
+struct Rest {
+    until: Instant,
+    since_ms: i64,
+    until_ms: i64,
+    plan_spent: bool,
 }
 
 /// The daemon-wide account state shared by every turn.
@@ -79,11 +87,15 @@ pub struct CoolingAccount {
     pub provider: String,
     pub account: String,
     pub resets_in_secs: u64,
+    pub since_ms: i64,
+    pub until_ms: i64,
+    /// The plan is used up. Otherwise it was only asked too often.
+    pub plan_spent: bool,
 }
 
 impl AccountCooldowns {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Instant>> {
-        self.until
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Rest>> {
+        self.resting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -105,7 +117,7 @@ impl AccountCooldowns {
     fn cooling_for(&self, provider: &str, account: &str, now: Instant) -> Option<Duration> {
         self.lock()
             .get(&(provider.to_string(), account.to_string()))
-            .and_then(|until| until.checked_duration_since(now))
+            .and_then(|rest| rest.until.checked_duration_since(now))
             .filter(|left| !left.is_zero())
     }
 
@@ -124,8 +136,15 @@ impl AccountCooldowns {
             stated.unwrap_or_default().max(BURST_COOLDOWN)
         }
         .min(MAX_COOLDOWN);
+        let since_ms = ocean_protocol::now_ms();
+        let rest = Rest {
+            until: now + wait,
+            since_ms,
+            until_ms: since_ms + wait.as_millis() as i64,
+            plan_spent: limit.quota_exhausted,
+        };
         self.lock()
-            .insert((provider.to_string(), account.to_string()), now + wait);
+            .insert((provider.to_string(), account.to_string()), rest);
         wait
     }
 
@@ -157,12 +176,15 @@ impl AccountCooldowns {
         let mut out: Vec<CoolingAccount> = self
             .lock()
             .iter()
-            .filter_map(|((provider, account), until)| {
-                let left = until.checked_duration_since(now)?;
+            .filter_map(|((provider, account), rest)| {
+                let left = rest.until.checked_duration_since(now)?;
                 (!left.is_zero()).then(|| CoolingAccount {
                     provider: provider.clone(),
                     account: account.clone(),
                     resets_in_secs: left.as_secs().max(1),
+                    since_ms: rest.since_ms,
+                    until_ms: rest.until_ms,
+                    plan_spent: rest.plan_spent,
                 })
             })
             .collect();
@@ -1283,6 +1305,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].account, "shared-login");
+        assert!(!matching[0].plan_spent, "it was only asked too often");
+        assert_eq!(matching[0].until_ms - matching[0].since_ms, 60_000);
     }
 
     #[test]

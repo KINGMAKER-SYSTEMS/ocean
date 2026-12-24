@@ -11,6 +11,7 @@ pub(crate) use edits::EditRecord;
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
+pub use index::{BadEnding, SessionOverview};
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 
@@ -1342,7 +1343,8 @@ pub fn strip_continuation_preamble(text: &str) -> &str {
 /// The switcher/label title for a session: the explicit [`Session::title`]
 /// captured from the original prompt when present (with any legacy continuation
 /// preamble stripped), otherwise the first user message with injected turn-prep
-/// layers and continuation preambles stripped, then truncated.
+/// layers and continuation preambles stripped, then truncated. A first message
+/// that is not saved yet is taken from its turn.
 pub(crate) fn session_display_title(session: &Session) -> String {
     if let Some(title) = session.title.as_deref() {
         let trimmed = title.trim();
@@ -1357,7 +1359,8 @@ pub(crate) fn session_display_title(session: &Session) -> String {
             }
         }
     }
-    match first_user_raw(&session.messages) {
+    let unsaved = || Some(session.durable_turn.as_ref()?.prompt.clone());
+    match first_user_raw(&session.messages).or_else(unsaved) {
         Some(raw) => {
             let mut cur = raw.as_str();
             loop {

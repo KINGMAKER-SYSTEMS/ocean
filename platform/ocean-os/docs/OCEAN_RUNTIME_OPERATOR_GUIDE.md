@@ -901,6 +901,8 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
+GET    /v1/running                       the turns that run now, and what needs a person (see Running turns below)
+POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
@@ -1195,6 +1197,44 @@ Cancel a request:
 ```bash
 curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 ```
+
+### Running turns
+
+`GET /v1/running` answers what is at work and what needs a person:
+
+```json
+{
+  "ok": true,
+  "running": [{
+    "turn": "91be...", "chat": "5f0c...", "title": "Fix the build",
+    "client": "tui", "kind": "chat", "model": "claude-opus-5-5",
+    "folder": "/home/ada/app", "state": "running",
+    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash"
+  }],
+  "needs_you": [{
+    "id": "stuck:5f0c...:91be...:1798152184000", "kind": "stuck",
+    "chat": "5f0c...", "title": "Fix the build", "since_ms": 1798152184000,
+    "text": "`bash` is still at work, and nothing came from it since."
+  }]
+}
+```
+
+Both lists have the newest entry first. All times are milliseconds since 1970.
+`kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
+of `GET /v1/requests`. A field that is not known is `null`; a title that is not
+known is empty.
+
+| `kind` of an entry | Meaning |
+| --- | --- |
+| `question` | A tool waits for a permission, or a form or a choice for its answer. `text` never says what the call would do; `GET /v1/permissions` does. |
+| `failed` | A person's chat failed, was interrupted, used up its model rounds or kept repeating itself in the last seven days. It leaves the list when the chat goes on. |
+| `stuck` | A turn is [silent](HOOKS.md#events). |
+| `plan_empty` | The plan of one of several logins is used up. `title` is the provider, `chat` is `null`, and `until_ms` says when the login is used again. |
+
+`POST /v1/running/seen` with `{"id": "..."}` takes one entry off the list, also
+after a restart. A client sends it when a person opened the chat. The same chat
+appears again when something new happens, because that has another id. Treat an
+id as opaque.
 
 ### Permission decision
 

@@ -225,6 +225,8 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+/// `GET /v1/running`: the turns that run now, and what needs a person.
+mod running;
 mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
@@ -871,6 +873,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
         .route("/v1/host-sessions", get(host_sessions::list))
+        .route("/v1/running", get(running::running))
+        .route("/v1/running/seen", post(running::seen))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
@@ -2085,6 +2089,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/identity",
         "GET /v1/host",
         "GET /v1/host-sessions",
+        "GET /v1/running",
+        "POST /v1/running/seen",
         "POST /v1/agent/turns",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
@@ -2282,6 +2288,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/identity",
             "GET /v1/host",
             "GET /v1/host-sessions",
+            "GET /v1/running",
+            "POST /v1/running/seen",
             "POST /v1/agent/turns",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
@@ -3606,7 +3614,7 @@ fn build_prompt_control_inner(
     lifecycle: Option<LifecyclePermissionContext>,
     wait_hook: Option<PermissionWaitHook>,
 ) -> PromptControl {
-    let notices = session_id.map(|id| state.runtime.turn_notices(id));
+    let notices = session_id.map(|id| state.runtime.turn_notices(request_id, id));
     let control: Arc<dyn PermissionPolicy> = Arc::new(DaemonPermissionPolicy {
         mode,
         request_id,
@@ -35133,16 +35141,17 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 181 = 158 (through local background Ollama preloading, #1026) plus
+        // 183 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
-        // devices, and the four routes of session_inspect; and
-        // GET /v1/host-sessions.
+        // devices, and the four routes of session_inspect;
+        // GET /v1/host-sessions; and the list of running turns with the route
+        // that takes an entry off it.
         assert_eq!(
             banner.len(),
-            181,
+            183,
             "route baseline changed; review the manifest"
         );
 
