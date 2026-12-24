@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use ocean_agent_sdk::AdvisorControl;
+use ocean_core::clients::{client, HarnessProfile};
 
 // Model roles (oh-my-pi-style indirection) loaded once from `ocean.toml`'s
 // `[roles]` table. A malformed config here is non-fatal for roles — the
@@ -84,7 +85,7 @@ pub(super) fn voice_default_model<'a>(
     client_type: Option<&str>,
     roles: &'a HashMap<String, String>,
 ) -> Option<&'a str> {
-    matches!(client_type, Some("leo-voice" | "call-voice"))
+    (client(client_type).harness == HarnessProfile::Voice)
         .then(|| roles.get("voice"))
         .flatten()
         .map(String::as_str)

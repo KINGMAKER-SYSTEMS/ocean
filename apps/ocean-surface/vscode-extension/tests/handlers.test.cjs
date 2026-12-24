@@ -253,3 +253,46 @@ test('dispose disposes every managed editor terminal and emitter', async () => {
   assert.equal(calls.disposedEmitters, 2);
   await assert.rejects(handler.terminalOutput({ terminalId: second.terminalId }), /Terminal not found/);
 });
+
+function permissions(mode, answer = () => undefined) {
+  const calls = { shown: [], picks: [] };
+  let provider;
+  const vscode = {
+    Uri: { from: (parts) => parts },
+    workspace: {
+      getConfiguration: () => ({ get: () => mode }),
+      registerTextDocumentContentProvider: (_scheme, value) => {
+        provider = value;
+        return { dispose() { provider = undefined; } };
+      },
+    },
+    window: {
+      showTextDocument: async () => { calls.shown.push(provider.provideTextDocumentContent()); },
+      showQuickPick: async (items) => { calls.picks.push(items.map((item) => item.optionId)); return answer(items); },
+    },
+  };
+  const { PermissionHandler } = loadHandler('permissions', vscode);
+  return { handler: new PermissionHandler(), calls };
+}
+
+const landPr = {
+  toolCall: { toolCallId: 'question', title: 'land_pr: why\nnumber: 7' },
+  options: [
+    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'deny', name: 'Reject', kind: 'reject_once' },
+  ],
+};
+
+test('allowAll leaves a call that needs a person to a person who sees all of it', async () => {
+  const ordinary = permissions('allowAll');
+  assert.deepEqual(await ordinary.handler.requestPermission(landPr), { outcome: { outcome: 'selected', optionId: 'allow' } });
+  assert.deepEqual(ordinary.calls, { shown: [], picks: [] });
+
+  const marked = { ...landPr, _meta: { ocean: { person_required: true } } };
+  const ignored = permissions('allowAll');
+  assert.deepEqual(await ignored.handler.requestPermission(marked), { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(ignored.calls, { shown: ['land_pr: why\nnumber: 7'], picks: [['deny', 'allow']] });
+
+  const allowed = permissions('ask', (items) => items.find((item) => item.optionId === 'allow'));
+  assert.deepEqual(await allowed.handler.requestPermission(marked), { outcome: { outcome: 'selected', optionId: 'allow' } });
+});

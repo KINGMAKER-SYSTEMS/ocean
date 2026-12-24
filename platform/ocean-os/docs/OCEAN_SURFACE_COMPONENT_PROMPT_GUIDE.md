@@ -1,10 +1,8 @@
 # Ocean Surface Component Prompt Guide
 
-This is the short, agent-facing guidance that Ocean should inject when the current client is `surface-web` or `surface-tauri`.
+Examples and patterns for the components of the render protocol, for people who build on them. No prompt contains this guide: the `component_render` tool tells the agent when to use which kind and what data it takes, and the text about the client (`crates/ocean-core/src/clients/`) says which kinds its screen draws.
 
-Ocean Surface renders live Leptos components from agent-emitted `component_render` events. The browser PWA and Tauri desktop shell host the same canonical Leptos/WASM bundle, so both support these components as real UI, not decoration.
-
-Do not inject this guide for `tui`, `cli`, or voice clients unless they explicitly advertise matching component capabilities. The shared web and Tauri Surface UI renders these Leptos components.
+Ocean Surface renders live Leptos components from agent-emitted `component_render` events. The browser PWA, the Chrome side panel and the Tauri desktop shell host the same canonical Leptos/WASM bundle, so all three support these components as real UI, not decoration.
 
 ## Core rule
 

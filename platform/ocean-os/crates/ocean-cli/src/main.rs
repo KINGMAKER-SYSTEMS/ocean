@@ -1,26 +1,33 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use ocean_core::{
-    EventEnvelope, HealthResponse, OceanEvent, PermissionDecision, PermissionDecisionRequest,
-    PromptRequest, PromptResponse, SessionId, SessionResponse,
+    permission_details, EventEnvelope, HealthResponse, OceanEvent, PermissionControlResponse,
+    PermissionDecision, PermissionDecisionRequest, PermissionDetail, PromptRequest, PromptResponse,
+    SessionId, SessionResponse,
 };
-use std::io::{IsTerminal, Write};
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    io::{IsTerminal, Write},
+};
+use tokio::sync::oneshot;
 
 mod extension;
 mod extension_author;
 
 use extension::ExtensionCmd;
 
-/// How the CLI answers a daemon `PermissionRequest` when it is NOT attached to
-/// an interactive terminal (piped / CI). In a TTY the operator is prompted
-/// directly and this mode is ignored.
+/// How the CLI answers a daemon `PermissionRequest`. No mode allows a call that
+/// needs a person who saw its details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 #[value(rename_all = "lower")]
 enum PermissionMode {
-    /// Prompt interactively if a TTY is present; otherwise DENY (safe default).
+    /// Prompt interactively if stdin and stderr are both a TTY; otherwise DENY
+    /// (safe default).
     #[default]
     Prompt,
-    /// Auto-allow every gated tool call for the rest of the run (allow_session).
+    /// Auto-allow gated tool calls for the rest of the run (allow_session). A
+    /// call that needs a person is still asked in a TTY and denied without one.
     Allow,
     /// Auto-deny every gated tool call.
     Deny,
@@ -38,34 +45,34 @@ fn permission_mode_from_env() -> Option<PermissionMode> {
     }
 }
 
-/// The pure policy core (unit-tested): given the configured mode and whether
-/// stdin is an interactive TTY, decide how a gated tool call resolves WITHOUT
-/// any interactive prompt.
+/// The pure policy core (unit-tested): given the configured mode, whether an
+/// operator is at a TTY, and whether the call needs a person, decide how a gated
+/// tool call resolves WITHOUT any interactive prompt.
 ///
-/// Returns `None` only for `Prompt` + TTY, which means "ask the operator"
-/// (handled by the caller, which reads stdin). Every non-interactive path
-/// resolves deterministically here:
-/// - `Prompt` + no TTY  -> Deny   (never silent-allow)
-/// - `Allow`            -> AllowSession
-/// - `Deny`             -> Deny
-fn resolve_permission(mode: PermissionMode, is_tty: bool) -> Option<PermissionDecision> {
-    match mode {
-        PermissionMode::Allow => Some(PermissionDecision::AllowSession),
-        PermissionMode::Deny => Some(PermissionDecision::Deny {
-            reason: Some("denied by --permission-mode deny".into()),
-        }),
-        PermissionMode::Prompt => {
-            if is_tty {
-                None
-            } else {
-                Some(PermissionDecision::Deny {
-                    reason: Some(
-                        "no approval path in non-interactive mode; pass --permission-mode allow or run interactively".into(),
-                    ),
-                })
-            }
+/// `None` means "ask the operator" (handled by the caller, which reads stdin).
+/// Every other path resolves deterministically here:
+/// - `Deny`                         -> Deny
+/// - `Allow`, no person needed      -> AllowSession
+/// - anything else without a TTY    -> Deny   (never silent-allow)
+fn resolve_permission(
+    mode: PermissionMode,
+    is_tty: bool,
+    person_required: bool,
+) -> Option<PermissionDecision> {
+    let why = match mode {
+        PermissionMode::Deny => "denied by --permission-mode deny",
+        PermissionMode::Allow if !person_required => return Some(PermissionDecision::AllowSession),
+        _ if is_tty => return None,
+        _ if person_required => {
+            "only a person who saw its details can allow this call; run interactively"
         }
-    }
+        _ => {
+            "no approval path in non-interactive mode; pass --permission-mode allow or run interactively"
+        }
+    };
+    Some(PermissionDecision::Deny {
+        reason: Some(why.into()),
+    })
 }
 
 fn resolve_cwd(project: Option<&str>) -> String {
@@ -130,17 +137,15 @@ enum Cmd {
     Health,
     Prompt {
         prompt: Vec<String>,
-        /// Auto-approve all tool calls daemon-side (sets the legacy `yolo` bit on
-        /// the turn). Must be EXPLICIT — equivalent to `--permission-mode allow`
-        /// but skips the gate entirely in the daemon rather than answering each
-        /// prompt. Never silent: you have to ask for it.
+        /// The same as `--permission-mode allow`, unless that option says
+        /// something else.
         #[arg(long)]
         yolo: bool,
-        /// How to answer gated tool calls when NOT attached to a TTY (piped/CI).
-        /// In an interactive terminal you are prompted regardless. Falls back to
-        /// the `OCEAN_CLI_PERMISSION` env var, then defaults to `prompt`
+        /// How to answer gated tool calls. Falls back to the
+        /// `OCEAN_CLI_PERMISSION` env var, then defaults to `prompt`
         /// (interactive-or-deny). Non-interactive default is DENY — never a
-        /// silent allow.
+        /// silent allow. `allow` does not cover a call that needs a person: it
+        /// is asked in a TTY and denied without one.
         #[arg(long, value_enum)]
         permission_mode: Option<PermissionMode>,
         #[arg(long)]
@@ -324,60 +329,164 @@ fn urlencoding(s: &str) -> String {
 async fn post_decision(
     client: &reqwest::Client,
     base_url: &str,
-    permission_id: uuid::Uuid,
-    decision: PermissionDecision,
-    decision_token: Option<String>,
+    body: &PermissionDecisionRequest,
 ) -> anyhow::Result<()> {
-    let body = PermissionDecisionRequest {
-        permission_id,
-        decision,
-        // OCEAN-185: replay the per-turn secret we minted at submit time, proving
-        // this decision came from the turn's submitter (the daemon 403s otherwise).
-        decision_token,
-    };
     let url = format!(
         "{}/v1/permissions/{}/decision",
         base_url.trim_end_matches('/'),
-        permission_id
+        body.permission_id
     );
-    client
+    let response = client
         .post(&url)
-        .json(&body)
+        .json(body)
         .send()
         .await
-        .with_context(|| format!("POST {url}"))?
-        .error_for_status()
-        .context("daemon rejected the permission decision")?;
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let refusal = response.json::<PermissionControlResponse>().await;
+        anyhow::bail!(refusal.map_or_else(|_| status.to_string(), |refusal| refusal.message));
+    }
     Ok(())
 }
 
-/// Interactively ask the operator how to resolve a gated tool call. Reads a
-/// single line from stdin; `[a]llow once / allow [s]ession / [d]eny` (default
-/// deny on EOF/empty/unknown). Blocking stdin is fine here — the SSE task is a
-/// separate tokio task and the main turn is just awaiting the HTTP response.
-fn prompt_operator(tool: &str, reason: &str) -> PermissionDecision {
-    eprint!(
-        "\n[ocean-rs] tool '{tool}' wants to run: {reason}\n  [a]llow once / allow [s]ession / [d]eny (default: deny) > "
-    );
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return PermissionDecision::Deny {
-            reason: Some("operator input unavailable".into()),
+/// A call that waits for the operator's answer.
+struct Question {
+    permission_id: uuid::Uuid,
+    tool: String,
+    text: String,
+    person_required: bool,
+}
+
+/// The terminal, which shows one question at a time. A line is read on its own
+/// thread, so neither a turn nor a question that ends without an answer waits for
+/// a key. A read that is still open then belongs to the next question.
+#[derive(Default)]
+struct Operator {
+    line: Option<oneshot::Receiver<String>>,
+}
+
+impl Operator {
+    fn ask(&mut self, question: &Question) {
+        eprint!("{}", question.text);
+        let _ = std::io::stderr().flush();
+        // What was typed before the question was on screen does not answer it.
+        // SAFETY: tcflush only drops unread terminal input.
+        #[cfg(unix)]
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
+        let reading = |line: &mut oneshot::Receiver<String>| {
+            line.try_recv() == Err(oneshot::error::TryRecvError::Empty)
         };
+        if self.line.as_mut().is_some_and(reading) {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.line = Some(rx);
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok() {
+                let _ = tx.send(line);
+            }
+        });
     }
+
+    /// The answer to the question on screen, once its line is complete.
+    async fn answer(&mut self, person_required: bool) -> PermissionDecision {
+        let line = match &mut self.line {
+            Some(line) => line.await.ok(),
+            None => None,
+        };
+        self.line = None;
+        line.map_or_else(
+            || PermissionDecision::Deny {
+                reason: Some("operator input unavailable".into()),
+            },
+            |line| operator_answer(&line, person_required),
+        )
+    }
+}
+
+/// The whole call and the choices. The choices say how many lines they are
+/// about, so a call too long for the screen does not pass for a short one.
+fn operator_question(tool: &str, reason: &str, args: &Value, person_required: bool) -> String {
+    let heading = PermissionDetail {
+        label: format!("[ocean-rs] tool '{tool}' wants to run"),
+        value: reason.to_owned(),
+    };
+    let details: Vec<String> = permission_details(args)
+        .iter()
+        .flat_map(PermissionDetail::lines)
+        .collect();
+    let session = if person_required {
+        ""
+    } else {
+        "allow [s]ession / "
+    };
+    format!(
+        "\n{}\n{}  lines above: {}. [a]llow once / {session}[d]eny (default: deny) > ",
+        heading.lines().join("\n"),
+        details
+            .iter()
+            .map(|line| format!("  {line}\n"))
+            .collect::<String>(),
+        details.len(),
+    )
+}
+
+/// Default deny on EOF, an empty line, or anything unknown. A call that needs a
+/// person is allowed once at a time.
+fn operator_answer(line: &str, person_required: bool) -> PermissionDecision {
     match line.trim().to_ascii_lowercase().as_str() {
         "a" | "allow" | "y" | "yes" => PermissionDecision::Allow,
-        "s" | "session" => PermissionDecision::AllowSession,
+        "s" | "session" if !person_required => PermissionDecision::AllowSession,
         _ => PermissionDecision::Deny {
             reason: Some("denied by operator".into()),
         },
     }
 }
 
-/// Watch the daemon's `/v1/events` SSE feed for `PermissionRequest`s scoped to
-/// our turn's `request_id` and resolve each one (TTY prompt or policy default),
-/// POSTing the decision so the blocked turn unblocks.
+/// The daemon's `/v1/events` SSE feed, cut down to one turn.
+struct TurnEvents {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+    request_id: uuid::Uuid,
+}
+
+impl TurnEvents {
+    /// The next event of the turn, or `None` once the feed is closed. A dropped
+    /// call loses nothing.
+    async fn next(&mut self) -> Option<EventEnvelope> {
+        loop {
+            // SSE frames are newline-delimited `field: value` lines, and each
+            // `data:` payload is a whole EventEnvelope. Other frames are skipped.
+            while let Some(end) = self.buffer.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                let envelope = String::from_utf8_lossy(&line)
+                    .strip_prefix("data:")
+                    .and_then(|data| serde_json::from_str::<EventEnvelope>(data.trim()).ok())
+                    .filter(|envelope| envelope.request_id == Some(self.request_id));
+                if envelope.is_some() {
+                    return envelope;
+                }
+            }
+            match self.response.chunk().await {
+                Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk),
+                Ok(None) => return None,
+                Err(err) => {
+                    eprintln!("[ocean-rs] permission event stream error: {err}");
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Resolve each `PermissionRequest` of our turn (TTY prompt or policy default)
+/// and POST the decision so the blocked turn unblocks. While a question waits
+/// for its answer the feed is still read: a call that the daemon settles by
+/// itself takes its question back and makes way for the next one.
 ///
 /// Mirrors the ACP permission bridge (OCEAN-146): subscribe BEFORE the turn is
 /// submitted so a gated tool call's `PermissionRequest` is never missed even
@@ -386,90 +495,106 @@ fn prompt_operator(tool: &str, reason: &str) -> PermissionDecision {
 /// no need to wait for a `TurnStarted` to learn it.
 ///
 /// Runs until the daemon emits a terminal event (`TurnFinished` / `Cancelled` /
-/// `Error`) for our turn or the stream closes; the caller also aborts it once
-/// the HTTP turn returns.
+/// `Error`) for our turn or the feed closes and every question is answered; the
+/// caller also aborts it once the HTTP turn returns.
 async fn permission_bridge(
     client: reqwest::Client,
     base_url: String,
-    request_id: uuid::Uuid,
     // OCEAN-185: the per-turn secret this CLI minted and sent on the turn. Each
     // decision POST must replay it or the daemon rejects it 403.
     decision_token: String,
     mode: PermissionMode,
     is_tty: bool,
-    resp: reqwest::Response,
+    mut events: TurnEvents,
 ) {
-    let mut resp = resp;
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => return, // stream closed
-            Err(err) => {
-                eprintln!("[ocean-rs] permission event stream error: {err}");
-                return;
+    let decide = async |permission_id, decision, by_person| {
+        let body = PermissionDecisionRequest {
+            permission_id,
+            decision,
+            decision_token: Some(decision_token.clone()),
+            by_person,
+        };
+        if let Err(err) = post_decision(&client, &base_url, &body).await {
+            eprintln!("[ocean-rs] failed to POST permission decision: {err}");
+        }
+    };
+    let mut operator = Operator::default();
+    // The first question is the one on screen.
+    let mut questions: VecDeque<Question> = VecDeque::new();
+    let mut connected = true;
+    while connected || !questions.is_empty() {
+        let person_required = questions.front().is_some_and(|q| q.person_required);
+        let envelope = tokio::select! {
+            biased;
+            envelope = events.next(), if connected => envelope,
+            decision = operator.answer(person_required), if !questions.is_empty() => {
+                if let Some(question) = questions.pop_front() {
+                    decide(question.permission_id, decision, true).await;
+                }
+                if let Some(next) = questions.front() {
+                    operator.ask(next);
+                }
+                continue;
             }
         };
-        buf.extend_from_slice(&chunk);
-
-        // Drain complete lines from the buffer; SSE frames are newline-delimited
-        // `field: value` lines and we only care about `data:` payloads (each is
-        // a fully self-describing EventEnvelope).
-        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&line);
-            let Some(rest) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.trim();
-            if payload.is_empty() {
-                continue;
-            }
-            let envelope: EventEnvelope = match serde_json::from_str(payload) {
-                Ok(ev) => ev,
-                // Keep-alives / unknown frames (`{"type":"error",...}`) — skip.
-                Err(_) => continue,
-            };
-
-            // The control feed is global; scope to OUR turn.
-            if envelope.request_id != Some(request_id) {
-                continue;
-            }
-
-            match &envelope.event {
-                OceanEvent::PermissionRequest { tool, reason, .. } => {
-                    let Some(permission_id) = envelope.permission_id else {
-                        continue;
-                    };
-                    let decision = match resolve_permission(mode, is_tty) {
-                        Some(d) => d,
-                        // Prompt + TTY: ask the operator.
-                        None => prompt_operator(tool, reason),
-                    };
-                    if matches!(decision, PermissionDecision::Deny { .. }) && !is_tty {
-                        eprintln!(
-                            "[ocean-rs] tool '{tool}' denied: no approval path in non-interactive mode; pass --permission-mode allow or run interactively"
-                        );
+        let Some(envelope) = envelope else {
+            connected = false;
+            continue;
+        };
+        match (envelope.event, envelope.permission_id) {
+            (
+                OceanEvent::PermissionRequest {
+                    tool,
+                    reason,
+                    args,
+                    person_required,
+                },
+                Some(permission_id),
+            ) => match resolve_permission(mode, is_tty, person_required) {
+                Some(decision) => {
+                    if let PermissionDecision::Deny { reason: Some(why) } = &decision {
+                        eprintln!("[ocean-rs] tool '{tool}' denied: {why}");
                     }
-                    if let Err(err) = post_decision(
-                        &client,
-                        &base_url,
+                    decide(permission_id, decision, false).await;
+                }
+                None => {
+                    questions.push_back(Question {
                         permission_id,
-                        decision,
-                        Some(decision_token.clone()),
-                    )
-                    .await
-                    {
-                        eprintln!("[ocean-rs] failed to POST permission decision: {err}");
+                        text: operator_question(&tool, &reason, &args, person_required),
+                        tool,
+                        person_required,
+                    });
+                    if questions.len() == 1 {
+                        operator.ask(&questions[0]);
                     }
                 }
+            },
+            // Our own answers come back here too; their questions are gone.
+            (OceanEvent::PermissionDecision { reason, .. }, Some(permission_id)) => {
+                let settled = questions
+                    .iter()
+                    .position(|question| question.permission_id == permission_id);
+                let Some(index) = settled else { continue };
+                if let Some(question) = questions.remove(index) {
+                    eprintln!(
+                        "\n[ocean-rs] tool '{}' no longer waits for an answer: {}",
+                        question.tool,
+                        reason
+                            .as_deref()
+                            .unwrap_or("it was answered somewhere else")
+                    );
+                }
+                if let Some(next) = questions.front().filter(|_| index == 0) {
+                    operator.ask(next);
+                }
+            }
+            (
                 OceanEvent::TurnFinished { .. }
                 | OceanEvent::Cancelled { .. }
-                | OceanEvent::Error { .. } => {
-                    return;
-                }
-                _ => {}
-            }
+                | OceanEvent::Error { .. },
+                _,
+            ) => return,
+            _ => {}
         }
     }
 }
@@ -514,43 +639,43 @@ async fn main() -> anyhow::Result<()> {
             // page that sniffs the permission_id can't approve our gated tools.
             let decision_token = ocean_core::mint_decision_token();
             let mode = permission_mode
+                .or(yolo.then_some(PermissionMode::Allow))
                 .or_else(permission_mode_from_env)
                 .unwrap_or_default();
-            // stdin TTY drives interactivity: a piped/CI invocation can't answer
-            // a prompt, so it falls back to the policy default (DENY unless an
-            // explicit allow mode / --yolo was given).
-            let is_tty = std::io::stdin().is_terminal();
+            // A question goes to stderr and its answer comes from stdin. Unless
+            // both are a terminal (piped/CI) nobody can see and answer it, so it
+            // falls back to the policy default (DENY unless --yolo or an allow
+            // mode was given).
+            let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
             // Subscribe to the control event stream BEFORE submitting the turn so
             // a gated tool call's PermissionRequest is never missed while
-            // /v1/prompt blocks (yolo turns never gate, but the subscription is
-            // harmless and self-terminates on TurnFinished). Skipped under
-            // --yolo: the daemon auto-approves, so there's nothing to bridge.
-            let bridge = if yolo {
-                None
-            } else {
-                match client
-                    .get(format!("{base}/v1/events"))
-                    .header("Accept", "text/event-stream")
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                {
-                    Ok(resp) => Some(tokio::spawn(permission_bridge(
-                        client.clone(),
-                        base.to_owned(),
+            // /v1/prompt blocks. `--yolo` needs it too: the daemon still asks
+            // about a call that needs a person.
+            let bridge = match client
+                .get(format!("{base}/v1/events"))
+                .header("Accept", "text/event-stream")
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(response) => Some(tokio::spawn(permission_bridge(
+                    client.clone(),
+                    base.to_owned(),
+                    decision_token.clone(),
+                    mode,
+                    is_tty,
+                    TurnEvents {
+                        response,
+                        buffer: Vec::new(),
                         request_id,
-                        decision_token.clone(),
-                        mode,
-                        is_tty,
-                        resp,
-                    ))),
-                    Err(err) => {
-                        eprintln!(
-                            "[ocean-rs] warning: could not subscribe to permission events ({err}); gated tool calls may hang"
-                        );
-                        None
-                    }
+                    },
+                ))),
+                Err(err) => {
+                    eprintln!(
+                        "[ocean-rs] warning: could not subscribe to permission events ({err}); gated tool calls may hang"
+                    );
+                    None
                 }
             };
 
@@ -898,7 +1023,7 @@ mod tests {
     #[test]
     fn non_interactive_no_flag_denies() {
         // Default mode (Prompt) without a TTY must DENY, never silent-allow.
-        let d = resolve_permission(PermissionMode::Prompt, false)
+        let d = resolve_permission(PermissionMode::Prompt, false, false)
             .expect("non-interactive prompt mode must resolve to a decision, not ask");
         assert!(matches!(d, PermissionDecision::Deny { .. }));
     }
@@ -906,24 +1031,71 @@ mod tests {
     #[test]
     fn interactive_prompt_defers_to_operator() {
         // Prompt + TTY returns None: caller must ask the operator via stdin.
-        assert!(resolve_permission(PermissionMode::Prompt, true).is_none());
+        assert!(resolve_permission(PermissionMode::Prompt, true, false).is_none());
     }
 
     #[test]
     fn allow_mode_allows_session_regardless_of_tty() {
         for tty in [true, false] {
-            let d = resolve_permission(PermissionMode::Allow, tty)
+            let d = resolve_permission(PermissionMode::Allow, tty, false)
                 .expect("allow mode resolves without asking");
             assert!(matches!(d, PermissionDecision::AllowSession));
         }
     }
 
     #[test]
+    fn no_mode_allows_a_call_that_needs_a_person() {
+        for mode in [PermissionMode::Prompt, PermissionMode::Allow] {
+            assert_eq!(resolve_permission(mode, true, true), None, "{mode:?} asks");
+            assert!(matches!(
+                resolve_permission(mode, false, true),
+                Some(PermissionDecision::Deny { reason: Some(why) }) if why.contains("person")
+            ));
+        }
+    }
+
+    #[test]
+    fn the_operator_sees_the_whole_call_and_allows_it_once() {
+        let args = serde_json::json!({
+            "number": 7,
+            "reason": "all\ngreen\u{1b}[2J",
+            "zeal": "x".repeat(5_000),
+        });
+        let question = operator_question("land_pr", "why", &args, true);
+        for line in [
+            "\n[ocean-rs] tool 'land_pr' wants to run: why\n",
+            "  number: 7\n",
+            &format!("  zeal: {}\n", "x".repeat(5_000)),
+            "  The agent says: all\n",
+            "    green\\u{1b}[2J\n",
+            "  lines above: 4. [a]llow once / [d]eny ",
+        ] {
+            assert!(question.contains(line), "{line:?} in {question:?}");
+        }
+        assert!(!question.contains('\u{1b}'));
+        assert!(operator_question("write", "why", &args, false).contains("allow [s]ession"));
+
+        assert_eq!(operator_answer(" A\n", true), PermissionDecision::Allow);
+        for line in ["s\n", "session\n", "\n", "", "sure\n"] {
+            assert!(matches!(
+                operator_answer(line, true),
+                PermissionDecision::Deny { .. }
+            ));
+        }
+        assert_eq!(
+            operator_answer("s\n", false),
+            PermissionDecision::AllowSession
+        );
+    }
+
+    #[test]
     fn deny_mode_denies_regardless_of_tty() {
         for tty in [true, false] {
-            let d = resolve_permission(PermissionMode::Deny, tty)
-                .expect("deny mode resolves without asking");
-            assert!(matches!(d, PermissionDecision::Deny { .. }));
+            for person_required in [true, false] {
+                let d = resolve_permission(PermissionMode::Deny, tty, person_required)
+                    .expect("deny mode resolves without asking");
+                assert!(matches!(d, PermissionDecision::Deny { .. }));
+            }
         }
     }
 
@@ -995,13 +1167,14 @@ mod tests {
 
         // Scripted allow (operator chose allow-session) → wire body the daemon
         // decision endpoint expects.
-        let decision =
-            resolve_permission(PermissionMode::Allow, true).expect("allow resolves without asking");
+        let decision = resolve_permission(PermissionMode::Allow, true, false)
+            .expect("allow resolves without asking");
         let token = ocean_core::mint_decision_token();
         let body = PermissionDecisionRequest {
             permission_id,
             decision,
             decision_token: Some(token.clone()),
+            by_person: false,
         };
         let wire = serde_json::to_value(&body).unwrap();
         assert_eq!(wire["decision"], "allow_session");

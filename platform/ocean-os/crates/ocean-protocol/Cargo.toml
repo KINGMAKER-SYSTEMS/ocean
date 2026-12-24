@@ -37,3 +37,4 @@ path = "tests/types_smoke.rs"
 
 [dev-dependencies]
 ocean-providers = { path = "../ocean-providers" }
+tokio = { workspace = true, features = ["test-util"] }

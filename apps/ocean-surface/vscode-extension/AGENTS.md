@@ -16,6 +16,7 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 - Capture existing file contents before overwriting. Only a known `FileNotFound` permits a new-file receipt; other read failures stop before writing.
 - Terminal `command` and `args` retain literal argument-vector semantics. Shell interpretation requires an explicitly selected shell command.
 - Decode stdout and stderr independently across UTF-8 chunk boundaries, flush each at stream end, and retain the byte-bounded capture.
+- `allowAll` never answers a permission request whose `_meta.ocean.person_required` is true. That request opens its whole call in a read-only editor and lists the reject option first.
 
 ## Work Guidance
 

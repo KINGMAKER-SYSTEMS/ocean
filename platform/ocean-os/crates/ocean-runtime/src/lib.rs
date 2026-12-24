@@ -17,6 +17,8 @@ pub mod error;
 pub mod fake_tool_provider;
 pub mod private_files;
 mod repeat_guard;
+mod round_retry;
+mod step_warnings;
 mod tool_hints;
 pub mod tools;
 pub mod types;

@@ -167,6 +167,12 @@ class ControlTests(unittest.TestCase):
         self.daemon.requests[0]['state']='completed'
         self.assertIsNone(self.c.refresh(result['task_id'])['output'])
 
+    def test_runtime_note_after_the_prompt_does_not_hide_the_result(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['transcript']+=[{'role':'tool','text':'ok'},{'role':'user','text':'','timestamp_ms':1},{'role':'assistant','text':'our answer'}]
+        self.daemon.requests[0]['state']='completed'
+        self.assertEqual(self.c.refresh(result['task_id'])['output'],'our answer')
+
     def test_malformed_registry_retains_slot(self):
         result=self.start()
         self.daemon.malformed_registry=True

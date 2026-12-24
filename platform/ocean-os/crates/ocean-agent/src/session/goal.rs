@@ -9,7 +9,6 @@
 use super::Session;
 use ocean_core::{SessionGoal, SessionGoalStatus, SessionGoalUpdate, TURN_ORIGIN_ROOM};
 use ocean_protocol::session_goal::{self, ACTIVE_LINE, FOOTER, HEADER};
-use serde::Deserialize;
 
 /// Longest accepted goal, measured as [`quoted`] writes it because that is what
 /// every turn resends.
@@ -59,24 +58,9 @@ pub(super) fn quoted(text: &str) -> String {
     out
 }
 
-/// Read a stored goal. One this daemon cannot read, such as a status from a
-/// later version, is dropped: it must not cost the user the whole session.
-pub(super) fn read_stored<'de, D: serde::Deserializer<'de>>(
-    stored: D,
-) -> Result<Option<SessionGoal>, D::Error> {
-    let stored = Option::<serde_json::Value>::deserialize(stored)?;
-    Ok(stored.and_then(|goal| {
-        let goal = serde_json::from_value(goal).ok();
-        if goal.is_none() {
-            tracing::warn!("ignoring a session goal this daemon cannot read");
-        }
-        goal
-    }))
-}
-
 impl Session {
-    /// Mark a session a Room uses, for good, and drop its goal. Every turn
-    /// overwrites the last client and the last turn's origin, so on their own
+    /// Mark a session a Room uses, for good, and drop its goal. A later turn
+    /// can overwrite the client and the last turn's origin, so on their own
     /// they cannot tell that several people post here.
     pub(super) fn settle_room_use(&mut self) {
         self.room_session |= self.client_type.as_deref() == Some(TURN_ORIGIN_ROOM)

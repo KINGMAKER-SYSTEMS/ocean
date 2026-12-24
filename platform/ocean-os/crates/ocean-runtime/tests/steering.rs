@@ -295,6 +295,35 @@ async fn several_messages_land_in_order_in_one_boundary() {
 }
 
 #[tokio::test]
+async fn a_runtime_note_waits_until_a_steering_message_was_answered() {
+    // The third identical round makes the repeat note due, and the operator
+    // wrote while it ran.
+    let run = run(
+        vec![
+            tool_round(),
+            tool_round(),
+            tool_round(),
+            tool_round(),
+            text_round("done"),
+        ],
+        Some(2),
+        vec![steer("s1", "also check the tests")],
+        8,
+        vec![],
+    )
+    .await;
+
+    let contexts = run.provider.contexts.lock().unwrap().clone();
+    let steered = &contexts[3].messages;
+    assert!(!steered.iter().any(Message::is_runtime_note));
+    assert_eq!(
+        user_text(steered.last().unwrap()).as_deref(),
+        Some("also check the tests")
+    );
+    assert!(contexts[4].messages.last().unwrap().is_runtime_note());
+}
+
+#[tokio::test]
 async fn nothing_is_delivered_before_the_first_round_completes() {
     // Queued before the loop starts (the steer raced the turn's start). It
     // must not ride the first request, which a pre-stream failover could

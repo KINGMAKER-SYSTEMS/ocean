@@ -27,7 +27,13 @@ pub enum Error {
     Cancelled,
 
     #[error("retried {attempts} times, last error: {source}")]
-    RetryExhausted { attempts: u32, source: Box<Error> },
+    RetryExhausted {
+        attempts: u32,
+        /// The wait the server stated with the last refusal, or
+        /// [`crate::retry::NEVER`]. Read it with [`Error::failure`].
+        retry_after: Option<std::time::Duration>,
+        source: Box<Error>,
+    },
 
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
@@ -308,6 +314,7 @@ mod tests {
     fn exhausted(source: Error) -> Error {
         Error::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(source),
         }
     }
@@ -348,6 +355,7 @@ mod tests {
         assert_eq!(limit.resets_in_secs, Some(3600));
         let wrapped = Error::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(err),
         };
         assert!(wrapped.account_limit().is_some());
@@ -437,6 +445,7 @@ mod tests {
         // Exhausted after repeated 503s — still availability.
         let exhausted_transient = Error::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(Error::ProviderError {
                 status: 503,
                 body: "overloaded".into(),
@@ -447,6 +456,7 @@ mod tests {
         // Exhausted wrapping a non-availability cause stays non-availability.
         let exhausted_user = Error::RetryExhausted {
             attempts: 1,
+            retry_after: None,
             source: Box::new(Error::InvalidResponse("garbage".into())),
         };
         assert!(!exhausted_user.is_retryable_availability());
