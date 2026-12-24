@@ -1750,6 +1750,28 @@ pub fn call_details(lines: Vec<String>) -> impl IntoView {
         .collect_view()
 }
 
+/// One line about the connected devices: one asks to connect, was let in or was
+/// removed. It stays until it is dismissed, so it is still there for an owner
+/// who was not looking.
+#[component]
+pub fn DeviceNotice(notice: RwSignal<Option<String>>) -> impl IntoView {
+    view! {
+        <Show when=move || notice.with(Option::is_some)>
+            <div class="ocean-device-notice" role="status">
+                <span>{move || notice.get()}</span>
+                <button
+                    type="button"
+                    class="ocean-device-notice__close"
+                    aria-label="Dismiss"
+                    on:click=move |_| notice.set(None)
+                >
+                    <crate::icons::Close />
+                </button>
+            </div>
+        </Show>
+    }
+}
+
 /// Permission-approval overlay (OCEAN-64).
 ///
 /// When the daemon runs with permission-gating on, a mutating tool call
@@ -1944,6 +1966,13 @@ mod tests {
         assert_eq!(cell_text(&Value::Null), "");
         assert_eq!(cell_text(&json!({"a": 1})), r#"{"a":1}"#);
         assert_eq!(cell_text(&json!([1, "two"])), r#"[1,"two"]"#);
+    }
+
+    #[test]
+    fn both_layouts_show_the_device_notice() {
+        for layout in [include_str!("app.rs"), include_str!("widget.rs")] {
+            assert!(layout.contains("<DeviceNotice notice=device_notice />"));
+        }
     }
 
     /// Table rows emit `row_clicked` to the agent, so a row must be operable

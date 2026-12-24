@@ -1025,11 +1025,17 @@ async fn ask_editor(
 ) -> AcpResult<()> {
     let session = question.session_id.clone();
     let card = question.tool_call.tool_call_id.clone();
+    // An editor that kept no row for the question names the update by its title.
+    let title = question.tool_call.fields.title.as_deref();
+    let title = title
+        .and_then(|text| text.lines().next())
+        .map(str::to_owned);
     let mut answer = std::pin::pin!(conn.send_request(question).block_task());
     let outcome = tokio::select! {
         biased;
         Ok(settled) = closed => {
-            let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(card, settled));
+            let update = ToolCallUpdate::new(card, settled.title(title));
+            let update = SessionUpdate::ToolCallUpdate(update);
             conn.send_notification(SessionNotification::new(session, update))?;
             // The connection reports an answer that nobody waits for as an error.
             let _ = answer.await;

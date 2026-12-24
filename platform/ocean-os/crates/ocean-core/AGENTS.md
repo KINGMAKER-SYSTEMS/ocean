@@ -44,6 +44,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - `permission.rs` decides what every screen shows of a waiting call: all fields,
   nothing cut, hidden characters as codes, the agent's own reason last. The web
   client includes the file by path, so it may use only serde and serde_json.
+- `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
+  never has to read it. It has no number, code or secret.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks
   a `context_tokens` reading taken before a failure or a turn-limit stop;
   consumers must not present a marked reading as the final request.

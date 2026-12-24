@@ -16,8 +16,8 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
 use ocean_core::{
-    permission_details, OceanEvent, PermissionDetail, PermissionId, RequestId, SessionGoal,
-    SessionGoalStatus, SessionGoalUpdate,
+    permission_details, DeviceChangeKind, OceanEvent, PermissionDetail, PermissionId, RequestId,
+    SessionGoal, SessionGoalStatus, SessionGoalUpdate,
 };
 use ratatui::{
     buffer::Buffer,
@@ -5275,6 +5275,20 @@ impl Component for ChatComponent {
                         });
                     }
                 }
+                OceanEvent::DeviceChange {
+                    what,
+                    name,
+                    sign_in,
+                } => {
+                    let happened = match what {
+                        DeviceChangeKind::Waiting => "A device asks to connect",
+                        DeviceChangeKind::Connected => "Device connected",
+                        DeviceChangeKind::Removed => "Device removed",
+                    };
+                    self.turns.push(Turn::Notice(sanitize_line(&format!(
+                        "{happened}: {name}, signed in as {sign_in}"
+                    ))));
+                }
                 _ => {}
             }
             return None;
@@ -7246,6 +7260,36 @@ mod tests {
         chat.input.clear();
         render_chat_to_string(&mut chat, 80, 24);
         assert_eq!(press(&mut chat, 'y'), Some(pid));
+    }
+
+    #[test]
+    fn each_device_change_is_one_line() {
+        let mut chat = ChatComponent::default();
+        for (what, line) in [
+            (
+                DeviceChangeKind::Waiting,
+                "A device asks to connect: iPhone, signed in as ana_b@example.com",
+            ),
+            (
+                DeviceChangeKind::Connected,
+                "Device connected: iPhone, signed in as ana_b@example.com",
+            ),
+            (
+                DeviceChangeKind::Removed,
+                "Device removed: iPhone, signed in as ana_b@example.com",
+            ),
+        ] {
+            let before = chat.turns.len();
+            chat.update(&Action::OceanEvent(Box::new(
+                ocean_core::EventEnvelope::new(OceanEvent::DeviceChange {
+                    what,
+                    name: "iPho\nne".into(),
+                    sign_in: "ana_b@example.com".into(),
+                }),
+            )));
+            assert_eq!(chat.turns.len(), before + 1);
+            assert!(matches!(chat.turns.last(), Some(Turn::Notice(text)) if text == line));
+        }
     }
 
     #[test]

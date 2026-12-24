@@ -219,6 +219,10 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     assert_eq!(update["toolCallId"], FIRST.to_string(), "{closed}");
     assert_eq!(update["status"], "failed", "{closed}");
     assert_eq!(
+        update["title"], "land_pr: permission required for land_pr",
+        "{closed}"
+    );
+    assert_eq!(
         update["content"][0]["content"]["text"], "nobody answered in ten minutes",
         "{closed}"
     );

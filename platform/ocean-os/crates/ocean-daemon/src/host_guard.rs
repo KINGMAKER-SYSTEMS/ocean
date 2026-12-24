@@ -270,16 +270,9 @@ pub(crate) async fn refuse_foreign_hosts(
     request: Request,
     next: Next,
 ) -> Response {
-    let mut presented = Vec::with_capacity(2);
-    for value in request.headers().get_all(header::HOST) {
-        match value.to_str() {
-            Ok(raw) => presented.push(raw.to_string()),
-            Err(_) => return refusal(None),
-        }
-    }
-    if let Some(authority) = request.uri().authority() {
-        presented.push(authority.as_str().to_string());
-    }
+    let Some(presented) = presented_hosts(&request) else {
+        return refusal(None);
+    };
     if let Some(bad) = presented.iter().find(|host| !hosts.allows(host)) {
         tracing::warn!(
             host = %bad,
@@ -290,6 +283,26 @@ pub(crate) async fn refuse_foreign_hosts(
         return refusal(Some(bad));
     }
     next.run(request).await
+}
+
+/// Every host that the request names: each `Host` header, and the authority of
+/// an absolute-form URI. `None` when a header is not readable text.
+fn presented_hosts(request: &Request) -> Option<Vec<&str>> {
+    let headers = request.headers().get_all(header::HOST).iter();
+    let authority = request.uri().authority();
+    headers
+        .map(|value| value.to_str().ok())
+        .chain(authority.map(|authority| Some(authority.as_str())))
+        .collect()
+}
+
+/// Whether the request names this machine's loopback address and nothing else.
+/// The caller chooses the name, and a front on this machine may write its own, so
+/// this is no proof that the request was made here.
+pub(crate) fn addressed_to_loopback(request: &Request) -> bool {
+    let loopback = AllowedHosts::default();
+    presented_hosts(request)
+        .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|host| loopback.allows(host)))
 }
 
 #[cfg(test)]

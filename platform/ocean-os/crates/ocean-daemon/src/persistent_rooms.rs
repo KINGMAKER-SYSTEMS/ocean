@@ -12132,18 +12132,12 @@ env = { FIXTURE = "1" }
         write_agent_fixture(
             &agents_root,
             "asker",
-            "model = 'fake-ok'\ncapabilities = ['web_fetch', 'device:studio:status']\n",
+            "model = 'fake-ok'\ncapabilities = ['web_fetch', 'device:workbench:status']\n",
             None,
         );
         std::fs::write(
             state.runtime.config_dir().join("devices.toml"),
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
+            crate::device_actions::test_devices(),
         )
         .unwrap();
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
@@ -12179,7 +12173,7 @@ argv = ["status", "--requester", "{requester}"]
         let grants = serde_json::from_value(json!({
             "decision_id": Uuid::new_v4().to_string(),
             "activation_policy": "task_and_thread",
-            "room_capability_grants": ["web_fetch", "device:studio:status"],
+            "room_capability_grants": ["web_fetch", "device:workbench:status"],
         }))
         .unwrap();
         let (status, Json(body)) = room_agent_authority::room_agent_reauthorize(

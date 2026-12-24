@@ -1,5 +1,22 @@
 /* Transcript surface — conversation, tool activity, and permission gates. */
 
+/* ── Connected devices: the last thing that happened ─────────────── */
+.ocean-device-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 18px 0;
+  padding: 6px 8px 6px 14px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* ── Permission approval prompts ─────────────────────────────────── */
 /* The cards scroll together, so a long one leaves the composer on screen. */
 .ocean-perms {
