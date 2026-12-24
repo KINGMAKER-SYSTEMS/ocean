@@ -99,23 +99,37 @@ fn is_real_message(s: &str) -> bool {
     !NOISE.iter().any(|n| t.starts_with(n))
 }
 
+/// Whether a saved row is a note from the runtime to the model: the rule of
+/// `ocean_protocol::Message::is_runtime_note` for a row that is still JSON.
+fn is_runtime_note(message: &serde_json::Value) -> bool {
+    let Some([block]) = message["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let text = block["text"].as_str().unwrap_or_default();
+    json_str(message, "role") == Some("user")
+        && text.starts_with(ocean_agent_sdk::RUNTIME_NOTE_PREFIX)
+        && text.ends_with(']')
+}
+
+/// The saved user rows of a session, without the runtime's own notes.
+fn user_rows(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v.get("messages")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|m| json_str(m, "role") == Some("user") && !is_runtime_note(m))
+}
+
 /// Count the persisted user entries whose cleaned text is a real operator
 /// message; the shared interactive-session rule uses this for records whose
 /// `client_type` does not say whose chat they are. The daemon's continuation of
 /// a turn is told by its stored text, because cleaning drops its first lines.
 fn count_real_user_messages(v: &serde_json::Value) -> usize {
-    v.get("messages")
-        .and_then(|m| m.as_array())
-        .map(|messages| {
-            messages
-                .iter()
-                .filter(|m| json_str(m, "role") == Some("user"))
-                .map(stored_text)
-                .filter(|t| !t.contains(CONTINUATION_MARKER))
-                .filter(|t| is_real_message(&clean_history_text(t)))
-                .count()
-        })
-        .unwrap_or(0)
+    user_rows(v)
+        .map(stored_text)
+        .filter(|t| !t.contains(CONTINUATION_MARKER))
+        .filter(|t| is_real_message(&clean_history_text(t)))
+        .count()
 }
 
 fn trim_title(s: &str) -> String {
@@ -224,11 +238,7 @@ fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> 
 }
 
 fn ocean_title(v: &serde_json::Value) -> Option<String> {
-    let messages = v.get("messages")?.as_array()?;
-    for m in messages {
-        if json_str(m, "role") != Some("user") {
-            continue;
-        }
+    for m in user_rows(v) {
         if let Some(c) = m.get("content") {
             if let Some(s) = c.as_str() {
                 if let Some(t) = ocean_clean_user_text(s) {
@@ -641,7 +651,7 @@ pub fn history_from_messages(messages: &[serde_json::Value]) -> Vec<HistoryMsg> 
         .iter()
         .filter_map(|message| {
             let role = json_str(message, "role").unwrap_or("");
-            if role != "user" && role != "assistant" {
+            if (role != "user" && role != "assistant") || is_runtime_note(message) {
                 return None;
             }
             let text = message_text(message);
@@ -970,6 +980,31 @@ mod tests {
             {"role": "assistant", "content": "answer"}
         ]});
         assert_eq!(ocean_title(&empty), None);
+    }
+
+    #[test]
+    fn a_runtime_note_is_never_shown_counted_or_used_as_a_title() {
+        let row = |role: &str, text: &str| json!({"role": role, "content": [{"type": "text", "text": text}]});
+        let note = format!("{}3 more rounds.]", ocean_agent_sdk::RUNTIME_NOTE_PREFIX);
+        let question = format!("{note} What does this mean?");
+        let session = json!({"messages": [
+            row("user", &note),
+            row("user", &format!("[TUI] {question}")),
+            row("assistant", &note)
+        ]});
+        assert_eq!(count_real_user_messages(&session), 1);
+        assert_eq!(ocean_title(&session).as_deref(), Some(question.as_str()));
+        let shown: Vec<_> = history_from_messages(session["messages"].as_array().unwrap())
+            .into_iter()
+            .map(|message| (message.role, message.text))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("user".to_string(), question),
+                ("assistant".to_string(), note)
+            ]
+        );
     }
 
     #[test]

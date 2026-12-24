@@ -156,8 +156,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   from `shell::run`, resumes the match via `resume_initial_session`, or falls
   back to the normal startup chooser (`launch_open = true`) with an ephemeral
   bottom-row notice (`"no previous interactive session found"`) set after the
-  splash via `App::set_notice`. `discover` keeps interactive records only.
-  `discover_for_resume` (and its
+  splash via `App::set_notice`. A saved user row that is a runtime note
+  (`is_runtime_note`, the rule of `ocean_protocol::Message::is_runtime_note`)
+  never becomes a title, a counted message or a history row. `discover` keeps
+  interactive records only. `discover_for_resume` (and its
   injected-store twin `discover_for_resume_in`) shares the same
   `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
   keeps interactive records only unless `include_all` is set, returns

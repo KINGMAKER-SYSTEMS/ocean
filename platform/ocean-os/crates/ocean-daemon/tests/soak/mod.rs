@@ -745,7 +745,7 @@ async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Respo
         StubMode::Freeze => std::future::pending().await,
         StubMode::Error => (
             StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", "0")],
+            [("Retry-After-Ms", "1")],
             Json(json!({"error": {"code": "1302", "message": "fixture rate limit"}})),
         )
             .into_response(),

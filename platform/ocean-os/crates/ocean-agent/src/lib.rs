@@ -12762,8 +12762,8 @@ done
                     } if !signature.is_empty()
                 )
             });
-            // The system prompt changes between the requests: the edit Ocean
-            // makes on a turn's final round.
+            // The system prompt changes between the requests, as it does
+            // between two turns when a commit was made.
             let edited = ocean_protocol::Context {
                 system_prompt: Some("You are a terse assistant. Reply in uppercase words.".into()),
                 messages: vec![
@@ -15876,6 +15876,7 @@ done
             let exhausted = anyhow::Error::new(AgentError::Provider(
                 ocean_protocol::Error::RetryExhausted {
                     attempts: 3,
+                    retry_after: None,
                     source: Box::new(ocean_protocol::Error::ProviderError {
                         status,
                         body: "synthetic refusal".into(),

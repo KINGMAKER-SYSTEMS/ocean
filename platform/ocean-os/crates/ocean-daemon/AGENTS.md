@@ -379,7 +379,11 @@ target.
   401 for a missing/invalid operator bearer (503 when no operator key is
   configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
   `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
-  client disconnect cancels the upstream call; no request context or credential
+  provider's refusal is a 502 `HubRefusal` (`ocean-protocol`), which says what it
+  means and whether waiting helps; a busy local model keeps its 503, and a hub
+  that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
+  the shutdown cuts off is cut off for the client too, so the round retry sees
+  what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
   is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
   that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
@@ -940,7 +944,9 @@ target.
   use the marker's request id, prompt and start/finish times, replacing only the
   accepted-user transcript checkpoint or appending one pre-transcript turn.
   Interrupted turns fail with fixed `daemon_restarted` context; markerless and
-  unfinished successor admissions are not inferred to be interrupted. Verify
+  unfinished successor admissions are not inferred to be interrupted. Only a
+  `user` entry with text or images begins an SDK turn (`begins_turn`); one with
+  neither is a runtime note inside a turn. Verify
   `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`
   and the same command with the `durable_session_detail` filter.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.

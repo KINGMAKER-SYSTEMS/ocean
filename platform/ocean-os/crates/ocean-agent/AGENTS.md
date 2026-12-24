@@ -550,6 +550,12 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
+- `SessionDetail.transcript` has one entry for each saved message, because an
+  entry's index is its message's index (search hits and accepted-user boundaries
+  use it). The entry of a runtime note (`Message::is_runtime_note`) has role
+  `user`, no text and no images. Titles, user-turn counts, the auto-title
+  excerpt, the sync snapshot and history search leave notes out. Verify with
+  `cargo test --locked -p ocean-agent --lib runtime_note`.
 - The shared session mutation mutex exposes an opaque operation lease for
   daemon admission. Interactive product/legacy/call turns and config/message/
   compact/sync routes acquire it non-blockingly before lifecycle or mutation;
@@ -594,7 +600,8 @@ transcripts by session id.
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
   moves to the next login with the same model and context. Limited logins rest
-  in daemon-wide memory until a bounded reset. A login that lacks the model does
+  in daemon-wide memory until a bounded reset, and a burst limit rests for a
+  minute at least. A login that lacks the model does
   not rest; the turn only stops asking it for that model. Rejected credentials
   are skipped for the daemon's lifetime and appear as rejected in login status.
   A fresh token under the same label is eligible again. Each turn starts in
@@ -602,8 +609,11 @@ transcripts by session id.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
-  log line. When every login is refused the last refusal reaches the turn and
-  cross-provider failover applies as before. Native CLI routes and single
+  log line. When no ready login takes a request, it goes to the resting login
+  that is back first, once if a ready one was asked before it. When that one
+  refuses too, the refusal of the login that is back first reaches the turn and
+  cross-provider failover applies as before, so a turn that waits for a limit to
+  lift waits for the right login. Native CLI routes and single
   logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
   sub-second rounding, and daemon-wide shared-state reporting. Verify with
   `cargo test --locked -p ocean-agent --lib account_pool`.
