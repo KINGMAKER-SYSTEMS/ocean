@@ -26676,6 +26676,8 @@ esac
             .with_ansi(false)
             .with_writer(move || GovernanceControlLogWriter(log_writer.clone()))
             .finish();
+        // Alone, it could miss a line that a test on another thread logs first.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let _subscriber_guard = tracing::subscriber::set_default(subscriber);
         let agent = esc_uid(120);
         let decision = esc_uid(121);

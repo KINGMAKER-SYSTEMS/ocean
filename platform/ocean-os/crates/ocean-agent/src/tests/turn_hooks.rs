@@ -216,6 +216,8 @@ fn a_new_mistake_in_a_hook_is_logged_once() {
         .with_ansi(false)
         .with_writer(move || Log(Arc::clone(&writer)))
         .finish();
+    // Alone, it could miss a line that a test on another thread logs first.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
 
     let fixture = Fixture::new();
     let wrong = |name: &str| format!("{}match = ['{name}']\n", fixture.hook("TurnEnd"));
