@@ -224,14 +224,14 @@ transcripts by session id.
   The daemon must take the label from that mark, never from the turn's `ok`.
 - `AgentRuntime::model_is_routable` delegates to the turn resolver and wire-model construction without mutating selection or contacting a provider. Routability is not readiness, entitlement, or successful inference.
 - Persist local model selections as a provider and exact wire ID, and resolve the qualified route on every resumed turn.
-- Refresh the selected local route's context budget before provider history
-  shaping and manual compaction. Keep the agent and provider selection budgets
-  equal. Context overrides are scoped to exact routes and take precedence over
-  advisory backend metadata.
+- Refresh the facts of the selected model (`refresh_model_facts`) before provider
+  history shaping and manual compaction: the operator's settings for the exact
+  route first, then what the route's own server lists. A local server is always
+  asked, and a provider only about a model that Ocean's table lacks. Keep the
+  agent and provider selection budgets equal.
 - Preserve session compatibility unless a migration is documented.
-- Every advertised catalog model must construct a runtime wire model with the
-  same id and limits. `model_from_selection` holds no limits of its own: it
-  takes them from the selection, for every Claude login alike.
+- `Model::from_selection` in `ocean-protocol` constructs the wire model of every
+  route with the id, address and limits of the selection.
   GPT-5 and later with an OpenAI API key construct `openai-responses` models;
   same-route encrypted reasoning survives history shaping. GPT-4 models and
   compatibility routes retain Chat Completions and the existing thinking strip.

@@ -19228,10 +19228,12 @@ esac
         .unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["models"], expected_static.0);
-        // A client ignoring tier must still receive the entire static catalog.
+        // Without what the daemon adds to a row, it is the entire static catalog.
         let mut routes = body["routes"].clone();
         for route in routes.as_array_mut().unwrap() {
-            assert!(route.as_object_mut().unwrap().remove("tier").is_some());
+            for added in ["tier", "facts"] {
+                assert!(route.as_object_mut().unwrap().remove(added).is_some());
+            }
         }
         assert_eq!(routes, expected_static.1);
 

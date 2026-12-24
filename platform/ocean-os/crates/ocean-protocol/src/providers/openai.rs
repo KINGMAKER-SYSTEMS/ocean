@@ -11,19 +11,20 @@ use async_stream::stream;
 use async_trait::async_trait;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
+pub use ocean_providers::is_local_route;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_base_resp, in_stream_error, stated_error};
-use crate::providers::{five_step_effort, stable_session_id, three_step_effort, Provider};
+use crate::providers::{effort_name, stable_session_id, Provider};
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model,
-    StopReason, StreamOptions, ThinkingLevel, Usage,
+    PromptCache, StopReason, StreamOptions, ThinkingLevel, Usage,
 };
 
 #[derive(Deserialize, Debug)]
@@ -424,60 +425,6 @@ fn first_token_window_from(raw: Option<&str>, stall: std::time::Duration) -> std
     std::time::Duration::from_secs(configured).max(stall)
 }
 
-/// Whether a route is served from the operator's own machines: the named local
-/// engines, the mesh, and an `openai-compatible` server on their own network.
-/// Everything else is a cloud route and keeps the plain transport timeouts.
-pub fn is_local_route(provider: &str, base_url: &str) -> bool {
-    match provider {
-        "mesh" | "ollama" | "llama-cpp" => true,
-        "openai-compatible" => own_network_url(base_url),
-        _ => false,
-    }
-}
-
-/// Whether `base_url` is a server on the operator's own network: this machine,
-/// a private, link-local or tailnet address, or a name that public DNS does not
-/// serve. `ocean-providers` keeps such a route off hosted models by the same
-/// rule, and a test here holds the two together.
-fn own_network_url(base_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(base_url) else {
-        return false;
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => own_network_ipv4(ip),
-        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
-            Some(ip) => own_network_ipv4(ip),
-            None => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-            }
-        },
-        Some(url::Host::Domain(name)) => {
-            let name = name.trim_end_matches('.');
-            !name.contains('.')
-                || [
-                    ".localhost",
-                    ".local",
-                    ".lan",
-                    ".internal",
-                    ".home.arpa",
-                    ".ts.net",
-                ]
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
-        }
-        None => false,
-    }
-}
-
-fn own_network_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    // 100.64.0.0/10 is shared address space, which tailnets use.
-    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0b1100_0000 == 0b0100_0000;
-    ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || shared
-}
-
 /// A rough bucket (`"0"`, `"1"` or `"several"`) for how many turns wait ahead
 /// of a request at the local gate. `None` when the route has no host queue, or
 /// when the queue folder could be shared with other users (not owned by this
@@ -798,78 +745,25 @@ fn takes_back_reasoning(model: &Model, reply: &AssistantMessage) -> bool {
     }
 }
 
-/// The effort xAI takes for a level on this model. Only Grok 4.3 can stop
-/// thinking.
-pub(super) fn xai_effort(id: &str, level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off if id == "grok-4.3" => "none",
-        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        _ if id == "grok-4.3" => "medium",
-        _ if id == "grok-4.5" => "high",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => "xhigh",
-    }
-}
-
-/// GLM models before 5.2 have a thinking switch and no effort. GLM 5.2 has both,
-/// and later ones refuse a request that switches thinking off.
-fn glm_has_only_a_switch(id: &str) -> bool {
-    id.starts_with("glm-4") || matches!(id, "glm-5" | "glm-5-turbo" | "glm-5.1")
-}
-
-/// Asks an OpenAI-compatible backend for the chosen thinking level, in the
-/// shape its own documentation gives.
-///
-/// Nearly all take a top-level `reasoning_effort`, but each knows other names
-/// for it, so we gate by `model.provider` rather than blasting one value
-/// everywhere (an unknown one 400s on stricter gateways).
+/// Asks an OpenAI-compatible backend for a thinking level.
 ///
 /// The models behind them think unless told not to, so `ThinkingLevel::Off`
-/// MUST be said out loud: as `disabled` or `none` where the model can stop, and
-/// as its lowest effort where it cannot. With nothing sent, the user pays for
-/// thinking they turned off.
-fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
-    let off = level == ThinkingLevel::Off;
-    match model.provider.as_str() {
-        "xai" => body["reasoning_effort"] = json!(xai_effort(&model.id, level)),
-        "deepseek" if off => {
-            body["thinking"] = json!({"type": "disabled"});
-            // Earlier reasoning is for a thinking request only.
-            for message in body["messages"].as_array_mut().into_iter().flatten() {
-                if let Some(message) = message.as_object_mut() {
-                    message.remove("reasoning_content");
-                }
+/// MUST be said out loud where the model can stop: with nothing sent, the user
+/// pays for thinking they turned off. DeepSeek, GLM and MiniMax have a switch for
+/// it, and the others the effort `none`.
+fn apply_reasoning(body: &mut Value, provider: &str, level: ThinkingLevel) {
+    if level != ThinkingLevel::Off || !matches!(provider, "deepseek" | "glm" | "minimax") {
+        body["reasoning_effort"] = json!(effort_name(level));
+        return;
+    }
+    body["thinking"] = json!({"type": "disabled"});
+    if provider == "deepseek" {
+        // Earlier reasoning is for a thinking request only.
+        for message in body["messages"].as_array_mut().into_iter().flatten() {
+            if let Some(message) = message.as_object_mut() {
+                message.remove("reasoning_content");
             }
         }
-        // DeepSeek counts `xhigh` as `high`.
-        "deepseek" if level == ThinkingLevel::Xhigh => body["reasoning_effort"] = json!("high"),
-        "glm" if off && (glm_has_only_a_switch(&model.id) || model.id == "glm-5.2") => {
-            body["thinking"] = json!({"type": "disabled"});
-        }
-        "glm" if glm_has_only_a_switch(&model.id) => {}
-        "deepseek" | "glm" => body["reasoning_effort"] = json!(three_step_effort(level)),
-        "kimi" if is_kimi_k3(&model.provider, &model.id) => {
-            body["reasoning_effort"] = json!(three_step_effort(level));
-        }
-        // M3 has a switch and no effort; later models the reverse.
-        "minimax" if model.id == "MiniMax-M3" => {
-            if off {
-                body["thinking"] = json!({"type": "disabled"});
-            }
-        }
-        "minimax" => body["reasoning_effort"] = json!(five_step_effort(level)),
-        // Ollama's `/v1` endpoint reads "none" as off, also for a model that
-        // never thinks; the other levels are not passed on, since not every
-        // model takes them.
-        "ollama" if off => {
-            body["reasoning_effort"] = json!("none");
-        }
-        // GPT-4 (OpenAI's later models are on the Responses API) and Kimi K2
-        // refuse an effort, and `openai_compat` backends have no common
-        // parameter for one. They already stream reasoning by default, so we
-        // leave the body alone rather than guess.
-        _ => {}
     }
 }
 
@@ -959,9 +853,8 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
         "stream": true,
         "stream_options": {"include_usage": true},
     });
-    // These route requests with one key to the server that holds the cached
-    // prompt. A stricter gateway may refuse the field.
-    if matches!(model.provider.as_str(), "openai" | "xai" | "kimi") {
+    // A stricter gateway may refuse the field.
+    if model.cache == PromptCache::Keyed {
         if let Some(session_id) = stable_session_id(options) {
             body["prompt_cache_key"] = json!(session_id);
         }
@@ -981,8 +874,13 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
         };
         body[cap] = json!(m);
     }
-    if let Some(level) = options.reasoning {
-        apply_reasoning(&mut body, model, level);
+    let wanted = options.reasoning.map(|level| match level {
+        // DeepSeek counts it as `high`, while its next level up is `max`.
+        ThinkingLevel::Xhigh if model.provider == "deepseek" => ThinkingLevel::High,
+        level => level,
+    });
+    if let Some(level) = wanted.and_then(|level| model.thinking.nearest(level)) {
+        apply_reasoning(&mut body, &model.provider, level);
     }
     if !context.tools.is_empty() {
         let tools: Vec<Value> = context.tools.iter().map(tool_wire).collect();
@@ -3409,7 +3307,7 @@ mod tests {
     fn deepseek_model() -> Model {
         Model::openai_compat(
             "deepseek",
-            "deepseek-reasoner",
+            "deepseek-v4-pro",
             "https://api.deepseek.com/v1",
             128_000,
             8_192,
@@ -3791,10 +3689,11 @@ mod tests {
                 "glm-5.3-flash",
                 ["low", "low", "low", "high", "high", "max", "max"],
             ),
+            // It counts a lower effort as `high`.
             (
                 "glm",
                 "glm-5.2",
-                ["disabled", "low", "low", "high", "high", "max", "max"],
+                ["disabled", "high", "high", "high", "high", "max", "max"],
             ),
             // The effort came with GLM 5.2.
             ("glm", "glm-4.7", ["disabled", "-", "-", "-", "-", "-", "-"]),
@@ -3988,19 +3887,15 @@ mod tests {
                 Message::user_text("one"),
                 assistant_row(
                     "deepseek",
-                    "deepseek-reasoner",
+                    "deepseek-v4-pro",
                     vec![thinking("own reasoning"), Content::text("first")],
                 ),
                 assistant_row(
                     "deepseek",
-                    "deepseek-v4-pro",
+                    "deepseek-flash",
                     vec![thinking("sibling reasoning"), Content::text("second")],
                 ),
-                assistant_row(
-                    "deepseek",
-                    "deepseek-reasoner",
-                    vec![Content::text("third")],
-                ),
+                assistant_row("deepseek", "deepseek-v4-pro", vec![Content::text("third")]),
                 assistant_row(
                     "kimi",
                     "kimi-k3",
@@ -4113,7 +4008,7 @@ mod tests {
                 Message::user_text("Read the status file."),
                 assistant_row(
                     "deepseek",
-                    "deepseek-reasoner",
+                    "deepseek-v4-pro",
                     vec![
                         thinking("The file has to be read first."),
                         Content::ToolCall {
@@ -4140,7 +4035,7 @@ mod tests {
         context.messages.extend([
             assistant_row(
                 "deepseek",
-                "deepseek-reasoner",
+                "deepseek-v4-pro",
                 vec![
                     thinking("It is green."),
                     Content::text("The status is green."),

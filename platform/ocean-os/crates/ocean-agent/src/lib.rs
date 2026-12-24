@@ -13,7 +13,7 @@ use ocean_core::{
     SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
     TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
-use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
+use ocean_protocol::{AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
     account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
     RefusalObservation, RefusalStore, SecretString, UnreadyReason,
@@ -485,39 +485,35 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
-    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+    /// Replace what Ocean assumes about the model with what the operator set or
+    /// the model's own server says. Both answers can only be had at a turn.
+    async fn refresh_model_facts(&mut self, env: &ProviderEnv) {
         let selection = &mut self.provider_config.selection;
-        let override_window = ocean_providers::configured_local_context_window(
+        let (provider, id) = (selection.provider.as_str(), selection.model.as_str());
+        let window = ocean_providers::configured_local_context_window(
             env,
-            selection.provider.as_str(),
-            &selection.model,
+            provider,
+            id,
             selection.max_output_tokens,
         );
-        let override_vision = ocean_providers::configured_local_vision(
-            env,
-            selection.provider.as_str(),
-            &selection.model,
-        );
-        let serving = if override_window.is_some() && override_vision.is_some() {
-            Default::default()
+        let images = ocean_providers::configured_local_vision(env, provider, id);
+        let local = ocean_providers::is_local_selection(selection);
+        let mut listed = if local && window.is_some() && images.is_some() {
+            ocean_providers::ListedModel::default()
         } else {
-            ocean_protocol::local_context::backend_serving(&self.model, override_window.is_some())
-                .await
+            ocean_protocol::listed_model(
+                &self.model,
+                self.api_key.as_deref(),
+                AuthMethod::of(self.provider_config.credential.as_ref()),
+                window.is_some(),
+            )
+            .await
         };
-        if let Some(vision) = override_vision {
-            self.model.supports_images = vision;
-        } else if serving.vision == Some(true) {
-            self.model.supports_images = true;
-        }
-        let window = override_window.or(serving.context_window);
-        if let Some(window) = window.filter(|window| *window >= 2) {
-            if window <= self.model.max_tokens {
-                self.model.max_tokens = window / 2;
-                selection.max_output_tokens = self.model.max_tokens;
-            }
-            selection.context_window = window;
-            self.model.context_window = window;
-        }
+        listed.context_window = window.or(listed.context_window);
+        listed.images = images.or(listed.images);
+        self.model.apply(&listed);
+        selection.context_window = self.model.context_window;
+        selection.max_output_tokens = self.model.max_tokens;
     }
 }
 
@@ -1132,16 +1128,12 @@ impl AgentRuntime {
         {
             return stored;
         }
-        match state_from_provider_config(fresh) {
-            Ok(state) => {
-                let mut current = self.state.write().expect("runtime state poisoned");
-                if current.provider_config == stored.provider_config {
-                    *current = state.clone();
-                }
-                state
-            }
-            Err(_) => stored,
+        let state = state_from_provider_config(fresh);
+        let mut current = self.state.write().expect("runtime state poisoned");
+        if current.provider_config == stored.provider_config {
+            *current = state.clone();
         }
+        state
     }
 
     /// The per-turn environment snapshot driving provider failover (OCEAN-275).
@@ -1240,7 +1232,7 @@ impl AgentRuntime {
                 return Err(error.into());
             }
         }
-        let state = state_from_provider_config(provider_config)?;
+        let state = state_from_provider_config(provider_config);
         let label = (
             state
                 .provider_config
@@ -1278,7 +1270,7 @@ impl AgentRuntime {
             .insert("OCEAN_MODEL".to_string(), model_spec.to_string());
         let provider_config = resolve_provider_config(&env)
             .map_err(|e| anyhow::anyhow!("failed to resolve model `{model_spec}`: {e}"))?;
-        state_from_provider_config(provider_config)
+        Ok(state_from_provider_config(provider_config))
     }
 
     /// Whether the current turn resolver can construct this model's wire route.
@@ -1333,7 +1325,7 @@ impl AgentRuntime {
             )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
-            auth: auth_method_for(&state.provider_config),
+            auth: AuthMethod::of(state.provider_config.credential.as_ref()),
             ..Default::default()
         };
         if let Some(account_id) = &state.provider_config.account_id {
@@ -2235,8 +2227,12 @@ impl AgentRuntime {
             let env = self.turn_env();
             let cancel = control.cancel.clone().unwrap_or_default();
             let started = Instant::now();
-            // The server answers at once unless it has to load the model.
+            let local = ocean_providers::is_local_selection(&snapshot.provider_config.selection);
+            // A local server answers at once unless it has to load the model.
             let loading = async {
+                if !local {
+                    std::future::pending::<()>().await;
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let phase = ocean_runtime::types::WaitPhase::Load;
                 let sink = &control.event_sink;
@@ -2247,7 +2243,7 @@ impl AgentRuntime {
                 biased;
                 // The run itself ends a cancelled turn.
                 () = cancel.cancelled() => {}
-                () = snapshot.refresh_local_context(&env) => {}
+                () = snapshot.refresh_model_facts(&env) => {}
                 never = loading => match never {},
             }
             self.run_prompt(req, control, &snapshot, reuse_accepted_user)
@@ -3149,7 +3145,7 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
-        snapshot.refresh_local_context(&self.turn_env()).await;
+        snapshot.refresh_model_facts(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
@@ -3246,7 +3242,7 @@ impl AgentRuntime {
             )),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             hub_upstream_api: snapshot.hub_upstream_api.clone(),
-            auth: auth_method_for(&snapshot.provider_config),
+            auth: AuthMethod::of(snapshot.provider_config.credential.as_ref()),
             session_id: Some(id.to_string()),
             ..Default::default()
         };
@@ -4255,7 +4251,7 @@ impl AgentRuntime {
         ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
-        cfg.stream_options.auth = auth_method_for(&snapshot.provider_config);
+        cfg.stream_options.auth = AuthMethod::of(snapshot.provider_config.credential.as_ref());
         cfg.stream_options.cancel = cancel;
         if let Some(account_id) = &snapshot.provider_config.account_id {
             cfg.stream_options
@@ -6205,7 +6201,7 @@ fn build_state_from_env(config_dir: &Path) -> anyhow::Result<RuntimeState> {
             env.vars.insert("OCEAN_MODEL".into(), last);
         }
     }
-    state_from_provider_config(resolve_provider_config(&env)?)
+    Ok(state_from_provider_config(resolve_provider_config(&env)?))
 }
 
 /// Returns the provider of the REQUESTED route for a turn whose failover
@@ -6247,13 +6243,12 @@ fn reroute_event_route(model: &str, provider: &str, other_model: &str) -> String
 }
 
 /// Build a runtime state from an already-resolved provider config.
-fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result<RuntimeState> {
-    let model = model_from_provider_config(&provider_config)?;
+fn state_from_provider_config(provider_config: ProviderConfig) -> RuntimeState {
+    let model = model_from_provider_config(&provider_config);
     let hub_upstream_api = provider_config
         .hub
         .as_ref()
-        .map(|_| model_from_selection(&provider_config.selection).map(|upstream| upstream.api))
-        .transpose()?;
+        .map(|_| Model::from_selection(&provider_config.selection).api);
     let api_key = provider_config
         .credential
         .as_ref()
@@ -6267,13 +6262,13 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
         provider_config.selection.provider.as_str(),
         provider_config.selection.model,
     );
-    Ok(RuntimeState {
+    RuntimeState {
         model,
         hub_upstream_api,
         api_key,
         backend_name,
         provider_config,
-    })
+    }
 }
 
 // Reject unsupported controls before durable admission and on every provider attempt.
@@ -6320,7 +6315,7 @@ fn compatible_fallback(
 ) -> Option<RuntimeState> {
     candidates
         .into_iter()
-        .filter_map(|config| state_from_provider_config(config).ok())
+        .map(state_from_provider_config)
         .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
 }
 
@@ -6410,84 +6405,14 @@ async fn approve_sandboxed_native_cli(
     }
 }
 
-fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
-    let mut model = model_from_selection(&config.selection)?;
+fn model_from_provider_config(config: &ProviderConfig) -> Model {
+    let mut model = Model::from_selection(&config.selection);
     if let Some(hub) = &config.hub {
         model.api = "ocean-hub".into();
         model.provider = config.selection.provider.as_str().into();
         model.base_url.clone_from(&hub.base_url);
     }
-    Ok(model)
-}
-
-fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::Result<Model> {
-    let provider = selection.provider.as_str();
-    let id = selection.model.as_str();
-    let base_url = selection.base_url.as_str();
-    let (window, reply) = (selection.context_window, selection.max_output_tokens);
-    Ok(match selection.provider {
-        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => Model {
-            api: "native-cli".into(),
-            ..Model::openai_compat(provider, id, "", window, reply)
-        },
-        ProviderId::OpenAiCodex => Model::codex(id, window, reply),
-        ProviderId::OpenAiChatGpt => Model::openai_responses(id, base_url, window, reply),
-        ProviderId::OpenAi if ocean_providers::openai_uses_responses(id) => {
-            Model::openai_responses(id, base_url, window, reply)
-        }
-        ProviderId::KimiCoding => Model::kimi_coding(id, base_url, window, reply),
-        ProviderId::Anthropic | ProviderId::ClaudeCode => {
-            anyhow::ensure!(id.starts_with("claude-"), "unsupported Claude model '{id}'");
-            Model::claude(id, window, reply)
-        }
-        ProviderId::Google => {
-            anyhow::ensure!(id.starts_with("gemini-"), "unsupported google model '{id}'");
-            Model::gemini(id, window, reply)
-        }
-        // The selection keeps `@<peer>` in its model id; the peer is sent the
-        // model's own name.
-        ProviderId::Mesh => Model::openai_compat(
-            provider,
-            ocean_providers::mesh_wire_model(id),
-            base_url,
-            window,
-            reply,
-        ),
-        ProviderId::DeepSeek
-        | ProviderId::Fake
-        | ProviderId::Glm
-        | ProviderId::Kimi
-        | ProviderId::LlamaCpp
-        | ProviderId::MiniMax
-        | ProviderId::Ollama
-        | ProviderId::OpenAi
-        | ProviderId::OpenAiCompatible
-        | ProviderId::Xai => Model {
-            reasoning: selection.provider == ProviderId::Xai,
-            supports_images: ocean_providers::model_takes_images(&selection.provider, id),
-            ..Model::openai_compat(provider, id, base_url, window, reply)
-        },
-    })
-}
-
-/// Map a resolved provider credential's kind onto the protocol wire auth
-/// method so the request presents the token correctly. OAuth providers
-/// (openai-codex, claude-code) resolve a bearer-kind credential and must
-/// authenticate with `authorization: Bearer`; every other provider — including
-/// a missing credential (e.g. the keyless fake provider) — keeps the default
-/// `x-api-key`-style API-key auth so existing callers are unchanged. Carries
-/// no secret: the token still arrives via `StreamOptions::api_key`.
-fn auth_method_for(config: &ProviderConfig) -> ocean_protocol::types::AuthMethod {
-    match config
-        .credential
-        .as_ref()
-        .map(|credential| &credential.kind)
-    {
-        Some(ocean_providers::CredentialKind::OAuthBearer) => {
-            ocean_protocol::types::AuthMethod::Bearer
-        }
-        _ => ocean_protocol::types::AuthMethod::ApiKey,
-    }
+    model
 }
 
 /// File under `config_dir` that remembers the last qualified provider/model route,
@@ -9796,8 +9721,7 @@ mod tests {
             std::num::NonZeroU32::new(2400).unwrap(),
         );
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Antigravity, "auto", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Antigravity, "auto", false));
         let resolved = provider_round_timeout_secs(&configured, "antigravity", "auto");
         assert_eq!(
             AgentConfig::new(model, "test")
@@ -10586,14 +10510,19 @@ mod tests {
         (format!("http://{address}/v1"), server)
     }
 
-    /// A stub local server that reports whether its one model takes images, on
-    /// both Ollama's and llama.cpp's endpoint, and logs the request lines.
-    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A stub server that gives every request the same answer, and logs the
+    /// requests.
+    async fn json_stub(answer: serde_json::Value) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = log.clone();
+        let body = answer.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = String::new();
@@ -10608,27 +10537,66 @@ mod tests {
                     }
                     request.push_str(&String::from_utf8_lossy(&buffer[..read]));
                 }
-                let capabilities = if vision {
-                    vec!["tools", "vision"]
-                } else {
-                    vec!["tools"]
-                };
-                let body = serde_json::json!({
-                    "capabilities": capabilities,
-                    "serving_context_length": 32_768,
-                    "default_generation_settings": {"n_ctx": 32_768},
-                    "modalities": {"vision": vision},
-                })
-                .to_string();
                 requests.lock().unwrap().push(request);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
         (format!("http://{address}/v1"), log)
+    }
+
+    /// A stub local server that reports whether its one model takes images, on
+    /// both Ollama's and llama.cpp's endpoint.
+    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let capabilities = if vision {
+            vec!["tools", "vision"]
+        } else {
+            vec!["tools"]
+        };
+        json_stub(serde_json::json!({
+            "capabilities": capabilities,
+            "serving_context_length": 32_768,
+            "default_generation_settings": {"n_ctx": 32_768},
+            "modalities": {"vision": vision},
+        }))
+        .await
+    }
+
+    /// What the provider lists about a model that is newer than this build comes
+    /// before what Ocean assumes, and what the operator set before both.
+    #[tokio::test]
+    async fn a_newer_hosted_model_is_what_its_provider_says() {
+        let (base, log) = json_stub(serde_json::json!({"data": [{
+            "id": "deepseek-v9",
+            "context_window": 2_000_000,
+            "max_output_tokens": 32_768,
+            "input_modalities": ["text", "image"],
+            "effort": {"supported_levels": ["low", "high"]},
+        }]}))
+        .await;
+        let mut config = provider_config(ProviderId::DeepSeek, "deepseek-v9", true);
+        config.selection.base_url = base;
+        config.selection.context_window = 1_000_000;
+        config.selection.max_output_tokens = 65_536;
+        let mut state = state_from_provider_config(config);
+        let assumed = state.model.clone();
+        state.refresh_model_facts(&provider_env(&[])).await;
+
+        let model = &state.model;
+        assert_eq!(
+            (model.context_window, model.max_tokens),
+            (2_000_000, 32_768)
+        );
+        let selection = &state.provider_config.selection;
+        assert_eq!(selection.context_window, model.context_window);
+        assert_eq!(selection.max_output_tokens, model.max_tokens);
+        assert!(!assumed.supports_images && model.supports_images);
+        assert_eq!(assumed.thinking.names(), ["off", "low", "high", "max"]);
+        assert_eq!(model.thinking.names(), ["off", "low", "high"]);
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/models "), "{requests:?}");
+        let request = requests[0].to_ascii_lowercase();
+        assert!(request.contains("authorization: bearer test-secret"));
     }
 
     #[tokio::test]
@@ -10656,7 +10624,7 @@ mod tests {
                         let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
                         let mut state = rt.snapshot();
                         assert!(!state.model.supports_images);
-                        state.refresh_local_context(&env).await;
+                        state.refresh_model_facts(&env).await;
                         state.model
                     }
                 };
@@ -10706,7 +10674,7 @@ mod tests {
             let config = resolve_provider_config(&env).unwrap();
             let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
             let mut state = rt.snapshot();
-            state.refresh_local_context(&env).await;
+            state.refresh_model_facts(&env).await;
             assert_eq!(state.model.supports_images, expected, "{setting}");
         }
     }
@@ -12237,7 +12205,7 @@ done
         config.hub = Some(ocean_providers::HubRoute {
             base_url: "http://hub.test:4780".into(),
         });
-        let state = state_from_provider_config(config).unwrap();
+        let state = state_from_provider_config(config);
         assert_eq!(state.model.api, "ocean-hub");
         assert_eq!(state.model.base_url, "http://hub.test:4780");
         assert_eq!(state.model.provider, "claude-code");
@@ -12465,7 +12433,7 @@ done
         provider_config: ProviderConfig,
         test_env: Option<ProviderEnv>,
     ) -> AgentRuntime {
-        let state = state_from_provider_config(provider_config).unwrap();
+        let state = state_from_provider_config(provider_config);
         AgentRuntime {
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -12487,83 +12455,6 @@ done
             test_dispatch_status: HashMap::new(),
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
             test_provider_now: None,
-        }
-    }
-
-    #[test]
-    fn current_openai_api_models_use_responses_and_preserve_reasoning() {
-        for id in [
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.5",
-            "gpt-5.4-mini",
-        ] {
-            let config = provider_config(ProviderId::OpenAi, id, true);
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.api, "openai-responses");
-            assert_eq!(model.provider, "openai");
-            assert_eq!(model.id, id);
-            assert_eq!(model.base_url, config.selection.base_url);
-            assert!(model.supports_images);
-            assert!(!should_strip_assistant_thinking(&ProviderId::OpenAi, id));
-            assert!(should_strip_assistant_thinking(
-                &ProviderId::OpenAiCompatible,
-                id
-            ));
-        }
-        assert!(should_strip_assistant_thinking(
-            &ProviderId::OpenAi,
-            "gpt-4o"
-        ));
-        assert_eq!(
-            model_from_provider_config(&provider_config(ProviderId::OpenAi, "gpt-4o", true))
-                .unwrap()
-                .api,
-            "openai-completions"
-        );
-    }
-
-    #[test]
-    fn glm_provider_config_maps_to_openai_compat_model() {
-        // GLM (Zhipu) is an OpenAI-compatible chat-completions endpoint: the
-        // resolved Model must carry provider "glm", the openai-completions api,
-        // the selected model id, and preserve the selection's base URL and
-        // token limits verbatim.
-        let config = provider_config(ProviderId::Glm, "glm-4.6", true);
-        let model = model_from_provider_config(&config).expect("glm model resolves");
-
-        assert_eq!(model.provider, "glm");
-        assert_eq!(model.api, "openai-completions");
-        assert_eq!(model.id, "glm-4.6");
-        assert_eq!(model.base_url, "fake://local");
-        assert_eq!(model.context_window, 1_000);
-        assert_eq!(model.max_tokens, 1_000);
-    }
-
-    /// A model that takes no pictures refuses a chat that holds one, so it must
-    /// get the text note instead.
-    #[test]
-    fn pictures_go_to_the_models_that_take_them() {
-        for (route, takes) in [
-            ("deepseek/deepseek-flash", true),
-            ("deepseek/deepseek-v4-pro", false),
-            ("glm/glm-5.4", true),
-            ("glm/glm-5.3-flash", true),
-            ("glm/glm-5.3", false),
-            ("kimi/kimi-k3.1-pro", true),
-            ("kimi-coding/k3.1-pro", true),
-            ("minimax/MiniMax-M4", true),
-            ("openai/gpt-4o", true),
-            ("xai/grok-4.7", true),
-            ("ollama/any-model", false),
-        ] {
-            let env = provider_env(&[("OCEAN_MODEL", route)]);
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.supports_images, takes, "{route}");
         }
     }
 
@@ -12616,14 +12507,14 @@ done
         let config =
             ocean_providers::resolve_provider_config(&env).expect("catalog route resolves");
         assert!(config.readiness().ok, "{id}: no credential visible");
-        let model = model_from_provider_config(&config).expect("catalog model constructs");
+        let model = model_from_provider_config(&config);
         let mut options = ocean_protocol::StreamOptions {
             api_key: config
                 .credential
                 .as_ref()
                 .map(|credential| credential.secret.expose().to_owned()),
             base_url: Some(config.selection.base_url.clone()),
-            auth: auth_method_for(&config),
+            auth: AuthMethod::of(config.credential.as_ref()),
             // High enough that adaptive thinking produces a block to replay.
             reasoning: Some(ocean_protocol::ThinkingLevel::Xhigh),
             max_tokens: Some(4096),
@@ -12860,14 +12751,14 @@ done
                 disconnected += 1;
                 continue;
             }
-            let model = model_from_provider_config(&config).expect("catalog model constructs");
+            let model = model_from_provider_config(&config);
             let mut options = ocean_protocol::StreamOptions {
                 api_key: config
                     .credential
                     .as_ref()
                     .map(|credential| credential.secret.expose().to_owned()),
                 base_url: Some(config.selection.base_url.clone()),
-                auth: auth_method_for(&config),
+                auth: AuthMethod::of(config.credential.as_ref()),
                 reasoning: Some(ocean_protocol::ThinkingLevel::Low),
                 max_tokens: Some(1024),
                 ..Default::default()
@@ -12939,123 +12830,6 @@ done
             failures.is_empty(),
             "configured routes failed: {failures:?}"
         );
-    }
-
-    #[test]
-    fn every_auth_route_constructs_the_selected_runtime_model() {
-        for route in ocean_providers::model_routes() {
-            let env = ProviderEnv {
-                vars: [
-                    ("OCEAN_MODEL".into(), route.id.clone()),
-                    ("OCEAN_PROVIDER".into(), "google".into()),
-                ]
-                .into(),
-                auth_file: None,
-                codex_auth_file: None,
-            };
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.id, route.model_id);
-            assert_eq!(config.selection.provider.as_str(), route.provider);
-            assert_eq!(model.context_window, config.selection.context_window);
-            assert_eq!(model.max_tokens, config.selection.max_output_tokens);
-            if route.provider == "openai" && ocean_providers::openai_uses_responses(&route.model_id)
-            {
-                assert_eq!(model.api, "openai-responses");
-            }
-        }
-    }
-
-    #[test]
-    fn every_catalog_model_constructs_a_runtime_wire_model() {
-        for known in ocean_providers::known_models() {
-            // Selection-only resolution never reads auth or calls a provider.
-            let env = ProviderEnv {
-                vars: std::collections::BTreeMap::from([("OCEAN_MODEL".into(), known.id.clone())]),
-                ..Default::default()
-            };
-            let selection = ocean_providers::resolve_model_selection(&env).unwrap();
-            let config = ProviderConfig {
-                hub: None,
-                selection,
-                credential: None,
-                account_id: None,
-            };
-            let model = model_from_provider_config(&config)
-                .unwrap_or_else(|error| panic!("{}: {error}", known.id));
-            assert_eq!(model.id, known.id);
-            assert_eq!(
-                model.context_window, config.selection.context_window,
-                "{}",
-                known.id
-            );
-            assert_eq!(
-                model.max_tokens, config.selection.max_output_tokens,
-                "{}",
-                known.id
-            );
-        }
-    }
-
-    #[test]
-    fn a_claude_model_off_the_menu_still_runs() {
-        // Sessions still hold ids that left the menu, and the older
-        // `claude-code-<model>` names, which the API does not know.
-        for (name, id) in [
-            ("claude-code-fable-5", "claude-fable-5"),
-            ("claude-code/claude-code-opus-5", "claude-opus-5"),
-            ("claude-code-sonnet-5", "claude-sonnet-5"),
-            ("claude-opus-4-8", "claude-opus-4-8"),
-            ("claude-code-opus-4-7", "claude-opus-4-7"),
-            ("anthropic/claude-sonnet-4-6", "claude-sonnet-4-6"),
-            ("claude-haiku-4-5", "claude-haiku-4-5"),
-            // A model that is newer than this build.
-            ("anthropic/claude-opus-6", "claude-opus-6"),
-        ] {
-            let env = provider_env(&[("OCEAN_MODEL", name)]);
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let model = model_from_provider_config(&config).unwrap();
-            assert_eq!(model.id, id, "{name}");
-            assert_eq!(model.provider, "anthropic");
-            assert_eq!(model.api, "anthropic-messages");
-            assert_eq!(model.context_window, config.selection.context_window);
-            assert_eq!(model.max_tokens, config.selection.max_output_tokens);
-        }
-    }
-
-    #[test]
-    fn auth_method_follows_resolved_credential_kind() {
-        use ocean_protocol::types::AuthMethod;
-
-        // OAuth bearer credential (Codex / Claude Code) → Bearer.
-        let bearer = ProviderConfig {
-            hub: None,
-            selection: ocean_providers::ModelSelection {
-                provider: ProviderId::OpenAiCodex,
-                model: "gpt-5.4".into(),
-                base_url: "fake://local".into(),
-                context_window: 1_000,
-                max_output_tokens: 1_000,
-            },
-            credential: Some(ocean_providers::ResolvedCredential {
-                secret: ocean_providers::SecretString::new("oauth-access-token").unwrap(),
-                source: ocean_providers::CredentialSource::OceanAuthFile {
-                    path: "auth.json".into(),
-                },
-                kind: ocean_providers::CredentialKind::OAuthBearer,
-            }),
-            account_id: None,
-        };
-        assert_eq!(auth_method_for(&bearer), AuthMethod::Bearer);
-
-        // Regular env API-key credential → ApiKey (default wire shape).
-        let api_key = provider_config(ProviderId::DeepSeek, "deepseek-chat", true);
-        assert_eq!(auth_method_for(&api_key), AuthMethod::ApiKey);
-
-        // No credential at all (keyless fake provider) → ApiKey default, never
-        // Bearer: a missing token must not flip the wire convention.
-        let none = provider_config(ProviderId::Fake, "fake-ok", false);
-        assert_eq!(auth_method_for(&none), AuthMethod::ApiKey);
     }
 
     #[test]
@@ -13189,17 +12963,25 @@ done
 
     #[test]
     fn strips_assistant_thinking_for_openai_compatible_history_replay() {
-        assert!(should_strip_assistant_thinking(
-            &ProviderId::OpenAiCompatible,
-            "example-reasoner"
-        ));
+        for (provider, model) in [
+            (ProviderId::OpenAiCompatible, "example-reasoner"),
+            (ProviderId::OpenAiCompatible, "gpt-6-sol"),
+            (ProviderId::OpenAi, "gpt-4o"),
+        ] {
+            assert!(should_strip_assistant_thinking(&provider, model), "{model}");
+        }
         // These want the reasoning of earlier turns back.
         for (provider, model) in [
             (ProviderId::DeepSeek, "deepseek-flash"),
             (ProviderId::DeepSeek, "deepseek-v4-pro"),
             (ProviderId::MiniMax, "MiniMax-M4"),
+            (ProviderId::OpenAi, "gpt-6-sol"),
+            (ProviderId::OpenAi, "gpt-5.4-mini"),
         ] {
-            assert!(!should_strip_assistant_thinking(&provider, model));
+            assert!(
+                !should_strip_assistant_thinking(&provider, model),
+                "{model}"
+            );
         }
 
         let mut messages = vec![Message::Assistant(AssistantMessage {
@@ -15605,8 +15387,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             true,
-        ))
-        .unwrap();
+        ));
         assert!(
             AgentRuntime::preflight_error_for(&ready).is_none(),
             "a credentialed state must pass preflight"
@@ -15618,8 +15399,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let err = AgentRuntime::preflight_error_for(&degraded)
             .expect("an uncredentialed state must fail preflight");
         assert!(err.contains("deepseek"));
@@ -15648,8 +15428,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             true,
-        ))
-        .unwrap();
+        ));
         let env = provider_env(&[("ANTHROPIC_API_KEY", "sk-ant")]);
         let out = AgentRuntime::resolve_turn_state_with_failover(
             ready.clone(),
@@ -15680,8 +15459,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let env = provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")]);
         let out = AgentRuntime::resolve_turn_state_with_failover(
             degraded,
@@ -15712,8 +15490,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         // No credentials for any alternate.
         let env = provider_env(&[]);
         let err = AgentRuntime::resolve_turn_state_with_failover(
@@ -15740,8 +15517,7 @@ done
             ProviderId::Google,
             "gemini-2.0-flash",
             false,
-        ))
-        .unwrap();
+        ));
         // Both deepseek and anthropic are credentialed; override puts deepseek
         // first, so it must win over the default anthropic-first order.
         let env = provider_env(&[
@@ -15871,8 +15647,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let selected = AgentRuntime::resolve_turn_state_with_failover(
             degraded.clone(),
             &env,
@@ -15903,8 +15678,7 @@ done
             ProviderId::ClaudeCode,
             "claude-fable-5-1",
             true,
-        ))
-        .unwrap();
+        ));
         let explicit = AgentRuntime::resolve_turn_state_with_failover(
             ready,
             &env,
@@ -15924,8 +15698,7 @@ done
             ProviderId::DeepSeek,
             "deepseek-v4-pro",
             false,
-        ))
-        .unwrap();
+        ));
         let error = AgentRuntime::resolve_turn_state_with_failover(
             degraded,
             &env,
@@ -16063,8 +15836,7 @@ done
                 ProviderId::DeepSeek,
                 "deepseek-v4-pro",
                 true,
-            ))
-            .unwrap();
+            ));
             runtime
                 .test_dispatch_status
                 .insert(ProviderId::DeepSeek.as_str(), 503);
@@ -16171,8 +15943,7 @@ done
     async fn provider_refusal_success_clears_primary_and_expired_alternate_evidence() {
         let primary = provider_refusal_runtime("refusal-primary-recovery", provider_env(&[]));
         *primary.state.write().unwrap() =
-            state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false));
         let rejected_at = primary.provider_now();
         primary
             .provider_quarantine
@@ -16887,8 +16658,7 @@ done
     fn session_detail_includes_tool_context_when_persisted() {
         let config_dir = temp_config_dir("tool-context");
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false));
         let mut session = session::Session::new(&model);
         let tool_call_id = "call-1".to_string();
         session.replace_messages(vec![
@@ -16951,8 +16721,7 @@ done
     #[test]
     fn session_sync_snapshot_bounds_rows_and_text_without_full_detail_projection() {
         let model =
-            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false))
-                .unwrap();
+            model_from_provider_config(&provider_config(ProviderId::Fake, "fake-ok", false));
         let mut session = session::Session::new(&model);
         let mut messages = vec![Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "secret-call".into(),
@@ -17781,7 +17550,7 @@ mod native_cli_tests {
             let resolved = resolve_provider_config(&env).unwrap();
             assert_eq!(resolved.selection.provider, provider);
             assert_eq!(resolved.selection.model, "grok-4.7");
-            let model = model_from_provider_config(&resolved).unwrap();
+            let model = model_from_provider_config(&resolved);
             assert_eq!(model.api, api);
             let result = validate_native_cli_control(&model, &control, "/tmp");
             if provider == ProviderId::Xai {
@@ -17813,27 +17582,5 @@ mod native_cli_tests {
             .unwrap_err()
             .to_string()
             .contains("restricted_context"));
-    }
-    #[test]
-    fn native_cli_models_construct_the_native_transport() {
-        for (spec, provider, model) in [
-            ("grok/grok-4.6", "grok", "grok-4.6"),
-            ("cursor/auto", "cursor", "auto"),
-            ("antigravity", "antigravity", "auto"),
-            ("antigravity/auto", "antigravity", "auto"),
-            (
-                "antigravity/gemini-4-hydrogen-medium",
-                "antigravity",
-                "gemini-4-hydrogen-medium",
-            ),
-        ] {
-            let mut env = ocean_providers::ProviderEnv::default();
-            env.vars.insert("OCEAN_MODEL".into(), spec.into());
-            let config = ocean_providers::resolve_provider_config(&env).unwrap();
-            let m = model_from_provider_config(&config).unwrap();
-            assert_eq!(m.api, "native-cli");
-            assert_eq!(m.provider, provider);
-            assert_eq!(m.id, model);
-        }
     }
 }

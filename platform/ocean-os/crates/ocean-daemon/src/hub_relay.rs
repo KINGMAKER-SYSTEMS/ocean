@@ -17,7 +17,7 @@ use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AuthMethod, Context, Model, StopReason, StreamOptions,
     Usage,
 };
-use ocean_providers::{CredentialKind, ProviderEnv, ProviderId, ResolvedCredential};
+use ocean_providers::{ProviderEnv, ProviderId, ResolvedCredential};
 use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -202,15 +202,15 @@ async fn stream_response(
 ) -> Response {
     let provider_name = request.provider.clone();
     let model = Model {
-        name: request.model_id.clone(),
-        id: request.model_id,
         api: request.api,
-        provider: request.provider,
-        base_url: request.base_url,
-        reasoning: request.reasoning,
         supports_images: request.supports_images,
-        context_window: request.context_window,
-        max_tokens: request.max_tokens,
+        ..Model::openai_compat(
+            request.provider,
+            request.model_id,
+            request.base_url,
+            request.context_window,
+            request.max_tokens,
+        )
     };
     let context = Context {
         system_prompt: request.context.system_prompt,
@@ -224,13 +224,7 @@ async fn stream_response(
         api_key: credential
             .as_ref()
             .map(|credential| credential.secret.expose().to_owned()),
-        auth: match credential
-            .as_ref()
-            .map(|credential| credential.kind.clone())
-        {
-            Some(CredentialKind::OAuthBearer) => AuthMethod::Bearer,
-            _ => AuthMethod::ApiKey,
-        },
+        auth: AuthMethod::of(credential.as_ref()),
         temperature: request.options.temperature,
         max_tokens: request.options.max_tokens,
         reasoning: request.options.reasoning,
@@ -349,15 +343,8 @@ mod tests {
 
     fn payload(provider: &str, api: &str, base_url: &str) -> Value {
         let model = Model {
-            name: "hub-model".into(),
-            id: "hub-model".into(),
             api: api.into(),
-            provider: provider.into(),
-            base_url: base_url.into(),
-            reasoning: false,
-            supports_images: false,
-            context_window: 8_192,
-            max_tokens: 1_024,
+            ..Model::openai_compat(provider, "hub-model", base_url, 8_192, 1_024)
         };
         let context = Context {
             messages: vec![Message::user_text("hello")],

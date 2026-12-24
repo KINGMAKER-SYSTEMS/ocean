@@ -42,25 +42,17 @@ pub(crate) fn stable_session_id(options: &StreamOptions) -> Option<&str> {
     options.session_id.as_deref().filter(|id| !id.is_empty())
 }
 
-/// The effort for a model that takes only `low`, `high` and `max`. `Off` is
-/// for one that cannot stop thinking.
-pub(crate) fn three_step_effort(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium | ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
-    }
+/// The thinking level to ask the model for: the chosen one, or the nearest that
+/// the model has. `None` leaves the model at its own default.
+pub(crate) fn thinking_level(model: &Model, options: &StreamOptions) -> Option<ThinkingLevel> {
+    model.thinking.nearest(options.reasoning?)
 }
 
-/// The effort for a model that takes every step from `low` to `max`. `Off` is
-/// for one that cannot stop thinking.
-pub(crate) fn five_step_effort(level: ThinkingLevel) -> &'static str {
+/// What OpenAI and the APIs that follow it call a level.
+pub(crate) fn effort_name(level: ThinkingLevel) -> &'static str {
     match level {
-        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
+        ThinkingLevel::Off => "none",
+        level => level.as_str(),
     }
 }
 

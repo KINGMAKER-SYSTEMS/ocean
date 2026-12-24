@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{home_dir_with, ProviderId};
+use crate::{home_dir_with, ProviderId, ThinkingLevel};
 
 /// Tests wait longer: a loaded machine can take seconds to start a script.
 const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
@@ -100,6 +100,16 @@ pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, Strin
     };
     cache.insert(key, (Instant::now(), models.clone()));
     models
+}
+
+/// The model and the effort in an id of [`antigravity_models`]. `agy` lists one
+/// id per effort (`gemini-4-neon-high`); an id without one is a model of its own.
+pub fn split_antigravity_effort(id: &str) -> Option<(&str, ThinkingLevel)> {
+    let (model, effort) = id.rsplit_once('-')?;
+    let effort = ThinkingLevel::from_name(effort)?;
+    (ThinkingLevel::Low..=ThinkingLevel::Xhigh)
+        .contains(&effort)
+        .then_some((model, effort))
 }
 
 fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {

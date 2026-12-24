@@ -373,7 +373,10 @@ target.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance, exposes
   each credentialed provider's token-free login labels and readiness in
   `provider_accounts`, and additively exposes provider-owned `effort_levels` (an empty list is
-  authoritative: that route sends no effort parameter); the route fixture verifies
+  authoritative: that route sends no effort parameter). The hosted rows of `routes` and `picker`
+  carry `facts` from the table in `ocean-providers`: context window, reply length, picture and
+  cache support, and the API's list price (`null` when none is known). Local rows keep `local`,
+  which says what their server serves and the price that a gateway lists; the route fixture verifies
   canonical metadata and ordering without performing inference. Legacy `models`
   stays intact. The discovered-model round-trip fixture checks the exact
   top-level field names. Additive `routes` and `current.route` carry provider-qualified

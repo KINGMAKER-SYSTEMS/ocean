@@ -20,12 +20,12 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, stated_error};
-use crate::providers::Provider;
+use crate::providers::{thinking_level, Provider};
 use crate::retry::{classify_response, parse_retry_after, with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Usage,
+    StreamOptions, Usage,
 };
 
 // Gemini's v1beta REST / SSE wire shape is camelCase (`functionCall`,
@@ -271,23 +271,6 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
     out
 }
 
-/// Gemini's `thinkingLevel` for the chosen level. A model refuses a level that
-/// Google's thinking guide does not list for it, so `minimal` and `xhigh` go only
-/// to models that take them. Thinking cannot be switched off: `Off` asks for the
-/// least there is.
-fn thinking_level(model_id: &str, level: ThinkingLevel) -> &'static str {
-    let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    let takes_minimal = matches!(id, "gemini-helium" | "gemini-3.6-flash");
-    let takes_xhigh = matches!(id, "gemini-helium" | "gemini-4-neon" | "gemini-4-hydrogen");
-    match level {
-        ThinkingLevel::Off | ThinkingLevel::Minimal if takes_minimal => "minimal",
-        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::Xhigh | ThinkingLevel::Max if takes_xhigh => "xhigh",
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
-    }
-}
-
 /// Map Gemini `usageMetadata` onto the shared usage. `candidatesTokenCount`
 /// leaves thinking tokens out while `totalTokenCount` includes them, so output
 /// taken from candidates alone under-reports and breaks the shared rule that
@@ -359,9 +342,9 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
         generation.insert("temperature".into(), json!(t));
     }
     // Summaries of the thoughts (`includeThoughts`) are not asked for.
-    if let Some(level) = options.reasoning {
-        let level = thinking_level(&model.id, level);
-        generation.insert("thinkingConfig".into(), json!({ "thinkingLevel": level }));
+    if let Some(level) = thinking_level(model, options) {
+        let config = json!({ "thinkingLevel": level.as_str() });
+        generation.insert("thinkingConfig".into(), config);
     }
     if let Some(m) = options.max_tokens {
         generation.insert("maxOutputTokens".into(), json!(m));
@@ -753,7 +736,7 @@ impl FunctionCall {
 mod tests {
     use super::*;
     use crate::retry::{RetryConfig, RetryObserver};
-    use crate::types::now_ms;
+    use crate::types::{now_ms, ThinkingLevel};
     use std::sync::{Arc, Mutex};
 
     /// Google's thinking guide lists the levels each model takes.
@@ -769,7 +752,7 @@ mod tests {
                 ],
             ),
             (
-                "models/gemini-4-neon",
+                "gemini-4-neon",
                 ["low", "low", "low", "medium", "high", "xhigh", "xhigh"],
             ),
             (

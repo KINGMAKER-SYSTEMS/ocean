@@ -9,6 +9,7 @@ pub mod error;
 pub mod failure;
 pub mod http;
 pub mod local_context;
+mod model_list;
 pub mod oauth;
 pub mod prompt_capture;
 pub mod providers;
@@ -21,6 +22,7 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
+pub use model_list::listed_model;
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,
@@ -29,8 +31,8 @@ pub use readiness::{ReadinessObservation, ReadinessObserver, ReadinessReason};
 pub use stream::AssistantMessageEventStream;
 pub use types::{
     is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
-    DynamicToolDeclaration, Message, Model, StopReason, StreamOptions, ThinkingLevel, Tool,
-    ToolChoice, ToolResultMessage, Usage,
+    DynamicToolDeclaration, Message, Model, PromptCache, StopReason, StreamOptions, ThinkingLevel,
+    ThinkingLevels, Tool, ToolChoice, ToolResultMessage, Usage,
 };
 
 /// Entry point that mirrors `streamSimple()` in ocean-protocol TS: pick the provider

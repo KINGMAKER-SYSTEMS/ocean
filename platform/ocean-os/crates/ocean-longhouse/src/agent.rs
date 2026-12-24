@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ocean_protocol::{
-    stream_simple, AssistantMessageEvent, Content, Context, Message, Model, StreamOptions,
+    stream_simple, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
+    StreamOptions,
 };
 use ocean_providers::{ProviderConfig, ProviderEnv};
 
@@ -33,6 +34,7 @@ pub struct ModelHandle {
     /// The alias the operator/council asked for (e.g. "deepseek-v4-flash").
     pub alias: String,
     model: Model,
+    auth: AuthMethod,
     api_key: Option<String>,
     base_url: String,
 }
@@ -75,31 +77,19 @@ impl ModelHandle {
         Ok(Self::from_provider_config(alias, config))
     }
 
-    /// Build a handle from an already-resolved provider config. The cheap models
-    /// we use (deepseek, kimi) are all OpenAI-compatible passthroughs, so a
-    /// single `openai_compat` construction covers them; this mirrors
-    /// `ocean-agent`'s `model_from_provider_config` for those providers.
+    /// Build a handle from an already-resolved provider config.
     pub fn from_provider_config(alias: &str, config: ProviderConfig) -> Self {
-        let selection = &config.selection;
-        let model = Model::openai_compat(
-            selection.provider.as_str(),
-            selection.model.clone(),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        );
-        // This handle opens a direct provider connection. A hub key belongs
-        // exclusively to the relay transport.
-        let api_key = config
-            .credential
-            .as_ref()
-            .filter(|_| config.hub.is_none())
-            .map(|c| c.secret.expose().to_string());
+        let credential = config.credential.as_ref();
         Self {
             alias: alias.to_string(),
-            base_url: selection.base_url.clone(),
-            model,
-            api_key,
+            model: Model::from_selection(&config.selection),
+            auth: AuthMethod::of(credential),
+            // This handle opens a direct provider connection. A hub key belongs
+            // exclusively to the relay transport.
+            api_key: credential
+                .filter(|_| config.hub.is_none())
+                .map(|c| c.secret.expose().to_string()),
+            base_url: config.selection.base_url,
         }
     }
 
@@ -126,6 +116,7 @@ impl ModelHandle {
             // mixed-model council from dropping a worker over a sampling param.
             max_tokens: Some(AGENT_MAX_TOKENS),
             api_key: self.api_key.clone(),
+            auth: self.auth,
             base_url: Some(self.base_url.clone()),
             ..Default::default()
         };
@@ -248,6 +239,43 @@ mod tests {
         assert_eq!(deep.model_id(), kimi.model_id());
         assert_ne!(deep.correlation_group(), kimi.correlation_group());
         assert_eq!(kimi.correlation_group(), "kimi:deepseek-v4-flash");
+    }
+
+    #[test]
+    fn a_seat_speaks_the_wire_of_its_provider() {
+        for (provider, model, api) in [
+            (
+                ProviderId::Anthropic,
+                "claude-haiku-5-5",
+                "anthropic-messages",
+            ),
+            (
+                ProviderId::ClaudeCode,
+                "claude-haiku-5-5",
+                "anthropic-messages",
+            ),
+            (ProviderId::Google, "gemini-9-flash", "google-generative-ai"),
+            (ProviderId::OpenAi, "gpt-6-luna", "openai-responses"),
+            (
+                ProviderId::DeepSeek,
+                "deepseek-v4-flash",
+                "openai-completions",
+            ),
+        ] {
+            let handle = ModelHandle::from_provider_config("seat", config(provider, model, None));
+            assert_eq!(handle.model.api, api, "{model}");
+        }
+    }
+
+    /// The token of a Claude login goes out as a bearer token, not as an API key.
+    #[test]
+    fn a_login_authenticates_as_a_bearer_token() {
+        let mut claude = config(ProviderId::ClaudeCode, "claude-haiku-5-5", Some("token"));
+        let as_key = ModelHandle::from_provider_config("seat", claude.clone());
+        assert_eq!(as_key.auth, AuthMethod::ApiKey);
+        claude.credential.as_mut().unwrap().kind = CredentialKind::OAuthBearer;
+        let as_login = ModelHandle::from_provider_config("seat", claude);
+        assert_eq!(as_login.auth, AuthMethod::Bearer);
     }
 
     #[test]

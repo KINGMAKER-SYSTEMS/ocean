@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use ocean_protocol::error::AccountLimit;
 use ocean_protocol::types::AuthMethod;
 use ocean_protocol::{AssistantMessageEventStream, Context, FailureClass, Model, StreamOptions};
-use ocean_providers::{CredentialKind, ProviderAccount};
+use ocean_providers::ProviderAccount;
 use ocean_runtime::types::AgentEvent;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::WeakUnboundedSender;
@@ -227,10 +227,7 @@ impl AccountPoolProvider {
                 label: account.label,
                 secret: account.credential.secret.expose().to_owned(),
                 fingerprint: Sha256::digest(account.credential.secret.expose()).into(),
-                auth: match account.credential.kind {
-                    CredentialKind::OAuthBearer => AuthMethod::Bearer,
-                    CredentialKind::ApiKey => AuthMethod::ApiKey,
-                },
+                auth: AuthMethod::of(Some(&account.credential)),
                 account_id: account.account_id,
             })
             .collect();
@@ -510,7 +507,7 @@ pub(crate) mod test_stub {
 mod tests {
     use super::*;
     use ocean_protocol::Provider as _;
-    use ocean_providers::{CredentialSource, ResolvedCredential, SecretString};
+    use ocean_providers::{CredentialKind, CredentialSource, ResolvedCredential, SecretString};
     use std::sync::Arc;
 
     fn account(label: &str, token: &str) -> ProviderAccount {
@@ -527,15 +524,8 @@ mod tests {
 
     fn model() -> Model {
         Model {
-            id: "gpt-test".into(),
-            name: "gpt-test".into(),
-            api: "openai-codex-responses".into(),
-            provider: "openai-codex".into(),
             base_url: "http://127.0.0.1:9".into(),
-            reasoning: false,
-            supports_images: false,
-            context_window: 1000,
-            max_tokens: 100,
+            ..Model::codex("gpt-test", 1000, 100)
         }
     }
 

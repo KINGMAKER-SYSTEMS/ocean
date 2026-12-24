@@ -203,6 +203,7 @@ pub struct HubStreamRequest {
     pub model_id: String,
     pub api: String,
     pub base_url: String,
+    /// Whether the model thinks. A hub refuses a request without it.
     pub reasoning: bool,
     pub supports_images: bool,
     pub context_window: u32,
@@ -242,7 +243,7 @@ impl HubStreamRequest {
                 .base_url
                 .clone()
                 .unwrap_or_else(|| model.base_url.clone()),
-            reasoning: model.reasoning,
+            reasoning: !model.thinking.is_empty(),
             supports_images: model.supports_images,
             context_window: model.context_window,
             max_tokens: model.max_tokens,
@@ -297,15 +298,8 @@ mod tests {
 
     fn model(base_url: String) -> Model {
         Model {
-            id: "kimi-k3".into(),
-            name: "Kimi K3".into(),
             api: "ocean-hub".into(),
-            provider: "kimi".into(),
-            base_url,
-            reasoning: true,
-            supports_images: false,
-            context_window: 262_144,
-            max_tokens: 32_768,
+            ..Model::openai_compat("kimi", "kimi-k3", base_url, 262_144, 32_768)
         }
     }
 
@@ -654,17 +648,7 @@ mod tests {
 
     #[test]
     fn hub_request_excludes_local_transport_and_secret_fields() {
-        let model = Model {
-            id: "kimi-k3".into(),
-            name: "Kimi K3".into(),
-            api: "ocean-hub".into(),
-            provider: "kimi".into(),
-            base_url: "https://hub.example".into(),
-            reasoning: true,
-            supports_images: false,
-            context_window: 262_144,
-            max_tokens: 32_768,
-        };
+        let model = model("https://hub.example".into());
         let options = StreamOptions {
             api_key: Some("secret".into()),
             native_cli_authorized: true,

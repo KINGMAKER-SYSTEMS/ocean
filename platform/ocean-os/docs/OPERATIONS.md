@@ -107,6 +107,17 @@ Your own network means this machine, a private, link-local or tailnet address,
 a host name without a dot, and a name that ends in `.localhost`, `.local`,
 `.lan`, `.internal`, `.home.arpa` or `.ts.net`.
 
+### Models that Ocean does not know
+
+Ocean has a table with the context window, reply length, thinking levels, picture
+and cache support and price of every hosted model that it knows by name. Another
+id is sent as written and counts as a newer model of its provider. Where the
+provider's own model list is free to read, Ocean asks it about such a model: with
+an Anthropic or Gemini API key, at DeepSeek and Kimi, and on an OpenAI-compatible
+gateway such as OpenRouter. The question goes to the address of the route with its
+key, at most once an hour while it gets an answer. Where a gateway's list does not
+state the window, name it yourself in `OCEAN_LOCAL_CONTEXT_WINDOWS`.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.

@@ -43,10 +43,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
-    client::{
-        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError,
-        TurnSubmitError,
-    },
+    client::{DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
@@ -7070,8 +7067,13 @@ impl App {
             .or(self.models_load_notice.as_ref())
             .cloned()
             .unwrap_or_else(|| {
+                let facts = self
+                    .models_entries
+                    .get(self.models_sel)
+                    .map(model_facts)
+                    .unwrap_or_default();
                 format!(
-                    " thinking: {}  ·  l load",
+                    "{facts} thinking: {}  ·  l load",
                     thinking_label(self.staged_model_thinking())
                 )
             });
@@ -9206,6 +9208,29 @@ fn local_model_status(local: &LocalState) -> Vec<Span<'static>> {
     spans
 }
 
+/// The footer line about the highlighted model: its context window, which the row
+/// of a local one states already, and the price. A plan does not bill by token, but
+/// there too the API's price tells what a model takes out of it.
+fn model_facts(entry: &ModelEntry) -> String {
+    let context = entry.facts.as_ref().map(|facts| {
+        let window = compact_tokens(facts.context_window, TokenUnits::Decimal);
+        format!("{window} context")
+    });
+    let hosted = entry.facts.as_ref().and_then(|facts| facts.price.as_ref());
+    let listed = entry.local.as_ref().and_then(|local| local.price.as_ref());
+    let price = hosted.or(listed).map(|price| {
+        format!(
+            "API price ${:.2} in, ${:.2} out per 1M tokens",
+            price.input, price.output
+        )
+    });
+    let facts: Vec<_> = context.into_iter().chain(price).collect();
+    if facts.is_empty() {
+        return String::new();
+    }
+    format!(" {}\n", facts.join(" · "))
+}
+
 fn local_model_rank(entry: &ModelEntry) -> u8 {
     match &entry.local {
         Some(local)
@@ -9235,16 +9260,7 @@ fn order_models(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
 
 /// Footer label for the per-turn thinking level (`None` = daemon default).
 fn thinking_label(t: Option<ThinkingLevel>) -> &'static str {
-    match t {
-        None => "default",
-        Some(ThinkingLevel::Off) => "off",
-        Some(ThinkingLevel::Minimal) => "minimal",
-        Some(ThinkingLevel::Low) => "low",
-        Some(ThinkingLevel::Medium) => "medium",
-        Some(ThinkingLevel::High) => "high",
-        Some(ThinkingLevel::Xhigh) => "xhigh",
-        Some(ThinkingLevel::Max) => "max",
-    }
+    t.map_or("default", ThinkingLevel::as_str)
 }
 
 /// Cycle the thinking level through the effort levels the daemon's catalog
@@ -9263,7 +9279,7 @@ fn cycle_thinking(
         .chain(
             allowed
                 .iter()
-                .filter_map(|l| catalog_thinking_level(l))
+                .filter_map(|name| ThinkingLevel::from_name(name))
                 .map(Some),
         )
         .collect();
@@ -9667,6 +9683,7 @@ mod tests {
             tier: None,
             group: String::new(),
             local: None,
+            facts: None,
             effort_levels: Vec::new(),
         }
     }
@@ -9740,6 +9757,7 @@ mod tests {
                 size_bytes: None,
                 expires_at: None,
                 endpoint: None,
+                price: None,
             });
             assert_eq!(
                 local_model_rank(&entry),
@@ -10796,6 +10814,7 @@ mod tests {
             tier: None,
             group: String::new(),
             local: None,
+            facts: None,
             effort_levels: Vec::new(),
         }
     }
@@ -10988,6 +11007,40 @@ mod tests {
         assert!(cells
             .iter()
             .any(|c| c.symbol() == "○" && c.fg == theme::COMMENT));
+    }
+
+    #[test]
+    fn models_picker_footer_tells_the_facts_of_the_highlighted_model() {
+        let mut app = offline_app();
+        app.models_open = true;
+        app.models_entries = serde_json::from_value(serde_json::json!([
+            {"id": "a/priced", "provider": "a", "label": "Priced",
+             "facts": {"context_window": 1_000_000, "max_output_tokens": 128_000,
+                       "price": {"input": 0.1, "cached_input": 0.01, "output": 50.0}}},
+            {"id": "a/unpriced", "provider": "a", "label": "Unpriced",
+             "facts": {"context_window": 272_000, "price": null}},
+            {"id": "openai-compatible/m", "provider": "openai-compatible", "label": "Gateway",
+             "local": {"context_window": 131_072, "price": {"input": 0.15, "output": 0.6}}},
+            {"id": "a/older-daemon", "provider": "a", "label": "Older daemon"}
+        ]))
+        .unwrap();
+        for (index, line) in [
+            "1.0m context · API price $0.10 in, $50.00 out per 1M tokens",
+            "272k context",
+            "API price $0.15 in, $0.60 out per 1M tokens",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.models_sel = index;
+            let screen = render_app_to_string(&mut app, 100, 40);
+            assert!(screen.contains(line), "{screen}");
+            for fact in ["context", "API price"] {
+                assert_eq!(screen.contains(fact), line.contains(fact), "{screen}");
+            }
+            assert!(screen.contains("thinking: default"), "{screen}");
+        }
     }
 
     fn models_preload_fixture() -> App {
@@ -11201,25 +11254,10 @@ mod tests {
         app.models_open = true;
         app.models_entries = vec![
             ModelEntry {
-                id: "kimi-k3".into(),
-                provider: "kimi".into(),
-                label: "Kimi K3".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
                 effort_levels: vec!["max".into()],
+                ..entry("kimi-k3", "kimi", true)
             },
-            ModelEntry {
-                id: "glm-4.6".into(),
-                provider: "zhipu".into(),
-                label: "GLM 4.6".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
-                effort_levels: vec![],
-            },
+            entry("glm-4.6", "zhipu", true),
         ];
         app.models_sel = 0;
         // Highlighting K3: only default ↔ max.
@@ -11259,23 +11297,10 @@ mod tests {
         app.thinking_override = Some(ThinkingLevel::High); // valid for active DeepSeek
         app.models_entries = vec![
             ModelEntry {
-                id: "deepseek-v4-pro".into(),
-                provider: "deepseek".into(),
-                label: "DeepSeek V4 Pro".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
+                ..entry("deepseek-v4-pro", "deepseek", true)
             },
             ModelEntry {
-                id: "gpt-5.6-sol".into(),
-                provider: "openai".into(),
-                label: "GPT-5.6 Sol".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -11284,6 +11309,7 @@ mod tests {
                     "xhigh".into(),
                     "max".into(),
                 ],
+                ..entry("gpt-5.6-sol", "openai", true)
             },
         ];
 
@@ -11326,16 +11352,7 @@ mod tests {
     fn models_picker_footer_matches_the_effective_effort_on_apply() {
         let mut app = offline_app();
         app.models_open = true;
-        app.models_entries = vec![ModelEntry {
-            id: "glm-4.6".into(),
-            provider: "zhipu".into(),
-            label: "GLM 4.6".into(),
-            ready: true,
-            tier: None,
-            group: String::new(),
-            local: None,
-            effort_levels: vec![],
-        }];
+        app.models_entries = vec![entry("glm-4.6", "zhipu", true)];
         app.thinking_override = Some(ThinkingLevel::High);
         app.models_thinking_override = Some(Some(ThinkingLevel::High));
 
@@ -11352,23 +11369,10 @@ mod tests {
         let mut app = offline_app();
         app.models_entries = vec![
             ModelEntry {
-                id: "deepseek-v4-pro".into(),
-                provider: "deepseek".into(),
-                label: "DeepSeek V4 Pro".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
+                ..entry("deepseek-v4-pro", "deepseek", true)
             },
             ModelEntry {
-                id: "gpt-5.6-sol".into(),
-                provider: "openai".into(),
-                label: "GPT-5.6 Sol".into(),
-                ready: true,
-                tier: None,
-                group: String::new(),
-                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -11377,6 +11381,7 @@ mod tests {
                     "xhigh".into(),
                     "max".into(),
                 ],
+                ..entry("gpt-5.6-sol", "openai", true)
             },
         ];
         app.thinking_override = Some(ThinkingLevel::Medium);

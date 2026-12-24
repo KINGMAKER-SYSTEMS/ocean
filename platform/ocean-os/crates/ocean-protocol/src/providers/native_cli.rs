@@ -7,6 +7,7 @@
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
 use crate::{types::*, AssistantMessageEventStream, Error, Result};
+use ocean_providers::split_antigravity_effort;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -689,30 +690,19 @@ fn antigravity_quota_spent(text: &str) -> String {
 /// listed suffix for the picked one. Levels `agy` has no suffix for (`off`,
 /// `minimal`, `max`) and ids without an effort suffix run as listed.
 fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> String {
-    const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-    let wanted = match level {
-        Some(ThinkingLevel::Low) => "low",
-        Some(ThinkingLevel::Medium) => "medium",
-        Some(ThinkingLevel::High) => "high",
-        Some(ThinkingLevel::Xhigh) => "xhigh",
-        _ => return id.to_owned(),
-    };
-    EFFORTS
-        .iter()
-        .find_map(|effort| {
-            id.strip_suffix(effort)
-                .and_then(|base| base.strip_suffix('-'))
-        })
-        .map_or_else(|| id.to_owned(), |base| format!("{base}-{wanted}"))
+    use ThinkingLevel::{High, Low, Medium, Xhigh};
+    match (split_antigravity_effort(id), level) {
+        (Some((model, _)), Some(level @ (Low | Medium | High | Xhigh))) => {
+            format!("{model}-{}", level.as_str())
+        }
+        _ => id.to_owned(),
+    }
 }
 
-/// The effort `grok` runs with, `None` for the CLI's own default. It refuses a
-/// level a model does not list, so a model without documented levels gets none.
-fn grok_effort(id: &str, level: Option<ThinkingLevel>) -> Option<&'static str> {
-    let documented = matches!(id, "grok-4.7" | "grok-4.6" | "grok-4.5");
-    level
-        .filter(|_| documented)
-        .map(|level| super::openai::xai_effort(id, level))
+/// The effort that a CLI's own option takes, `None` for its default. It refuses
+/// a level that the model does not list.
+fn effort_option(model: &Model, options: &StreamOptions) -> Option<&'static str> {
+    super::thinking_level(model, options).map(ThinkingLevel::as_str)
 }
 
 /// Bounded stderr head. The drain task fills it as bytes arrive, so a diagnostic
@@ -844,10 +834,7 @@ fn stream_with_executable(
     } else {
         model.id.clone()
     };
-    let effort = match model.provider.as_str() {
-        "grok" => grok_effort(&model.id, options.reasoning),
-        _ => None,
-    };
+    let effort = effort_option(model, options);
     let args = args(&model.provider, &model_id, effort, cwd, prompt_path)?;
     cmd.args(args)
         .current_dir(cwd)
@@ -1003,7 +990,9 @@ mod tests {
             antigravity_model_for_effort("gemini-4-neon-high", Some(L::Max)),
             "gemini-4-neon-high"
         );
-        assert_eq!(antigravity_model_for_effort("auto", Some(L::Low)), "auto");
+        for id in ["auto", "gemini-9-max", "high"] {
+            assert_eq!(antigravity_model_for_effort(id, Some(L::Low)), id);
+        }
     }
 
     #[test]
@@ -1121,14 +1110,19 @@ mod tests {
             ("auto", Some(High), None),
             ("grok-4.7-build-fast", Some(High), None),
         ] {
-            assert_eq!(grok_effort(id, level), expected, "{id} {level:?}");
+            let model = Model::openai_compat("grok", id, "", 1, 1);
+            let options = StreamOptions {
+                reasoning: level,
+                ..Default::default()
+            };
+            assert_eq!(effort_option(&model, &options), expected, "{id} {level:?}");
         }
     }
 
     #[test]
     fn every_offered_effort_changes_the_command() {
         super::super::assert_offered_efforts_differ(&["grok"], |model, _, options| {
-            serde_json::json!(grok_effort(&model.id, options.reasoning))
+            serde_json::json!(effort_option(model, options))
         });
     }
 

@@ -9,6 +9,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
+- `src/models.rs` owns the table of model names and facts, and
+  `src/model_list.rs` the reading of a provider's own model list.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
 - `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
   It fingerprints credentials with SHA-256 and uses auth-file custody for
@@ -109,9 +111,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   The same holds for an `openai-compatible` server on the operator's own
   network (`own_network_url`): a loopback, private, link-local or tailnet
   address, a host name without a dot, or a name under `.localhost`, `.local`,
-  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `ocean-protocol` keeps the
-  same rule for the first-token wait, the context probe and printed tool calls.
-  Its `local_route` test holds the two copies together.
+  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `is_local_route` is the one
+  test for it: `ocean-protocol` uses it for the first-token wait, the context
+  probe and printed tool calls, and `ocean-runtime` for its trim.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
   routes to integer context budgets above their reserved output. Missing or invalid
@@ -130,23 +132,43 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   served tags keep their original qualified selection ids.
 - Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
   spellings without treating model names or size segments as quantizations.
-- `NAMED_MODELS` is the only list of hosted models known by name. The menu, the
-  resolver, session pins and fallbacks all read it, and names match whatever
-  their case and whether they are written with spaces, dots, dashes or
-  underscores. When a provider retires a model, move its id into the aliases of
-  the model that the provider names as its successor, so sessions and settings
-  that hold it keep running. A model that only leaves the menu loses its label
-  and stays in the table. An id that is not in the table goes to its provider as
-  written, except on xAI, whose list is complete, and on Kimi Code, which
-  answers a wrong id with an older model instead of an error.
-- `model_limits` holds every context window and reply length. Take them from the
-  provider's own model page. The reply length is what the provider grants when a
+- `NAMED_MODELS` in `src/models.rs` is the only list of hosted models known by
+  name, and `model_facts` the only answer to what a model can do: context window,
+  reply length, thinking levels, pictures, prompt caching and price. The menu, the
+  resolver, session pins, fallbacks, the encoders in `ocean-protocol` and the
+  daemon's picker read it, so a new model is one new row. Do not add a test on a
+  model id anywhere else for one of these facts.
+- Names match whatever their case and whether they are written with spaces, dots,
+  dashes or underscores, and an id with a release date
+  (`claude-haiku-4-5-20251001`) has the facts of the model without it. When a
+  provider retires a model, move its id into the aliases of the model that the
+  provider names as its successor, so sessions and settings that hold it keep
+  running. A model that only leaves the menu loses its label and stays in the
+  table. An id that is not in the table goes to its provider as written, except on
+  xAI, whose list is complete, and on Kimi Code, which answers a wrong id with an
+  older model instead of an error.
+- An id without a row counts as a newer model than this build: it gets what the
+  newest models of its provider share, and no price. Where the provider's own list
+  is free to read, that list goes over it: `ListedModel::read` understands the
+  entries of the Claude, Gemini, DeepSeek and Kimi APIs, OpenRouter, Vercel's AI
+  Gateway, Groq, Mistral, vLLM, llama.cpp and the Codex CLI. `ocean-protocol`
+  asks for a turn, and the daemon's discovery for the picker.
+- Take every fact of a row from the provider's own page, whose address stands at
+  its provider in the table. The reply length is what the provider grants when a
   request names none, not its ceiling: the agent loop keeps that much of the
-  window free.
-- `model_takes_images` names the Chat Completions models that take pictures, also
-  from the provider's own page. Any other model gets a text note in the place of
-  a picture. A wrong yes is the worse mistake: the model then refuses every later
-  request of the chat.
+  window free. A wrong yes on pictures is the worse mistake, because the model then
+  refuses every later request of the chat; one that takes none gets a text note
+  instead.
+- `ModelFacts::thinking` lists a level only when choosing it changes the request.
+  `off` is there only where the model can stop thinking, and an empty list means
+  that a request cannot steer it (Kimi K2.6, K2.7 Code Highspeed, GPT-4o), which
+  clients render as no effort control. `ThinkingLevels::nearest` picks the level to
+  request when the chosen one is missing. Change a row together with the encoder:
+  `cargo test --locked -p ocean-protocol --lib every_offered_effort` builds a
+  request for each level and requires them all to differ.
+- `Price` is the API's list price in US dollars per million tokens, also on a plan,
+  which does not bill by token. No known price is `None`, never zero.
+  `every_named_model_has_a_price_unless_there_is_none` names the rows without one.
 - A blank operator setting (`OCEAN_PROVIDER`, a base URL) counts as unset.
 - Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K3.2 Flash, K2.8 Preview
   and K2.7 Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1
@@ -159,7 +181,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   or charges the account for it. The older ids still run by name, for an
   operator who sets `OCEAN_GLM_BASE_URL` to the metered API.
 - Preserve forward model/catalog routes and feature credential isolation.
-- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug that `NAMED_MODELS` does not hold is added with its cleaned display name, hidden entries included; its context window is `context_window`, and its effort list is what Ocean can send, narrowed to `supported_reasoning_levels`. Named ids keep their own limits and efforts. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
+- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug that `NAMED_MODELS` does not hold is added with its cleaned display name, hidden entries included. Its `context_window` and `supported_reasoning_levels` are the model's facts, for the picker and for the request. Named ids keep their row. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
 - A Codex plan gives GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra a 500K window
   and every other model 272K, with 128K for the reply. The same models have
   1,050,000 on the OpenAI API.
@@ -208,13 +230,6 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   selections override ambient `OCEAN_PROVIDER`; bare ids retain prior routing.
   `catalog_model` validates membership without credentials. Readiness is resolved
   per auth route and never inherits a global provider pin.
-- `model_effort_levels` lists a level only when choosing it changes the request
-  the encoder builds. Levels the encoder folds into another are omitted, `off`
-  appears only where thinking can be turned off, and a route whose encoder
-  sends no effort parameter (Kimi K2.6, K2.7 Code Highspeed, GPT-4o) has an
-  empty list, which clients render as no effort control. Change it with the
-  encoder: `cargo test --locked -p ocean-protocol --lib every_offered_effort`
-  builds a request for each listed level and requires them all to differ.
 - Readiness catalog responses include additive model-specific `effort_levels`.
 - Every public catalog id resolves back to the same wire id and provider.
 - The xAI chat catalog exposes `xai/<wire-id>` in both picker lists so bare

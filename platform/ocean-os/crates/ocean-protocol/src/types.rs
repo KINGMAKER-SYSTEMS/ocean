@@ -1,18 +1,10 @@
+use ocean_providers::{
+    mesh_wire_model, model_facts, openai_uses_responses, CredentialKind, ListedModel, ModelFacts,
+    ModelSelection, ProviderId, ResolvedCredential,
+};
+pub use ocean_providers::{PromptCache, ThinkingLevel, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    #[default]
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -235,6 +227,16 @@ pub enum AuthMethod {
     Bearer,
 }
 
+impl AuthMethod {
+    /// How `credential` is presented; without one, the way an API key is.
+    pub fn of(credential: Option<&ResolvedCredential>) -> Self {
+        match credential.map(|credential| &credential.kind) {
+            Some(CredentialKind::OAuthBearer) => Self::Bearer,
+            Some(CredentialKind::ApiKey) | None => Self::ApiKey,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
     /// Native CLI execution is disabled unless the agent checked an explicit
@@ -295,11 +297,12 @@ pub struct Model {
     pub api: String,
     pub provider: String,
     pub base_url: String,
-    pub reasoning: bool,
+    pub thinking: ThinkingLevels,
     /// Whether the model takes pictures. When false the encoders send a short
     /// note in the place of each one: a model that takes none answers 400, and
     /// would do so for every later request of the same chat (OCEAN-386).
     pub supports_images: bool,
+    pub cache: PromptCache,
     pub context_window: u32,
     pub max_tokens: u32,
 }
@@ -328,6 +331,93 @@ impl Model {
             && self.base_url.trim_end_matches('/') == "https://api.moonshot.ai/v1"
     }
 
+    /// A model on the wire of `api`, with what `ocean-providers` knows about it.
+    fn new(
+        api: &str,
+        provider: impl Into<String>,
+        id: impl Into<String>,
+        base_url: impl Into<String>,
+        context_window: u32,
+        max_tokens: u32,
+    ) -> Self {
+        let (provider, id) = (provider.into(), id.into());
+        let facts = model_facts(&provider, &id);
+        Self {
+            name: id.clone(),
+            id,
+            api: api.into(),
+            provider,
+            base_url: base_url.into(),
+            thinking: facts.thinking,
+            supports_images: facts.images,
+            cache: facts.cache,
+            context_window,
+            max_tokens,
+        }
+    }
+
+    /// The model that a route selects, on the wire that its provider speaks.
+    pub fn from_selection(selection: &ModelSelection) -> Self {
+        let provider = selection.provider.as_str();
+        let id = selection.model.as_str();
+        let base_url = selection.base_url.as_str();
+        let (window, reply) = (selection.context_window, selection.max_output_tokens);
+        let model = match selection.provider {
+            ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
+                Self::new("native-cli", provider, id, base_url, window, reply)
+            }
+            ProviderId::OpenAiCodex => Self::codex(id, window, reply),
+            // A ChatGPT plan speaks as OpenAI but has models of its own.
+            ProviderId::OpenAiChatGpt => Self {
+                provider: "openai".into(),
+                ..Self::new("openai-responses", provider, id, base_url, window, reply)
+            },
+            ProviderId::OpenAi if openai_uses_responses(id) => {
+                Self::openai_responses(id, base_url, window, reply)
+            }
+            ProviderId::KimiCoding => Self::kimi_coding(id, base_url, window, reply),
+            ProviderId::Anthropic | ProviderId::ClaudeCode => Self::claude(id, window, reply),
+            ProviderId::Google => Self::gemini(id, window, reply),
+            // The selection keeps `@<peer>` in its model id; the peer is sent the
+            // model's own name.
+            ProviderId::Mesh => {
+                Self::openai_compat(provider, mesh_wire_model(id), base_url, window, reply)
+            }
+            ProviderId::DeepSeek
+            | ProviderId::Fake
+            | ProviderId::Glm
+            | ProviderId::Kimi
+            | ProviderId::LlamaCpp
+            | ProviderId::MiniMax
+            | ProviderId::Ollama
+            | ProviderId::OpenAi
+            | ProviderId::OpenAiCompatible
+            | ProviderId::Xai => Self::openai_compat(provider, id, base_url, window, reply),
+        };
+        Self {
+            base_url: base_url.into(),
+            ..model
+        }
+    }
+
+    /// Put what the route's own server lists about this model in the place of
+    /// what Ocean assumed.
+    pub fn apply(&mut self, listed: &ListedModel) {
+        let facts = ModelFacts {
+            context_window: self.context_window,
+            max_output_tokens: self.max_tokens,
+            thinking: self.thinking,
+            images: self.supports_images,
+            cache: self.cache,
+            price: None,
+        }
+        .listed_as(listed);
+        self.context_window = facts.context_window;
+        self.max_tokens = facts.max_output_tokens;
+        self.thinking = facts.thinking;
+        self.supports_images = facts.images;
+    }
+
     /// A model of the Kimi Code plan, spoken over the Anthropic Messages wire at
     /// api.kimi.com/coding. It reuses Ocean's Claude request/stream/thinking
     /// handling; auth is x-api-key with the subscription key (TASK-19).
@@ -337,27 +427,15 @@ impl Model {
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        Self {
-            provider: "kimi-coding".into(),
-            base_url: base_url.into(),
-            ..Self::claude(id, context_window, max_tokens)
-        }
+        let api = "anthropic-messages";
+        Self::new(api, "kimi-coding", id, base_url, context_window, max_tokens)
     }
 
     /// A Claude model on the Messages API.
     pub fn claude(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            base_url: "https://api.anthropic.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window,
-            max_tokens,
-        }
+        let base_url = "https://api.anthropic.com";
+        let api = "anthropic-messages";
+        Self::new(api, "anthropic", id, base_url, context_window, max_tokens)
     }
 
     pub fn anthropic_claude_sonnet_4_6() -> Self {
@@ -365,34 +443,15 @@ impl Model {
     }
 
     pub fn openai_gpt_4o_mini() -> Self {
-        Self {
-            id: "gpt-4o-mini".into(),
-            name: "GPT-4o mini".into(),
-            api: "openai-completions".into(),
-            provider: "openai".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            reasoning: false,
-            supports_images: true,
-            context_window: 128_000,
-            max_tokens: 16_384,
-        }
+        let base_url = "https://api.openai.com/v1";
+        Self::openai_compat("openai", "gpt-4o-mini", base_url, 128_000, 16_384)
     }
 
-    /// Any current Gemini id on the v1beta generativelanguage surface. All of
-    /// them think.
+    /// Any Gemini id on the v1beta generativelanguage surface.
     pub fn gemini(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "google-generative-ai".into(),
-            provider: "google".into(),
-            base_url: "https://generativelanguage.googleapis.com".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window,
-            max_tokens,
-        }
+        let base_url = "https://generativelanguage.googleapis.com";
+        let api = "google-generative-ai";
+        Self::new(api, "google", id, base_url, context_window, max_tokens)
     }
 
     /// Official OpenAI Responses API authenticated by an API key.
@@ -402,35 +461,23 @@ impl Model {
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "openai-responses".into(),
-            provider: "openai".into(),
-            base_url: base_url.into(),
-            reasoning: true,
-            supports_images: true,
-            context_window,
-            max_tokens,
-        }
+        let api = "openai-responses";
+        Self::new(api, "openai", id, base_url, context_window, max_tokens)
     }
 
     /// Codex (Responses API) over a ChatGPT/Codex OAuth subscription token.
     /// Used for the GPT models that run without an API key.
     pub fn codex(id: impl Into<String>, context_window: u32, max_tokens: u32) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
+        let base_url = "https://chatgpt.com/backend-api/codex";
+        let api = "codex-responses";
+        Self::new(
+            api,
+            "openai-codex",
             id,
-            api: "codex-responses".into(),
-            provider: "openai-codex".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            reasoning: true,
-            supports_images: true,
+            base_url,
             context_window,
             max_tokens,
-        }
+        )
     }
 
     /// OpenAI-compatible passthrough: any provider whose API matches OpenAI Chat
@@ -444,19 +491,8 @@ impl Model {
         context_window: u32,
         max_tokens: u32,
     ) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            api: "openai-completions".into(),
-            provider: provider.into(),
-            base_url: base_url.into(),
-            reasoning: false,
-            // A caller that knows the model takes pictures sets this.
-            supports_images: false,
-            context_window,
-            max_tokens,
-        }
+        let api = "openai-completions";
+        Self::new(api, provider, id, base_url, context_window, max_tokens)
     }
 }
 
@@ -564,14 +600,7 @@ mod tests {
         ] {
             let model = Model {
                 api: api.into(),
-                provider: provider.into(),
-                id: id.into(),
-                name: String::new(),
-                base_url: String::new(),
-                reasoning: false,
-                supports_images: false,
-                context_window: 0,
-                max_tokens: 0,
+                ..Model::openai_compat(provider, id, "", 0, 0)
             };
             assert_eq!(
                 model.supports_dynamic_tools_via_hub(),
@@ -579,6 +608,193 @@ mod tests {
                 "{api}/{provider}/{id}"
             );
         }
+    }
+
+    /// The selection of `spec`, with an address and limits that are only its own.
+    fn selection(spec: &str) -> ModelSelection {
+        let env = ocean_providers::ProviderEnv {
+            vars: [
+                ("OCEAN_MODEL", spec),
+                ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("OCEAN_MESH_PEERS", "studio=http://127.0.0.1:9/v1"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+            ..Default::default()
+        };
+        ModelSelection {
+            base_url: "http://route.example/v1".into(),
+            context_window: 456,
+            max_output_tokens: 78,
+            ..ocean_providers::resolve_model_selection(&env).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_route_speaks_the_wire_of_its_provider() {
+        const CHAT: &str = "openai-completions";
+        const RESPONSES: &str = "openai-responses";
+        const MESSAGES: &str = "anthropic-messages";
+        const NATIVE: &str = "native-cli";
+        for (spec, api, provider, id) in [
+            (
+                "anthropic/claude-opus-5-6",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-5-6",
+            ),
+            (
+                "claude-code/claude-haiku-5-5",
+                MESSAGES,
+                "anthropic",
+                "claude-haiku-5-5",
+            ),
+            // A model that is newer than this build.
+            (
+                "anthropic/claude-opus-7",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-7",
+            ),
+            // Sessions still hold these older names, which the API does not know.
+            (
+                "claude-code-fable-5",
+                MESSAGES,
+                "anthropic",
+                "claude-fable-5",
+            ),
+            (
+                "claude-code/claude-code-opus-5",
+                MESSAGES,
+                "anthropic",
+                "claude-opus-5",
+            ),
+            ("kimi-coding/k3.1-pro", MESSAGES, "kimi-coding", "k3.1-pro"),
+            (
+                "google/gemini-4-neon",
+                "google-generative-ai",
+                "google",
+                "gemini-4-neon",
+            ),
+            (
+                "openai-codex/gpt-6.2-sol",
+                "codex-responses",
+                "openai-codex",
+                "gpt-6.2-sol",
+            ),
+            (
+                "openai-chatgpt/gpt-6.2-sol",
+                RESPONSES,
+                "openai",
+                "gpt-6.2-sol",
+            ),
+            ("openai/gpt-5.5", RESPONSES, "openai", "gpt-5.5"),
+            ("openai/gpt-4o", CHAT, "openai", "gpt-4o"),
+            (
+                "deepseek/deepseek-flash",
+                CHAT,
+                "deepseek",
+                "deepseek-flash",
+            ),
+            ("glm/glm-4.6", CHAT, "glm", "glm-4.6"),
+            ("kimi/kimi-k3", CHAT, "kimi", "kimi-k3"),
+            ("minimax/MiniMax-M4", CHAT, "minimax", "MiniMax-M4"),
+            ("xai/grok-4.7", CHAT, "xai", "grok-4.7"),
+            ("ollama/qwen4:35b", CHAT, "ollama", "qwen4:35b"),
+            ("llama-cpp/model", CHAT, "llama-cpp", "model"),
+            ("mesh/qwen4:35b@studio", CHAT, "mesh", "qwen4:35b"),
+            (
+                "openai-compatible/vendor/model",
+                CHAT,
+                "openai-compatible",
+                "vendor/model",
+            ),
+            ("fake-ok", CHAT, "fake", "fake-ok"),
+            ("grok/grok-4.6", NATIVE, "grok", "grok-4.6"),
+            ("cursor/auto", NATIVE, "cursor", "auto"),
+            ("antigravity", NATIVE, "antigravity", "auto"),
+            (
+                "antigravity/gemini-4-hydrogen-medium",
+                NATIVE,
+                "antigravity",
+                "gemini-4-hydrogen-medium",
+            ),
+        ] {
+            let model = Model::from_selection(&selection(spec));
+            assert_eq!(
+                (&*model.api, &*model.provider, &*model.id, &*model.base_url),
+                (api, provider, id, "http://route.example/v1"),
+                "{spec}"
+            );
+            assert_eq!(
+                (model.context_window, model.max_tokens),
+                (456, 78),
+                "{spec}"
+            );
+        }
+    }
+
+    /// The picker offers what the table has for a route, so the model on the wire
+    /// needs the same.
+    #[test]
+    fn a_model_has_the_facts_of_its_route() {
+        let routes = ocean_providers::model_routes();
+        let unnamed = [
+            "anthropic/claude-opus-7",
+            "openai/gpt-9",
+            "openai/gpt-next",
+            "openai-chatgpt/gpt-next",
+            "openai-codex/gpt-next",
+            "kimi/kimi-k4",
+            "ollama/qwen4:35b",
+            "mesh/qwen4:35b@studio",
+        ];
+        for spec in routes.iter().map(|route| &*route.id).chain(unnamed) {
+            let selection = selection(spec);
+            let facts = model_facts(selection.provider.as_str(), &selection.model);
+            let model = Model::from_selection(&selection);
+            assert_eq!(
+                (model.thinking, model.supports_images, model.cache),
+                (facts.thinking, facts.images, facts.cache),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_server_lists_replaces_what_ocean_assumed() {
+        let mut model = Model::from_selection(&selection("openai-compatible/vendor/model"));
+        let facts = |model: &Model| {
+            let limits = (model.context_window, model.max_tokens);
+            (limits, model.thinking, model.supports_images)
+        };
+        model.apply(&ListedModel::default());
+        assert_eq!(facts(&model), ((456, 78), ThinkingLevels::default(), false));
+        let thinking = ThinkingLevels::new(&[ThinkingLevel::Low, ThinkingLevel::High]);
+        model.apply(&ListedModel {
+            context_window: Some(32_768),
+            longest_reply: Some(50),
+            images: Some(true),
+            thinking: Some(thinking),
+            price: None,
+        });
+        assert_eq!(facts(&model), ((32_768, 50), thinking, true));
+    }
+
+    #[test]
+    fn only_a_login_is_a_bearer_token() {
+        let credential = |kind| ResolvedCredential {
+            secret: ocean_providers::SecretString::new("secret").unwrap(),
+            source: ocean_providers::CredentialSource::OceanAuthFile {
+                path: "auth.json".into(),
+            },
+            kind,
+        };
+        let login = credential(CredentialKind::OAuthBearer);
+        let key = credential(CredentialKind::ApiKey);
+        assert_eq!(AuthMethod::of(Some(&login)), AuthMethod::Bearer);
+        assert_eq!(AuthMethod::of(Some(&key)), AuthMethod::ApiKey);
+        assert_eq!(AuthMethod::of(None), AuthMethod::ApiKey);
     }
 
     #[test]
@@ -724,25 +940,6 @@ mod tests {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Off);
         assert_eq!(AuthMethod::default(), AuthMethod::ApiKey);
         assert!(now_ms() > 0);
-        let kimi_coding = Model::kimi_coding("k3-custom", "https://example.com/coding", 123, 45);
-        assert_eq!(
-            (
-                kimi_coding.id.as_str(),
-                kimi_coding.provider.as_str(),
-                kimi_coding.api.as_str(),
-                kimi_coding.base_url.as_str(),
-                kimi_coding.context_window,
-                kimi_coding.max_tokens,
-            ),
-            (
-                "k3-custom",
-                "kimi-coding",
-                "anthropic-messages",
-                "https://example.com/coding",
-                123,
-                45
-            )
-        );
         for id in ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
             let model = Model::openai_compat("kimi", id, "https://api.moonshot.ai/v1", 1, 1);
             assert!(model.supports_dynamic_tools(), "{id}");
@@ -766,79 +963,6 @@ mod tests {
             let model = Model { id, ..kimi.clone() };
             assert!(!model.supports_dynamic_tools(), "{}", model.id);
         }
-        let gemini = Model::gemini("gem-custom", 123, 45);
-        assert_eq!(
-            (
-                gemini.api.as_str(),
-                gemini.provider.as_str(),
-                gemini.id.as_str(),
-                gemini.context_window,
-                gemini.max_tokens
-            ),
-            ("google-generative-ai", "google", "gem-custom", 123, 45)
-        );
-        let codex = Model::codex("codex-custom", 456, 78);
-        assert_eq!(
-            (
-                codex.api.as_str(),
-                codex.provider.as_str(),
-                codex.id.as_str(),
-                codex.context_window,
-                codex.max_tokens
-            ),
-            ("codex-responses", "openai-codex", "codex-custom", 456, 78)
-        );
-        let compat = Model::openai_compat("vendor", "model-x", "https://example.com/v1", 789, 12);
-        assert_eq!(
-            (
-                compat.api.as_str(),
-                compat.provider.as_str(),
-                compat.id.as_str(),
-                compat.base_url.as_str(),
-                compat.context_window,
-                compat.max_tokens
-            ),
-            (
-                "openai-completions",
-                "vendor",
-                "model-x",
-                "https://example.com/v1",
-                789,
-                12
-            )
-        );
-        assert_eq!(Model::openai_gpt_4o_mini().api, "openai-completions");
-        let responses =
-            Model::openai_responses("resp-custom", "https://api.openai.com/v1", 321, 54);
-        assert_eq!(
-            (
-                responses.api.as_str(),
-                responses.provider.as_str(),
-                responses.id.as_str(),
-                responses.base_url.as_str(),
-                responses.context_window,
-                responses.max_tokens
-            ),
-            (
-                "openai-responses",
-                "openai",
-                "resp-custom",
-                "https://api.openai.com/v1",
-                321,
-                54
-            )
-        );
-        let claude = Model::claude("claude-custom", 654, 32);
-        assert_eq!(
-            (
-                claude.api.as_str(),
-                claude.provider.as_str(),
-                claude.id.as_str(),
-                claude.context_window,
-                claude.max_tokens
-            ),
-            ("anthropic-messages", "anthropic", "claude-custom", 654, 32)
-        );
         assert!(
             matches!(Message::user_text("hello"), Message::User { content, .. } if content == vec![Content::text("hello")])
         );

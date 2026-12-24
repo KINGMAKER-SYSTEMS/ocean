@@ -11,22 +11,23 @@ use async_stream::stream;
 use async_trait::async_trait;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
+use ocean_providers::undated;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::in_stream_error;
-use crate::providers::{five_step_effort, stable_session_id, three_step_effort, Provider};
+use crate::providers::{stable_session_id, thinking_level, Provider};
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
-    StopReason, StreamOptions, ThinkingLevel, Usage,
+    PromptCache, StopReason, StreamOptions, ThinkingLevel, Usage,
 };
 
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Beta flag REQUIRED on every OAuth-bearer request: Anthropic rejects
 /// `sk-ant-oat01` access tokens (Claude Code plan OAuth) unless the request
@@ -216,7 +217,7 @@ fn note_input_transformations(model: &str, transformations: &[Value]) {
 fn runs_prefix_binding_check(id: &str) -> bool {
     id.starts_with("claude-")
         && !matches!(
-            id,
+            undated(id),
             "claude-fable-5"
                 | "claude-opus-5"
                 | "claude-sonnet-5"
@@ -474,15 +475,6 @@ fn map_stop_reason(reason: &str) -> StopReason {
     }
 }
 
-/// True for the Anthropic Messages family. Prompt caching via `cache_control`
-/// breakpoints is an Anthropic-only feature, so we gate emission on the model's
-/// API string. Any non-Anthropic backend routed through this provider (none
-/// today, but the gate keeps the contract explicit and test-checkable) gets a
-/// body with no `cache_control` markers.
-fn is_anthropic_family(model: &Model) -> bool {
-    model.api == "anthropic-messages" || model.provider == "anthropic"
-}
-
 const EPHEMERAL: &str = "ephemeral";
 
 fn cache_control() -> Value {
@@ -490,7 +482,6 @@ fn cache_control() -> Value {
 }
 
 fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
-    let cache = is_anthropic_family(model);
     let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
 
     let mut body = json!({
@@ -528,57 +519,39 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
             "text": CLAUDE_CODE_SYSTEM_INSTRUCTION,
         })];
         if let Some(sp) = &context.system_prompt {
-            if cache {
-                blocks.push(json!({
-                    "type": "text",
-                    "text": sp,
-                    "cache_control": cache_control(),
-                }));
-            } else {
-                blocks.push(json!({"type": "text", "text": sp}));
-            }
-        } else if cache {
-            blocks[0]["cache_control"] = cache_control();
+            blocks.push(json!({"type": "text", "text": sp}));
         }
+        blocks.last_mut().expect("identity block")["cache_control"] = cache_control();
         body["system"] = json!(blocks);
     } else if let Some(sp) = &context.system_prompt {
-        if cache {
-            // Convert the system prompt to a single text block carrying the
-            // cache breakpoint (a bare string cannot hold cache_control).
-            body["system"] = json!([{
-                "type": "text",
-                "text": sp,
-                "cache_control": cache_control(),
-            }]);
-        } else {
-            body["system"] = json!(sp);
-        }
+        // Convert the system prompt to a single text block carrying the
+        // cache breakpoint (a bare string cannot hold cache_control).
+        body["system"] = json!([{
+            "type": "text",
+            "text": sp,
+            "cache_control": cache_control(),
+        }]);
     }
-    let kimi = model.provider == "kimi-coding";
-    if let Some(session_id) = stable_session_id(options).filter(|_| kimi) {
-        // Routes the requests of a chat to the server that holds its cached
-        // prompt.
+    let keyed = model.cache == PromptCache::Keyed;
+    if let Some(session_id) = stable_session_id(options).filter(|_| keyed) {
         body["metadata"] = json!({"user_id": session_id});
     }
-    let id = model.id.as_str();
+    let id = undated(&model.id);
+    let level = thinking_level(model, options);
     // These take a thinking budget. Every later Claude model is on adaptive
     // thinking and answers a budget or a temperature with a 400.
     let budgeted = matches!(id, "claude-haiku-4-5" | "claude-sonnet-4-6");
     if let Some(t) = options.temperature.filter(|_| budgeted) {
         body["temperature"] = json!(t);
     }
-    if kimi {
-        // An effort instead of a thinking budget, except on K2.7 Code
-        // Highspeed, which has neither. Off is the lowest: with thinking
-        // disabled the plan refuses the request or hands it to an older model.
-        if let Some(level) = options
-            .reasoning
-            .filter(|_| id != "kimi-for-coding-highspeed")
-        {
-            body["output_config"] = json!({"effort": three_step_effort(level)});
+    if model.provider == "kimi-coding" {
+        // An effort alone. With thinking disabled the plan refuses the request
+        // or hands it to an older model.
+        if let Some(level) = level {
+            body["output_config"] = json!({"effort": level.as_str()});
         }
     } else if budgeted {
-        if let Some(budget) = options.reasoning.and_then(thinking_budget) {
+        if let Some(budget) = level.and_then(thinking_budget) {
             // Anthropic requires budget_tokens >= 1024 and strictly below
             // max_tokens. Preserve the caller's output cap by shrinking the
             // thinking budget rather than raising max_tokens past that cap.
@@ -587,37 +560,27 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
             }
         }
-    } else {
+    } else if !model.thinking.is_empty() {
         // Opus 4.8/4.7 run without thinking unless asked; the rest of the
         // family thinks by default. With no level chosen each keeps its own
         // default.
         let off_by_default = matches!(id, "claude-opus-4-8" | "claude-opus-4-7");
-        // Where Off is sent as `disabled`. Opus 5 accepts it too, but with
-        // thinking disabled it can write a tool call into its visible text
-        // instead of a `tool_use` block: the turn succeeds, the tool never
-        // runs, and the text pollutes later rounds. In a tool loop Off is low
-        // effort there. Haiku 5.5 accepts `disabled` (verified live
-        // 2026-11-13); Fable 5.2 rejects it like Fable 5.1.
-        let can_disable = off_by_default || matches!(id, "claude-sonnet-5" | "claude-haiku-5-5");
-        match options.reasoning {
+        match level {
             None if off_by_default => {}
-            Some(ThinkingLevel::Off) if can_disable => {
-                body["thinking"] = json!({"type": "disabled"});
+            Some(ThinkingLevel::Off) if id == "claude-sonnet-5-5" => {
+                // `between_tools` accepts no other field.
+                body["thinking"] = json!({"type": "between_tools"});
+                body["output_config"] = json!({"effort": "low"});
             }
+            Some(ThinkingLevel::Off) => body["thinking"] = json!({"type": "disabled"}),
             level => {
-                body["thinking"] = if level == Some(ThinkingLevel::Off) && id == "claude-sonnet-5-5"
-                {
-                    // `between_tools` accepts no other field.
-                    json!({"type": "between_tools"})
-                } else {
-                    // These models stream empty thinking text unless a
-                    // summary is requested, which leaves every client's
-                    // reasoning view blank. `display` changes visibility
-                    // only; thinking is billed the same.
-                    json!({"type": "adaptive", "display": "summarized"})
-                };
+                // These models stream empty thinking text unless a summary is
+                // requested, which leaves every client's reasoning view blank.
+                // `display` changes visibility only; thinking is billed the
+                // same.
+                body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
                 if let Some(level) = level {
-                    body["output_config"] = json!({"effort": five_step_effort(level)});
+                    body["output_config"] = json!({"effort": level.as_str()});
                 }
             }
         }
@@ -636,7 +599,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
                 });
                 // Breakpoint on the last tool caches the whole tool-definition
                 // prefix (tools are read before system/messages).
-                if cache && i == last {
+                if i == last {
                     v["cache_control"] = cache_control();
                 }
                 v
@@ -661,7 +624,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     // repeats it, so a marker would only bill it at the cache-write price.
     let one_shot =
         options.session_id.is_none() && body["messages"].as_array().is_some_and(|m| m.len() == 1);
-    if cache && !one_shot {
+    if !one_shot {
         let newest_cacheable = body["messages"]
             .as_array_mut()
             .into_iter()
@@ -1177,19 +1140,6 @@ mod tests {
         Model::anthropic_claude_sonnet_4_6()
     }
 
-    #[test]
-    fn is_anthropic_family_matches_api_or_provider() {
-        let mut model = non_anthropic_model();
-        assert!(!is_anthropic_family(&model));
-
-        model.api = "anthropic-messages".into();
-        assert!(is_anthropic_family(&model));
-
-        model.api = "openai-completions".into();
-        model.provider = "anthropic".into();
-        assert!(is_anthropic_family(&model));
-    }
-
     #[tokio::test]
     async fn transient_sse_errors_keep_their_availability_class() {
         use std::io::{Read, Write};
@@ -1359,8 +1309,7 @@ mod tests {
             "claude-opus-4-8",
             "claude-opus-4-7",
         ] {
-            let mut model = anthropic_model();
-            model.id = id.into();
+            let model = Model::claude(id, 1_000_000, 128_000);
             // Off is `disabled` only where that is both accepted and safe in a
             // tool loop. Opus 5 accepts it but then writes tool calls as text.
             let off_disables = matches!(
@@ -1474,8 +1423,7 @@ mod tests {
 
     #[test]
     fn a_claude_model_this_build_does_not_know_is_a_newer_one() {
-        let mut model = anthropic_model();
-        model.id = "claude-opus-6".into();
+        let model = Model::claude("claude-opus-6", 1_000_000, 128_000);
         let options = StreamOptions {
             reasoning: Some(ThinkingLevel::High),
             temperature: Some(0.5),
@@ -1500,12 +1448,7 @@ mod tests {
     /// request or answers with an older model.
     #[test]
     fn kimi_code_takes_an_effort_and_a_cache_key() {
-        let mut kimi = Model::kimi_coding(
-            "k3.1-pro",
-            "https://api.kimi.com/coding",
-            1_048_576,
-            131_072,
-        );
+        let kimi = |id| Model::kimi_coding(id, "https://api.kimi.com/coding", 262_144, 131_072);
         for (level, effort) in [
             (ThinkingLevel::Off, "low"),
             (ThinkingLevel::Low, "low"),
@@ -1520,7 +1463,7 @@ mod tests {
                 session_id: Some("session-1".into()),
                 ..Default::default()
             };
-            let body = build_body(&kimi, &Context::default(), &options);
+            let body = build_body(&kimi("k3.1-pro"), &Context::default(), &options);
             assert_eq!(
                 body["output_config"],
                 json!({"effort": effort}),
@@ -1536,8 +1479,8 @@ mod tests {
             ..Default::default()
         };
         // K2.7 Code Highspeed has no effort to set.
-        kimi.id = "kimi-for-coding-highspeed".into();
-        let body = build_body(&kimi, &Context::default(), &options);
+        let highspeed = kimi("kimi-for-coding-highspeed");
+        let body = build_body(&highspeed, &Context::default(), &options);
         assert!(body.get("output_config").is_none(), "{body}");
         assert!(body.get("thinking").is_none(), "{body}");
 
@@ -1572,15 +1515,6 @@ mod tests {
             budget < max_tokens,
             "Anthropic requires thinking.budget_tokens < max_tokens: {body}"
         );
-    }
-
-    // A non-Anthropic model routed through this provider's build_body — used to
-    // prove cache_control is gated to the Anthropic family only.
-    fn non_anthropic_model() -> Model {
-        let mut m = Model::anthropic_claude_sonnet_4_6();
-        m.api = "openai-completions".into();
-        m.provider = "openai".into();
-        m
     }
 
     fn tool(name: &str) -> Tool {
@@ -2143,26 +2077,6 @@ mod tests {
         }
     }
 
-    // Non-Anthropic models must get a clean body with no cache_control anywhere,
-    // and the system prompt stays a plain string (no array conversion).
-    #[test]
-    fn non_anthropic_build_body_emits_no_cache_control() {
-        let body = build_body(
-            &non_anthropic_model(),
-            &ctx_with_history(),
-            &StreamOptions::default(),
-        );
-        let serialized = serde_json::to_string(&body).unwrap();
-        assert!(
-            !serialized.contains("cache_control"),
-            "non-Anthropic models must not receive cache_control: {body}"
-        );
-        assert!(
-            body["system"].is_string(),
-            "non-Anthropic system prompt must stay a plain string: {body}"
-        );
-    }
-
     // OCEAN-199: these assertions exercise the REAL module-level
     // `map_stop_reason` (in scope via `use super::*`) — the production path the
     // stream loop calls — rather than a test-only mirror that could drift.
@@ -2483,10 +2397,7 @@ mod tests {
         // The models that check bindings send nothing extra by default.
         for id in ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"] {
             let body = build_body(
-                &Model {
-                    id: id.into(),
-                    ..anthropic_model()
-                },
+                &Model::claude(id, 1_000_000, 128_000),
                 &ctx_with_history(),
                 &StreamOptions::default(),
             );
@@ -2544,10 +2455,7 @@ mod tests {
     #[test]
     fn drop_control_is_opt_in_and_the_recovery_covers_both_shapes() {
         for id in ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"] {
-            let model = Model {
-                id: id.into(),
-                ..anthropic_model()
-            };
+            let model = Model::claude(id, 1_000_000, 128_000);
             let body = build_body(&model, &ctx_with_history(), &StreamOptions::default());
             assert!(
                 body["thinking"].get("block_binding").is_none(),

@@ -18,14 +18,14 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, refuses_request, states_nothing};
-use crate::providers::{five_step_effort, stable_session_id, Provider};
+use crate::providers::{effort_name, stable_session_id, thinking_level, Provider};
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Usage,
+    StreamOptions, Usage,
 };
 
 /// Prefix marking a `thinking_signature` that carries a verbatim Responses API
@@ -256,21 +256,6 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
     out
 }
 
-/// The effort a GPT model takes for a level. An id that this build does not know
-/// is a newer model, which always thinks and goes up to `max`.
-fn reasoning_effort(model: &str, level: ThinkingLevel) -> &'static str {
-    let gpt_5 = model.starts_with("gpt-5");
-    let can_stop_thinking = (gpt_5 && !model.starts_with("gpt-5.3"))
-        || matches!(model, "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna");
-    match level {
-        ThinkingLevel::Off if can_stop_thinking => "none",
-        // `xhigh` came with GPT-5.2 and `max` with GPT-5.6.
-        ThinkingLevel::Xhigh | ThinkingLevel::Max if model == "gpt-5.1" => "high",
-        ThinkingLevel::Max if gpt_5 && !model.starts_with("gpt-5.6") => "xhigh",
-        level => five_step_effort(level),
-    }
-}
-
 /// Record the usage carried by a terminal Responses envelope
 /// (`response.completed`, or `response.incomplete` for a length cap). An
 /// envelope without usage leaves the running figures untouched.
@@ -398,9 +383,8 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     // needs the encrypted item back on the NEXT turn to keep tool calling
     // coherent (see REASONING_ITEM_MARKER).
     body["include"] = json!(["reasoning.encrypted_content"]);
-    if let Some(level) = options.reasoning {
-        let effort = reasoning_effort(&model.id, level);
-        body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+    if let Some(level) = thinking_level(model, options) {
+        body["reasoning"] = json!({"effort": effort_name(level), "summary": "auto"});
     }
     // OCEAN-176: Codex speaks the OpenAI Responses API, whose output cap is the
     // top-level `max_output_tokens` (NOT Chat-Completions `max_tokens` /
@@ -1386,7 +1370,7 @@ impl Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{now_ms, Tool, ToolResultMessage};
+    use crate::types::{now_ms, ThinkingLevel, Tool, ToolResultMessage};
     #[test]
     fn codex_request_includes_client_version_header() {
         let built = apply_request_headers(
@@ -1838,15 +1822,9 @@ mod tests {
 
     fn codex_model() -> Model {
         Model {
-            id: "gpt-5-codex".into(),
-            name: "GPT-5 Codex".into(),
             api: "responses".into(),
             provider: "codex".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            reasoning: true,
-            supports_images: true,
-            context_window: 272_000,
-            max_tokens: 16_384,
+            ..Model::codex("gpt-5-codex", 272_000, 16_384)
         }
     }
 
@@ -2338,7 +2316,9 @@ mod tests {
                         reasoning: Some(level),
                         ..Default::default()
                     };
-                    let body = build_body(&Model::codex(*id, 1, 1), &Context::default(), &options);
+                    // An API key has them all. A plan runs the older ones on newer models.
+                    let model = Model::openai_responses(*id, "", 1, 1);
+                    let body = build_body(&model, &Context::default(), &options);
                     body["reasoning"]["effort"].as_str().unwrap().to_owned()
                 });
                 assert_eq!(sent, expected, "{id}");
