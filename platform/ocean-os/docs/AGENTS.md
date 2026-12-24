@@ -87,9 +87,10 @@ This child contract governs current architecture, operations, cross-repository r
   implementation needs a separately accepted Phase 3 authority/wire contract and
   security checklist, with independent review and separate default-off rollout gates.
 
-- `DEVICE_ACTIONS.md` and `devices.toml.example` document default-off Room device
-  authority and pending deployment interfaces. Keep the example inert; the
-  daemon registry test loads it through the production loader without SSH.
+- `DEVICE_ACTIONS.md` tells a person how to let Ocean use another machine. It and
+  `devices.toml.example` name only invented machines; a daemon registry test loads
+  the example through the production loader. A new result code or registry rule
+  belongs in its tables.
 
 - Prefer concise present-tense contracts over dated overlays and append-only handoffs.
 - Name source anchors and executable validation for behavioral claims.
