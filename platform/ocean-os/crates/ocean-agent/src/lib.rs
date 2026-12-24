@@ -8,10 +8,10 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
-    ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
-    PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
-    SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
-    TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
+    PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
+    SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
+    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -55,7 +55,10 @@ pub mod advisor_activity;
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
+mod context_record;
 mod durable;
+mod handoff;
+pub use handoff::HandoffError;
 mod memory_tools;
 mod web_search;
 pub use memory_tools::{
@@ -216,7 +219,7 @@ pub const MAX_HISTORY_SEARCH_QUERY_CHARS: usize = 512;
 /// mutation; revision zero covers both inherited new sessions and legacy files.
 /// Default `client_type` stamped on newly created sessions when the caller
 /// omits `client_type` (one-shot runs and headless API turns). Kept out of
-/// `system_prompt::surface_flag` and `append_client_type_from` so prompts
+/// `system_prompt::surface_flag` and `append_client_type` so prompts
 /// and tool policy stay identical to an omitted client type.
 pub const HEADLESS_CLIENT_TYPE: &str = "headless";
 
@@ -2626,6 +2629,36 @@ impl AgentRuntime {
         Ok(Some((SessionModelConfig::from_session(session), changed)))
     }
 
+    /// Write a handover of a session into its workspace, for the next session to
+    /// start from. `changes` is what the session changed there. Returns
+    /// `Ok(None)` when no such session exists, and a [`HandoffError`] when it
+    /// cannot be handed over.
+    pub fn write_handoff(
+        &self,
+        id: SessionId,
+        note: Option<&str>,
+        changes: &SessionDiff,
+    ) -> anyhow::Result<Option<HandoffFile>> {
+        session::load_resumable(&self.config_dir, id)?
+            .map(|session| handoff::write(&session, note, changes))
+            .transpose()
+    }
+
+    /// The newest handover in the workspace that holds `cwd`.
+    pub fn latest_handoff(&self, cwd: &Path) -> anyhow::Result<Option<HandoffFile>> {
+        handoff::latest(&session::workspace_root(cwd))
+    }
+
+    /// The instruction files a turn in `cwd` loads, in the order the model
+    /// reads them.
+    pub fn rules_files(
+        &self,
+        cwd: &Path,
+        client_type: Option<&str>,
+    ) -> anyhow::Result<Vec<RulesFile>> {
+        system_prompt::rules_files(cwd, client_type, &self.config_dir)
+    }
+
     /// Read the authoritative public session projection under the same mutation
     /// lane as turns/compact/config/message append. This is refresh-only: it
     /// performs no provider call and never changes persistence.
@@ -3127,10 +3160,7 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let mut active_messages = match &session.context_history {
-            Some(history) => history.project(&session.messages),
-            None => session.messages.clone(),
-        };
+        let mut active_messages = session.active_messages();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, None, &mut active_messages);
         let split = compact_protected_split(&active_messages, model.context_window);
@@ -3318,14 +3348,17 @@ impl AgentRuntime {
             }
             updated.messages.splice(
                 ..split,
-                [
-                    Message::user_text(
-                        "The session was compacted. Below is a summary of the \
-                                    conversation that was replaced to save context.",
-                    ),
-                    summary,
-                ],
+                [Message::user_text(session::COMPACTED_NOTICE), summary],
             );
+        }
+        if let Some(mut record) = updated.context.take() {
+            let mut history = updated.active_messages();
+            strip_unsent_thinking(&selection.provider, None, &mut history);
+            if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+                strip_assistant_thinking_content(&mut history);
+            }
+            context_record::compacted(&mut record, &history);
+            updated.context = Some(record);
         }
         updated.updated_ms = ocean_protocol::now_ms();
         session::save(&self.config_dir, &updated)?;
@@ -3774,6 +3807,10 @@ impl AgentRuntime {
             session.client_type = Some(ct.to_string());
         }
         let native_cli = snapshot.model.api == "native-cli";
+        if native_cli {
+            // Its requests are not measured, so the record would go stale.
+            session.context = None;
+        }
         let checkpoint_tools = !native_cli
             && matches!(req.client_type.as_deref(), Some("tui" | "acp-zed"))
             && checkpoint_tools_allowed(&control);
@@ -4158,7 +4195,7 @@ impl AgentRuntime {
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
         };
-        let mut system_prompt = system_prompt::build_turn_system_prompt(
+        let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
             &req.cwd,
             req.client_type.as_deref(),
             &self.config_dir,
@@ -4180,6 +4217,7 @@ impl AgentRuntime {
         }
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
+            rules += instructions.len();
         }
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
@@ -4322,6 +4360,10 @@ impl AgentRuntime {
                 let _ = sink.send(ev.clone());
             }
             match ev {
+                AgentEvent::RequestMeasured { request, .. } => {
+                    session.context =
+                        Some(context_record::measured(&request, rules, &snapshot.model));
+                }
                 AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
                 AgentEvent::TurnStart { .. } => {
                     native_usage = None;
@@ -6977,6 +7019,7 @@ mod session;
 mod tests {
     mod context_checkpoint;
     mod session_goal;
+    mod session_inspect;
     #[cfg(unix)]
     mod web_search;
 

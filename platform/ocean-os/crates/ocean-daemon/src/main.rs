@@ -215,6 +215,8 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+mod session_diff;
+mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
 mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
@@ -868,6 +870,8 @@ fn app_router(
             get(agent_session_config_get).patch(agent_session_config_patch),
         )
         .route("/v1/agent/history/search", get(history_search))
+        .route("/v1/agent/rules", get(session_inspect::rules))
+        .route("/v1/agent/handoff", get(session_inspect::latest_handoff))
         // Voice phases 2/3: ephemeral Realtime client-secret mint (the
         // browser talks WebRTC directly to OpenAI with the returned secret;
         // the API key never leaves the daemon) and the voice agent's handoff
@@ -902,6 +906,11 @@ fn app_router(
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
         .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/diff", get(session_inspect::diff))
+        .route(
+            "/v1/sessions/{id}/handoff",
+            post(session_inspect::write_handoff),
+        )
         // Folder-as-agent classification (read-only): list + resolve agents from
         // the agents root. See docs/specs/folder-as-agent.md.
         .route("/v1/agents", get(agents_list))
@@ -2014,6 +2023,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/agent/sessions/{id}/config",
         "PATCH /v1/agent/sessions/{id}/config",
         "GET /v1/agent/history/search",
+        "GET /v1/agent/rules",
+        "GET /v1/agent/handoff",
         "POST /v1/agent/sessions/{id}/messages",
         "POST /v1/agent/sessions/{id}/steer",
         "POST /v1/voice/realtime/client-secret",
@@ -2094,6 +2105,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
         "GET /v1/sessions/{id}/sync",
+        "GET /v1/sessions/{id}/diff",
+        "POST /v1/sessions/{id}/handoff",
         "GET /v1/agents",
         "GET /v1/agents/{name}",
         "GET /v1/auth/providers",
@@ -2194,6 +2207,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/agent/sessions/{id}/config",
             "PATCH /v1/agent/sessions/{id}/config",
             "GET /v1/agent/history/search",
+            "GET /v1/agent/rules",
+            "GET /v1/agent/handoff",
             "POST /v1/agent/sessions/{id}/messages",
             "POST /v1/agent/sessions/{id}/steer",
             "POST /v1/voice/realtime/client-secret",
@@ -2274,6 +2289,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
             "GET /v1/sessions/{id}/sync",
+            "GET /v1/sessions/{id}/diff",
+            "POST /v1/sessions/{id}/handoff",
             "GET /v1/agents",
             "GET /v1/agents/{name}",
             "GET /v1/auth/providers",
@@ -7955,14 +7972,16 @@ pub(crate) async fn agent_turn_admission(
                 //     turn close), so re-emitting the whole message would double it.
                 //   - UserMessage: the prompt the client just submitted on this
                 //     turn — echoing it back over SSE tells the client nothing new.
-                //   - TurnCheckpoint: internal session-durability deltas. They are
-                //     consumed and persisted by ocean-agent, never exposed on SSE.
+                //   - TurnCheckpoint / RequestMeasured: internal session-durability
+                //     deltas. They are consumed and persisted by ocean-agent, never
+                //     exposed on SSE.
                 AgentEvent::AgentStart { .. }
                 | AgentEvent::AgentEnd { .. }
                 | AgentEvent::TurnStart { .. }
                 | AgentEvent::TurnEnd { .. }
                 | AgentEvent::NativeUsage { .. }
                 | AgentEvent::TurnCheckpoint { .. }
+                | AgentEvent::RequestMeasured { .. }
                 | AgentEvent::AssistantMessage { .. }
                 | AgentEvent::UserMessage { .. } => {}
             }
@@ -11750,6 +11769,7 @@ mod tests {
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::NativeUsage { .. }
             | AgentEvent::TurnCheckpoint { .. }
+            | AgentEvent::RequestMeasured { .. }
             | AgentEvent::AssistantMessage { .. }
             | AgentEvent::UserMessage { .. } => RelayClass::Filtered,
         }
@@ -11777,6 +11797,10 @@ mod tests {
                 session_id: None,
                 messages: vec![],
                 context_change: None,
+            },
+            AgentEvent::RequestMeasured {
+                session_id: None,
+                request: Default::default(),
             },
             AgentEvent::AssistantMessage {
                 session_id: None,
@@ -14817,7 +14841,7 @@ mod tests {
         }
     }
 
-    fn detail_fixture(state: SessionRunState) -> SessionDetail {
+    pub(super) fn detail_fixture(state: SessionRunState) -> SessionDetail {
         SessionDetail {
             id: SessionId::new_v4(),
             created_ms: 1_000,
@@ -14832,6 +14856,7 @@ mod tests {
             last_turn_error: None,
             model_rounds: 0,
             last_turn_model_rounds: None,
+            context: None,
             durable_turn: None,
             config_revision: 0,
             turns: 2,
@@ -34607,13 +34632,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 168 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, and the four routes of session_inspect.
         assert_eq!(
             banner.len(),
-            164,
+            168,
             "route baseline changed; review the manifest"
         );
 

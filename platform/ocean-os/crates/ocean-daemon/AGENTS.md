@@ -792,6 +792,21 @@ target.
   An unreadable cursor is a 400. Session files are read on the blocking pool.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon session_detail_http`
   and `cargo test --locked -p ocean-daemon --bin ocean-daemon session_lists_can_be_scoped`.
+- `session_inspect.rs` serves `GET /v1/agent/rules`, `GET /v1/sessions/{id}/diff`,
+  `POST /v1/sessions/{id}/handoff` and `GET /v1/agent/handoff` (the newest one of
+  a workspace, or null). They need no session lease and never change the session.
+  A refused handover is a 403 for a room session and a 409 otherwise.
+- `session_diff.rs` compares a session's folder with the commit the session
+  started at, or with the one that commit shares with `HEAD` once the session has
+  moved to another branch. The session record says which files its edit tools
+  wrote; of the others, those last written before the session are left out and
+  counted. Where Git cannot compare, the recorded edits are shown. It only reads:
+  Git runs without optional locks, external diffs, text conversion or a file
+  monitor, for at most ten seconds in all. A file whose name may hold credentials
+  is listed without its content, and whatever a size limit leaves out is said in
+  the answer. Verify both with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_inspect` and
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_diff`.
 - Subagent roles, dispatch, lifecycle, and orchestration are extension-owned. Do not add daemon-native `task`/`spawn_worker`/fleet machinery. The daemon may expose generic permission-gated turn, cancellation, capability-provider, and extension event/tool seams; current `/v1/subagents/spec` and folder-agent subagent metadata remain compatibility surfaces until a separately approved extension migration.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
@@ -878,7 +893,7 @@ target.
   and an `ok=false` summary alone are insufficient postmortem evidence. Never log
   prompt, response, tool output, credentials, or authorization material.
 - Build provenance must follow normal branch commits and linked worktrees: `build.rs` watches Git `HEAD`, its resolved symbolic branch ref, and `packed-refs`; `/health` and `/ready` must report the exact main-built revision after deployment.
-- `AgentEvent::TurnCheckpoint` is an internal persistence signal consumed by `ocean-agent`; daemon bridges must filter it rather than exposing transcript deltas on SSE.
+- `AgentEvent::TurnCheckpoint` and `RequestMeasured` are internal persistence signals consumed by `ocean-agent`; daemon bridges must filter them rather than exposing transcript deltas or the make-up of a prompt on SSE.
 - `POST /v1/agent/sessions/{id}/steer` accepts `text` and an optional UUID
   `expected_turn_id` from the turn ACK or events (MP07). `agent_turn` registers
   that ID with its inbox before spawn and closes the inbox before `TurnFinished`.

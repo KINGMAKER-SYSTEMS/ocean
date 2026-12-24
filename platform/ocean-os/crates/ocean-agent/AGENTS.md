@@ -266,6 +266,21 @@ transcripts by session id.
   latches on load once a Room has used the session: it drops the goal, refuses
   new ones, and no later turn clears it. Verify
   `cargo test --locked -p ocean-agent --lib goal`.
+- `Session.context` is what filled the window at the latest answer
+  (`src/context_record.rs`). `RequestMeasured` replaces it, a compaction
+  estimates it again, and a native CLI turn, which is not measured, removes it.
+  The parts add up to the provider's count of the prompt. One this daemon cannot
+  read is dropped, never a failed load.
+- `system_prompt::rules_files` and the turn prompt read the instruction files
+  through one function, so the list cannot differ from what a turn loads.
+- `src/handoff.rs` writes the handover of a session into
+  `<workspace>/.ocean/handoffs` from the session record alone, without a model
+  call: the user's requests word for word, the last answer, open tasks, the goal
+  and the changed files, each with a size limit. A room session is refused,
+  because a Room's words stay in the Room. Only claims that the files bear out
+  when it is written are kept, so one that fails when it is opened says that the
+  code has moved on. Verify
+  `cargo test --locked -p ocean-agent --lib session_inspect`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The

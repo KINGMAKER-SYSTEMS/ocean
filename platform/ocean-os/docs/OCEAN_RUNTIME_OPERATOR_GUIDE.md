@@ -736,6 +736,8 @@ PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (c
                                           (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
                                           403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
+GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>)
+GET    /v1/agent/handoff                  newest handover in the workspace of ?cwd=<folder>, checked against its files (null when none)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
 
@@ -866,6 +868,9 @@ GET    /v1/sessions                       list sessions (query as for /v1/agent/
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
+POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
+                                          (403 once a room has used the session, 409 with nothing to hand over)
 
 # Folder-as-agent definitions
 GET    /v1/agents                         list discoverable agent folders

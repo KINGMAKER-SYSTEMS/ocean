@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+mod inspect;
 pub mod speech;
+
+pub use inspect::*;
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -764,6 +767,10 @@ pub struct SessionDetail {
     /// Provider model rounds executed during the most recent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_model_rounds: Option<u32>,
+    /// Null until a model Ocean calls itself has answered. An older daemon
+    /// leaves it out.
+    #[serde(default)]
+    pub context: Option<ContextBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.

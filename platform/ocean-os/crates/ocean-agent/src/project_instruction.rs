@@ -100,6 +100,10 @@ pub(crate) struct InstructionFile {
 }
 
 impl InstructionFile {
+    pub(crate) fn size(&self) -> Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
     /// Read only enough to fill the byte budget and detect truncation. UTF-8
     /// must be valid through the retained prefix, excluding a cut-off scalar.
     pub(crate) fn read(self, limit: usize) -> Result<(String, bool)> {

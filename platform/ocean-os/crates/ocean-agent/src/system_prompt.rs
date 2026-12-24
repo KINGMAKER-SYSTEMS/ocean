@@ -31,30 +31,24 @@ pub(crate) enum PromptMemoryContext {
     Room,
 }
 
-/// Build a turn prompt using the operator config captured by this runtime.
-/// Read it afresh so removing an entry takes effect on the next turn, even
-/// for an existing session. A failed load leaves only native instructions.
+/// Build a turn prompt, and count its bytes that come from instruction files.
 pub(super) fn build_turn_system_prompt(
     cwd: &str,
     client_type: Option<&str>,
     config_dir: &Path,
     memory: PromptMemoryContext,
     route: &RuntimeState,
-) -> String {
-    let config = DaemonConfig::load(config_dir).unwrap_or_else(|error| {
-        tracing::warn!(%error, "project compatibility unavailable");
-        DaemonConfig::default()
-    });
+) -> (String, usize) {
     let memory_db = match &memory {
         PromptMemoryContext::Operator(path) => Some(path.as_path()),
         _ => None,
     };
-    let mut prompt = assemble_system_prompt(
+    let (mut prompt, rules) = assemble_system_prompt(
         Some(cwd),
         client_type,
         assistants_root().as_deref(),
         memory_db,
-        &config.project_compatibility,
+        &project_grants(config_dir),
         Some(&serving_route_line(route)),
     );
     match memory {
@@ -65,7 +59,34 @@ pub(super) fn build_turn_system_prompt(
         )),
         PromptMemoryContext::None | PromptMemoryContext::Operator(_) => {}
     }
-    prompt
+    (prompt, rules)
+}
+
+/// The instruction files a turn in `cwd` loads, in the order of the prompt.
+pub(super) fn rules_files(
+    cwd: &Path,
+    client_type: Option<&str>,
+    config_dir: &Path,
+) -> anyhow::Result<Vec<RulesFile>> {
+    let project = project_instructions(cwd, &project_grants(config_dir))?;
+    let profile = assistants_root().and_then(|root| load_surface_profile(&root, client_type));
+    Ok(project
+        .into_iter()
+        .chain(profile)
+        .map(|instructions| instructions.file)
+        .collect())
+}
+
+/// Read the operator config captured by this runtime afresh, so removing an
+/// entry takes effect on the next turn, even for an existing session. A failed
+/// load leaves only native instructions.
+fn project_grants(config_dir: &Path) -> Vec<ProjectCompatibility> {
+    DaemonConfig::load(config_dir)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "project compatibility unavailable");
+            DaemonConfig::default()
+        })
+        .project_compatibility
 }
 
 pub(crate) fn append_turn_model_context(
@@ -183,7 +204,7 @@ fn assemble_system_prompt(
     memory_db: Option<&Path>,
     grants: &[ProjectCompatibility],
     serving_route: Option<&str>,
-) -> String {
+) -> (String, usize) {
     let explicit_cwd = cwd.filter(|dir| !dir.is_empty()).map(Path::new);
     let project = explicit_cwd
         .map(|dir| load_project_prompt(dir, grants))
@@ -206,7 +227,16 @@ fn assemble_system_prompt(
         prompt.push_str("\n----- project instructions -----\n");
         prompt.push_str(&project);
     }
-    append_client_type_from(&prompt, client_type, assistants_root)
+    // An on-disk profile replaces the compiled-in one, so a surface can be
+    // reconfigured without a rebuild (R2 / ocean-agents).
+    let profile = assistants_root.and_then(|root| load_surface_profile(root, client_type));
+    match profile {
+        Some(Instructions { text, .. }) => (
+            format!("{prompt}\n\n## Current client\n\n{text}\n"),
+            project.len() + text.len(),
+        ),
+        None => (append_client_type(&prompt, client_type), project.len()),
+    }
 }
 
 fn append_memory_context(prompt: &mut String, memory_db: &Path) {
@@ -461,7 +491,7 @@ pub fn surface_flag(client_type: Option<&str>) -> &'static str {
 
 /// The `assistants/<DIR>` profile directory name for a `client_type`.
 /// Mirrors [`surface_flag`] (same labels). This is the key the file-loaded
-/// profile path resolves against in [`load_surface_profile_from`].
+/// profile path resolves against in [`load_surface_profile`].
 ///
 /// File-loaded profiles are implemented — the runtime prefers
 /// `assistants/<surface_dir>/system.md` when present, falling back to const
@@ -504,55 +534,36 @@ fn dirs_config_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config").join("ocean-rs"))
 }
 
-/// Prefer an on-disk surface profile for this `client_type` over the
-/// compiled-in const, resolved against an already-resolved optional
-/// assistants root. Returns the file's contents when present and non-empty,
-/// else `None` (caller falls back to the seed const). This is the R2
-/// file-loaded seam — the consts stay as seed + fallback, but the editable
-/// file wins, enabling hot-reconfigure (ocean-agents).
-///
-/// Production passes `assistants_root()` (real `OCEAN_ASSISTANTS_DIR` / config
-/// dir); tests pass a temp root for isolation. `None` root means "no
-/// assistants dir", so the caller takes the const fallback (OCEAN-285).
-fn load_surface_profile_opt(
-    assistants_root: Option<&Path>,
-    client_type: Option<&str>,
-) -> Option<String> {
-    load_surface_profile_from(assistants_root?, client_type)
+/// An instruction file, and what it adds to the prompt.
+struct Instructions {
+    file: RulesFile,
+    text: String,
 }
 
-/// Inner form that reads from an explicit root — keeps the file-loaded
-/// logic testable without mutating global env.
-fn load_surface_profile_from(root: &Path, client_type: Option<&str>) -> Option<String> {
+/// The profile file of a client under an explicit root. A missing or empty one
+/// is `None`: the caller falls back to the compiled-in profile.
+fn load_surface_profile(root: &Path, client_type: Option<&str>) -> Option<Instructions> {
     let dir = surface_dir(client_type);
     if dir == "?" {
         return None;
     }
     let path = root.join(dir).join("system.md");
     let content = std::fs::read_to_string(&path).ok()?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    let text = content.trim();
+    (!text.is_empty()).then(|| Instructions {
+        file: RulesFile {
+            path: path.display().to_string(),
+            bytes: content.len() as u64,
+            loaded_bytes: text.len() as u64,
+            problem: None,
+        },
+        text: text.to_string(),
+    })
 }
 
-/// Append the per-surface ("current client") section to a base prompt,
-/// resolving any file-loaded surface profile against an explicit optional
-/// assistants root rather than the process-global one (OCEAN-285 isolation
-/// seam — see [`assemble_system_prompt`]). Production passes
-/// `assistants_root()`; tests pass a temp root (or `None`).
-fn append_client_type_from(
-    prompt: &str,
-    client_type: Option<&str>,
-    assistants_root: Option<&Path>,
-) -> String {
-    // File-loaded surface profile wins when present (R2 / ocean-agents
-    // hot-reconfigure). Falls through to the seed consts below otherwise.
-    if let Some(profile) = load_surface_profile_opt(assistants_root, client_type) {
-        return format!("{prompt}\n\n## Current client\n\n{profile}\n");
-    }
+/// Append the compiled-in per-surface ("current client") section to a base
+/// prompt.
+fn append_client_type(prompt: &str, client_type: Option<&str>) -> String {
     match client_type {
             Some("tui") => tui_surface_prompt(prompt),
             Some("surface-web") => web_surface_prompt(prompt, "Ocean Surface (web) — a browser PWA"),
@@ -614,47 +625,89 @@ const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 64 * 1024;
 const MAX_PROJECT_PROMPT_TOTAL_BYTES: usize = 192 * 1024;
 
 fn load_project_prompt(start: &Path, grants: &[ProjectCompatibility]) -> String {
-    let workspace = match ProjectInstructions::resolve(start, grants) {
-        Ok(workspace) => workspace,
+    match project_instructions(start, grants) {
+        Ok(files) => files.into_iter().map(|file| file.text).collect(),
         Err(error) => {
             tracing::warn!(cwd = ?start, error = %format_args!("{error:#}"), "project instruction workspace unavailable");
-            return String::new();
-        }
-    };
-    let mut out = String::new();
-    let mut total = 0;
-    for dir in workspace.directories() {
-        let instruction = select_project_instruction(&workspace, dir).and_then(|selected| {
-            let Some(file) = selected else {
-                return Ok(None);
-            };
-            let path = file.path.clone();
-            let (body, truncated) = file.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
-            Ok(Some((path, body, truncated)))
-        });
-        let (path, mut body, truncated) = match instruction {
-            Ok(Some(instruction)) => instruction,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(error = %format_args!("{error:#}"), "project instruction skipped");
-                continue;
-            }
-        };
-        if truncated {
-            body.push_str("\n[instruction file truncated to fit the prompt budget]");
-        }
-        if body.is_empty() {
-            continue;
-        }
-        out.push_str(&format!("\n\n----- {} -----\n", path.display()));
-        if total + body.len() > MAX_PROJECT_PROMPT_TOTAL_BYTES {
-            out.push_str("[skipped: project-instruction budget exhausted]");
-        } else {
-            total += body.len();
-            out.push_str(&body);
+            String::new()
         }
     }
-    out
+}
+
+/// The instructions of each folder from `start` up to its workspace root. A
+/// folder whose file cannot be used is listed with the reason.
+fn project_instructions(
+    start: &Path,
+    grants: &[ProjectCompatibility],
+) -> anyhow::Result<Vec<Instructions>> {
+    let workspace = ProjectInstructions::resolve(start, grants)?;
+    let mut budget = MAX_PROJECT_PROMPT_TOTAL_BYTES;
+    let mut found = Vec::new();
+    for dir in workspace.directories() {
+        match load_project_instruction(&workspace, dir, budget) {
+            Ok(Some(instructions)) => {
+                budget -= instructions.file.loaded_bytes as usize;
+                found.push(instructions);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "project instruction skipped");
+                found.push(Instructions {
+                    file: RulesFile {
+                        path: dir.display().to_string(),
+                        bytes: 0,
+                        loaded_bytes: 0,
+                        problem: Some(format!("{error:#}")),
+                    },
+                    text: String::new(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn load_project_instruction(
+    workspace: &ProjectInstructions<'_>,
+    dir: &Path,
+    budget: usize,
+) -> anyhow::Result<Option<Instructions>> {
+    let Some(opened) = select_project_instruction(workspace, dir)? else {
+        return Ok(None);
+    };
+    let path = opened.path.display().to_string();
+    let bytes = opened.size()?;
+    let (mut body, truncated) = opened.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
+    let mut file = RulesFile {
+        path,
+        bytes,
+        loaded_bytes: body.len() as u64,
+        problem: None,
+    };
+    if truncated {
+        body.push_str("\n[instruction file truncated to fit the prompt budget]");
+        file.problem = Some(format!(
+            "only the first {} KiB are loaded",
+            MAX_PROJECT_PROMPT_FILE_BYTES / 1024
+        ));
+    }
+    if body.is_empty() {
+        file.problem = Some("the file is empty".into());
+        return Ok(Some(Instructions {
+            file,
+            text: String::new(),
+        }));
+    }
+    if body.len() > budget {
+        body = "[skipped: project-instruction budget exhausted]".into();
+        file.loaded_bytes = 0;
+        file.problem = Some(format!(
+            "the files above use up the {} KiB for instructions",
+            MAX_PROJECT_PROMPT_TOTAL_BYTES / 1024
+        ));
+    }
+    let text = format!("\n\n----- {} -----\n{body}", file.path);
+    Ok(Some(Instructions { file, text }))
 }
 
 fn select_project_instruction(
@@ -691,10 +744,10 @@ mod tests {
     use super::{
         append_folder_agent_instructions, append_room_history_context, append_room_mail_context,
         append_room_memory_context, assemble_system_prompt, build_turn_system_prompt,
-        cli_surface_prompt, load_surface_profile_from, serving_route_line,
-        state_from_provider_config, surface_dir, surface_flag, tui_surface_prompt,
-        voice_surface_prompt, web_surface_prompt, PromptMemoryContext, ProviderConfig, ProviderId,
-        RuntimeState, TUI_SURFACE_PROMPT, WEB_SURFACE_COMPONENT_PROMPT,
+        cli_surface_prompt, load_surface_profile, serving_route_line, state_from_provider_config,
+        surface_dir, surface_flag, tui_surface_prompt, voice_surface_prompt, web_surface_prompt,
+        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState, TUI_SURFACE_PROMPT,
+        WEB_SURFACE_COMPONENT_PROMPT,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -773,6 +826,7 @@ mod tests {
                 PromptMemoryContext::None,
                 route,
             )
+            .0
         };
         let old = "qwen4-uncensored:35b-a3b-q4km";
         let prompt = prompt_for(&prompt_route(ProviderId::OpenAiCompatible, old));
@@ -811,7 +865,7 @@ mod tests {
         assistants_root: Option<&Path>,
         memory_db: Option<&Path>,
     ) -> String {
-        assemble_system_prompt(cwd, client_type, assistants_root, memory_db, &[], None)
+        assemble_system_prompt(cwd, client_type, assistants_root, memory_db, &[], None).0
     }
 
     /// A fresh, empty, auto-cleaned assistants root. Building a system prompt
@@ -880,6 +934,70 @@ mod tests {
             prompt.contains("[skipped: project-instruction budget exhausted]"),
             "beyond-budget files are named but skipped"
         );
+    }
+
+    /// `/rules` lists what the prompt loads, in the prompt's order, and says why
+    /// a file is not in it whole.
+    #[test]
+    fn rules_files_match_the_prompt() {
+        let root = TempDir::new().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let dirs = ["", "a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/e"].map(|dir| root.join(dir));
+        std::fs::create_dir_all(&dirs[5]).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let full = "R".repeat(super::MAX_PROJECT_PROMPT_FILE_BYTES);
+        for (dir, text) in [
+            (5, " nearest \n".to_string()),
+            (4, "\n".into()),
+            (3, format!("{full}more")),
+            (1, full.clone()),
+            (0, full),
+        ] {
+            std::fs::write(dirs[dir].join("AGENTS.md"), text).unwrap();
+        }
+        std::fs::create_dir(dirs[2].join("AGENTS.md")).unwrap();
+
+        let files = super::project_instructions(&dirs[5], &[]).unwrap();
+        let prompt = super::load_project_prompt(&dirs[5], &[]);
+        let limit = super::MAX_PROJECT_PROMPT_FILE_BYTES as u64;
+        let listed: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let file = &file.file;
+                let path = Path::new(&file.path).strip_prefix(&root).unwrap();
+                (path.to_str().unwrap(), file.bytes, file.loaded_bytes)
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a/b/c/d/e/AGENTS.md", 10, 7),
+                ("a/b/c/d/AGENTS.md", 1, 0),
+                ("a/b/c/AGENTS.md", limit + 4, limit),
+                ("a/b", 0, 0),
+                ("a/AGENTS.md", limit, limit),
+                ("AGENTS.md", limit, 0),
+            ]
+        );
+        let problems: Vec<_> = files.iter().map(|file| file.file.problem.clone()).collect();
+        assert_eq!(problems[0], None);
+        assert_eq!(problems[1].as_deref(), Some("the file is empty"));
+        assert_eq!(
+            problems[2].as_deref(),
+            Some("only the first 64 KiB are loaded")
+        );
+        assert!(problems[3].as_ref().unwrap().starts_with("Ocean AGENTS.md"));
+        assert_eq!(problems[4], None);
+        assert_eq!(
+            problems[5].as_deref(),
+            Some("the files above use up the 192 KiB for instructions")
+        );
+
+        let mut read = 0;
+        for file in files.iter().filter(|file| file.file.loaded_bytes > 0) {
+            let header = format!("----- {} -----", file.file.path);
+            read += prompt[read..].find(&header).expect("in the same order");
+        }
     }
 
     fn project_config(root: &Path, sources: &str) -> String {
@@ -1021,6 +1139,7 @@ mod tests {
                 PromptMemoryContext::None,
                 &prompt_route(ProviderId::Fake, "fake-ok"),
             )
+            .0
         };
 
         assert!(prompt_at(&root.join("modules")).contains("outer compatibility"));
@@ -1213,13 +1332,13 @@ mod tests {
         // against a temp root (auto-cleaned), never the real config.
         let root = seeded_assistants_root("surface-slack", "CUSTOM SLACK PROFILE FROM FILE");
 
-        let loaded = load_surface_profile_from(root.path(), Some("surface-slack"));
-        assert_eq!(loaded.as_deref(), Some("CUSTOM SLACK PROFILE FROM FILE"));
+        let loaded = load_surface_profile(root.path(), Some("surface-slack")).unwrap();
+        assert_eq!(loaded.text, "CUSTOM SLACK PROFILE FROM FILE");
 
         // Unknown surface never resolves a file.
-        assert!(load_surface_profile_from(root.path(), Some("who-knows")).is_none());
+        assert!(load_surface_profile(root.path(), Some("who-knows")).is_none());
         // Missing file → None (falls back to const).
-        assert!(load_surface_profile_from(root.path(), Some("tui")).is_none());
+        assert!(load_surface_profile(root.path(), Some("tui")).is_none());
 
         // And the loaded file actually wins inside the full prompt build.
         let prompt = build_system_prompt_from(None, Some("surface-slack"), Some(root.path()), None);
@@ -1229,7 +1348,7 @@ mod tests {
     #[test]
     fn missing_profile_root_falls_back_to_const() {
         let root = Path::new("/nonexistent/ocean/assistants/root");
-        assert!(load_surface_profile_from(root, Some("surface-slack")).is_none());
+        assert!(load_surface_profile(root, Some("surface-slack")).is_none());
     }
 
     #[test]

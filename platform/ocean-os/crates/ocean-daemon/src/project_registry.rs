@@ -332,7 +332,7 @@ const GIT_COMMON_DIR_MAX_BYTES: usize = 64 * 1024;
 /// instead of growing memory without bound, and process success stays
 /// authoritative. Over-ceiling output is an error so callers degrade to their
 /// failure fallback instead of trusting partial bytes.
-async fn bounded_git_output<I, S>(
+pub(super) async fn bounded_git_output<I, S>(
     args: I,
     cwd: &std::path::Path,
     max_bytes: usize,

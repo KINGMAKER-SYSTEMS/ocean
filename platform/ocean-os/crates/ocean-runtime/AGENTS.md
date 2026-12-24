@@ -241,6 +241,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   preserve transcript order and, for tool rounds, include the assistant tool-call
   message followed by every corresponding ordered `ToolResult`; never checkpoint
   an incomplete batch.
+- `RequestMeasured` says what an answered request was made of and what the
+  provider counted (`src/request_measure.rs`). It is internal like
+  `TurnCheckpoint` and comes before the one that holds the answer, so the
+  session layer saves both together. A native CLI builds its own request, so
+  its rounds are not measured. Verify
+  `cargo test --locked -p ocean-runtime --lib measure`.
 - The `checkpoint` and `rewind` context tools require singleton batches and the
   ordinary permission policy. A checkpoint ID belongs to one run and expires
   on rewind or run end. A completed rewind accompanies its ordered tool round

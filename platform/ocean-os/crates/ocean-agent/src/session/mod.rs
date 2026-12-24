@@ -1,5 +1,5 @@
 use super::*;
-use ocean_core::{SessionGoal, SessionId};
+use ocean_core::{ContextBreakdown, SessionGoal, SessionId};
 use std::io::{Read, Write};
 
 mod goal;
@@ -10,6 +10,11 @@ pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
+
+/// The user row before the summary of a compacted session that keeps no
+/// checkpoint history.
+pub(crate) const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
+                                           conversation that was replaced to save context.";
 
 /// Provenance of [`Session::title`].
 ///
@@ -106,6 +111,9 @@ pub struct Session {
     /// Provider model rounds executed during the most recent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_model_rounds: Option<u32>,
+    /// What filled the model's window at the latest answer (`/context`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<ContextBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<ocean_core::DurableSessionTurn>,
     /// Restart continuation (#635) the startup sweep owes this session after
@@ -174,16 +182,39 @@ struct SessionWire {
     model_rounds: u32,
     #[serde(default)]
     last_turn_model_rounds: Option<u32>,
+    #[serde(default, deserialize_with = "read_stored")]
+    context: Option<ContextBreakdown>,
     #[serde(default)]
     durable_turn: Option<ocean_core::DurableSessionTurn>,
     #[serde(default)]
     pending_continuation: Option<ocean_core::PendingContinuation>,
-    #[serde(default, deserialize_with = "goal::read_stored")]
+    #[serde(default, deserialize_with = "read_stored")]
     goal: Option<SessionGoal>,
     #[serde(default)]
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+}
+
+/// Read an optional field. One this daemon cannot read, such as a goal status
+/// from a later version, is dropped: it must not cost the user the whole
+/// session.
+fn read_stored<'de, T, D>(stored: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let stored = Option::<Value>::deserialize(stored)?;
+    Ok(stored.and_then(|field| {
+        let field = serde_json::from_value(field).ok();
+        if field.is_none() {
+            tracing::warn!(
+                field = std::any::type_name::<T>(),
+                "ignoring a session field this daemon cannot read"
+            );
+        }
+        field
+    }))
 }
 
 impl From<SessionWire> for Session {
@@ -219,6 +250,7 @@ impl From<SessionWire> for Session {
             last_turn_error: raw.last_turn_error,
             model_rounds: raw.model_rounds,
             last_turn_model_rounds: raw.last_turn_model_rounds,
+            context: raw.context,
             durable_turn: raw.durable_turn,
             pending_continuation: raw.pending_continuation,
             goal: raw.goal,
@@ -283,6 +315,7 @@ impl Session {
             last_turn_error: None,
             model_rounds: 0,
             last_turn_model_rounds: None,
+            context: None,
             durable_turn: None,
             pending_continuation: None,
             goal: None,
@@ -313,6 +346,15 @@ impl Session {
         let (branch, commit) = probe_git(cwd);
         self.git_branch = branch;
         self.git_commit = commit;
+    }
+
+    /// The messages the next request is built from: a summary stands for those
+    /// that were compacted.
+    pub(crate) fn active_messages(&self) -> Vec<Message> {
+        match &self.context_history {
+            Some(history) => history.project(&self.messages),
+            None => self.messages.clone(),
+        }
     }
 
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
@@ -1311,6 +1353,7 @@ fn session_head(session: Session) -> SessionDetail {
         last_turn_error: session.last_turn_error,
         model_rounds: session.model_rounds,
         last_turn_model_rounds: session.last_turn_model_rounds,
+        context: session.context,
         durable_turn: session.durable_turn,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
@@ -1571,7 +1614,7 @@ fn images_from_content(content: &[Content]) -> Vec<ImageMeta> {
         .collect()
 }
 
-fn truncate_title(text: &str) -> String {
+pub(crate) fn truncate_title(text: &str) -> String {
     let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if squashed.chars().count() <= 70 {
         squashed
@@ -1649,6 +1692,7 @@ mod history_search_tests {
             last_turn_error: None,
             model_rounds: 0,
             last_turn_model_rounds: None,
+            context: None,
             durable_turn: None,
             pending_continuation: None,
             goal: None,
