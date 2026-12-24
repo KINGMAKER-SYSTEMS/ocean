@@ -69,7 +69,7 @@ Every Ocean repository should provide:
 - an implemented architecture document;
 - an operations/runbook document;
 - a roadmap containing open work only;
-- `events.md` — append-only chronology.
+- `events/` — append-only chronology, one new file per entry.
 
 Domain-specific references remain local: provider/runtime references in
 Ocean OS, package authoring in Ocean Agents, API/data-plane references in
