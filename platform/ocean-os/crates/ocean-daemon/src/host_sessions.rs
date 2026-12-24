@@ -8,14 +8,15 @@
 //!
 //! A title holds a person's own words. It goes into the answer and nowhere
 //! else: no log line, no error and no Observatory row, and no type here that
-//! holds one implements `Debug`. The answer goes only to a caller on the same
-//! computer, which is also the only place where the resume command works.
+//! holds one implements `Debug`. The answer goes only to a caller on this
+//! computer (`host_guard::asked_on_this_computer`, with the limit it names),
+//! which is also the only place where the resume command works.
 
 use std::{
     cmp::Reverse,
     collections::HashMap,
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -37,8 +38,13 @@ use crate::host_guard;
 const MAX_SESSIONS: usize = 500;
 /// A session whose file changed this recently counts as active.
 const ACTIVE_WINDOW: Duration = Duration::from_secs(90);
-/// How much of a session file is searched for its folder and first words.
+/// How far into a session file its folder and first words are looked for.
 const HEAD_BYTES: u64 = 1024 * 1024;
+/// How much of each end of a session file is searched for the session's name,
+/// which is written when it is given and, by Claude Code, again and again.
+const NAME_BYTES: u64 = 64 * 1024;
+/// The longest line that is read whole. A pasted picture is part of its line.
+const LINE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 70;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,8 +67,8 @@ const STORES: [(Program, &str, usize); 3] = [
 struct HostSession {
     program: Program,
     id: String,
-    /// The name the program or its user gave the session, else the first words
-    /// typed into it. `None` when it has neither.
+    /// The last name the user gave the session, else the program's own name for
+    /// it, else the first words typed into it. `None` when it has none of them.
     title: Option<String>,
     folder: String,
     updated_ms: u64,
@@ -78,34 +84,34 @@ struct SessionFile {
     changed: SystemTime,
 }
 
-/// What the start of a session file says about the session.
+/// What a session file says about its session.
 #[derive(Clone)]
-struct Head {
+struct Facts {
     id: String,
     folder: String,
     title: Option<String>,
 }
 
-/// What a file's head said when the file had this size and time. The head is
-/// `None` for a file that does not belong in the list.
-struct SeenHead {
+/// What a file said when it had this size and time. `facts` is `None` for a file
+/// that does not belong in the list.
+struct SeenFile {
     size: u64,
     changed: SystemTime,
-    head: Option<Head>,
+    facts: Option<Facts>,
 }
 
-type SeenHeads = HashMap<PathBuf, SeenHead>;
+type SeenFiles = HashMap<PathBuf, SeenFile>;
 
 pub(super) async fn list(request: Request) -> Response {
-    static SEEN: LazyLock<Arc<Mutex<SeenHeads>>> = LazyLock::new(Arc::default);
+    static SEEN: LazyLock<Arc<Mutex<SeenFiles>>> = LazyLock::new(Arc::default);
 
     if !host_guard::asked_on_this_computer(&request) {
         return refusal(StatusCode::FORBIDDEN, "not_this_computer");
     }
-    // One scan at a time: the next one finds the heads this one read.
+    // One scan at a time: the next one finds what this one read.
     let mut seen = Arc::clone(&SEEN).lock_owned().await;
-    let scan = tokio::task::spawn_blocking(move || match std::env::var_os("HOME") {
-        Some(home) => sessions(Path::new(&home), SystemTime::now(), &mut seen),
+    let scan = tokio::task::spawn_blocking(move || match std::env::home_dir() {
+        Some(home) => sessions(&home, SystemTime::now(), &mut seen),
         None => Vec::new(),
     });
     match scan.await {
@@ -119,8 +125,8 @@ fn refusal(status: StatusCode, code: &str) -> Response {
 }
 
 /// The sessions kept under `home`, the last changed one first. `seen` holds the
-/// heads read by the previous call and afterwards those this call needed.
-fn sessions(home: &Path, now: SystemTime, seen: &mut SeenHeads) -> Vec<HostSession> {
+/// files read by the previous call and afterwards those this call needed.
+fn sessions(home: &Path, now: SystemTime, seen: &mut SeenFiles) -> Vec<HostSession> {
     let mut files = Vec::new();
     for (program, store, depth) in STORES {
         collect_files(program, &home.join(store), depth, &mut files);
@@ -134,29 +140,29 @@ fn sessions(home: &Path, now: SystemTime, seen: &mut SeenHeads) -> Vec<HostSessi
         if listed.len() == MAX_SESSIONS {
             break;
         }
-        let head = match known.remove(&file.path) {
-            Some(known) if known.size == file.size && known.changed == file.changed => known.head,
-            _ => read_head(file.program, &file.path),
+        let facts = match known.remove(&file.path) {
+            Some(known) if known.size == file.size && known.changed == file.changed => known.facts,
+            _ => read_facts(&file),
         };
-        if let Some(mut head) = head.clone() {
+        if let Some(mut facts) = facts.clone() {
             if file.program == Program::Codex {
-                head.title = codex_names.get(&head.id).cloned().or(head.title);
+                facts.title = codex_names.get(&facts.id).cloned().or(facts.title);
             }
-            listed.push(host_session(&file, head, now));
+            listed.push(host_session(&file, facts, now));
         }
         seen.insert(
             file.path,
-            SeenHead {
+            SeenFile {
                 size: file.size,
                 changed: file.changed,
-                head,
+                facts,
             },
         );
     }
     listed
 }
 
-fn host_session(file: &SessionFile, head: Head, now: SystemTime) -> HostSession {
+fn host_session(file: &SessionFile, facts: Facts, now: SystemTime) -> HostSession {
     let open_again = match file.program {
         Program::Claude => "claude --resume",
         Program::Codex => "codex resume",
@@ -164,10 +170,10 @@ fn host_session(file: &SessionFile, head: Head, now: SystemTime) -> HostSession 
     };
     HostSession {
         program: file.program,
-        resume: format!("{open_again} {}", head.id),
-        id: head.id,
-        title: head.title,
-        folder: head.folder,
+        resume: format!("{open_again} {}", facts.id),
+        id: facts.id,
+        title: facts.title,
+        folder: facts.folder,
         updated_ms: file
             .changed
             .duration_since(UNIX_EPOCH)
@@ -206,55 +212,72 @@ fn collect_files(program: Program, dir: &Path, depth: usize, files: &mut Vec<Ses
     }
 }
 
-/// Read a session's id, folder and title from the start of its file. `None`
-/// when no person can go on with it: a helper that another session started, a
+/// Read what a file says about its session. `None` when no person can go on
+/// with it: a helper that another session started, a run without a person, a
 /// session of AgentsWorld, or a file without a folder or a usable id.
-fn read_head(program: Program, path: &Path) -> Option<Head> {
-    let mut lines = BufReader::new(File::open(path).ok()?.take(HEAD_BYTES));
+fn read_facts(file: &SessionFile) -> Option<Facts> {
+    let mut lines = BufReader::new(File::open(&file.path).ok()?);
     // Claude Code knows a session by its file name, the others by a recorded id.
-    let mut id = match program {
-        Program::Claude => path.file_stem()?.to_str().map(str::to_owned),
+    let mut id = match file.program {
+        Program::Claude => file.path.file_stem()?.to_str().map(str::to_owned),
         Program::Codex | Program::Pi => None,
     };
     let mut folder = None;
-    let mut title = None;
-    let mut line = Vec::new();
-    while folder.is_none() || title.is_none() {
-        line.clear();
-        if lines.read_until(b'\n', &mut line).ok()? == 0 {
+    let mut words = None;
+    // The last name from each source, in the order in which they count.
+    let mut names = [None, None, None];
+    let mut read = 0;
+    while read < NAME_BYTES || (read < HEAD_BYTES && (folder.is_none() || words.is_none())) {
+        let Some((length, entry)) = next_entry(&mut lines, LINE_BYTES) else {
             break;
-        }
-        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
-            continue;
         };
-        let (facts, message) = match program {
+        read += length;
+        let (facts, message) = match file.program {
             Program::Codex => (&entry["payload"], &entry["payload"]),
             Program::Claude | Program::Pi => (&entry, &entry["message"]),
         };
-        if entry["isSidechain"] == true
-            || facts["thread_source"] == "subagent"
-            || !facts["source"]["subagent"].is_null()
-        {
-            return None;
-        }
-        if folder.is_none() {
-            if let Some(cwd) = facts["cwd"].as_str() {
-                if is_agentsworld_folder(cwd) {
-                    return None;
-                }
-                folder = Some(cwd.to_owned());
-                id = id.or_else(|| facts["id"].as_str().map(str::to_owned));
+        if let (None, Some(cwd)) = (&folder, facts["cwd"].as_str()) {
+            if is_agentsworld_folder(cwd) || is_unattended(facts) {
+                return None;
             }
+            folder = Some(cwd.to_owned());
+            id = id.or_else(|| facts["id"].as_str().map(str::to_owned));
         }
-        if title.is_none() {
-            title = given_name(&entry).or_else(|| typed_words(&entry, message));
+        if words.is_none() {
+            words = typed_words(&entry, message);
         }
+        note_name(&entry, &mut names);
     }
-    Some(Head {
+    // The other end of the file. A line cut at its start is not JSON.
+    let tail = read.max(file.size.saturating_sub(NAME_BYTES));
+    lines.seek(SeekFrom::Start(tail)).ok()?;
+    let mut lines = lines.take(NAME_BYTES);
+    while let Some((_, entry)) = next_entry(&mut lines, NAME_BYTES) {
+        note_name(&entry, &mut names);
+    }
+    Some(Facts {
         id: id.filter(|id| is_plain_id(id))?,
         folder: folder?,
-        title,
+        title: names.into_iter().flatten().next().or(words),
     })
+}
+
+/// The next line, at most `longest` bytes of it, and how long it was. A line
+/// that is not JSON is `Null`.
+fn next_entry(lines: impl BufRead, longest: u64) -> Option<(u64, Value)> {
+    let mut line = Vec::new();
+    let length = lines.take(longest).read_until(b'\n', &mut line).ok()?;
+    let entry = serde_json::from_slice(&line).unwrap_or_default();
+    (length > 0).then_some((length as u64, entry))
+}
+
+/// Whether the entry that names the folder belongs to a helper of another
+/// session or to a one-off run (`claude -p`).
+fn is_unattended(facts: &Value) -> bool {
+    facts["isSidechain"] == true
+        || facts["entrypoint"] == "sdk-cli"
+        || facts["thread_source"] == "subagent"
+        || !facts["source"]["subagent"].is_null()
 }
 
 /// AgentsWorld's checkouts and its scratch folder. The rule for Ocean's own
@@ -274,16 +297,19 @@ fn is_plain_id(id: &str) -> bool {
             .all(|each| each.is_ascii_alphanumeric() || each == '-' || each == '_')
 }
 
-/// The name in an entry that Claude Code or Pi writes to name its session.
-fn given_name(entry: &Value) -> Option<String> {
-    let name = match entry["type"].as_str()? {
-        "custom-title" => &entry["customTitle"],
-        "ai-title" => &entry["aiTitle"],
-        "summary" => &entry["summary"],
-        "session_info" => &entry["name"],
-        _ => return None,
+/// Keep the name in an entry that Claude Code or Pi writes to name its session:
+/// the user's own first, then the program's, then its summary.
+fn note_name(entry: &Value, names: &mut [Option<String>; 3]) {
+    let (source, name) = match entry["type"].as_str() {
+        Some("custom-title") => (0, &entry["customTitle"]),
+        Some("session_info") => (0, &entry["name"]),
+        Some("ai-title") => (1, &entry["aiTitle"]),
+        Some("summary") => (2, &entry["summary"]),
+        _ => return,
     };
-    tidy_title(name.as_str()?)
+    if let Some(name) = name.as_str().and_then(tidy_title) {
+        names[source] = Some(name);
+    }
 }
 
 /// The first words a person typed in this message, if it is a person's.

@@ -42,10 +42,10 @@ impl Home {
     }
 
     fn sessions(&self) -> Vec<HostSession> {
-        self.sessions_with(&mut SeenHeads::new())
+        self.sessions_with(&mut SeenFiles::new())
     }
 
-    fn sessions_with(&self, seen: &mut SeenHeads) -> Vec<HostSession> {
+    fn sessions_with(&self, seen: &mut SeenFiles) -> Vec<HostSession> {
         sessions(self.dir.path(), self.now, seen)
     }
 }
@@ -53,6 +53,14 @@ impl Home {
 fn claude_says(cwd: &str, content: Value) -> Value {
     json!({"type": "user", "cwd": cwd, "isSidechain": false,
            "message": {"role": "user", "content": content}})
+}
+
+fn custom_title(name: &str) -> Value {
+    json!({"type": "custom-title", "customTitle": name})
+}
+
+fn ai_title(name: &str) -> Value {
+    json!({"type": "ai-title", "aiTitle": name})
 }
 
 fn codex_meta(id: &str, cwd: &str) -> Value {
@@ -175,6 +183,9 @@ fn sessions_nobody_can_go_on_with_are_left_out_and_not_counted() {
     let mut helper = claude_says("/work", json!("Look around"));
     helper["isSidechain"] = json!(true);
     home.write(".claude/projects/-work/agent-1.jsonl", 1, &[helper]);
+    let mut one_off = claude_says("/work", json!("Count the words"));
+    one_off["entrypoint"] = json!("sdk-cli");
+    home.write(".claude/projects/-work/one-off.jsonl", 1, &[one_off]);
     home.write(".claude/projects/-work/no-folder.jsonl", 1, &[json!({})]);
     for id in ["x; true", "--help", ""] {
         let meta = codex_meta(id, "/work");
@@ -214,18 +225,67 @@ fn a_title_is_the_given_name_or_the_first_typed_words() {
         Some("<br> breaks the page")
     );
     assert_eq!(
+        title(&[says(json!("Plant")), ai_title("Trees")]).as_deref(),
+        Some("Trees")
+    );
+    assert_eq!(
         title(&[
-            json!({"type": "custom-title", "customTitle": "Orchard"}),
             says(json!("Plant")),
+            custom_title("Orchard"),
+            custom_title("Pear orchard"),
+            ai_title("Trees"),
         ])
         .as_deref(),
-        Some("Orchard")
+        Some("Pear orchard"),
+        "the user's last name counts before the program's"
     );
     assert_eq!(title(&[command]), None);
     assert_eq!(
         title(&[says(json!("ä".repeat(MAX_TITLE_CHARS + 1)))]),
         Some(format!("{}…", "ä".repeat(MAX_TITLE_CHARS)))
     );
+}
+
+/// Names stand anywhere in a file. One at either end is found, however much
+/// lies between them, and the last one counts.
+#[test]
+fn a_name_is_found_at_both_ends_of_a_long_session() {
+    let home = Home::new();
+    let filler = json!({"type": "message", "message": {"role": "assistant",
+                        "content": "x".repeat(3 * NAME_BYTES as usize / 2)}});
+    let name = |name| json!({"type": "session_info", "name": name});
+    let title = |later: &[Value]| {
+        let mut lines = vec![
+            json!({"type": "session", "id": "p", "cwd": "/work"}),
+            json!({"type": "message", "message": {"role": "user", "content": "First words"}}),
+            name("Old"),
+            filler.clone(),
+            filler.clone(),
+        ];
+        lines.extend_from_slice(later);
+        home.write(".pi/agent/sessions/--work--/p.jsonl", 0, &lines);
+        home.sessions().remove(0).title.unwrap()
+    };
+    assert_eq!(title(&[]), "Old");
+    assert_eq!(title(&[name("New"), json!({"type": "message"})]), "New");
+}
+
+/// Claude Code keeps a pasted picture and the folder on the same line.
+#[test]
+fn a_session_that_begins_with_a_large_picture_is_listed() {
+    let home = Home::new();
+    let picture = "A".repeat(HEAD_BYTES as usize + 1);
+    let says = claude_says(
+        "/work",
+        json!([
+            {"type": "image", "source": {"type": "base64", "data": picture}},
+            {"type": "text", "text": "Trace the coast"},
+        ]),
+    );
+    home.write(".claude/projects/-work/c.jsonl", 0, &[says]);
+    let listed = home.sessions().remove(0);
+    assert_eq!(listed.folder, "/work");
+    assert_eq!(listed.title.as_deref(), Some("Trace the coast"));
 }
 
 #[test]
@@ -242,7 +302,7 @@ fn codex_titles_follow_the_last_name_in_its_index() {
             codex_says("Typed words"),
         ],
     );
-    let mut seen = SeenHeads::new();
+    let mut seen = SeenFiles::new();
     let mut title = || home.sessions_with(&mut seen).remove(0).title.unwrap();
     assert_eq!(title(), "Typed words");
 
@@ -262,7 +322,7 @@ fn a_file_is_read_again_only_when_its_size_or_time_changed() {
     let home = Home::new();
     let file = ".claude/projects/-work/c.jsonl";
     let write = |age, words: &str| home.write(file, age, &[claude_says("/work", json!(words))]);
-    let mut seen = SeenHeads::new();
+    let mut seen = SeenFiles::new();
     let mut title = || home.sessions_with(&mut seen).remove(0).title.unwrap();
 
     write(50, "Red");
