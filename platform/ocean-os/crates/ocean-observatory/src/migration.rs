@@ -44,9 +44,9 @@ CREATE TABLE IF NOT EXISTS retention_archive(pruned_at TEXT NOT NULL,from_cursor
 ///   `payload_json`, because replay and the SSE tail return the full §7.3
 ///   envelope — truth, topology, correlation — which no §4.1 column holds.
 /// - `execution_nodes.first_cursor`/`last_cursor` carry no foreign key to
-///   `observatory_events(cursor)`. Retention prunes terminal executions'
-///   events while their nodes stay in the snapshot, so `RESTRICT` would block
-///   every prune, `CASCADE` would delete projection rows, and `SET NULL`
+///   `observatory_events(cursor)`. Retention prunes an execution's early
+///   events while its node stays until the last one goes, so `RESTRICT` would
+///   block every prune, `CASCADE` would delete nodes still in use, and `SET NULL`
 ///   would turn a terminal row's start into the "unknown start" NULL that G3
 ///   reads as "block retention" if the execution ever runs again. Both stay
 ///   nullable: rows written before G3 have no recorded start, and a node

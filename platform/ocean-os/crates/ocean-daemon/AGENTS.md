@@ -90,8 +90,8 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
-through, `tailnet.rs` the way to that port, `routes.rs` the owner's routes. They
-are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
+through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
+page that the door serves, `routes.rs` the owner's routes. They are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
 actions). Both use paths under `/v1/devices` and the folder `devices/` in the
 state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 `known_hosts/` to device actions.
@@ -124,6 +124,16 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   owner's port. A route is closed to devices until `RULES` names it. Before you
   add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
   because an agent's file can hold keys for its programs.
+- A `GET` that is no route of the daemon, and `/`, gets a file of `web.rs` after
+  the first check alone. A device opens these before it is connected, so nothing
+  private may be in them. A request is looked up among the loaded files and never
+  becomes a path on the disk.
+- Each of these answers has one content security policy. It lets run what the door
+  serves as a file and, by its hash, each script inside `index.html`, and nothing
+  that an agent wrote. Do not add an inline script to `connect.html`, an outside
+  address to `script-src`, or `'unsafe-inline'` for scripts.
+- `connect.js` sends the code only when the person taps, because a link preview
+  opens the page too, and it goes on only to a page of the same address.
 - A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
   a device. It gets the `DeviceCaller` extension, which no request on the owner's
   port has.
@@ -135,7 +145,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 
-Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::`.
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::` and
+`node --test src/devices/connect.test.mjs`. After a change of the policy or of the
+app's `index.html`, open the built app in a real browser: its console must name no
+blocked script of Ocean.
 
 ## Debug adapter snapshots (OMP IDE04)
 
@@ -432,6 +445,27 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `host_sessions.rs` owns read-only `GET /v1/host-sessions`: the Claude Code,
+  Codex and Pi sessions under the user's home folder, last changed first, at
+  most 500 counted after filtering. Files are ordered by their own time, not by
+  Codex's dated folders, because a continued session stays in its old folder.
+  The folder is the last `relocatedCwd` in the file, else its first `cwd`, and
+  never comes from a folder name: Claude Code moves a session's file along with
+  the session and opens it again only from the new folder or another worktree of
+  the same repository. The title is the user's last name for the session, else
+  the program's, else the first typed words. Names and moves are appended as a
+  session goes on, so both ends of a file are searched for them. A file is read
+  again only when its size or time changed. AgentsWorld's folders, helper
+  sessions and `claude -p` runs are skipped, and so is a session whose id would
+  need quoting in a shell.
+  Codex compresses sessions after about a week (`.jsonl.zst`); those are not
+  listed. Titles are private: keep them out of logs, errors and the
+  Observatory, and do not derive `Debug` on a type that holds one. Only a
+  request made on this computer gets an answer; others get 403
+  `not_this_computer`. `host_guard::asked_on_this_computer` decides that, for
+  the extension changes too, and names the front that it cannot tell apart.
+  `cargo test --locked -p ocean-daemon host_sessions` runs the unit tests and
+  the real daemon.
 - `GET /v1/models` adds lowercase `tier` to every `routes[]` and
   `picker[].models[]` entry, including account and discovery rows.
   `model_picker::route_entry` projects the provider's `ModelRoute::tier()`
@@ -1070,8 +1104,8 @@ target.
 - `POST /v1/longhouse/inspect` is a read-only projection of the exact ordinary preparation ranking: preserve the shared request/cwd roots/cache/cap/exact-token scorer/tie-break path, path-redacted compact response, raw-prompt/session/cwd/body non-echo (only contributing prompt terms and the additive `exact_name_phrase` flag are returned), and separation from turn execution, capabilities, models, and automatic prompt injection.
 - `harness_profile.rs` owns the effective per-turn profile gates applied to `PromptControl`: hashline edits, artifact spill, code intelligence, and Minimizer M2c `command_output_minimization`. Memory remains globally registered, and stream rules / rich context remain unavailable rather than logged-only profile claims. Which profile a client has is its row in `ocean_core::clients`; admission looks up the client the turn runs as (`clients::turn_client`), so a wake gets the tools of the chat it arrives in. `Factory`, `Cli`, and `Tui` enable `command_output_minimization` by default (respecting operator kill-switch `OCEAN_COMMAND_MINIMIZATION=0`/`false`/`off`), while `Web`, `Voice`, and `Acp` leave it off unless explicitly opted in. Preserve the unknown/missing → `Cli` fallback. The Ocean Surface hosts (`surface-web`, `surface-extension`, `surface-tauri`) run one shared Leptos/WASM UI and share the Web profile. Any further external surface classification is a cross-repository policy decision.
 - `observatory_auth.rs` owns the typed Axum auth-state/extractor seam: accept `Authorization: Bearer` or the `Authorization-Observer` compatibility cookie, never query credentials, and map every credential failure to 401. Startup loads the secure secret, atomically mints the private boot-bound `.ocean/observatory-token` (mode 0600 on Unix, protected owner-only DACL on Windows), mounts typed extension state, and rotates the token file every ten minutes; no public token-creation route exists, the daemon never emits `Set-Cookie`, and the signing secret is never distributed. Observer tokens are stateless bearers replayable within scope until expiry or daemon restart; their nonce provides issuance uniqueness, not one-time consumption. Any compatibility-cookie issuance and its `Secure`/`HttpOnly`/`SameSite=Strict`/scoped-Path attributes belong to the authenticated Ocean Surface proxy.
-- `observatory_adapter.rs` owns the one-way bridge from the runtime `AgentTurnEvent` stream to redacted Observatory facts: content-bearing variants (text/thinking deltas, tool chunks, component/canvas/extension payloads) return `None`, tool args/output bodies and free-text errors/titles/paths are stripped by construction, and reroute/error reasons are classified to fixed codes. Startup runs the restart interruption sweep (nonterminal executions close as canceled), emits `DaemonStarted`, and spawns the append pump off `AgentEventBus::subscribe_with_full_replay`; graceful shutdown appends `DaemonStopping`. Pump lag is `warn!`-loud because the pump is the durability path.
-- `observatory.rs` owns the read-only Observatory data routes (`GET /v1/observatory/snapshot|events|replay`) behind the `ObservatoryAuth` extractor: snapshot/replay answer 410 only against the durable retention-boundary watermark (a natural log start at cursor 1 is not a crossing), with replay boundary validation and page reads in one store lock (after is exclusive, so equality at the boundary resumes cleanly); successful snapshot cursor headers come from the returned projection watermark, the SSE tail always replays from the durable store before live attach and emits explicit `reset`/`error`/`stream.gap` frames instead of silently skipping, and every response carries the manifest §7.4 no-store/X-Observatory headers. The store is optional at runtime: open failure degrades routes to explicit 503, never daemon startup. V1 projection gaps (empty session/turn/request ids, empty attention shelf) stay empty until Task 6 wires real daemon facts.
+- `observatory_adapter.rs` owns the one-way bridge from the runtime `AgentTurnEvent` stream to redacted Observatory facts: content-bearing variants (text/thinking deltas, tool chunks, component/canvas/extension payloads) return `None`, tool args/output bodies and free-text errors/titles/paths are stripped by construction, and reroute/error reasons are classified to fixed codes. `begin_boot` runs before any turn can start: the restart interruption sweep (unfinished turns close as canceled), the one rewrite of the file (`compact`), and `DaemonStarted`. Nothing ever ends a chat, so `SessionCreated` is admitted as already `finished`, and a client that follows the events counts it like one that takes a snapshot. Startup then spawns the append pump off `AgentEventBus::subscribe_with_full_replay`; graceful shutdown appends `DaemonStopping`. Pump lag is `warn!`-loud because the pump is the durability path.
+- `observatory.rs` owns the read-only Observatory data routes (`GET /v1/observatory/snapshot|events|replay`) behind the `ObservatoryAuth` extractor: snapshot/replay answer 410 only against the durable retention-boundary watermark (a natural log start at cursor 1 is not a crossing), with replay boundary validation and page reads in one store lock (after is exclusive, so equality at the boundary resumes cleanly); successful snapshot cursor headers come from the returned projection watermark, the SSE tail always replays from the durable store before live attach and emits explicit `reset`/`error`/`stream.gap` frames instead of silently skipping, and every response carries the manifest §7.4 no-store/X-Observatory headers. `run_retention` prunes the store hourly; `run_checkpoints` truncates the WAL every minute. The store is optional at runtime: open failure degrades routes to explicit 503, never daemon startup. V1 projection gaps (empty session/turn/request ids, empty attention shelf) stay empty until Task 6 wires real daemon facts.
 
 
 ### Room request-authority implementation manifest (#33)

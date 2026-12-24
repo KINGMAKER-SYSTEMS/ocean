@@ -608,6 +608,27 @@ mod tests {
         event
     }
 
+    /// The daemon announces an opened chat as already finished: only its turns
+    /// are at work.
+    #[test]
+    fn a_chat_opened_while_connected_is_not_active() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(Vec::new()));
+        let mut opened = phase_event(4, "boot", ExecutionPhase::Finished);
+        opened.kind = EventKind::ExecutionAdmitted;
+        opened.payload = EventPayload::ExecutionAdmitted {
+            phase: ExecutionPhase::Finished,
+            labels: vec!["session".into()],
+        };
+        assert_eq!(
+            graph.apply_event(opened),
+            ApplyEvent::Applied {
+                became_active: false
+            }
+        );
+        assert_eq!((graph.nodes.len(), graph.active_count()), (1, 0));
+    }
+
     #[test]
     fn overlapping_tool_calls_follow_identity_in_both_completion_orders() {
         for (first_name, second_name) in [("bash", "bash"), ("read", "write")] {
