@@ -298,3 +298,15 @@ async fn checkpoint_rewind_keeps_the_legacy_row_cap_until_a_successful_mark() {
     assert!(saved.context_history.is_none());
     assert_eq!(saved.messages.len(), MAX_SESSION_MESSAGES);
 }
+
+#[test]
+fn a_capability_limit_offers_checkpoint_tools_only_when_it_names_both() {
+    let offered = |limit: &[&str]| {
+        let limit = limit.iter().map(|name| (*name).to_owned()).collect();
+        checkpoint_tools_allowed(&PromptControl::yolo(false).with_authorized_capabilities(limit))
+    };
+    assert!(checkpoint_tools_allowed(&PromptControl::yolo(false)));
+    assert!(offered(&["checkpoint", "builtin:rewind"]));
+    assert!(!offered(&["checkpoint"]));
+    assert!(!offered(&[]));
+}
