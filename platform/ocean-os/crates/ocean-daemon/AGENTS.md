@@ -1848,8 +1848,8 @@ Issue #1037 adds `tests/event_resume_proxy_e2e.rs`, driving the real
 `ocean-daemon` binary behind the real `ocean-surface-proxy` router
 (`build_contract_test_app`) with a loopback Chat Completions stub to verify
 session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
-unknown-anchor gap delivery, and that the Surface product feed never uses
-`?all=1`. Verify with
+unknown-anchor gap delivery, and that an unscoped stream receives no session
+frames. Verify with
 `cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.
 
 Issue #2218 (part of #2199) adds the soak fault-injection harness core:

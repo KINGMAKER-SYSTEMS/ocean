@@ -664,6 +664,7 @@ Web surface session UI:
   `EventSource`, no stale anchor). A plain transport error stays with gloo's
   handling. `tests/unheld_agent_stream_reset.rs` pins that wiring; its table
   records which mutations the compiler holds and which only the guard does.
+  `tests/agent_feed_scope.rs` checks that the page always asks for one session.
 - Token telemetry consumes the daemon's additive `TurnFinished` provider
   footprint and cache-read/cache-write breakdowns. The provider total is
   authoritative; cache buckets may already be included in input and total, so
