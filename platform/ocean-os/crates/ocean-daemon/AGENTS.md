@@ -109,6 +109,11 @@ are not the phones in `devices.toml`, which Rooms use as tools.
   not in the state folder: another Ocean of the same user would open the door too.
   It is removed once Tailscale no longer leads to this Ocean's door. Without it,
   turning access off changes nothing, because the port can be another Ocean's.
+  With it, turning access off always takes the way in Tailscale away, also if this
+  door could not open because another program has the port. That program can be
+  another Ocean, which then says `on` until access is turned on there again. It
+  can also be one that must not be reachable from the network, so do not leave
+  the way there.
 - It serves `daemon_routes` behind its own checks, without the layers of the
   owner's port. A route is closed to devices until `RULES` names it. Before you
   add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out

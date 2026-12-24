@@ -57,6 +57,8 @@ Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remo
 
 The daemon is a local trust boundary. Two env vars control how strict it is.
 **Both default to the safe setting** — you only set them to loosen the daemon.
+Neither changes port 4783, which leads in from your private network. It is closed
+until you open it and has checks of its own: see [Connected devices](#connected-devices).
 
 #### Permission approval modes
 
@@ -1038,6 +1040,10 @@ A `problem` there says why the door did not open at the start, or why Tailscale
 still leads to a closed one; turn it on or off again to try again. While Ocean is
 stopped, devices get an error page from Tailscale. After you rename the computer
 or sign it in as someone else, turn access on again.
+
+All Oceans on this computer use the same port, so only one of them can have its door
+open. If you turn access off in an Ocean whose door was open before, devices no
+longer reach any of them: turn access on again in the one that you use.
 
 Only a person with the same Tailscale sign-in as this computer gets to the door.
 If the computer is signed in by tag, everyone in the network may try a code, and

@@ -473,6 +473,16 @@ async fn it_closes_even_if_nothing_else_works() {
     assert_eq!(ocean.access(false).await.0, StatusCode::OK);
     assert_eq!(*ocean.tailnet.serve.lock().unwrap(), nothing);
 
+    // It must not lead to a program that took the port while Ocean was off.
+    let mut ocean = Ocean::open().await;
+    ocean.state.door.close().await;
+    let _taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ocean.port)).unwrap();
+    ocean.restart().await;
+    assert_eq!(ocean.shown().await["problem"]["error"], "port_in_use");
+    let (_, answer) = ocean.access(false).await;
+    assert_eq!(answer["problem"], Value::Null);
+    assert_eq!(*ocean.tailnet.serve.lock().unwrap(), nothing);
+
     // What is not Ocean's stays, also if it came later.
     let ocean = Ocean::open().await;
     let port = ocean.port.to_string();
