@@ -1,8 +1,9 @@
 //! Call HTTP adapters, LiveKit room tokens, session leases, task wiring and isolated voice turns.
 
 use super::{
-    build_prompt_control, emit_session_changed, voice_default_model, with_rooms, AgentSessionId,
-    AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
+    build_prompt_control, emit_session_changed, turn_log, voice_default_model, with_rooms,
+    AgentSessionId, AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId,
+    Uuid,
 };
 use axum::{
     extract::{Path, State},
@@ -313,6 +314,7 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .runtime
             .prompt_with_lease(prompt_req, control, &session_lease)
             .await;
+        turn_log::finished(request_id, &res, None);
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
         if res.ok {
             Ok(ocean_core::speech::speakable(&res.stdout))

@@ -813,6 +813,15 @@ fn configured_providers() -> Vec<&'static str> {
 // refuse to bind and exit cleanly. `OCEAN_UNSUPERVISED=1` is the explicit
 // escape hatch for deliberately supervisor-free runs (dev boxes, tests).
 
+/// True for a daemon that somebody started without a supervisor on purpose.
+#[cfg(unix)]
+pub fn unsupervised() -> bool {
+    matches!(
+        env::var("OCEAN_UNSUPERVISED").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
 /// The launchd job label whose ownership of the port this guard enforces.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LAUNCHD_LABEL: &str = "dev.risingtides.ocean-daemon";
@@ -870,6 +879,14 @@ pub fn parse_launchd_pid(output: &str) -> Option<u32> {
 /// platforms have no launchd; the guard is a no-op there.
 #[cfg(target_os = "macos")]
 pub fn probe_launchd_job(label: &str) -> LaunchdJob {
+    print_launchd_job(label).map(|job| parse_launchd_pid(&job))
+}
+
+/// What `launchctl print` says about that job. `None` when there is no such
+/// job, and when launchd cannot be asked: a broken launchctl must not brick a
+/// dev box; the installer still owns prod.
+#[cfg(target_os = "macos")]
+pub fn print_launchd_job(label: &str) -> Option<String> {
     let uid = std::process::Command::new("id")
         .arg("-u")
         .output()
@@ -880,21 +897,16 @@ pub fn probe_launchd_job(label: &str) -> LaunchdJob {
                 .trim()
                 .parse::<u32>()
                 .ok()
-        });
-    // No uid → cannot address the GUI domain → fail open like a probe failure.
-    let uid = uid?;
-    let output = std::process::Command::new("launchctl")
+        })?;
+    let printed = std::process::Command::new("launchctl")
         .arg("print")
         .arg(format!("gui/{uid}/{label}"))
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            Some(parse_launchd_pid(&String::from_utf8_lossy(&out.stdout)))
-        }
-        // Nonzero exit = no such job; probe failure = fail open (a broken
-        // launchctl must not brick a dev box; the installer still owns prod).
-        _ => None,
-    }
+        .output()
+        .ok()?;
+    printed
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&printed.stdout).into_owned())
 }
 
 #[cfg(test)]

@@ -108,6 +108,9 @@ mod component_interaction;
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
+/// The daemon's own log file: private, and limited in size.
+#[cfg(unix)]
+mod daemon_log;
 mod debug_adapter;
 /// Daemon-owned registry and guarded Room device-action execution.
 #[path = "device_actions/mod.rs"]
@@ -221,6 +224,8 @@ mod session_messages;
 mod slack_canvas_fulfillment;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
+/// The one log line of a finished turn.
+mod turn_log;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -235,6 +240,9 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod watchdog;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -1039,28 +1047,24 @@ async fn main() -> anyhow::Result<()> {
     // 2. Format: the default `Full` formatter prints the active span scope —
     //    `turn{turn_id=… session_id=…}:runtime.prompt:agent_loop:round{round=N}:
     //    provider_stream{provider=… model=…}` — ahead of each event line, so every
-    //    log line carries the `turn_id` of the turn that produced it and the
-    //    turn → provider → tool → persist tree is visible. `with_span_events`
-    //    additionally emits explicit NEW/CLOSE lines (CLOSE carries `time.busy`/
-    //    `time.idle`) so a turn's span open/close and durations show even when a
-    //    span emits no events of its own.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("ocean_daemon=info".parse()?)
-                .add_directive("ocean_runtime=info".parse()?)
-                .add_directive("ocean_agent=info".parse()?)
-                .add_directive("ocean_protocol=info".parse()?)
-                // TASK-8 compliance measurement gate: the ANSWER-contract
-                // counters and validity-filter rejections trace from
-                // ocean_longhouse and must be visible in production logs.
-                .add_directive("ocean_longhouse=info".parse()?),
-        )
-        .with_span_events(
-            tracing_subscriber::fmt::format::FmtSpan::NEW
-                | tracing_subscriber::fmt::format::FmtSpan::CLOSE,
-        )
-        .init();
+    //    log line carries the `turn_id` of the turn that produced it. Spans print
+    //    no lines of their own: `turn_log` writes one when a turn is finished.
+    let subscriber = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::from_default_env()
+            .add_directive("ocean_daemon=info".parse()?)
+            .add_directive("ocean_runtime=info".parse()?)
+            .add_directive("ocean_agent=info".parse()?)
+            .add_directive("ocean_protocol=info".parse()?)
+            // TASK-8 compliance measurement gate: the ANSWER-contract
+            // counters and validity-filter rejections trace from
+            // ocean_longhouse and must be visible in production logs.
+            .add_directive("ocean_longhouse=info".parse()?),
+    );
+    #[cfg(unix)]
+    let subscriber = subscriber
+        .with_ansi(daemon_log::in_colour())
+        .with_writer(daemon_log::output);
+    subscriber.init();
 
     // OCEAN-276: validate config ONCE at boot, before building the runtime / DBs
     // / listener. Fail-fast on a *malformed* value (a bad OCEAN_BIND, a non-E.164
@@ -1115,14 +1119,10 @@ async fn main() -> anyhow::Result<()> {
     // `OCEAN_UNSUPERVISED=1` is the explicit dev/test escape hatch.
     #[cfg(target_os = "macos")]
     {
-        let unsupervised = matches!(
-            env::var("OCEAN_UNSUPERVISED").as_deref(),
-            Ok("1") | Ok("true") | Ok("yes") | Ok("on")
-        );
         match startup::supervision_verdict(
             startup::probe_launchd_job(startup::LAUNCHD_LABEL),
             std::process::id(),
-            unsupervised,
+            startup::unsupervised(),
         ) {
             startup::SupervisionVerdict::Proceed => {}
             startup::SupervisionVerdict::RefuseForeignSupervisor { job_pid } => {
@@ -1154,6 +1154,8 @@ async fn main() -> anyhow::Result<()> {
     // Exclude other addresses/config aliases before runtime/store initialization.
     let session_config_dir = ocean_agent::config_dir_from_env();
     acquire_session_store_lock(&session_config_dir)?;
+    #[cfg(unix)]
+    daemon_log::take_over_output();
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1581,6 +1583,11 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
     let plugin_shutdown = state.runtime.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    watchdog::start({
+        let state = state.clone();
+        move || health(State(state.clone()))
+    });
     let app = app
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
@@ -1790,8 +1797,8 @@ fn shutdown_hard_ceiling() -> std::time::Duration {
 }
 
 /// Exit code used when the shutdown watchdog or a second signal force-terminates
-/// the process (OCEAN-301). Non-zero so a supervisor (launchd) can tell a
-/// force-exit apart from a clean `0`.
+/// the process (OCEAN-301), and when `watchdog` ends a daemon that hangs. Non-zero
+/// so a supervisor (launchd) can tell a force-exit apart from a clean `0`.
 const SHUTDOWN_FORCE_EXIT_CODE: i32 = 75;
 
 /// Supervise [`drain_request_tasks`] so a stuck drain can never hang the process
@@ -6093,9 +6100,7 @@ async fn record_prompt_result_with_lifecycle(
     )
     .await;
 
-    // `final_state` is retained for callers that branch on the outcome; the
-    // terminal frames were already emitted atomically inside the closure above.
-    let _ = final_state;
+    turn_log::finished(request_id, res, final_state);
 }
 
 async fn record_prompt_result(
@@ -8210,32 +8215,6 @@ pub(crate) async fn agent_turn_admission(
             None,
         )
         .await;
-
-        // Preserve searchable failure/correlation metadata without logging
-        // stderr: provider error bodies can contain private request content.
-        if !res.ok {
-            tracing::error!(
-                turn_id = %turn_id,
-                request_id = %request_id,
-                session_id = %session_id,
-                error_code = "agent_turn_failed",
-                "agent turn failed"
-            );
-        }
-
-        tracing::info!(
-            turn_id = %turn_id,
-            request_id = %request_id,
-            session_id = %session_id,
-            ok = res.ok,
-            wall_ms = res.wall_ms,
-            input_tokens = res.usage.input,
-            output_tokens,
-            cache_read = res.usage.cache_read,
-            total_tokens = res.usage.total_tokens,
-            tokens_per_second,
-            "agent turn finished"
-        );
 
         // TASK-56: the registry is terminal and the turn's own `TurnFinished` has
         // shipped (both, atomically, inside `record_prompt_result`), so disarm — a

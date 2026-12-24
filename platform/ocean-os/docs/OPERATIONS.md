@@ -567,7 +567,7 @@ Inspect service state and logs:
 
 ```bash
 launchctl print "gui/$(id -u)/dev.risingtides.ocean-daemon"
-tail -n 200 /private/tmp/ocean-daemon.log
+tail -n 200 ~/.local/state/ocean/logs/daemon.log
 ```
 
 Use the actual plist/script paths if local configuration differs; the tracked
@@ -673,7 +673,7 @@ There are no room or federation counters on `/metrics` yet. Until there are:
 - `outbox` on the snapshot: pending rows that age while the state is `live`
   mean the sender is not being confirmed. The ordered SSE stream is the only
   confirmation rail; a ledger 201 never is.
-- The daemon log (`/private/tmp/ocean-daemon.log`) carries the bridge's
+- The daemon log (`~/.local/state/ocean/logs/daemon.log`) carries the bridge's
   reconnects and refusals under the `room_federation` module; jittered
   reconnects cap at 60 s.
 - Presence follows the SSE lease: a disconnect downgrades every projected
