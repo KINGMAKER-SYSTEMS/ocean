@@ -1740,6 +1740,16 @@ fn VideoView(component_id: String, kind_props: Value) -> impl IntoView {
     .into_any()
 }
 
+/// The call an approval is about, one block per line of text. A row that a long
+/// line wraps to is indented like a value's own lines, so it cannot pass for
+/// another field.
+pub fn call_details(lines: Vec<String>) -> impl IntoView {
+    lines
+        .into_iter()
+        .map(|line| view! { <div class="call-line">{line}</div> })
+        .collect_view()
+}
+
 /// Permission-approval overlay (OCEAN-64).
 ///
 /// When the daemon runs with permission-gating on, a mutating tool call
@@ -1802,23 +1812,20 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                         // requires, so the buttons disable and `decide_permission`
                         // refuses regardless (TASK-44, finding 4).
                         let actionable = p.actionable;
-                        let has_args = !p.args_summary.trim().is_empty();
-                        let tool = p.tool.clone();
-                        let reason = p.reason.clone();
-                        let args_summary = p.args_summary.clone();
                         view! {
                             <div
                                 class="ocean-perm"
                                 class:is-deciding=move || deciding
                                 class:is-readonly=move || !actionable
+                                class:needs-person=p.person_required
                             >
                                 <div class="ocean-perm__head">
                                     <span class="ocean-perm__badge">"permission"</span>
-                                    <span class="ocean-perm__tool">{tool}</span>
+                                    <span class="ocean-perm__tool">{p.tool}</span>
                                 </div>
-                                <div class="ocean-perm__reason">{reason}</div>
-                                {has_args.then(|| view! {
-                                    <pre class="ocean-perm__args">{args_summary.clone()}</pre>
+                                <div class="ocean-perm__reason">{p.reason}</div>
+                                {(!p.details.is_empty()).then(|| view! {
+                                    <div class="ocean-perm__args">{call_details(p.details)}</div>
                                 })}
                                 {(!actionable).then(|| view! {
                                     <p class="ocean-perm__note">
@@ -1834,7 +1841,7 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                                             on:click={
                                                 let deny_id = deny_id.clone();
                                                 move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(deny_id.clone(), false)
+                                                    d.decide_permission(deny_id.clone(), false, false)
                                                 })
                                             }
                                         >
@@ -1847,7 +1854,7 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                                             on:click={
                                                 let allow_id = allow_id.clone();
                                                 move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(allow_id.clone(), true)
+                                                    d.decide_permission(allow_id.clone(), true, true)
                                                 })
                                             }
                                         >
@@ -1983,6 +1990,28 @@ mod tests {
             2,
             "click and keydown both call the row_clicked dispatcher"
         );
+    }
+
+    /// The buttons follow the last line, so no part of a call that needs a person
+    /// is out of sight without a sign, and they come after its text.
+    #[test]
+    fn a_call_that_needs_a_person_is_shown_whole_above_its_buttons() {
+        let source = include_str!("components.rs");
+        let (_, card) = source
+            .split_once("class:needs-person=p.person_required")
+            .unwrap();
+        let (call, buttons) = card.split_once(r#"class="ocean-perm__actions""#).unwrap();
+        assert!(call.contains("{call_details(p.details)}"));
+        assert!(buttons.contains("d.decide_permission(allow_id.clone(), true, true)"));
+
+        let css = include_str!("../../../styles/transcript.css");
+        for (selector, style) in [
+            (".needs-person .ocean-perm__args {", "max-height: none;"),
+            (".needs-person button {", "needs-person-buttons 1s step-end"),
+        ] {
+            let (_, rule) = css.split_once(selector).unwrap();
+            assert!(rule.split_once('}').unwrap().0.contains(style));
+        }
     }
 
     #[test]

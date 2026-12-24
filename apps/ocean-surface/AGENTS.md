@@ -19,10 +19,12 @@ or tool execution authority in this repo. Surface code should render state,
 collect intent, attach to sessions, and call the daemon.
 
 Surface advertises structural edit preview support on direct text turns.
-Operators decide these requests on the full permission card with the daemon's
-replacement preview. The Island attention row summarizes the request and keeps
-its approval controls on that card. Verify with
-`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui permission_actions_require_focused_submitter_authority`.
+A call that needs a person (`person_required`: these edits, and room tools that
+change something) is allowed only on a card that shows all of it above the
+buttons: the full permission card, or the room's work card. Only those Approve
+clicks send `by_person`. The Island attention row summarizes the call and has no
+Approve for it. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- permission_actions_require_focused_submitter_authority needs_a_person`.
 
 ## Room device action projections
 
@@ -778,7 +780,8 @@ ships today and are updated slice by slice.
   daemon origin and unchanged run projection (including session and trigger);
   closing or disposal invalidates pending work.
 - In-room approvals (P4): a card in `awaiting_permission` with a
-  `pending_permission` shows the tool label plus Approve/Deny icon buttons,
+  `pending_permission` shows the tool label (and all `details` of a call that
+  needs a person) plus Approve/Deny icon buttons,
   which call `POST /v1/rooms/persistent/{key}/runs/{run_id}/permission` with
   the rendered request's `permission_id` and `tool` (`run_permission_body`), so
   a stale click is a daemon 409 ("Already decided."), never a decision on a
