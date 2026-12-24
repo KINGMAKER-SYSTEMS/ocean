@@ -1,0 +1,214 @@
+//! What happens to the store between turns: calls that a stopped process left
+//! open, and old data.
+
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use super::repository::Repository;
+use super::{RecordedCall, UndoError, UndoStore};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const KEEP: Duration = Duration::from_secs(14 * DAY.as_secs());
+/// Packing a large project takes a while, but nothing waits for it.
+const PACK_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+impl UndoStore {
+    pub(super) fn repositories(&self) -> std::io::Result<Vec<Repository>> {
+        let mut repositories = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.file_name() != "tmp" {
+                repositories.push(Repository {
+                    path: entry.path(),
+                    program: self.program.clone(),
+                });
+            }
+        }
+        Ok(repositories)
+    }
+
+    /// Ends the calls that a stopped process left open, with their folders as
+    /// they are now. They are marked `unsure`: what happened to a folder since
+    /// then may be somebody else's work. When it is another daemon's call that
+    /// still runs, that daemon writes it again as soon as it ends.
+    pub async fn recover(&self) -> Result<(), UndoError> {
+        for repository in self.repositories()? {
+            let calls = repository.calls("refs/undo").await.unwrap_or_else(|why| {
+                tracing::warn!(%why, "a project's undo data cannot be read");
+                Vec::new()
+            });
+            for call in calls {
+                if call.has_ended() || call.n >= self.opened {
+                    continue;
+                }
+                if let Err(why) = self.end_unsure(call).await {
+                    tracing::warn!(%why, "a call that Ocean left open could not be ended");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn end_unsure(&self, call: RecordedCall) -> Result<(), UndoError> {
+        let RecordedCall {
+            mut record,
+            repository,
+            start,
+            ..
+        } = call;
+        record.unsure = Some("Ocean stopped before this call ended".into());
+        let copied = match self.folder(&record.folder).await {
+            Ok(folder) if folder.repository.path == repository.path => {
+                Arc::new(folder).copy().await.ok()
+            }
+            _ => None,
+        };
+        let tree = match copied {
+            Some(copy) => {
+                record.head_after = copy.snapshot.head;
+                copy.snapshot.tree
+            }
+            // The folder is gone, so nobody knows what the call did.
+            None => format!("{start}^{{tree}}"),
+        };
+        let end = repository.commit(&tree, Some(&start), &record).await?;
+        let name = format!("refs/undo/{}/{}/{}", call.session, call.turn, call.n);
+        repository.set_ref(&name, Some(&end)).await
+    }
+
+    /// The bytes that the store takes on disk.
+    pub async fn size(&self) -> Result<u64, UndoError> {
+        let root = self.root.clone();
+        Ok(tokio::task::spawn_blocking(move || size_of(&root)).await??)
+    }
+
+    /// Drops the calls and the copies of folders that are older than 14 days.
+    /// When the rest needs more than `limit` bytes, younger ones go too, the
+    /// oldest first, but never those of the last day. Returns the size.
+    pub async fn clean(&self, limit: u64) -> Result<u64, UndoError> {
+        for entry in std::fs::read_dir(self.root.join("tmp"))? {
+            let path = entry?.path();
+            if changed(&path) < SystemTime::now() - DAY {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+        let repositories = self.repositories()?;
+        let mut keep = KEEP;
+        loop {
+            let mut needed = 0;
+            for repository in &repositories {
+                match drop_before(repository, SystemTime::now() - keep).await {
+                    Ok(bytes) => needed += bytes,
+                    Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
+                }
+            }
+            if needed <= limit || keep == DAY {
+                break;
+            }
+            keep = (keep / 2).max(DAY);
+        }
+        // Only now, because Git frees nothing that was written lately, and packing
+        // writes everything that is still needed.
+        for repository in &repositories {
+            if let Err(why) = pack(repository).await {
+                tracing::warn!(%why, "undo data could not be packed");
+            }
+        }
+        self.size().await
+    }
+}
+
+/// Drops the names of everything from before `cutoff`. Returns how many bytes the
+/// rest needs.
+async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64, UndoError> {
+    let since_1970 = cutoff.duration_since(SystemTime::UNIX_EPOCH);
+    let oldest = since_1970.map_or(0, |time| time.as_millis() as u64);
+    let calls = repository.git().args(["for-each-ref", "refs/undo"]);
+    let calls = calls.args(["--format=%(refname)"]).run().await?;
+    let mut updates = String::new();
+    for call in String::from_utf8_lossy(&calls.stdout).lines() {
+        let began = call.rsplit('/').next().and_then(|n| n.parse::<u64>().ok());
+        if began.is_none_or(|began| began < oldest) {
+            updates += &format!("delete {call}\n");
+        }
+    }
+    let folders = std::fs::read_dir(repository.path.join("folders"));
+    for folder in folders.into_iter().flatten() {
+        let folder = folder?;
+        let (path, name) = (folder.path(), folder.file_name());
+        let name = format!("refs/folders/{}", name.to_string_lossy());
+        // An index names files that no call may name any more. Without a ref they
+        // would be freed, and the next copy would have to start from scratch.
+        let tree = match changed(&path) >= cutoff {
+            true => tree_of(repository, &path.join("index")).await.ok(),
+            false => None,
+        };
+        updates += &match tree {
+            Some(tree) => format!("update {name} {tree}\n"),
+            None => {
+                std::fs::remove_dir_all(path)?;
+                format!("delete {name}\n")
+            }
+        };
+    }
+    let update = repository.git().args(["update-ref", "--stdin"]);
+    update.input(updates).run().await?;
+    let needed = repository.git().args(["rev-list", "--objects", "--all"]);
+    let needed = needed.args(["--disk-usage"]).line().await?;
+    Ok(needed.parse().unwrap_or(0))
+}
+
+/// Packs a repository and frees what has no name any more.
+async fn pack(repository: &Repository) -> Result<(), UndoError> {
+    let any = repository.git().args(["for-each-ref", "--count=1"]);
+    // A new repository may be waiting for its first copy.
+    let unused = changed(&repository.path.join("HEAD")) < SystemTime::now() - DAY;
+    if any.line().await?.is_empty() && unused {
+        return Ok(std::fs::remove_dir_all(&repository.path)?);
+    }
+    // A copy that is being made may already use something without a name.
+    let pack = repository.git().setting("pack.threads=1");
+    let pack = pack.args(["gc", "--quiet", "--prune=1.hour.ago"]);
+    pack.time_limit(PACK_TIME_LIMIT).run().await.map(drop)
+}
+
+async fn tree_of(repository: &Repository, index: &Path) -> Result<String, UndoError> {
+    let work = repository.scratch()?;
+    let copy = work.path().join("index");
+    std::fs::copy(index, &copy)?;
+    let git = repository.git().env("GIT_INDEX_FILE", copy);
+    git.args(["write-tree"]).line().await
+}
+
+/// When a file was last written, or something was last put into a folder.
+fn changed(path: &Path) -> SystemTime {
+    let changed = path.metadata().and_then(|meta| meta.modified());
+    changed.unwrap_or_else(|_| SystemTime::now())
+}
+
+/// Skips what disappears meanwhile.
+fn size_of(path: &Path) -> std::io::Result<u64> {
+    let found = path.symlink_metadata().and_then(|meta| {
+        if !meta.is_dir() {
+            return Ok(allocated(&meta));
+        }
+        let entries = std::fs::read_dir(path)?;
+        entries.map(|entry| size_of(&entry?.path())).sum()
+    });
+    match found {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+        found => found,
+    }
+}
+
+#[cfg(unix)]
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::blocks(meta) * 512
+}
+
+#[cfg(not(unix))]
+fn allocated(meta: &std::fs::Metadata) -> u64 {
+    meta.len()
+}

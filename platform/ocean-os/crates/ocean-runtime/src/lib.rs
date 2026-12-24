@@ -20,6 +20,7 @@ mod repeat_guard;
 mod tool_hints;
 pub mod tools;
 pub mod types;
+pub mod undo;
 
 pub use agent_loop::{
     estimate_with_images, image_tokens, run_agent, run_agent_with_history, AgentRun,

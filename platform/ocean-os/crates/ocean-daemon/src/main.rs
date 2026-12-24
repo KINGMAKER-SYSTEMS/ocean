@@ -222,6 +222,8 @@ mod slack_canvas_fulfillment;
 mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
+/// Care for the store where turns record what they change.
+mod undo;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -1175,12 +1177,15 @@ async fn main() -> anyhow::Result<()> {
     // Before anything can run a shell command.
     startup::install_delete_guard(&session_config_dir, short_revision());
 
+    let undo_store = undo::open(&session_config_dir);
+
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::from_env()?
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
-            .await,
+            .await
+            .with_undo(undo_store.clone()),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
@@ -1339,6 +1344,9 @@ async fn main() -> anyhow::Result<()> {
         let cancel = shutdown.clone();
         tokio::spawn(observatory::run_retention(store.clone(), cancel.clone()));
         tokio::spawn(observatory::run_checkpoints(store, cancel));
+    }
+    if let Some(store) = undo_store.clone() {
+        tokio::spawn(undo::run_upkeep(store, shutdown.clone()));
     }
 
     // Keep the local proxy credential fresh without ever distributing the
@@ -1703,7 +1711,10 @@ async fn main() -> anyhow::Result<()> {
     // leased browser computers back to the pool (bounded; see
     // `shutdown_browsers`), so nothing outlives the daemon.
     let plugins = plugin_shutdown.shutdown_plugins().await;
-    plugin_shutdown.shutdown_browsers().await;
+    tokio::join!(
+        plugin_shutdown.shutdown_browsers(),
+        undo::settle(undo_store)
+    );
     plugins?;
     Ok(())
 }

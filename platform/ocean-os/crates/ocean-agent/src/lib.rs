@@ -678,6 +678,8 @@ pub struct AgentRuntime {
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    /// Where turns record what they change (see [`Self::with_undo`]).
+    undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
     startup_native_mcp: std::collections::HashSet<String>,
     /// Per-session turn serialization. A turn against a session must hold this
     /// session's lock across load → run → save, so two concurrent turns on the
@@ -792,6 +794,7 @@ impl AgentRuntime {
             browser: None,
             browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
+            undo: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
@@ -3974,6 +3977,7 @@ impl AgentRuntime {
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
         // This is the seam that replaced the old hardcoded `default_tools()`.
+        let undo = self.undo_recorder(&session, &req);
         let tool_ctx = SessionContext {
             cwd: PathBuf::from(&req.cwd),
             session_id: Some(session_id.to_string()),
@@ -3983,9 +3987,7 @@ impl AgentRuntime {
             structural_edits,
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
-            // IDE01: deferred LSP diagnostics are not yet bound to a daemon
-            // turn; `None` keeps every code tool's result byte-identical.
-            mutation_sink: None,
+            mutation_sink: undo.clone().map(|undo| undo as _),
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
         if lean_tool_route(
@@ -4196,6 +4198,7 @@ impl AgentRuntime {
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
+        cfg.undo = undo;
         cfg.checkpoint_tools = checkpoint_tools;
         cfg.context_history = session.context_history.clone().unwrap_or_default();
         if let Some(inbox) = steering {
@@ -6986,6 +6989,7 @@ mod session;
 mod tests {
     mod context_checkpoint;
     mod session_goal;
+    mod undo;
     #[cfg(unix)]
     mod web_search;
 
@@ -12495,6 +12499,7 @@ done
             browser: None,
             browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
+            undo: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
@@ -17696,6 +17701,7 @@ mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 mod system_prompt;
+mod undo;
 
 #[cfg(test)]
 mod native_cli_tests {

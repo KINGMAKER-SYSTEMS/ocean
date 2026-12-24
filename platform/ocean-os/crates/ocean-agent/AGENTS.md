@@ -27,6 +27,9 @@ transcripts by session id.
   keeps valid entries and describes the rest in `problems` without their
   values, which `/health` shows. Verify with
   `cargo test --locked -p ocean-agent --lib delete_guard`.
+- `src/undo.rs` decides which turns the runtime records for undo: all but factory
+  turns, under the session id and the request id. The recorder is also the edit
+  tools' `mutation_sink`. Verify with `cargo test --locked -p ocean-agent --lib undo`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.

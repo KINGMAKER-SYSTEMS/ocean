@@ -319,6 +319,10 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
+  that a stopped daemon left open, cleans the store once a day and gives the last
+  calls time to be written at shutdown. Without a store, turns run unrecorded.
+  Verify with `cargo test --locked -p ocean-daemon --test undo_recording`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -1383,7 +1387,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   endpoint statuses, the file error envelope, capped reads, and the private
   credential names that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`).
+  (`ocean_runtime::private_files`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

@@ -41,6 +41,7 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | HTTP routes, middleware, live request registry, event buses, metrics, runtime composition | `ocean-daemon` | Long-running service and only first-party HTTP/SSE authority; cohesive private leaves are being extracted under the active daemon mission |
 | Product sessions, transcript/history persistence, workspace rebinding | `ocean-agent` | Shared by every client; no client-local session authority |
 | Provider rounds, tool execution, permission waits, cancellation | `ocean-runtime` | Receives capabilities assembled by `ocean-agent` |
+| What each tool call changed in a project | `ocean-runtime` | Private Git repositories in the daemon's state folder; see [Undo record](OPERATIONS.md#undo-record) |
 | Product session/turn/event wire vocabulary | `ocean-agent-sdk` | Used by daemon and first-party clients |
 | Lower-level daemon control/event vocabulary | `ocean-core` | Legacy/control paths and shared leaf types |
 | Provider request/stream encoding | `ocean-protocol` | Anthropic, OpenAI/Codex-compatible, and Gemini paths |

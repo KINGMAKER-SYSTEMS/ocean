@@ -484,6 +484,53 @@ fail with `cannot execute binary file`.
   sandbox.
 - It does not replace backups.
 
+## Undo record
+
+Ocean keeps a private record of what every turn changes in a project, so that a
+turn can be taken back. This version only writes the record. Nothing can be
+undone with it yet.
+
+Before and after each tool call that may write files, and around each launch of
+Grok, Cursor or Antigravity, Ocean copies the project folder into a Git
+repository of its own below `~/.local/state/ocean/undo` (`$XDG_STATE_HOME/ocean/undo`
+when that is set). Only the owner can read this folder. All worktrees of a
+project share one repository there.
+
+The project itself is only read. Its branch, staging area, files, reflog and
+hooks stay as they are, and no hook, filter or file monitor that it or your Git
+settings name is run.
+
+These are not recorded:
+
+- Folders outside a Git repository, the home folder and folders with credentials.
+- Projects with more than 50,000 files or 2 GB.
+- Factory turns, because their worktrees are thrown away.
+- What a program that a command left running writes while no tool call runs.
+
+These files are left out of the copies, so they could not come back:
+
+- Files that Git ignores, unless the project tracks them.
+- Files larger than 32 MiB.
+- Files with credentials, such as `.env`, `auth.json` and `*.pem`, tracked or not.
+- Repositories inside the project, submodules included.
+- Files that Ocean may not read.
+
+What a helper of the `ocean-subagents` plugin changes is recorded under the
+helper's own chat, not under the chat that started it.
+
+On a disk that ignores case, as on most Macs, a rename that only changes the case
+of a name is not recorded.
+
+A tool waits until the copy before it is made. The first copy of a large project
+can take several seconds, later ones much less. After 30 seconds the tool runs
+without a record. It also does when Git is missing or the disk is full.
+
+The record is kept for 14 days. If it needs more than 2 GB, older turns go
+sooner, but what the last day changed always stays. The daemon cleans up ten
+minutes after it starts and then once a day. So a file that you delete from a
+project stays in the record for about two weeks. To erase the record at once,
+stop the daemon and delete the `undo` folder.
+
 ## Project instructions
 
 Ocean loads native `AGENTS.md` from the turn directory up to the nearest Git
