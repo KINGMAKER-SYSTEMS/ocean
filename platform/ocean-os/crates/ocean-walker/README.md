@@ -16,8 +16,9 @@ runtime's `grep` tool.
 - `walk_entries` and `collect_entries` expose lower-level visitor and owned
   collection paths with caller-supplied heartbeat interruption.
 - `for_each_file_candidate_parallel`, `execute_candidates`, and related helpers
-  use one centralized Rayon pool while preserving the documented unordered
-  parallel and deterministic serial contracts.
+  start their own threads for each call, so that one that hangs holds up no
+  other, while preserving the documented unordered parallel and deterministic
+  serial contracts.
 - `invalidate_path`, `invalidate_path_string`, and `invalidate_all` invalidate
   shared owned-scan cache state.
 
@@ -32,7 +33,7 @@ publishing stale results. These process-global values are read once from
 `FS_SCAN_CACHE_MAX_ENTRIES`; a maximum of `0` disables publication.
 `OCEAN_WALK_WORKERS` is also read once: `0` auto-detects available parallelism,
 `1` forces serial work, values are capped at 32, and the default is 4 workers.
-Dedicated-pool construction failure explicitly falls back to one serial worker.
+When threads cannot be started, the calling thread does their work.
 
 ## Security boundary
 

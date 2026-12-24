@@ -26,9 +26,13 @@ bounded TTL scan-cache library.
   lexical and deliberately does not canonicalize or follow links.
 - Cache configuration is process-global and read once from
   `FS_SCAN_CACHE_TTL_MS`, `FS_SCAN_EMPTY_RECHECK_MS`, and
-  `FS_SCAN_CACHE_MAX_ENTRIES`. The centralized pool similarly reads
-  `OCEAN_WALK_WORKERS` once; `0` auto-detects, `1` forces serial work, values
-  are capped at 32, and pool construction failure reports/uses serial behavior.
+  `FS_SCAN_CACHE_MAX_ENTRIES`. `OCEAN_WALK_WORKERS` is read once too; `0`
+  auto-detects, `1` forces serial work, and values are capped at 32.
+- Every parallel call starts its own threads. Calls must not share a pool: one
+  that hangs in the file system would hold up all others in the process.
+- The serial walk keeps its open folders in a list and reads all of them through
+  one buffer. A call or a buffer for each level would let a deeply nested tree
+  overflow the stack, which aborts the process, or fill the memory.
 - Owned entries retain exact native relative `PathBuf` identity for filesystem
   operations. Lossy normalized UTF-8 fields are display/filter projections
   only and must never be used to reconstruct paths.
@@ -62,7 +66,11 @@ single-threaded measurement only.
 - For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
 - For the Git ignore rules compared with `ignore::WalkBuilder`, run
   `cargo test -p ocean-walker --test git_ignore_rules`.
-
+- For the order of visits and errors around links and closed folders, run
+  `cargo test -p ocean-walker --test visit_order`.
+- For the stack and memory in deeply nested folders, run
+  `cargo test -p ocean-walker --test deep_folders`. It counts what its process
+  allocates, so keep it the only test in its file.
 - For closure-based traversal decisions, run
   `cargo test -p ocean-walker --test for_each_entry`.
 - For direct candidate execution, run
