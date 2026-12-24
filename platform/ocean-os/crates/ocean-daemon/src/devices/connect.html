@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#060606" />
+    <!-- People put Ocean on the Home Screen from this page. -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Ocean {computer}" />
+    <title>Ocean {computer}</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <style>
+      @font-face {
+        font-family: Poppins;
+        src: url('/fonts/Poppins-Regular.woff2') format('woff2');
+        font-display: swap;
+      }
+      @font-face {
+        font-family: Poppins;
+        src: url('/fonts/Poppins-SemiBold.woff2') format('woff2');
+        font-weight: 600;
+        font-display: swap;
+      }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+        background: #060606;
+        color: #FAFCFF;
+        font: 17px/1.5 Poppins, system-ui, sans-serif;
+      }
+      main { width: 100%; max-width: 360px; }
+      h1 { margin: 0 0 32px; font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
+      p { margin: 0 0 24px; }
+      label { display: block; margin-bottom: 8px; color: #B8B9BB; font-size: 15px; }
+      input, button { width: 100%; min-height: 52px; border-radius: 12px; font: inherit; }
+      input {
+        margin-bottom: 16px;
+        padding: 0 16px;
+        border: 1px solid #23252B;
+        background: #141414;
+        color: inherit;
+        font-size: 22px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      button { border: 0; background: #00D7D7; color: #03181A; font-weight: 600; cursor: pointer; }
+      button:disabled { opacity: 0.5; }
+      #here {
+        min-height: 44px;
+        padding: 0;
+        background: none;
+        color: #B8B9BB;
+        font-size: 15px;
+        font-weight: 400;
+        text-align: left;
+        text-decoration: underline;
+      }
+      :focus-visible { outline: 2px solid #00D7D7; outline-offset: 2px; }
+      #number strong { display: block; font-size: 88px; line-height: 1.2; }
+      #problem { margin: 24px 0 0; color: #FFB224; }
+    </style>
+    <script src="/connect.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Ocean on {computer}</h1>
+      <section id="install" hidden>
+        <p id="steps"></p>
+        <button id="here" type="button">Use it in Safari instead (no alerts)</button>
+      </section>
+      <form id="join" hidden>
+        <label for="code">Code from your computer</label>
+        <input id="code" required autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" />
+        <button id="connect">Connect</button>
+      </form>
+      <p id="number" role="status" hidden></p>
+      <p id="problem" role="alert" hidden></p>
+    </main>
+  </body>
+</html>

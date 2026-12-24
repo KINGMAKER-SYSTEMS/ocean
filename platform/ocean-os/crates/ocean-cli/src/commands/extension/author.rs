@@ -24,14 +24,14 @@ pub fn init(name: &str, path: Option<PathBuf>) -> anyhow::Result<()> {
 
     let crate_name = format!("ocean-plugin-{name}");
     let entry = format!("target/debug/{crate_name}{}", std::env::consts::EXE_SUFFIX);
-    let cargo = include_str!("extension_template/Cargo.toml.in").replace("@PACKAGE@", &crate_name);
-    let manifest = include_str!("extension_template/plugin.toml.in")
+    let cargo = include_str!("template/Cargo.toml.in").replace("@PACKAGE@", &crate_name);
+    let manifest = include_str!("template/plugin.toml.in")
         .replace("@NAME@", name)
         .replace("@ENTRY@", &entry);
 
     for (file, content) in [
         ("Cargo.toml", cargo.as_str()),
-        ("src/main.rs", include_str!("extension_template/main.rs")),
+        ("src/main.rs", include_str!("template/main.rs")),
         (".gitignore", "/target/\n"),
         ("plugin.toml", manifest.as_str()),
     ] {
@@ -168,7 +168,7 @@ mod tests {
     /// `validate` also requires the built entry binary, so stand in for
     /// `cargo build` by creating an executable at the scaffolded entry path.
     fn touch_entry(path: &Path) {
-        let manifest = PluginManifest::from_path(&path.join("plugin.toml")).unwrap();
+        let manifest = PluginManifest::from_path(path.join("plugin.toml")).unwrap();
         let entry = path.join(&manifest.entry);
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
         fs::write(&entry, b"#!/bin/sh\n").unwrap();

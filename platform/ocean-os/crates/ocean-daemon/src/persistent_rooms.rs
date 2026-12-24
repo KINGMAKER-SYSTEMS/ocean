@@ -581,10 +581,7 @@ pub(super) fn clamp_room_message_body(body: &str) -> std::borrow::Cow<'_, str> {
 /// (`ocean_agent::config_dir_from_env`), so the DB sits next to sessions and
 /// projects under one config directory.
 pub(super) fn room_db_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("OCEAN_DB_PATH") {
-        return std::path::PathBuf::from(p);
-    }
-    ocean_agent::config_dir_from_env().join("rooms.db")
+    ocean_store::places::rooms_database(&ocean_agent::config_dir_from_env())
 }
 
 /// Run a closure with a locked room store behind a [`RoomStoreHandle`], recovering
@@ -16223,13 +16220,16 @@ env = { FIXTURE = "1" }
         // Every production source that writes a room audit row. A new
         // ocean-store module is caught by the file-count check below.
         let sources = [
+            include_str!("../../ocean-store/src/database_version.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
+            include_str!("../../ocean-store/src/places.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
             include_str!("../../ocean-store/src/session_messages.rs"),
+            include_str!("../../ocean-store/src/snapshot.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

@@ -19,8 +19,8 @@ Current crates in the operator path:
 
 - `ocean-daemon` — local HTTP daemon, default bind `127.0.0.1:4780`.
 - `ocean-agent` — in-process prompt/runtime facade used by the daemon.
-- `ocean-cli` — command named `ocean-rs`; thin CLI client.
-- `ocean-tui` — ratatui chat/session/files/editor/graph/terminal workbench.
+- `ocean-tui` — the program `ocean`: ratatui chat/session/files/editor/graph/terminal workbench, and the commands of `ocean-cli`.
+- `ocean-cli` — the commands of `ocean`; also builds `ocean-rs`, a second name for them without the terminal.
 - `ocean-core` — shared protocol types for health, prompts, requests, permissions, sessions, and events.
 
 ## Startup
@@ -119,13 +119,13 @@ applying a structural edit, and the room tools that stop, answer, land or pause
 AgentsWorld work. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
-  full card of the web client, the room card, `ocean-rs prompt` and the question
+  full card of the web client, the room card, `ocean prompt` and the question
   in your editor.
 - An Allow is for this one call. The same call asks again, and there is no
   "allow for the session".
-- `skip_all`, `ocean-rs --yolo`, `--permission-mode allow`, the web client's
-  compact card and a parent agent cannot allow it. Without a terminal, `ocean-rs`
-  denies it at once.
+- `skip_all`, `ocean prompt --yolo`, `--permission-mode allow`, the web client's
+  compact card and a parent agent cannot allow it. Without a terminal,
+  `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
 
 In the terminal, `Ctrl-Y` first moves through a card that is longer than the
@@ -416,11 +416,16 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
 
-Three SQLite databases live alongside sessions in the config dir:
+Five SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy: leave it out of backups if you like, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+- `memory.sqlite` — what agents remember.
+- `observatory.db` — the recorded events behind the Observatory.
+- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
+
+The daemon copies all of this except `session-index.db` every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -528,15 +533,23 @@ not authorize runtime migration or open profile/resource writes and previews.
 cargo run -p ocean-cli -- --help
 ```
 
-The binary command name is `ocean-rs` and supports:
+`ocean` and `ocean-rs` support:
 
 ```text
-ocean-rs health
-ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
-ocean-rs sessions
-ocean-rs extension list [--project-id UUID]
-ocean-rs extension status ID
+ocean doctor [--json]
+ocean restore [<copy>] [--use]
+ocean health
+ocean prompt [--yolo] [--max-turns N] <prompt...>
+ocean sessions
+ocean extension list [--project-id UUID]
+ocean extension status ID
+ocean hooks add tell-me
+ocean hooks remove <name>
 ```
+
+See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
 
@@ -592,6 +605,9 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `problems` lists what needs you as short codes, such as `copy-failed`; see
+  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
+  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
@@ -885,6 +901,7 @@ GET    /                                  root banner (JSON route list)
 GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
+GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
@@ -1206,7 +1223,7 @@ this computer, and HTTPS certificates turned on for your network. Ocean runs
 the address:
 
 ```json
-{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "problem": null}
+{"ok": true, "on": true, "address": "studio.example.ts.net", "sign_in": "ana@example.com", "web_app": true, "problem": null}
 ```
 
 The certificate puts the computer's name in a public list. If something is in the
@@ -1233,26 +1250,41 @@ If the computer is signed in by tag, everyone in the network may try a code, and
 you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
+The door serves the Ocean web app itself, at `https://<address>:4783/`. So far Ocean
+does not come with the app's files. `OCEAN_WEB_DIR` names the folder that
+`trunk build --release` makes in `apps/ocean-surface` (`dist`). Ocean reads it when the
+door opens, so after a new build turn access off and on again. Without the files
+`web_app` is false: devices can connect, but there is no app to open.
+
+These files are public code, and everyone who gets to the door gets them, connected
+or not. The browser runs only Ocean's own scripts in them, and tells no other site the
+address of this computer. Therefore a TikTok or Instagram card is only a link on a
+connected device, YouTube offers a link in place of its player, and there are no maps
+or calls.
+
 Ocean keeps a list of the devices that may come in. A device joins with a
 one-time code and a yes from the owner:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
-2. The device sends the code to `POST /v1/devices/knock` at the door and shows the
-   number from the answer. `GET /v1/devices` then has it under `waiting`, without
-   the number.
+2. Open `https://<address>:4783/connect#<code>` on the device and tap Connect. Only
+   the tap uses the code up. The device shows a number, and `GET /v1/devices` has it
+   under `waiting`, without the number. On an iPhone put Ocean on the Home Screen
+   first, as the page says: the app there does not share Safari's sign-in.
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
 
+A device that is not connected gets to `/connect` from every page of the app.
+
 A connected device can read chats, rooms, projects, models, waiting approvals and
 live events, and mark a room as read. So far it can do nothing else, with or
-without `send`, and the door has no page yet that a browser could open. A device
-ends 90 days after it joined, or after 30 days without use.
+without `send`. A device ends 90 days after it joined, or after 30 days without use.
 `DELETE /v1/devices/{device}` ends it at once, with everything it has open.
 
-At the door a device can ask `GET /v1/devices/self` whether it is `waiting`,
-`connected`, `refused` or `unknown`, and leave with `DELETE /v1/devices/self`. A
-browser keeps the device's secret in a cookie. It sends cookies to every port of
+The Connect page sends the code to `POST /v1/devices/knock`. At the door a device can
+ask `GET /v1/devices/self` whether it is `waiting`, `connected`, `refused` or
+`unknown`, and leave with `DELETE /v1/devices/self`. `GET /api/config` tells the web
+app its device's name and rights, and the computer's name. A browser keeps the device's secret in a cookie. It sends cookies to every port of
 the same computer name, so serve only pages that you trust from that name.
 
 The list is `devices/devices.json` in Ocean's state folder
@@ -1558,7 +1590,8 @@ is deleted. Any other file keeps its text. With `OCEAN_UNSUPERVISED=1` the daemo
 goes on writing to the file it was given, without a limit, and only makes it
 private.
 
-The daemon starts its own log when its settings are read and its address is free.
+The daemon starts its own log when its address is free and it may use its data:
+not in the middle of a restore, and not on a database from a newer Ocean.
 **If it does not start, the reason is in the file it was given**, under launchd
 `/private/tmp/ocean-daemon.log`.
 
@@ -1699,7 +1732,7 @@ This guide was checked against:
 
 - `README.md`
 - `docs/ARCHITECTURE.md`
-- `crates/ocean-cli/src/main.rs`
+- `crates/ocean-cli/src/lib.rs`
 - `crates/ocean-daemon/src/main.rs`
 - `crates/ocean-agent/src/lib.rs`
 - `crates/ocean-core/src/lib.rs`
