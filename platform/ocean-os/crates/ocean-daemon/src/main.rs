@@ -49,7 +49,7 @@ use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
     Stream, StreamExt,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -112,11 +112,14 @@ mod debug_adapter;
 /// Daemon-owned registry and guarded Room device-action execution.
 #[path = "device_actions/mod.rs"]
 mod device_actions;
+/// The owner's connected devices: the saved list, joining it with a one-time
+/// code, the door they come through, and the owner's routes for all of it.
+mod devices;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
 mod extension_lifecycle;
-/// Sole coherent read-only install/trust/enable/service-grant registry authority.
+/// The extension registry: its reader, its writer and the routes over both.
 mod extension_registry;
 /// Stage A native-service transport, replay/health policy, and group supervisor.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -373,6 +376,9 @@ struct AppState {
     /// from both client buses and every publication call is synchronous.
     extension_lifecycle: Arc<LifecycleDispatcher>,
     extension_supervisor: Option<Arc<extension_service::ExtensionSupervisor>>,
+    /// Extension changes in progress. A client that hangs up does not end one,
+    /// and shutdown waits for them.
+    extension_changes: TaskTracker,
     agent_events: AgentEventBus,
     requests: RequestRegistry,
     permissions: PermissionRegistry,
@@ -397,6 +403,10 @@ struct AppState {
     /// `/v1/auth/providers*` routes; see [`provider_auth`].
     provider_logins: Arc<provider_auth::ProviderLogins>,
     debug_adapters: Arc<debug_adapter::Adapters>,
+    /// The owner's connected devices, and the one that is joining.
+    devices: Arc<devices::Devices>,
+    /// Where connected devices come in, once the owner has opened it.
+    door: Arc<devices::Door>,
     /// Attachment BYTES live beside `rooms.db` so a moved OCEAN_DB_PATH
     /// carries a room's files with its metadata. Per-room subdirectories are
     /// created lazily on first upload.
@@ -805,15 +815,32 @@ fn parse_agent_replay_anchor(headers: &HeaderMap) -> (Option<String>, Option<Res
 /// browser write guard, CORS, Host allowlist, tracing.
 /// Host checks run before preflight responses; write refusals retain CORS headers.
 /// CORS and the write guard share the same browser-origin trust set.
-/// `longhouse_enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue
-/// #313): `false` leaves the whole `longhouse_routes()` group unmounted, so a
-/// daemon booted `disabled` serves neither the routes nor (via the capability
-/// registry) the `longhouse__*` tools.
 fn app_router(
     origins: BrowserOrigins,
     hosts: AllowedHosts,
     longhouse_enabled: bool,
 ) -> Router<AppState> {
+    daemon_routes(longhouse_enabled)
+        .layer(axum::middleware::from_fn_with_state(
+            origins.clone(),
+            cross_site_write::refuse_cross_site_writes,
+        ))
+        .layer(cors_layer(origins))
+        .layer(axum::middleware::from_fn_with_state(
+            hosts,
+            host_guard::refuse_foreign_hosts,
+        ))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Every route of the daemon, without a check around them: [`app_router`] adds
+/// those of the owner's port, and [`devices::Door`] its own.
+///
+/// `longhouse_enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue
+/// #313): `false` leaves the whole `longhouse_routes()` group unmounted, so a
+/// daemon booted `disabled` serves neither the routes nor (via the capability
+/// registry) the `longhouse__*` tools.
+fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
     Router::new()
         .route("/", get(root).layer(Extension(longhouse_enabled)))
         .route("/health", get(health))
@@ -835,6 +862,10 @@ fn app_router(
         .route("/v1/observatory/replay", get(observatory::replay))
         .route("/v1/extensions", get(extension_registry::list))
         .route(
+            "/v1/extensions/install",
+            post(extension_registry::mutation::install),
+        )
+        .route(
             "/v1/extensions/{id}/inspect",
             get(extension_registry::inspect),
         )
@@ -845,6 +876,18 @@ fn app_router(
         .route(
             "/v1/extensions/{id}/status",
             get(extension_registry::status),
+        )
+        .route(
+            "/v1/extensions/{id}/trust",
+            post(extension_registry::mutation::trust),
+        )
+        .route(
+            "/v1/extensions/{id}/enable",
+            post(extension_registry::mutation::enable),
+        )
+        .route(
+            "/v1/extensions/{id}/disable",
+            post(extension_registry::mutation::disable),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -939,6 +982,12 @@ fn app_router(
             "/v1/browser/boxes/{session_id}/takeover",
             post(browser_boxes::takeover).delete(browser_boxes::release),
         )
+        // The owner tries a reading action of a machine without a room.
+        // Operator-gated inside the handler.
+        .route(
+            "/v1/devices/{device}/actions/{action}",
+            post(device_actions::owner_action),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -970,6 +1019,20 @@ fn app_router(
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
+        .route("/v1/devices", get(devices::routes::list))
+        .route("/v1/devices/access", post(devices::routes::access))
+        .route(
+            "/v1/devices/codes",
+            post(devices::routes::make_code).delete(devices::routes::cancel_code),
+        )
+        .route(
+            "/v1/devices/{device}/decision",
+            post(devices::routes::decide),
+        )
+        .route(
+            "/v1/devices/{device}",
+            axum::routing::patch(devices::routes::update).delete(devices::routes::remove),
+        )
         .route(
             "/v1/settings/yolo",
             get(yolo_setting_get).post(yolo_setting_set),
@@ -988,16 +1051,6 @@ fn app_router(
         .route("/v1/calls/demo", post(call_demo))
         .route("/v1/calls/place", post(call_place))
         .route("/v1/calls/webhook", post(call_webhook))
-        .layer(axum::middleware::from_fn_with_state(
-            origins.clone(),
-            cross_site_write::refuse_cross_site_writes,
-        ))
-        .layer(cors_layer(origins))
-        .layer(axum::middleware::from_fn_with_state(
-            hosts,
-            host_guard::refuse_foreign_hosts,
-        ))
-        .layer(TraceLayer::new_for_http())
 }
 
 #[tokio::main]
@@ -1269,10 +1322,6 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing. The extension read routes
-    // serve this same cache; no route changes the registry.
-    let extension_status_cache = extension_supervisor.status_cache();
-    let _ = extension_status_cache.snapshot();
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
@@ -1379,14 +1428,22 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     );
 
+    let events = EventBus::new(1024);
+    let door = Arc::new(devices::Door::new(
+        &config_dir,
+        Arc::new(devices::Tailscale),
+    ));
+    let state_dir = device_actions::state_dir().unwrap_or(config_dir);
+
     let state = AppState {
         runtime,
         roles: Arc::new(roles),
         voice_tts: Arc::new(voice_tts),
-        events: EventBus::new(1024),
+        events: events.clone(),
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
+        extension_changes: TaskTracker::new(),
         agent_events: agent_event_bus.clone(),
         requests: Arc::new(RwLock::new(HashMap::new())),
         permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -1404,6 +1461,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             debug_adapter::Adapters::default()
         }),
+        devices: Arc::new(devices::Devices::new(&state_dir, events)),
+        door,
         room_wakes,
         room_access_wakes,
         room_read_cursor_wakes,
@@ -1577,6 +1636,7 @@ async fn main() -> anyhow::Result<()> {
     // Clone the registry handle BEFORE `state` is consumed by `with_state`.
     let drain_requests = state.requests.clone();
     let debug_adapters = state.debug_adapters.clone();
+    let extension_changes = state.extension_changes.clone();
     // OCEAN-300: clone the daemon-wide shutdown token too, BEFORE `state` is
     // consumed, so the graceful-shutdown future can fire it. Firing it is what
     // terminates the live SSE streams (`/v1/events`, `/v1/agent/events`) and lets
@@ -1584,11 +1644,14 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
     let plugin_shutdown = state.runtime.clone();
+    state.door.reopen(&state).await;
     let app = app
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
-        .layer(axum::Extension(github_service));
+        .layer(axum::Extension(github_service))
+        // The extension change routes check the caller's address.
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(%addr, "ocean-daemon listening");
 
@@ -1666,7 +1729,7 @@ async fn main() -> anyhow::Result<()> {
     extension_lifecycle.stop_publication();
     // Native extension groups are drained before other daemon task trees and
     // before the Tokio runtime can drop their direct-child handles.
-    extension_supervisor.shutdown().await;
+    stop_extension_host(&extension_supervisor, &extension_changes).await;
 
     // A disconnected HTTP caller can leave its debug session in teardown.
     debug_adapters.drain_for_shutdown().await;
@@ -1982,6 +2045,28 @@ async fn start_extension_host(
     supervisor
 }
 
+/// How long shutdown waits for extension changes that are past their commit
+/// point. The others stop by themselves, and the next start finishes any that
+/// this cuts off.
+const EXTENSION_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Stop the extension processes while changes in progress finish. Neither waits
+/// for the other.
+async fn stop_extension_host(
+    supervisor: &extension_service::ExtensionSupervisor,
+    changes: &TaskTracker,
+) {
+    changes.close();
+    let finished = tokio::time::timeout(EXTENSION_CHANGE_GRACE, changes.wait());
+    let ((), finished) = tokio::join!(supervisor.shutdown(), finished);
+    if finished.is_err() {
+        tracing::warn!(
+            reason = "extension_change_unfinished",
+            "extension changes still running at shutdown"
+        );
+    }
+}
+
 /// The canonical route discovery list served by `GET /`.
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
@@ -2008,6 +2093,10 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/extensions/{id}/inspect",
         "GET /v1/extensions/{id}/doctor",
         "GET /v1/extensions/{id}/status",
+        "POST /v1/extensions/install",
+        "POST /v1/extensions/{id}/trust",
+        "POST /v1/extensions/{id}/enable",
+        "POST /v1/extensions/{id}/disable",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2122,6 +2211,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/browser/boxes",
         "POST /v1/browser/boxes/{session_id}/takeover",
         "DELETE /v1/browser/boxes/{session_id}/takeover",
+        "POST /v1/devices/{device}/actions/{action}",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2131,6 +2221,13 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/memory",
         "GET /v1/lsp",
         "POST /v1/debug/{operation}",
+        "GET /v1/devices",
+        "POST /v1/devices/access",
+        "POST /v1/devices/codes",
+        "DELETE /v1/devices/codes",
+        "POST /v1/devices/{device}/decision",
+        "PATCH /v1/devices/{device}",
+        "DELETE /v1/devices/{device}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
         "GET /v1/settings/permissions",
@@ -2188,6 +2285,10 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/extensions/{id}/inspect",
             "GET /v1/extensions/{id}/doctor",
             "GET /v1/extensions/{id}/status",
+            "POST /v1/extensions/install",
+            "POST /v1/extensions/{id}/trust",
+            "POST /v1/extensions/{id}/enable",
+            "POST /v1/extensions/{id}/disable",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -2302,6 +2403,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/browser/boxes",
             "POST /v1/browser/boxes/{session_id}/takeover",
             "DELETE /v1/browser/boxes/{session_id}/takeover",
+            "POST /v1/devices/{device}/actions/{action}",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -2311,6 +2413,13 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/memory",
             "GET /v1/lsp",
             "POST /v1/debug/{operation}",
+            "GET /v1/devices",
+            "POST /v1/devices/access",
+            "POST /v1/devices/codes",
+            "DELETE /v1/devices/codes",
+            "POST /v1/devices/{device}/decision",
+            "PATCH /v1/devices/{device}",
+            "DELETE /v1/devices/{device}",
             "GET /v1/settings/yolo",
             "POST /v1/settings/yolo",
             "GET /v1/settings/permissions",
@@ -2594,11 +2703,11 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(body)
 }
 
-/// A [`Stream`] adapter that ends as soon as the daemon-wide shutdown token
-/// fires (OCEAN-300). It wraps an inner item-stream and the token's owned
-/// "cancelled" future, polling the cancel future FIRST on every `poll_next`:
-/// once shutdown has begun the stream reports `Poll::Ready(None)` (completed)
-/// and stops yielding, regardless of the inner stream still being live.
+/// A [`Stream`] adapter that ends as soon as `over` completes. It polls `over`
+/// FIRST on every `poll_next`: from then on the stream reports
+/// `Poll::Ready(None)` (completed) and stops yielding, regardless of the inner
+/// stream still being live. `over` is the daemon-wide shutdown (OCEAN-300), and
+/// for a connected device also its removal.
 ///
 /// Why this exists: live SSE rails (events, room events, Observatory, and
 /// browser screencast) do not complete on their own, so their HTTP
@@ -2613,41 +2722,53 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// Both fields are `Box::pin`-ned so the adapter is itself `Unpin` and needs no
 /// `unsafe`/`pin_project`; this stream is constructed once per SSE connection,
 /// so the single boxing cost is irrelevant next to a long-lived HTTP stream.
-struct ShutdownStream<S> {
+struct StreamUntil<S, F> {
     inner: std::pin::Pin<Box<S>>,
-    cancelled: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    over: std::pin::Pin<Box<F>>,
 }
 
-impl<S> Stream for ShutdownStream<S>
+impl<S, F> Stream for StreamUntil<S, F>
 where
-    S: Stream<Item = Result<Event, Infallible>>,
+    S: Stream,
+    F: std::future::Future<Output = ()>,
 {
-    type Item = Result<Event, Infallible>;
+    type Item = S::Item;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        use std::{future::Future, task::Poll};
-        // Shutdown wins: the moment the token is cancelled, end the stream so the
+        // The end wins: the moment `over` completes, end the stream so the
         // connection can close and graceful shutdown can complete (OCEAN-300).
-        if self.cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        if self.over.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
         }
         self.inner.as_mut().poll_next(cx)
     }
 }
 
+/// End `stream` as soon as `over` completes. See [`StreamUntil`].
+fn stream_until<S, F>(stream: S, over: F) -> StreamUntil<S, F>
+where
+    S: Stream,
+    F: std::future::Future<Output = ()>,
+{
+    StreamUntil {
+        inner: Box::pin(stream),
+        over: Box::pin(over),
+    }
+}
+
 /// Wrap an infinite SSE item-stream so it terminates when `shutdown` fires.
-/// See [`ShutdownStream`] for the why (OCEAN-300).
-fn sse_until_shutdown<S>(stream: S, shutdown: CancellationToken) -> ShutdownStream<S>
+/// See [`StreamUntil`] for the why (OCEAN-300).
+fn sse_until_shutdown<S>(
+    stream: S,
+    shutdown: CancellationToken,
+) -> impl Stream<Item = Result<Event, Infallible>>
 where
     S: Stream<Item = Result<Event, Infallible>>,
 {
-    ShutdownStream {
-        inner: Box::pin(stream),
-        cancelled: Box::pin(shutdown.cancelled_owned()),
-    }
+    stream_until(stream, shutdown.cancelled_owned())
 }
 
 fn legacy_event_to_sse(envelope: &EventEnvelope) -> Event {
@@ -3945,7 +4066,8 @@ async fn agents_list() -> Json<serde_json::Value> {
     // Resolve each discovered agent into a compact summary so a surface can
     // render an agent picker without an N+1 fetch per agent. A folder that fails
     // to resolve (e.g. malformed agent.toml) is surfaced WITH its error rather
-    // than silently dropped, so the operator sees the broken one.
+    // than silently dropped, so the operator sees the broken one. The error names
+    // the line and what was expected there, never the value in the file.
     let agents: Vec<serde_json::Value> = ocean_agent::agentdir::discover(&root)
         .into_iter()
         .map(|name| match ocean_agent::agentdir::resolve(&root, &name) {
@@ -11003,6 +11125,7 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
         OceanEvent::CallWakeTriggered { .. } => "call_wake_triggered",
         OceanEvent::CallAgentSpoke { .. } => "call_agent_spoke",
         OceanEvent::CallEnded { .. } => "call_ended",
+        OceanEvent::DeviceChange { .. } => "device_change",
     }
 }
 
@@ -18110,14 +18233,16 @@ mod tests {
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -18130,6 +18255,8 @@ mod tests {
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -22264,14 +22391,16 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -22284,6 +22413,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -23557,14 +23688,16 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         let state = AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -23577,6 +23710,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -25831,14 +25966,16 @@ esac
         );
         let titles = ocean_longhouse::SqliteTitleRegistry::open(dir.join("titles.db"))
             .expect("on-disk titles");
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
+            extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
@@ -25851,6 +25988,8 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(dir, events)),
+            door: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -31418,6 +31557,28 @@ esac
         // bad name -> ok:false, not a panic/500
         let bad = agent_def(Path("../escape".to_string())).await;
         assert_eq!(bad.0["ok"], json!(false));
+
+        // A folder that does not parse is listed with the place of the mistake
+        // and without what the file says there.
+        let broken = tmp.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        for file in [
+            "\ndescription = \"private\n",
+            "[[subprocess_capability]]\nenv = \"TOKEN=private\"\ncommand = \"./serve\"\n",
+        ] {
+            std::fs::write(broken.join("agent.toml"), file).unwrap();
+            let list = agents_list().await;
+            let error = list.0["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|agent| agent["error"].as_str())
+                .unwrap();
+            assert!(
+                error.contains("broken") && error.contains("line 2") && !error.contains("private"),
+                "{error}"
+            );
+        }
     }
 
     // ---- OCEAN-245: opt-in Longhouse pre-turn consult turn-hook ----------------
@@ -34385,13 +34546,15 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 176 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, installing, trusting, enabling and disabling one, the
+        // owner's device action, and the seven owner routes for connected
+        // devices.
         assert_eq!(
             banner.len(),
-            164,
+            176,
             "route baseline changed; review the manifest"
         );
 
@@ -38962,7 +39125,7 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let agents_root = tmp.path().join("agents");
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         write_agent_fixture(
             &agents_root,
             "builder",
@@ -38972,17 +39135,7 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let state = isolated_room_fixture_state(&tmp);
         let registry_path = state.runtime.config_dir().join("devices.toml");
-        std::fs::write(
-            &registry_path,
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
-        )
-        .unwrap();
+        std::fs::write(&registry_path, device_actions::test_devices()).unwrap();
         let key = RoomKey::new("bootstrap-route");
         // The literal `persistent_rooms.rs` and `room_summary.rs` use as their
         // poison, so both halves of the audit link-forgery vector answer for one

@@ -662,6 +662,9 @@ Web surface session UI:
   z-order: Council → Island → Rooms → Sessions → Floor → phone dialer →
   LiveKit, then the compact workspace overlay. The docked workspace pane is
   permanent furniture, not a reveal.
+- `device_change` on `/v1/events` belongs to no session. `DeviceNotice` shows the
+  last one in both layouts until it is dismissed. The page hears it only while a
+  chat is attached, as with permission requests.
 
 ## Rooms Contract
 
