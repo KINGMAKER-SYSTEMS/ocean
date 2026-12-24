@@ -466,7 +466,7 @@ fn a_restart_keeps_a_second_copy_with_rows_of_its_own() {
             None,
         );
     });
-    // The sweep saves the newest copy without loading it by its id first.
+    // The sweep saves the newest copy without opening the session by its id.
     assert!(copies.rt.interrupt_unfinished_turns().is_empty());
     assert!(!copies.other.exists());
     copies.assert_kept(2);

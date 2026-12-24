@@ -1,5 +1,6 @@
 //! Edit-preview **diff cards** — the OMP `Diff.diffWords` rendering ported to
-//! ratatui (docs/specs/2026-07-03-omp-port-map.md, Slice 4).
+//! ratatui (docs/specs/2026-07-03-omp-port-map.md, Slice 4) — and the patches
+//! of `/diff`, which get the same rows.
 //!
 //! When a tool call is an edit tool the chat surface renders its card as a diff
 //! instead of raw output. This module owns the *pure* classification — args →
@@ -78,6 +79,9 @@ impl DiffRow {
 /// unrelated lines (plain del + add) rather than a word-level edit — mirrors
 /// OMP's "don't inverse-highlight a wholesale rewrite" heuristic.
 const WORD_SIMILARITY_FLOOR: f32 = 0.5;
+
+/// Longer pairs, as in minified files, take too long to compare word by word.
+const WORD_DIFF_MAX_BYTES: usize = 4_000;
 
 /// Names this module renders as a diff card. Anything else → plain card.
 pub(crate) fn is_edit_tool(name: &str) -> bool {
@@ -183,10 +187,13 @@ fn replace_rows(old: &[&str], new: &[&str]) -> Vec<DiffRow> {
 
 /// Word-level diff of a del/add line pair. Returns `(del_segs, add_segs)` with
 /// changed runs flagged, or `None` when the pair is too dissimilar to be a
-/// meaningful intra-line edit (caller falls back to plain rows).
+/// meaningful intra-line edit, or too long (caller falls back to plain rows).
 fn word_segments(del: &str, add: &str) -> Option<(Vec<DiffSeg>, Vec<DiffSeg>)> {
     if del == add {
         return None; // identical — no intra-line highlight to show
+    }
+    if del.len() + add.len() > WORD_DIFF_MAX_BYTES {
+        return None;
     }
     let wd = TextDiff::from_words(del, add);
     if wd.ratio() < WORD_SIMILARITY_FLOOR {
@@ -221,6 +228,34 @@ fn push_seg(segs: &mut Vec<DiffSeg>, seg: DiffSeg) {
         }
     }
     segs.push(seg);
+}
+
+/// Render the hunks of a unified diff. Its `@@` lines and remarks become
+/// headers, and lines that replace others are compared word by word.
+pub(crate) fn patch_rows(patch: &str) -> Vec<DiffRow> {
+    let mut rows = Vec::new();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for line in patch.lines() {
+        if let Some(added) = line.strip_prefix('+') {
+            new.push(added);
+            continue;
+        }
+        let removed = line.strip_prefix('-');
+        if removed.is_none() || !new.is_empty() {
+            rows.append(&mut replace_rows(&old, &new));
+            old.clear();
+            new.clear();
+        }
+        if let Some(removed) = removed {
+            old.push(removed);
+        } else if let Some(same) = line.strip_prefix(' ') {
+            rows.push(DiffRow::simple(DiffKind::Context, same));
+        } else {
+            rows.push(DiffRow::simple(DiffKind::Header, line));
+        }
+    }
+    rows.append(&mut replace_rows(&old, &new));
+    rows
 }
 
 /// Render a hashline patch body: `[path#tag]` and `SWAP/DEL/INS…` headers dim,
@@ -572,6 +607,38 @@ mod tests {
                 plain(DiffKind::Add, "third"),
             ]
         );
+    }
+
+    #[test]
+    fn a_patch_keeps_its_order_and_marks_the_words_that_changed() {
+        let rows = patch_rows(
+            "@@ -1,4 +1,4 @@ fn main\n keep\n-let a = 1;\n-gone\n+let a = 2;\n-last\n+end\n\\ No newline at end of file\n",
+        );
+        let shown: Vec<_> = rows.iter().map(|row| (row.kind, text(row))).collect();
+        assert_eq!(
+            shown,
+            [
+                (DiffKind::Header, "@@ -1,4 +1,4 @@ fn main"),
+                (DiffKind::Context, "keep"),
+                (DiffKind::Del, "let a = 1;"),
+                (DiffKind::Del, "gone"),
+                (DiffKind::Add, "let a = 2;"),
+                (DiffKind::Del, "last"),
+                (DiffKind::Add, "end"),
+                (DiffKind::Header, "\\ No newline at end of file"),
+            ]
+            .map(|(kind, text)| (kind, text.to_string()))
+        );
+        assert_eq!(rows[2].segs.last(), Some(&DiffSeg::changed("1;")));
+        assert_eq!(rows[4].segs.last(), Some(&DiffSeg::changed("2;")));
+        assert!(patch_rows("").is_empty());
+    }
+
+    #[test]
+    fn a_very_long_pair_is_not_compared_word_by_word() {
+        let line = "word ".repeat(WORD_DIFF_MAX_BYTES / 10);
+        assert!(word_segments(&line, line.trim_end()).is_some());
+        assert_eq!(word_segments(&line, &format!("{line}x")), None);
     }
 
     #[test]

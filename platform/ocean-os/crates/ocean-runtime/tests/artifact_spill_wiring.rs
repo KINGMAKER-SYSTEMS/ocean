@@ -956,6 +956,167 @@ async fn bash_preview_split_and_quota_failure_are_explicit() {
     assert!(!body(&result).contains('\u{fffd}'));
 }
 
+/// 1,250 lines of 32 bytes.
+const LONG_OUTPUT: &str = "printf 'line %026d\\n' $(seq 1 1250)";
+
+fn long_output(lines: std::ops::RangeInclusive<usize>) -> String {
+    lines.map(|line| format!("line {line:026}\n")).collect()
+}
+
+/// The end of a failed command usually says why it failed.
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_failed_output() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-failed");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    let run =
+        |after: &str| bash.execute("c", json!({"command": format!("{LONG_OUTPUT}; {after}")}));
+
+    let failed = run("exit 1").await.unwrap();
+    let stdout = &failed.details["streams"]["stdout"];
+    let id = stdout["recovery"]["id"].as_str().unwrap();
+    let stderr_id = failed.details["streams"]["stderr"]["recovery"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        body(&failed),
+        format!(
+            "[stdout]\n{}[... 30048 bytes not shown ...]\n{}\n[stderr]\n\n\n\
+             [stdout: bytes 0..2976 and 33024..40000 of 40000; read artifact://{id}; \
+             next byte_offset 2976]\n\
+             [stderr: bytes 0..0 of 0; read artifact://{stderr_id}]\n[exit 1]",
+            long_output(1..=93),
+            long_output(1033..=1250),
+        )
+    );
+    assert_eq!(stdout["shown"], json!({"start": 0, "end": 2976}));
+    assert_eq!(stdout["shown_tail"], json!({"start": 33024, "end": 40000}));
+    assert_eq!(stdout["next_offset"], 2976);
+    assert_eq!(failed.details["exit_code"], 1);
+    let exact = long_output(1..=1250).into_bytes();
+    assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
+
+    // A command that worked shows its beginning, as before.
+    let worked = run("exit 0").await.unwrap();
+    let text = body(&worked);
+    let head = &std::str::from_utf8(&exact).unwrap()[..10_000];
+    assert!(text.starts_with(&format!("[stdout]\n{head}\n[stderr]\n")));
+    assert!(text.contains("[stdout: bytes 0..10000 of 40000; read artifact://"));
+    assert!(worked.details["streams"]["stdout"]["shown_tail"].is_null());
+
+    // So does the beginning of a stream that is not text.
+    let binary = run("printf '\\0'; exit 1").await.unwrap();
+    assert!(body(&binary).contains("[stdout: bytes 0..10000 of 40001; "));
+}
+
+/// It does so too when the exit code hides the failure, which only bash 5.2 or
+/// later tells Ocean.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_output_with_a_hidden_failure() {
+    let is_old = r#"[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 52 ]"#;
+    let mut version = std::process::Command::new("bash");
+    if version.args(["-c", is_old]).status().unwrap().success() {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-hidden"), "bash").await;
+    let command = format!("({LONG_OUTPUT}; exit 1) | cat");
+    let result = bash
+        .execute("c", json!({ "command": command }))
+        .await
+        .unwrap();
+    let text = body(&result);
+    let (head, tail) = (long_output(1..=93), long_output(1033..=1250));
+    let shown = format!("[stdout]\n{head}[... 30048 bytes not shown ...]\n{tail}\n[stderr]\n");
+    assert!(text.starts_with(&shown), "{text}");
+    let end = "]\n[exit 0; pipeline stages exited 1 0]";
+    assert!(text.ends_with(end), "{text}");
+}
+
+/// An error result is not spilled by the wrapper, so it must be short already.
+/// A command that is stopped can leave half a character at the end.
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_timed_out_output() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-timeout");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    // Login files can take seconds on a hosted runner.
+    for limit in [500, 2_000, 8_000, 20_000] {
+        let error = bash
+            .execute(
+                "c",
+                json!({
+                    "command": format!("{LONG_OUTPUT}; printf '\\303'; sleep 60"),
+                    "timeout_ms": limit
+                }),
+            )
+            .await
+            .unwrap_err();
+        let record = "[stdout: bytes 0..2976 and 33024..40000 of 40001; read artifact://";
+        let Some((shown, rest)) = error.split_once(record) else {
+            continue;
+        };
+        assert!(shown.starts_with(&format!(
+            "command timed out after {limit}ms\n[stdout]\n{}[... ",
+            long_output(1..=93)
+        )));
+        assert!(shown.contains(&long_output(1033..=1250)));
+        assert!(!error.contains("[exit "), "{rest}");
+        assert!(error.ends_with(&format!("]\n[timed out after {limit}ms]")));
+        assert!(error.len() < SPILL_THRESHOLD_BYTES);
+        let id = rest.split(';').next().unwrap();
+        let mut exact = long_output(1..=1250).into_bytes();
+        exact.push(0o303);
+        assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
+        return;
+    }
+    panic!("the command never printed its output in time");
+}
+
+/// The end of a result says what is still running, and is what the wrapper would
+/// cut off if the result were too long.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_does_not_lose_the_note_on_a_background_process() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-background");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    for size in [SPILL_THRESHOLD_BYTES - 100, 40_000] {
+        let command = format!("head -c {size} /dev/zero | tr '\\0' x; sleep 60 &");
+        let result = bash
+            .execute("c", json!({ "command": command }))
+            .await
+            .unwrap();
+        let text = body(&result);
+        let (_, note) = text
+            .rsplit_once("\n[exit 0; a background process is still running; stop it with: ")
+            .unwrap_or_else(|| panic!("no note at the end: {}", &text[text.len() - 300..]));
+        let (stop, log) = note
+            .split_once("; any further output goes to ")
+            .expect("the note names the log");
+        let stopped = std::process::Command::new("bash")
+            .args(["-c", stop])
+            .status();
+        assert!(stopped.unwrap().success(), "{stop}");
+        assert!(text.len() <= SPILL_THRESHOLD_BYTES);
+
+        let stdout = &result.details["streams"]["stdout"];
+        assert_eq!(stdout["capture_complete"], true);
+        let id = stdout["recovery"]["id"].as_str().unwrap();
+        let exact = vec![b'x'; size];
+        assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
+        std::fs::remove_file(log.trim_end_matches(']')).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn filesystem_record_windows_recover_exact_order_after_restart() {
     let dir = tempfile::tempdir().unwrap();

@@ -206,7 +206,7 @@ impl ContextHistory {
     }
 
     /// What a model wrote about the messages that are hidden now.
-    fn summary_text(&self) -> Option<&str> {
+    pub fn summary_text(&self) -> Option<&str> {
         match &self.compaction.as_ref()?.summary {
             Message::User { content, .. } => content.last()?.as_text()?.strip_prefix(SUMMARY_LABEL),
             // Earlier versions stored the summary as an answer.

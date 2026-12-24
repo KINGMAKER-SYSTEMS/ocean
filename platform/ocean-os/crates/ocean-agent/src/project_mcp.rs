@@ -15,40 +15,35 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{DaemonConfig, ProjectMcpApproval, ProjectSource};
 use crate::project_instruction::ProjectInstructions;
+use crate::Settings;
 
-const MAX_SERVERS: usize = 8;
+/// Per project root.
+pub(crate) const MAX_SERVERS: usize = 8;
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
-pub(crate) fn validate_approvals(config: &DaemonConfig) -> Result<()> {
-    let mut projects = HashMap::<_, HashSet<_>>::new();
-    for item in &config.project_mcp {
-        let granted = config.project_compatibility.iter().any(|grant| {
-            grant.root.as_os_str() == item.root.as_os_str() && grant.sources.contains(&item.source)
-        });
+impl ProjectMcpApproval {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
-            granted,
-            "[[project_mcp]] root/source missing compatibility grant"
+            crate::config::valid_search_name(&self.name),
+            "`name` must be 1–64 ASCII letters, digits or hyphens"
         );
-        let names = projects.entry(&item.root).or_default();
-        let valid = crate::config::valid_search_name(&item.name) && names.insert(&item.name);
         ensure!(
-            valid && names.len() <= MAX_SERVERS,
-            "[[project_mcp]] invalid names"
+            Path::new(&self.command).is_absolute() && literal(&self.command),
+            "`command` must be an absolute path without variables"
         );
-        let command = &item.command;
         ensure!(
-            Path::new(command).is_absolute() && literal(command),
-            "[[project_mcp]] invalid command"
+            self.args.iter().all(|arg| literal(arg)),
+            "`args` must not have variables"
         );
-        let literal_args = item.args.iter().all(|arg| literal(arg));
-        ensure!(literal_args, "[[project_mcp]] invalid args");
         let mut seen = HashSet::new();
-        for key in &item.credential_env {
-            let valid = valid_credential(key) && seen.insert(key);
-            ensure!(valid, "[[project_mcp]] invalid or duplicate credential_env");
-        }
+        ensure!(
+            self.credential_env
+                .iter()
+                .all(|key| valid_credential(key) && seen.insert(key)),
+            "`credential_env` has an invalid or repeated name"
+        );
+        Ok(())
     }
-    Ok(())
 }
 
 fn valid_credential(key: &str) -> bool {
@@ -196,9 +191,6 @@ fn validate_project<'a>(
         .iter()
         .filter(|item| item.root == workspace.root && workspace.sources.contains(&item.source))
         .collect();
-    let native = |name: &str| {
-        startup_native.contains(name) || config.mcp.server.iter().any(|s| s.name == name)
-    };
     let mut names = HashSet::new();
     for (source, path, section) in [
         (ProjectSource::Codex, ".codex/config.toml", "mcp_servers"),
@@ -239,7 +231,7 @@ fn validate_project<'a>(
             );
             if let Some(index) = approved.iter().position(|item| item.name == name) {
                 ensure!(
-                    !native(&name),
+                    !startup_native.contains(&name),
                     "{label}.{name}: native MCP reserves this name"
                 );
                 launch(def, approved.swap_remove(index), &label)?;
@@ -262,8 +254,7 @@ pub(crate) async fn connect(
     if control.tools_disabled || cancel.is_cancelled() {
         return Ok(Default::default());
     }
-    let config =
-        DaemonConfig::load(config_dir).map_err(|_| anyhow::anyhow!("invalid operator config"))?;
+    let config = Settings::load(config_dir).config;
     if config.project_mcp.is_empty() {
         return Ok(Default::default());
     }
@@ -352,102 +343,34 @@ pub(crate) async fn close(leases: Vec<ProjectConnection>) {
 
 #[cfg(test)]
 mod validation_tests {
-    use super::{literal, valid_credential, validate_approvals};
-    use crate::config::{DaemonConfig, ProjectCompatibility, ProjectMcpApproval, ProjectSource};
+    use super::{literal, valid_credential};
+    use crate::config::{ProjectMcpApproval, ProjectSource};
 
-    fn granted_config(count: usize) -> DaemonConfig {
-        let grant = ProjectCompatibility {
+    #[test]
+    fn an_approval_names_one_exact_launch() {
+        let good = ProjectMcpApproval {
             root: "/project".into(),
-            sources: vec![ProjectSource::Codex],
+            source: ProjectSource::Codex,
+            name: "server-1".into(),
+            command: if cfg!(windows) {
+                r"C:\bin\node.exe".into()
+            } else {
+                "/usr/bin/node".into()
+            },
+            args: vec!["server.js".into()],
+            credential_env: vec!["TOKEN".into()],
         };
-        let project_mcp = (0..count)
-            .map(|i| ProjectMcpApproval {
-                root: grant.root.clone(),
-                source: ProjectSource::Codex,
-                name: format!("server-{i}"),
-                command: if cfg!(windows) {
-                    r"C:\bin\node.exe".into()
-                } else {
-                    "/usr/bin/node".into()
-                },
-                args: vec!["server.js".into()],
-                credential_env: vec![],
-            })
-            .collect();
-        DaemonConfig {
-            project_compatibility: vec![grant],
-            project_mcp,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn validate_approvals_accepts_empty_config() {
-        validate_approvals(&DaemonConfig::default()).unwrap();
-    }
-
-    #[test]
-    fn validate_approvals_accepts_granted_server() {
-        validate_approvals(&granted_config(1)).unwrap();
-    }
-
-    #[test]
-    fn validate_approvals_requires_matching_root_and_source() {
-        let mut config = granted_config(1);
-        for grant in [
-            None,
-            Some(ProjectCompatibility {
-                root: "/other".into(),
-                sources: vec![ProjectSource::Codex],
-            }),
-            Some(ProjectCompatibility {
-                root: "/project".into(),
-                sources: vec![ProjectSource::Claude],
-            }),
-        ] {
-            config.project_compatibility = grant.into_iter().collect();
-            let error = validate_approvals(&config).unwrap_err();
-            assert!(error.to_string().contains("missing compatibility grant"));
-        }
-    }
-
-    #[test]
-    fn validate_approvals_rejects_invalid_name() {
-        let mut config = granted_config(1);
-        config.project_mcp[0].name = "bad name".into();
-        let error = validate_approvals(&config).unwrap_err();
-        assert!(error.to_string().contains("invalid names"));
-    }
-
-    #[test]
-    fn validate_approvals_rejects_duplicate_name() {
-        let mut config = granted_config(2);
-        config.project_mcp[1].name = config.project_mcp[0].name.clone();
-        let error = validate_approvals(&config).unwrap_err();
-        assert!(error.to_string().contains("invalid names"));
-    }
-
-    #[test]
-    fn validate_approvals_limits_each_root_to_eight_servers() {
-        validate_approvals(&granted_config(8)).unwrap();
-        let error = validate_approvals(&granted_config(9)).unwrap_err();
-        assert!(error.to_string().contains("invalid names"));
-    }
-
-    #[test]
-    fn validate_approvals_rejects_relative_command() {
-        let mut config = granted_config(1);
-        config.project_mcp[0].command = "node".into();
-        let error = validate_approvals(&config).unwrap_err();
-        assert!(error.to_string().contains("invalid command"));
-    }
-
-    #[test]
-    fn validate_approvals_rejects_nonliteral_args() {
-        let mut config = granted_config(1);
-        config.project_mcp[0].args = vec!["$HOME/server.js".into()];
-        let error = validate_approvals(&config).unwrap_err();
-        assert!(error.to_string().contains("invalid args"));
+        good.validate().unwrap();
+        let changed = |change: fn(&mut ProjectMcpApproval)| {
+            let mut approval = good.clone();
+            change(&mut approval);
+            approval.validate().unwrap_err().to_string()
+        };
+        assert!(changed(|a| a.name = "bad name".into()).contains("`name`"));
+        assert!(changed(|a| a.command = "node".into()).contains("`command`"));
+        assert!(changed(|a| a.args = vec!["$HOME/server.js".into()]).contains("`args`"));
+        assert!(changed(|a| a.credential_env.push("PATH".into())).contains("`credential_env`"));
+        assert!(changed(|a| a.credential_env.push("TOKEN".into())).contains("`credential_env`"));
     }
 
     #[test]
@@ -568,8 +491,13 @@ done
         let disabled_native =
             "\n[[mcp.server]]\nname='claude'\nenabled=false\ncommand='/bin/false'\n";
         fs::write(&config_path, format!("{operator}{disabled_native}")).unwrap();
-        let err = discover(&control).await.err().unwrap();
-        assert!(err.to_string().contains("native MCP reserves"));
+        let approved = Settings::load(config.path()).config.project_mcp;
+        let names: Vec<_> = approved.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["codex", "open"],
+            "the owner's server keeps its name"
+        );
         fs::write(&config_path, &operator).unwrap();
 
         let unsupported = CLAUDE.replace(
