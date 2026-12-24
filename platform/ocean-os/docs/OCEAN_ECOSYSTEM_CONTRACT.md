@@ -282,12 +282,11 @@ Beyond turn lifecycle deltas (`TurnStarted`, `AssistantTextDelta`,
   afterward. Per OCEAN-77 the emission rule is contract-honest: every browser
   tool that performs a **live browser action** (a CDP round-trip to the running
   Chrome) emits `BrowserActivity { active: true }`. This includes the
-  read-only-but-live tools `browser_list_tabs` (enumerates tabs over CDP) and
-  `browser_response_body` (issues `Network.getResponseBody`). Two tools are
-  **exempt** because they read a purely in-memory buffer with no CDP round-trip
-  (the live action that populated the buffer already flagged activity):
-  `browser_captured_requests` (netcap snapshot) and `browser_downloads`
-  (download-tracking snapshot). Source of truth:
+  read-only-but-live tool `browser_list_tabs` (enumerates tabs over CDP). Four
+  tools are **exempt** because they only touch what is in memory, with no CDP
+  round-trip: `browser_captured_requests` and `browser_response_body` (the network
+  capture), `browser_downloads` (the list of downloads) and
+  `browser_enable_downloads` (where those that complete go). Source of truth:
   `crates/ocean-runtime/src/tools/browser/mod.rs` (module-level contract comment
   + `active_result`). `BrowserActivity` is session-bearing and obeys Invariant 5.
 - **`Extension { extension, payload, scope }`** — the catch-all for council /

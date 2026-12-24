@@ -22,6 +22,7 @@ libc = { version = "0.2", optional = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 futures = "0.3"
+regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,3 +33,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 libc = "0.2"
 tokio = { workspace = true }
+# The server side of examples/fake_browser.rs; the version chromiumoxide uses.
+tungstenite = "0.28"
+
+[[example]]
+name = "fake_browser"
+required-features = ["legacy-chromium"]

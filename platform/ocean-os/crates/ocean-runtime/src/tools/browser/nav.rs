@@ -21,7 +21,10 @@ impl AgentTool for BrowserNavigateTool {
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": { "url": { "type": "string", "description": "Absolute URL" } },
+            "properties": {
+                "url": { "type": "string", "description": "Absolute URL" },
+                "tab": super::tab_parameter()
+            },
             "required": ["url"]
         })
     }
@@ -37,8 +40,7 @@ impl AgentTool for BrowserNavigateTool {
                 .ok_or("missing 'url'")?;
             let title = self
                 .ctx
-                .lazy
-                .get()
+                .page(&args)
                 .await?
                 .navigate(url)
                 .await

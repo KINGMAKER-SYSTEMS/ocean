@@ -19,7 +19,11 @@ impl AgentTool for BrowserEvalJsTool {
         "Evaluate JavaScript in the page and return its result as JSON."
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": { "source": { "type": "string" } }, "required": ["source"] })
+        json!({
+            "type": "object",
+            "properties": { "source": { "type": "string" }, "tab": super::tab_parameter() },
+            "required": ["source"]
+        })
     }
     fn requires_permission(&self) -> bool {
         true
@@ -33,8 +37,7 @@ impl AgentTool for BrowserEvalJsTool {
                 .ok_or("missing 'source'")?;
             let out = self
                 .ctx
-                .lazy
-                .get()
+                .page(&args)
                 .await?
                 .eval_js(src)
                 .await
@@ -62,19 +65,18 @@ impl AgentTool for BrowserConsoleTool {
         "Read recent console output (log/warn/error). Note: captures logs emitted after the first read this session."
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": {} })
+        json!({ "type": "object", "properties": { "tab": super::tab_parameter() } })
     }
     fn requires_permission(&self) -> bool {
         // Read-only perception; never mutates page state.
         false
     }
-    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]
         {
             let out = self
                 .ctx
-                .lazy
-                .get()
+                .page_to_read(&args)
                 .await?
                 .read_console()
                 .await
@@ -83,6 +85,7 @@ impl AgentTool for BrowserConsoleTool {
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
+            let _ = args;
             Err(super::browser_host_unavailable())
         }
     }
@@ -101,19 +104,18 @@ impl AgentTool for BrowserNetworkTool {
         "Read recent network requests (resource timings: name, type, duration)."
     }
     fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": {} })
+        json!({ "type": "object", "properties": { "tab": super::tab_parameter() } })
     }
     fn requires_permission(&self) -> bool {
         // Read-only perception; never mutates page state.
         false
     }
-    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]
         {
             let out = self
                 .ctx
-                .lazy
-                .get()
+                .page_to_read(&args)
                 .await?
                 .read_network()
                 .await
@@ -122,6 +124,7 @@ impl AgentTool for BrowserNetworkTool {
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
+            let _ = args;
             Err(super::browser_host_unavailable())
         }
     }

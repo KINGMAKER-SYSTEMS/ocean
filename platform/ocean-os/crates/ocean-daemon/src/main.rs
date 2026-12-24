@@ -1263,6 +1263,20 @@ async fn main() -> anyhow::Result<()> {
     let settings = startup::load_settings(&session_config_dir);
     startup::install_delete_guard(&settings, &session_config_dir, short_revision());
 
+    // Before this process starts its first browser.
+    #[cfg(all(
+        feature = "legacy-chromium",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _ = tokio::task::spawn_blocking(|| {
+        ocean_browser::remove_leftovers(&std::env::temp_dir());
+        if let Some(files) = ocean_agent::browser_files_dir() {
+            ocean_browser::remove_leftovers(&files);
+            ocean_browser::remove_old_files(&files);
+        }
+    })
+    .await;
+
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
