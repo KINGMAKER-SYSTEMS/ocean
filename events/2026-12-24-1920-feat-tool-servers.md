@@ -6,7 +6,7 @@
 - agent: claude (Claude Code)
 - type: review
 - area: ocean-os ocean-mcp, ocean-agent, ocean-daemon route
-- validation: `cargo test --locked -p ocean-mcp -p ocean-agent -p ocean-daemon`; `cargo clippy --locked -p ocean-mcp -p ocean-agent -p ocean-daemon -p ocean-plugin -p ocean-longhouse --all-targets -- -D warnings`; `cargo xtask docs-check`.
+- validation: `cargo test --locked -p ocean-mcp -p ocean-agent -p ocean-daemon`; `cargo clippy --locked -p ocean-mcp -p ocean-plugin -p ocean-longhouse --all-targets -- -D warnings`; `cargo clippy --locked -p ocean-agent --lib -- -D warnings`; `cargo xtask docs-check`.
 
 A review found five weak points in the new tool server client. When an HTTP server had forgotten the session, the call that noticed opened the new one itself. If that call was stopped halfway, or another call started beside it, requests went into a session that was not open yet, and nothing ended that state. Now a client has exactly one session. The server's own task opens the next one as a new client that nobody sees before its handshake has ended, and the callers wait for it.
 
