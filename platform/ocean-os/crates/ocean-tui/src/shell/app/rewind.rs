@@ -11,15 +11,18 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
+use uuid::Uuid;
 
 use super::{sanitize_line, theme, truncate_str, Action, App};
 
+/// An answer carries the id of its request. When the person has closed the overlay
+/// meanwhile, it must not show up in the next one.
 #[derive(Debug, Clone)]
 pub enum RewindAction {
     Open,
-    Listed(AgentSessionId, Result<SessionChanges, String>),
-    Planned(AgentSessionId, Result<UndoPlan, String>),
-    Done(AgentSessionId, Result<UndoPlan, String>),
+    Listed(Uuid, Result<SessionChanges, String>),
+    Planned(Uuid, Result<UndoPlan, String>),
+    Done(Uuid, Result<UndoPlan, String>),
 }
 
 /// The open overlay.
@@ -30,8 +33,9 @@ pub(super) struct Rewind {
     /// The plan for the selected turn.
     plan: Option<UndoPlan>,
     scroll: u16,
-    /// What the daemon is asked for. Only Esc works meanwhile.
-    waiting: Option<&'static str>,
+    /// The request that the daemon is still answering, and what the person reads
+    /// meanwhile. Only Esc works then.
+    waiting: Option<(Uuid, &'static str)>,
     error: Option<String>,
 }
 
@@ -39,8 +43,8 @@ impl App {
     pub(super) fn rewind_action(&mut self, action: &RewindAction) {
         match action {
             RewindAction::Open => self.open_rewind(),
-            RewindAction::Listed(session, result) => {
-                let Some(view) = self.rewind_for(*session) else {
+            RewindAction::Listed(request, result) => {
+                let Some(view) = self.rewind_for(*request) else {
                     return;
                 };
                 match result {
@@ -48,8 +52,8 @@ impl App {
                     Err(error) => view.error = Some(error.clone()),
                 }
             }
-            RewindAction::Planned(session, result) => {
-                let Some(view) = self.rewind_for(*session) else {
+            RewindAction::Planned(request, result) => {
+                let Some(view) = self.rewind_for(*request) else {
                     return;
                 };
                 view.scroll = 0;
@@ -58,14 +62,14 @@ impl App {
                     Err(error) => view.error = Some(error.clone()),
                 }
             }
-            RewindAction::Done(session, result) => match result {
+            RewindAction::Done(request, result) => match result {
                 Ok(done) => {
-                    if self.rewind_for(*session).is_some() {
+                    if self.rewind_for(*request).is_some() {
                         self.rewind = None;
                     }
                     self.set_notice(notice(done));
                 }
-                Err(error) => match self.rewind_for(*session) {
+                Err(error) => match self.rewind_for(*request) {
                     // The project may be different now, so the plan is no longer good.
                     Some(view) => {
                         view.plan = None;
@@ -77,13 +81,11 @@ impl App {
         }
     }
 
-    /// The overlay, if it still shows this chat. It no longer waits.
-    fn rewind_for(&mut self, session: AgentSessionId) -> Option<&mut Rewind> {
+    /// The overlay, if it waits for the answer to `request`. It no longer does.
+    fn rewind_for(&mut self, request: Uuid) -> Option<&mut Rewind> {
         let view = self.rewind.as_mut()?;
-        (view.session == session).then(|| {
-            view.waiting = None;
-            view
-        })
+        view.waiting.take_if(|(id, _)| *id == request)?;
+        Some(view)
     }
 
     fn open_rewind(&mut self) {
@@ -91,6 +93,7 @@ impl App {
             self.set_notice("no session yet — send a message first".into());
             return;
         };
+        let id = Uuid::new_v4();
         self.rewind = Some(Rewind {
             session,
             changes: SessionChanges {
@@ -100,13 +103,13 @@ impl App {
             selected: 0,
             plan: None,
             scroll: 0,
-            waiting: Some("reading what the turns changed…"),
+            waiting: Some((id, "reading what the turns changed…")),
             error: None,
         });
         let (client, tx) = (self.client.clone(), self.actions_tx.clone());
         tokio::spawn(async move {
             let changes = client.session_changes(session).await;
-            let _ = tx.send(Action::Rewind(RewindAction::Listed(session, changes)));
+            let _ = tx.send(Action::Rewind(RewindAction::Listed(id, changes)));
         });
     }
 
@@ -141,25 +144,24 @@ impl App {
             }
             (KeyCode::Enter, _) => {
                 if let Some((waiting, request)) = view.request() {
-                    view.waiting = Some(waiting);
+                    let id = Uuid::new_v4();
+                    view.waiting = Some((id, waiting));
                     view.error = None;
-                    self.send_undo(request);
+                    let session = view.session;
+                    self.send_undo(id, session, request);
                 }
             }
             _ => {}
         }
     }
 
-    fn send_undo(&self, request: UndoRequest) {
-        let Some(session) = self.rewind.as_ref().map(|view| view.session) else {
-            return;
-        };
+    fn send_undo(&self, id: Uuid, session: AgentSessionId, request: UndoRequest) {
         let (client, tx) = (self.client.clone(), self.actions_tx.clone());
         tokio::spawn(async move {
             let result = client.undo_turns(session, &request).await;
             let action = match request.digest {
-                Some(_) => RewindAction::Done(session, result),
-                None => RewindAction::Planned(session, result),
+                Some(_) => RewindAction::Done(id, result),
+                None => RewindAction::Planned(id, result),
             };
             let _ = tx.send(Action::Rewind(action));
         });
@@ -220,14 +222,15 @@ impl Rewind {
         );
         let foot = Rect::new(body.x, inner.bottom() - 1, body.width, 1);
         let foot_line = match (&self.error, self.waiting) {
-            (_, Some(waiting)) => Span::styled(waiting, bed.fg(theme::COMMENT)),
+            (_, Some((_, waiting))) => Span::styled(waiting, bed.fg(theme::COMMENT)),
             (Some(error), None) => Span::styled(sanitize_line(error), bed.fg(theme::RED)),
             (None, None) => Span::styled(self.keys(), bed.fg(theme::COMMENT)),
         };
         frame.render_widget(Paragraph::new(foot_line), foot);
         match &self.plan {
             Some(plan) => {
-                let text = Paragraph::new(plan_lines(plan)).wrap(Wrap { trim: false });
+                let turn = self.changes.turns.get(self.selected);
+                let text = Paragraph::new(plan_lines(turn, plan)).wrap(Wrap { trim: false });
                 let rows = text.line_count(body.width) as u16;
                 self.scroll = self.scroll.min(rows.saturating_sub(body.height));
                 frame.render_widget(text.scroll((self.scroll, 0)), body);
@@ -304,8 +307,12 @@ fn files(count: usize) -> String {
     }
 }
 
-fn plan_lines(plan: &UndoPlan) -> Vec<Line<'static>> {
+fn plan_lines(turn: Option<&TurnChanges>, plan: &UndoPlan) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    if let Some(turn) = turn {
+        lines.push(Line::styled(turn_row(turn), bold(theme::FG)));
+        lines.push(Line::default());
+    }
     for file in &plan.files {
         let (action, color) = match file.action {
             UndoAction::Restore => ("restore", theme::GREEN),

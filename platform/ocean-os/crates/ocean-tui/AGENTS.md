@@ -122,7 +122,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - `/rewind` (`shell/app/rewind.rs`) lists the turns that changed files, shows the
   daemon's plan for one and sends that plan's digest back. The daemon decides
   everything; the overlay only shows its words. A refusal drops the plan, because
-  the project may have changed. Verify with
+  the project may have changed. An answer carries the id of its request, and one that
+  the open overlay does not wait for is not shown in it. Verify with
   `cargo test --locked -p ocean-tui rewind`.
 - `/beam` is the cross-device half of that contract: it copies the same
   `?session=<id>` URL and renders it as an inverted Unicode half-block QR in

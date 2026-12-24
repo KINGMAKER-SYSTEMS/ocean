@@ -102,6 +102,7 @@ async fn rewind_shows_the_plan_and_carries_out_exactly_that_one() {
     press(&mut app, KeyCode::Enter);
     let screen = next(&mut app, &mut actions).await;
     for text in [
+        "fix the parser",
         "restore, keep later edits  a.txt",
         "delete  new.txt",
         "target/  Git ignores it, so Ocean has no copy",
@@ -164,10 +165,64 @@ async fn rewind_says_why_there_is_nothing_to_take_back() {
     app.dispatch(Action::Rewind(RewindAction::Open));
     let screen = next(&mut app, &mut actions).await;
     assert!(screen.contains("does not support /rewind yet"), "{screen}");
+}
 
-    // An answer for a chat that is no longer open changes nothing.
-    let other = AgentSessionId(uuid::Uuid::from_u128(6));
-    let late = Err("late".to_string());
-    app.dispatch(Action::Rewind(RewindAction::Planned(other, late)));
-    assert!(!render_app_to_string(&mut app, 110, 30).contains("late"));
+#[tokio::test]
+async fn an_answer_that_nobody_waits_for_any_more_changes_nothing() {
+    let turn = |id: &str, prompt: &str| {
+        let files = json!([{"path": "a.txt", "change": "changed"}]);
+        json!({"turn_id": id, "started_ms": 1, "prompt": prompt, "files": files})
+    };
+    let other = "00000000-0000-0000-0000-000000000008";
+    let changes = json!({"ok": true, "turns": [turn(TURN, "first"), turn(other, "second")]});
+    let files = json!([{"path": "first.txt", "action": "restore"}]);
+    let busy = json!({"ok": false, "error": "this chat is still working"});
+    let (client, _server) = daemon(vec![
+        ("200 OK", changes.clone()),
+        ("200 OK", plan(files)),
+        ("200 OK", changes),
+        ("409 Conflict", busy),
+    ])
+    .await;
+    let mut app = offline_app();
+    app.client = client;
+    let (tx, mut actions) = mpsc::unbounded_channel();
+    app.actions_tx = tx;
+    app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(5)));
+    let answer = async |actions: &mut mpsc::UnboundedReceiver<Action>| loop {
+        let action = tokio::time::timeout(Duration::from_secs(20), actions.recv());
+        let action = action.await.expect("an answer").unwrap();
+        if matches!(action, Action::Rewind(_)) {
+            return action;
+        }
+    };
+
+    // The plan for the first turn is slow, and the person looks at the second one.
+    app.dispatch(Action::Rewind(RewindAction::Open));
+    next(&mut app, &mut actions).await;
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.rewind.is_none());
+    let late = answer(&mut actions).await;
+    app.dispatch(Action::Rewind(RewindAction::Open));
+    app.dispatch(late.clone());
+    next(&mut app, &mut actions).await;
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    app.dispatch(late.clone());
+    let screen = render_app_to_string(&mut app, 110, 30);
+    assert!(screen.contains("looking at the project"), "{screen}");
+    let screen = next(&mut app, &mut actions).await;
+    assert!(screen.contains("this chat is still working"), "{screen}");
+    app.dispatch(late.clone());
+    let screen = render_app_to_string(&mut app, 110, 30);
+    assert!(!screen.contains("first.txt"), "{screen}");
+    assert!(screen.contains("this chat is still working"), "{screen}");
+
+    // Nor does the end of an earlier undo close the overlay. It is only told.
+    let Action::Rewind(RewindAction::Planned(id, done)) = late else {
+        panic!("a plan")
+    };
+    app.dispatch(Action::Rewind(RewindAction::Done(id, done)));
+    assert!(app.rewind.is_some() && app.status.contains("took back 1 file"));
 }
