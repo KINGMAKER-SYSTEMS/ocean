@@ -13,6 +13,22 @@
 use std::io::Write as _;
 use std::path::Path;
 
+/// Serialize cooperating threads and processes on a stable sibling inode, until
+/// the returned handle closes. Never remove the lock file: replacement would let
+/// writers lock different inodes.
+pub(crate) fn lock(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 /// Replace `target` with `contents`: a reader, or a crash, finds the old file
 /// or the new one. An existing file keeps its permissions; a new one is
 /// readable by its owner only.

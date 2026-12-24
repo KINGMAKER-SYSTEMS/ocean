@@ -34,7 +34,8 @@ transcripts by session id.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before anything is saved.
-  Verify all of this with
+- `src/settings_file.rs` changes one named entry and keeps the owner's comments.
+  It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
 

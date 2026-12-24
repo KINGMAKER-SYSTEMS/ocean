@@ -59,6 +59,7 @@ pub mod advisor_activity;
 pub mod agentdir;
 mod durable;
 mod memory_tools;
+pub mod settings_file;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
