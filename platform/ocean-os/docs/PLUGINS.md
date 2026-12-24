@@ -108,7 +108,11 @@ Fields:
 | `name` | yes | Stable identifier. Namespaces the plugin's tools. |
 | `version` | yes | Version string (semver by convention, not enforced). |
 | `entry` | yes | Path to the executable, **relative to the manifest's directory** (absolute used as-is). The daemon spawns this. |
-| `[[tool]]` | 0+ | One entry per advertised tool: `name`, optional `description`, optional `input_schema` (defaults to `{}`). |
+| `[[tool]]` | 0+ | One entry per advertised tool: `name`, optional `description`, optional `input_schema` (defaults to `{}`), optional `writes_files` (defaults to `true`). |
+
+Say `writes_files = false` for a tool that writes no file of the project itself,
+above all for one that waits. Ocean's [undo record](OPERATIONS.md#undo-record)
+takes what changes in the project during any other call for that call's work.
 
 A missing required field (`name`, `version`, or `entry`) is a parse error and the
 plugin is **skipped** (logged at warn) — it can never break daemon startup.
@@ -133,7 +137,7 @@ Request (no params):
 ```
 
 Response — the tools this plugin offers. Each tool is `{ name, description?,
-inputSchema? }` (note the JSON wire spelling `inputSchema`):
+inputSchema?, writesFiles? }` (note the JSON wire spellings):
 
 ```json
 {"jsonrpc":"2.0","id":1,"result":{"tools":[
@@ -338,7 +342,7 @@ Checklist:
 
 1. Read one JSON object per line from stdin; write one per line to stdout; flush
    after each. Keep stdout for the wire only — log to stderr.
-2. Answer `list_tools` with your tool set (`name`, `description`, `inputSchema`).
+2. Answer `list_tools` with your tool set (`name`, `description`, `inputSchema`, `writesFiles`).
 3. Answer `invoke_tool` by dispatching on `params.name`, reading `params.args`,
    and returning a `result` (or an `error` for unknown tools / bad args).
 4. Write a `plugin.toml` naming your executable as `entry` and declaring the same

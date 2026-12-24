@@ -57,6 +57,10 @@ impl AgentTool for SurfacePatchTool {
          Do not draw ASCII diagrams in chat when the canvas is available."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

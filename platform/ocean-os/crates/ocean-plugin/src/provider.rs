@@ -120,6 +120,7 @@ fn build_tools(
                 remote_name: def.name,
                 description: def.description.unwrap_or_else(|| "plugin tool".to_string()),
                 parameters: normalize_schema(def.input_schema),
+                writes_files: def.writes_files,
                 plugin: plugin.clone(),
             });
             tool
@@ -150,6 +151,7 @@ struct PluginAgentTool {
     remote_name: String,
     description: String,
     parameters: Value,
+    writes_files: bool,
     plugin: Arc<dyn Plugin>,
 }
 
@@ -172,6 +174,10 @@ impl AgentTool for PluginAgentTool {
     /// existing `PermissionPolicy` gates the call — plugins never bypass it.
     fn requires_permission(&self) -> bool {
         true
+    }
+
+    fn writes_files(&self) -> bool {
+        self.writes_files
     }
 
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
@@ -297,6 +303,7 @@ mod tests {
                 name: "echo".into(),
                 description: Some("Echo the args back".into()),
                 input_schema: json!({ "type": "object" }),
+                writes_files: true,
             }],
             fail_list: false,
         })
@@ -313,11 +320,13 @@ mod tests {
                 name: "bare".into(),
                 description: None,
                 input_schema: Value::Null,
+                writes_files: true,
             },
             PluginTool {
                 name: "full".into(),
                 description: Some("Full tool".into()),
                 input_schema: object_schema.clone(),
+                writes_files: false,
             },
         ];
 
@@ -337,6 +346,7 @@ mod tests {
         assert_eq!(tools[1].description(), "Full tool");
         assert_eq!(tools[1].parameters(), object_schema);
         assert!(tools.iter().all(|t| t.requires_permission()));
+        assert!(tools[0].writes_files() && !tools[1].writes_files());
     }
 
     #[tokio::test]
@@ -347,6 +357,7 @@ mod tests {
                 name: name.into(),
                 description: None,
                 input_schema: json!({}),
+                writes_files: true,
             })
             .collect();
         let provider = PluginProvider::connect(Arc::new(FakePlugin {

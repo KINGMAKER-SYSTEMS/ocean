@@ -1841,7 +1841,8 @@ pub async fn run_agent_with_history(
                     args.clone(),
                     &round_span,
                 );
-                let undo = config.undo.clone().filter(|_| !is_shared && tool.is_some());
+                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
                     // Dropped after the tool, however the tool ends.

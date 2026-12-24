@@ -96,6 +96,10 @@ impl AgentTool for WebSearchTool {
         &self.description
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

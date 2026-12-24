@@ -11,7 +11,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::tools::{bash::BashTool, edit::EditTool, read::ReadTool, write::WriteTool};
+use crate::artifacts::new_shared;
+use crate::capability::SpillingTool;
+use crate::tools::component::{ComponentWaitTool, COMPONENT_WAIT_REGISTRY};
+use crate::tools::{
+    bash::BashTool, default_tools, edit::EditTool, read::ReadTool, write::WriteTool,
+};
 use crate::types::{file_mutated, AgentConfig, AgentTool, AgentToolResult};
 use crate::{run_agent, AgentError};
 
@@ -191,6 +196,47 @@ async fn a_turn_looks_the_same_with_and_without_a_recorder() {
     }
     assert!(turns[0].contains("ToolExecutionEnd"));
     assert_eq!(turns[0], turns[1]);
+}
+
+#[tokio::test]
+async fn what_changes_while_a_tool_only_waits_is_not_the_turns() {
+    let writers = default_tools();
+    let writers = writers.iter().filter(|tool| tool.writes_files());
+    let writers: Vec<&str> = writers.map(|tool| tool.name()).collect();
+    assert_eq!(writers, ["write", "edit", "bash"]);
+
+    let world = World::new(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    let (chat, helper) = (Uuid::new_v4(), Uuid::new_v4());
+    let replies = vec![
+        vec![call("1", "component_wait", json!({"id": "form"}))],
+        vec![Content::text("done")],
+    ];
+    let wait = ComponentWaitTool::for_session(Some(chat.to_string()));
+    let config = world
+        .config(Some(world.turn(chat)), replies)
+        .with_tools(vec![Arc::new(SpillingTool::new(
+            Arc::new(wait),
+            new_shared(),
+        ))]);
+    let meanwhile = async {
+        let form = (chat.to_string(), "form".to_string());
+        let answer = loop {
+            if let Some(answer) = lock(&COMPONENT_WAIT_REGISTRY.pending).remove(&form) {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        world.write("a.txt", "by hand\n");
+        let work = || world.write("b.txt", "by the helper\n");
+        let helped = world.call(helper, "bash", work).await.unwrap();
+        assert_eq!(changed(&helped).await, ["b.txt"]);
+        assert_eq!(helped.record.shared, BTreeMap::new());
+        answer.send(json!({})).unwrap();
+    };
+    let run = run_agent(&config, Message::user_text("go"), None);
+    let (run, ()) = tokio::join!(run, meanwhile);
+    run.unwrap();
+    assert_eq!(world.recorded(chat).await, []);
 }
 
 /// Names the file that it writes, while a person writes another one.

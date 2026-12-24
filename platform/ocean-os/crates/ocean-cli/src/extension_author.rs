@@ -316,6 +316,7 @@ mod tests {
             name: name.to_string(),
             description: Some("demo tool".to_string()),
             input_schema,
+            writes_files: true,
         }
     }
 

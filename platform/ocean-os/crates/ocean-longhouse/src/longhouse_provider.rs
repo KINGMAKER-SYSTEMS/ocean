@@ -117,6 +117,10 @@ impl AgentTool for BoardReadTool {
          snapshot by its `topic_id`. Read-only — never decides quorum."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -187,6 +191,10 @@ impl AgentTool for ConveneTool {
          engine decide convergence. The deliberation is recorded to the board \
          (read it back with longhouse__board_read). Returns the topic id, \
          whether it converged, and the candidate proposals."
+    }
+
+    fn writes_files(&self) -> bool {
+        false
     }
 
     fn parameters(&self) -> Value {

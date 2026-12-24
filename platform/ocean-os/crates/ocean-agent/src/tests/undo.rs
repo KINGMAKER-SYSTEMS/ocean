@@ -56,7 +56,7 @@ async fn a_turn_is_recorded_unless_it_belongs_to_the_factory() {
     let folder = tempfile::tempdir().unwrap();
     let home = folder.path().canonicalize().unwrap();
     let config = home.join("config");
-    let store = UndoStore::open(&home.join("undo"), &home, &[config.clone()]).unwrap();
+    let store = UndoStore::open(&home.join("undo"), &home, std::slice::from_ref(&config)).unwrap();
     let google = provider_config(ProviderId::Google, "gemini-2.0-flash", true);
     let mut runtime = runtime_with_env(config, google, None).with_undo(Some(store.clone()));
     runtime.set_test_turn_provider(Arc::<Writer>::default());
@@ -107,7 +107,7 @@ async fn the_next_prompt_names_the_files_that_were_taken_back() {
     let git = git.args(["init", "-q"]).current_dir(&project);
     assert!(git.env("HOME", &home).status().unwrap().success());
     let config = home.join("config");
-    let store = UndoStore::open(&home.join("undo"), &home, &[config.clone()]).unwrap();
+    let store = UndoStore::open(&home.join("undo"), &home, std::slice::from_ref(&config)).unwrap();
     let google = provider_config(ProviderId::Google, "gemini-2.0-flash", true);
     let mut runtime = runtime_with_env(config, google, None).with_undo(Some(store));
     let writer = Arc::<Writer>::default();
