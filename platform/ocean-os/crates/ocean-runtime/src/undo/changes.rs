@@ -19,6 +19,11 @@ impl UndoStore {
             Ok(folder) => folder,
             Err(why) => return Some(why),
         };
+        let any = folder.repository.git().args(["for-each-ref", "--count=1"]);
+        if folder.repository.path.exists() && any.run().await.is_err() {
+            let why = "Ocean's record of this project cannot be read";
+            return Some(UndoError::Failed(why.into()));
+        }
         // While a copy is being made, nobody knows yet.
         let copies = folder.shared.copies.try_lock().ok()?;
         copies.too_large.as_ref().map(|(_, why)| why.clone())

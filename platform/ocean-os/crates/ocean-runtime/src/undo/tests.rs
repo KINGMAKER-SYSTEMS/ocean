@@ -816,6 +816,33 @@ async fn an_edit_of_another_chat_is_not_the_commands() {
 }
 
 #[tokio::test]
+async fn an_edit_from_another_folder_is_not_the_commands() {
+    let world = World::new(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    world.git(&["worktree", "add", "-q", "../other"]);
+    let builder = Uuid::new_v4();
+    // One of these has a record of its own, the other has none.
+    for folder in ["dev/other", ""] {
+        let (editor, folder) = (Uuid::new_v4(), world.home.join(folder));
+        let edits = world.store.recorder(editor, Uuid::new_v4(), &folder, "");
+        let write = || {
+            world.edit(&edits, "b.txt", &format!("{editor}\n"));
+            world.write("a.txt", format!("built after {editor}\n"));
+        };
+        let edit = edits.before("write", "edit").await;
+        let build = world.call(builder, "bash", write).await.unwrap();
+        drop(edit);
+        assert_eq!(changed(&build).await, ["a.txt", "b.txt"]);
+        let shared = BTreeMap::from([("b.txt".to_string(), BTreeSet::from([editor]))]);
+        assert_eq!(build.record.shared, shared);
+    }
+
+    let write = || world.write("b.txt", "built\n");
+    let build = world.call(builder, "bash", write).await.unwrap();
+    assert_eq!(build.record.shared, BTreeMap::new());
+    assert!(calls_in_mind(&world.store) <= 2);
+}
+
+#[tokio::test]
 async fn commands_of_two_chats_share_what_changed_while_both_ran() {
     let world = World::new(&[("a.txt", "one\n")]);
     let (long, short) = (Uuid::new_v4(), Uuid::new_v4());
@@ -966,6 +993,35 @@ async fn a_file_that_comes_into_view_was_not_created() {
 }
 
 #[tokio::test]
+async fn a_left_out_file_that_a_command_writes_is_named() {
+    let world = World::new(&[(".gitignore", ".env.local\n*.log\n"), ("a.txt", "one\n")]);
+    for path in [".env", ".env.local", "server.pem", "debug.log"] {
+        world.write(path, "KEY=1\n");
+    }
+    let large = File::create(world.project.join("large.bin")).unwrap();
+    large.set_len(32 * 1024 * 1024 + 1).unwrap();
+    let chat = Uuid::new_v4();
+    let script = "for f in a.txt .env .env.local large.bin debug.log; do echo KEY=2 >> $f; done";
+    let call = world.call(chat, "bash", || world.sh(script)).await.unwrap();
+    assert_eq!(changed(&call).await, ["a.txt"]);
+    let expected = [
+        (".env", Why::Private),
+        (".env.local", Why::Ignored),
+        ("large.bin", Why::TooLarge),
+    ];
+    assert_eq!(call.record.left_out, left_out(&expected));
+    // The ignored log is not named one by one.
+    let plan = world.store.plan_undo(chat, &[call.turn]).await.unwrap();
+    assert!(plan.stays[0].starts_with("Files that Git ignores"));
+
+    let write = || world.write("server.pem", "KEY=22\n");
+    let call = world.call(chat, "bash", write).await.unwrap();
+    assert_eq!(changed(&call).await, Vec::<String>::new());
+    let expected = left_out(&[("server.pem", Why::Private)]);
+    assert_eq!(call.record.left_out, expected);
+}
+
+#[tokio::test]
 async fn a_call_that_is_cut_off_is_ended() {
     let world = World::new(&[("a.txt", "one\n")]);
     let chat = Uuid::new_v4();
@@ -1034,6 +1090,44 @@ async fn a_call_that_a_stopped_process_left_open_is_unsure() {
     let call = next.calls(chat).await.unwrap().remove(0);
     assert_eq!(call.record.unsure, None);
     assert_eq!(changed(&call).await, ["a.txt"]);
+}
+
+#[tokio::test]
+async fn an_undo_that_a_stopped_process_left_open_is_cleared_away() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    let undo = world.turn(chat);
+    std::mem::forget(undo.open(record::UNDO, "digest").await.unwrap());
+    world.write(&format!("{}/0", take_back::waiting_folder(undo.turn)), "x");
+    world.write(".ocean-undo-notes/mine.txt", "x");
+    world.write("a.txt", "two\n");
+
+    let next = open(&world.home);
+    next.recover().await.unwrap();
+    let call = next.calls(chat).await.unwrap().remove(0);
+    let files = [".ocean-undo-notes/mine.txt", "a.txt"];
+    assert_eq!(changed(&call).await, files);
+    let listed = world.git(&["status", "--porcelain", "-uall"]);
+    assert_eq!(listed, " M a.txt\n?? .ocean-undo-notes/mine.txt\n");
+}
+
+#[tokio::test]
+async fn a_damaged_repository_does_not_hide_the_others() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    let write = || world.write("a.txt", "two\n");
+    let call = world.call(chat, "bash", write).await.unwrap();
+    std::fs::create_dir(world.store.root.join("damaged")).unwrap();
+    assert_eq!(world.store.turns(chat).await.unwrap().len(), 1);
+    let plan = world.store.plan_undo(chat, &[call.turn]).await.unwrap();
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(world.store.off(&world.project).await, None);
+
+    // The chats of the damaged one learn why they see nothing.
+    std::fs::remove_file(call.repository.path.join("HEAD")).unwrap();
+    assert_eq!(world.store.turns(chat).await.unwrap(), []);
+    let why = world.store.off(&world.project).await.unwrap().to_string();
+    assert_eq!(why, "Ocean's record of this project cannot be read");
 }
 
 #[tokio::test]

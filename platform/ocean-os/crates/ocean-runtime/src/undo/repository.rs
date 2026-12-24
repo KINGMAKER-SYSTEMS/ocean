@@ -106,6 +106,21 @@ impl Repository {
         changes(&diff.input(commits.join("\n") + "\n").run().await?.stdout)
     }
 
+    /// The calls of one chat, and the files that each of them changed.
+    pub(super) async fn history(
+        &self,
+        session: Uuid,
+    ) -> Result<Vec<(RecordedCall, Vec<Change>)>, UndoError> {
+        let calls = self.calls(&format!("refs/undo/{session}")).await?;
+        let ends: Vec<&str> = calls.iter().filter_map(|c| c.end.as_deref()).collect();
+        let mut changes = self.changes_of(&ends).await?;
+        let with_changes = |call: RecordedCall| {
+            let changes = call.end.as_ref().and_then(|end| changes.remove(end));
+            (call, changes.unwrap_or_default())
+        };
+        Ok(calls.into_iter().map(with_changes).collect())
+    }
+
     /// The files of a copy.
     pub(super) async fn files(&self, tree: &str) -> Result<HashMap<String, FileState>, UndoError> {
         let list = self.git().args(["ls-tree", "-r", "-z", tree]).run().await?;

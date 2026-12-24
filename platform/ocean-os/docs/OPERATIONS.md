@@ -536,10 +536,13 @@ settings name is run.
 
 These are not recorded:
 
-- Folders outside a Git repository, the home folder and folders with credentials.
+- Folders outside a Git repository, the home folder, folders with credentials and
+  the daemon's own folders.
 - Projects with more than 50,000 files or 2 GB.
 - Factory turns, because their worktrees are thrown away.
 - What a program that a command left running writes while no tool call runs.
+- What changes while a tool only waits, for a person or for a helper.
+- Anything on Windows, or when the daemon does not know the home folder (`HOME`).
 
 These files are left out of the copies, so they do not come back:
 
@@ -548,6 +551,9 @@ These files are left out of the copies, so they do not come back:
 - Files with credentials, such as `.env`, `auth.json` and `*.pem`, tracked or not.
 - Repositories inside the project, submodules included.
 - Files that Ocean may not read.
+
+A plan names those that the turn created or deleted. It also names a file with
+credentials or a file over 32 MiB when the turn wrote it.
 
 What a helper of the `ocean-subagents` plugin changes is recorded under the
 helper's own chat, not under the chat that started it.
@@ -582,14 +588,16 @@ plan has changed meanwhile, it answers 409 and writes nothing.
   one from a call during which Ocean stopped. The plan names each with the reason.
 - Commits, databases, everything outside the project and anything already sent
   stay. An undo never touches the project's branch or staging area.
+- A deleted file comes back with the usual permissions, because Ocean records only
+  whether a file can be run. If only you could read it, set that again.
 - What you change by hand while a command or an outside program of the turn runs
   counts as a change of the turn, because Ocean cannot tell the two apart. Look
-  for such files in the plan.
+  for such files in the plan. The same goes for what a command of a chat in
+  another folder writes here. The edit tools of such a chat do name their files.
 - A chat that still works cannot be taken back. Other chats may go on.
 
 The undo is a turn of its own in the list, so `/rewind` can take it back too. The
-next prompt of the chat tells the model which files changed. On Windows changes
-cannot be taken back yet.
+next prompt of the chat tells the model which files changed.
 
 ## Project instructions
 

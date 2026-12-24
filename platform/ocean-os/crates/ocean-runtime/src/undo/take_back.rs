@@ -10,8 +10,11 @@ use super::plan::{Plan, Refusal, Step};
 use super::record::UNDO;
 use super::{files, FileState, Recorder, UndoError, UndoStore};
 
-/// The folder in the project where files wait until all of them are there.
-const WAITING: &str = ".ocean-undo-";
+/// The folder in the project where the files of an undo wait until all of them are
+/// there. `turn` is the undo's own.
+pub(super) fn waiting_folder(turn: Uuid) -> String {
+    format!(".ocean-undo-{turn}")
+}
 
 impl UndoStore {
     /// Shows what taking back `turns` of a chat will do. Writes nothing into the
@@ -43,7 +46,7 @@ impl UndoStore {
         let call = recorder.open(UNDO, digest).await?;
         // No chat copies the folder while it is half done.
         let copies = plan.folder.shared.copies.clone().lock_owned().await;
-        let written = plan.carry_out().await;
+        let written = plan.carry_out(turn).await;
         drop(copies);
         if let Err(why) = written {
             call.discard().await;
@@ -60,7 +63,7 @@ impl Plan {
     /// Writes the files. An error means that nothing was written. A file that
     /// could not be written at the last moment moves to the list of those that
     /// are left alone.
-    async fn carry_out(&mut self) -> Result<(), Refusal> {
+    async fn carry_out(&mut self, turn: Uuid) -> Result<(), Refusal> {
         let repository = &self.folder.repository;
         let work = repository.scratch()?;
         let seen = work.path().join("seen");
@@ -75,7 +78,8 @@ impl Plan {
             return Err(Refusal::Changed);
         }
         let new = tempfile::Builder::new()
-            .prefix(WAITING)
+            .prefix(&waiting_folder(turn))
+            .rand_bytes(0)
             .tempdir_in(&self.folder.root)?;
         write_out(self, |step| step.then.as_ref(), new.path()).await?;
         let waiting = new.path().to_path_buf();

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::task::TaskTracker;
@@ -115,7 +115,25 @@ pub struct Snapshot {
     /// The project's current commit, if it has one.
     pub head: Option<String>,
     pub left_out: LeftOut,
+    marks: Marks,
     repository: Repository,
+}
+
+/// The size, and the time of the last change, of left-out files that are named one
+/// by one and matter to people: large ones and those that may hold credentials.
+type Marks = HashMap<String, (u64, SystemTime)>;
+
+impl Snapshot {
+    /// The left-out files that were written between this copy and a `later` one.
+    fn rewritten(&self, later: &Snapshot) -> LeftOut {
+        let differ = |path: &String| {
+            let (old, new) = (self.marks.get(path), later.marks.get(path));
+            old.is_some() && new.is_some() && old != new
+        };
+        let mut files = later.left_out.clone();
+        files.retain(|path, _| differ(path));
+        files
+    }
 }
 
 /// The state of one file: its Git mode (which holds the executable bit and
@@ -253,13 +271,14 @@ impl UndoStore {
     async fn history(&self, session: Uuid) -> Result<Vec<(RecordedCall, Vec<Change>)>, UndoError> {
         let mut history = Vec::new();
         for repository in self.repositories()? {
-            let calls = repository.calls(&format!("refs/undo/{session}")).await?;
-            let ends: Vec<&str> = calls.iter().filter_map(|c| c.end.as_deref()).collect();
-            let mut changes = repository.changes_of(&ends).await?;
-            history.extend(calls.into_iter().map(|call| {
-                let changes = call.end.as_ref().and_then(|end| changes.remove(end));
-                (call, changes.unwrap_or_default())
-            }));
+            match repository.history(session).await {
+                Ok(calls) => history.extend(calls),
+                // The other projects are fine. [`Self::off`] tells the chats of this one.
+                Err(UndoError::Failed(why)) => {
+                    tracing::warn!(%why, "a project's undo data cannot be read");
+                }
+                Err(why) => return Err(why),
+            }
         }
         history.sort_by_key(|(call, _)| call.n);
         Ok(history)

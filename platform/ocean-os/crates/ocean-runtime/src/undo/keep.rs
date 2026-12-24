@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use super::record::UNDO;
 use super::repository::Repository;
+use super::take_back::waiting_folder;
 use super::{RecordedCall, UndoError, UndoStore};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -61,6 +63,15 @@ impl UndoStore {
         record.unsure = Some("Ocean stopped before this call ended".into());
         let copied = match self.folder(&record.folder).await {
             Ok(folder) if folder.repository.path == repository.path => {
+                if record.tool == UNDO {
+                    let waiting = folder.root.join(waiting_folder(call.turn));
+                    match std::fs::remove_dir_all(waiting) {
+                        Err(error) if error.kind() != ErrorKind::NotFound => {
+                            tracing::warn!(%error, "files of an undo were left in the project");
+                        }
+                        _ => {}
+                    }
+                }
                 Arc::new(folder).copy().await.ok()
             }
             _ => None,

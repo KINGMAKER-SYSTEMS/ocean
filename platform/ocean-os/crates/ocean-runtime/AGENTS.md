@@ -243,11 +243,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     a filter or a file monitor.
   - A copy names everything that it leaves out. `judge` in `record.rs` never says
     that a call created or deleted a file that only one of its two copies could
-    see: taking that back would destroy the file.
+    see: taking that back would destroy the file. Left-out files that people care
+    about (`Marks`) are also named when a command writes them.
   - `judge` never claims for one chat what a call of another chat may have
     changed, even one without a record. Edit tools name their files through
-    `MutationSink`; a new tool that names every file it writes belongs in
-    `EDIT_TOOLS`.
+    `MutationSink`, also to the calls that run in another project folder; a new tool
+    that names every file it writes belongs in `EDIT_TOOLS`.
+  - Only a tool whose `AgentTool::writes_files` is true is recorded. Everything that
+    changes meanwhile counts as its work, so a tool that waits, or that keeps its data
+    outside the project, must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
   - Several daemons can share one store, and any of them can stop at any time.
@@ -255,7 +259,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   - `plan.rs` decides and writes nothing into the project. `take_back.rs` makes the
     plan again and carries it out only when the digest is the same and every file
     is still what the plan was made for. It puts all new files into a folder in the
-    project first and renames them from there. A plan that may lose somebody's work
+    project first and renames them from there; `recover` removes that folder when a
+    stopped process left it. A plan that may lose somebody's work
     names the file in `left_alone` instead.
   - Only `files.rs` writes into a project, and never through a link: it opens each
     folder below the top without following one, and looks at each file once more
@@ -263,10 +268,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   - An undo is recorded as a call of its own turn, with the tool name `UNDO`.
   - The plan and the list of changes are types of `ocean-agent-sdk`
     (`src/undo.rs`), because the clients show them as they are.
+  - The store opens only on Unix and with a known home. A damaged repository in it
+    concerns only the chats of its own project.
   - Tests use a temporary home with temporary projects, never a real one.
     Validate with `cargo test --locked -p ocean-runtime --lib undo`.
 - `src/private_files.rs` says which files and folders hold credentials, for the
-  daemon's file routes and for the undo record. Its tests are the daemon's
+  daemon's file routes and for the undo record. The daemon passes its own folders to
+  both (`filesystem::own_folders`: config and state). Its tests are the daemon's
   `filesystem` tests.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in; daemon screencast follows that session's profile, and the local seed copy is still pending): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` kill Chrome and delete the profile. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.

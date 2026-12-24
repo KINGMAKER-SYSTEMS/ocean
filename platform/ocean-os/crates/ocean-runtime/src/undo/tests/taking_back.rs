@@ -80,6 +80,8 @@ async fn a_turn_comes_back_byte_for_byte_and_so_does_the_undo() {
     std::fs::remove_file(world.project.join("new.log")).unwrap();
     let expect_log = [("new.log", "Git ignores it, so Ocean has no copy")];
     assert_eq!(alone(&done), expect_log);
+    let modes = "Deleted files come back with the usual permissions.";
+    assert_eq!(done.stays.last().unwrap(), modes);
     assert_eq!(files(&world.project), before);
     assert_eq!(std::fs::read(&index).unwrap(), git_before);
     // Nothing else is left, not even an empty folder.

@@ -13,7 +13,7 @@ use tokio::sync::OnceCell;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use super::folder::{Copy, Folder, Shared};
+use super::folder::{name_in, Copy, Folder, Shared};
 use super::repository::Repository;
 use super::{lock, Change, LeftOut, Snapshot, UndoError, UndoStore, Why};
 use crate::types::{MutationSink, ToolSideEffect};
@@ -252,8 +252,24 @@ impl MutationSink for Recorder {
         let ToolSideEffect::FileMutation { path, .. } = mutation else {
             return;
         };
-        let name = self.folder.get().and_then(|folder| folder.name_of(path));
-        self.report(name);
+        let Ok(path) = path.canonicalize() else {
+            return;
+        };
+        let own = self.folder.get().map(|folder| &folder.root);
+        self.report(own.and_then(|root| name_in(root, &path)));
+        // Calls that run in another project folder must not take the file for theirs.
+        for (root, shared) in lock(&self.store.folders).iter() {
+            let name = name_in(root, &path).filter(|_| own != Some(root));
+            if let Some(name) = name {
+                let edit = Running {
+                    n: self.store.next_number(),
+                    session: self.session,
+                    named: HashSet::from([name]),
+                    ..Running::default()
+                };
+                drop(Entry::add(shared, edit));
+            }
+        }
     }
 
     async fn drain(&self) -> Option<String> {
@@ -324,7 +340,10 @@ impl Opened {
         let mut suspects = Vec::new();
         for other in others {
             let end = other.after.and_then(|copy| copy.tree);
-            suspects.push(if other.edits && !other.reported.is_empty() {
+            suspects.push(if !other.named.is_empty() {
+                let named = self.folder.respell(other.named, &changes);
+                Suspect::Ran(other.session, named)
+            } else if other.edits && !other.reported.is_empty() {
                 Suspect::Edited(other.session, other.reported)
             } else {
                 // Any change between the start of the later of the two calls and
@@ -338,7 +357,7 @@ impl Opened {
                 Suspect::Ran(other.session, files.collect())
             });
         }
-        let verdict = judge(&Evidence {
+        let mut verdict = judge(&Evidence {
             changes: &changes,
             edits: this.edits,
             reported,
@@ -347,6 +366,10 @@ impl Opened {
             from_scratch,
             suspects: &suspects,
         });
+        // An edit tool has named the ones that it wrote.
+        if !this.edits {
+            verdict.left_out.extend(self.before.rewritten(&after));
+        }
 
         let nothing = verdict.own.is_empty() && verdict.left_out.is_empty();
         if nothing && (this.edits || self.before.head == after.head) {
@@ -386,6 +409,8 @@ pub(super) struct Running {
     after: Option<Point>,
     /// The changes that an edit tool reported, known together with `after`.
     reported: Vec<Change>,
+    /// The file here that an edit tool wrote whose chat works in another folder.
+    named: HashSet<String>,
 }
 
 /// A place in the order of copies, and the copy there if it is known.

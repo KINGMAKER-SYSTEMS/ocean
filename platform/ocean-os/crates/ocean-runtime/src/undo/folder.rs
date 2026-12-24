@@ -13,7 +13,7 @@ use tokio::sync::{Notify, OwnedMutexGuard};
 use super::git::{Git, Output};
 use super::record::Running;
 use super::repository::Repository;
-use super::{lock, Change, LeftOut, Snapshot, UndoError, UndoStore, Why};
+use super::{lock, Change, LeftOut, Marks, Snapshot, UndoError, UndoStore, Why};
 use crate::private_files::{is_private_path, is_within, PrivateFolders};
 
 /// A project with more files than this is not recorded.
@@ -82,6 +82,7 @@ struct Listing {
     add: Vec<String>,
     remove: Vec<String>,
     left_out: LeftOut,
+    marks: Marks,
     /// Git names an ignored folder as a whole until the index knows the tracked
     /// files in it.
     again: bool,
@@ -221,7 +222,7 @@ impl Folder {
         let head = Git::project(&self.repository.program, &self.root)
             .args(["rev-parse", "--revs-only", "HEAD"])
             .line();
-        let (head, left_out) = tokio::try_join!(head, self.update(&index))?;
+        let (head, listing) = tokio::try_join!(head, self.update(&index))?;
         let tree = self.git(&index).args(["write-tree"]).line().await?;
         if let Some(dir) = self.index.parent() {
             std::fs::create_dir_all(dir)?;
@@ -230,7 +231,8 @@ impl Folder {
         Ok(Snapshot {
             tree,
             head: Some(head).filter(|head| !head.is_empty()),
-            left_out,
+            left_out: listing.left_out,
+            marks: listing.marks,
             repository: self.repository.clone(),
         })
     }
@@ -241,8 +243,8 @@ impl Folder {
     }
 
     /// Brings `index` up to date with the files and copies the changed ones.
-    /// Returns what is left out.
-    async fn update(self: &Arc<Self>, index: &Path) -> Result<LeftOut, UndoError> {
+    /// Returns the last listing, which says what is left out.
+    async fn update(self: &Arc<Self>, index: &Path) -> Result<Listing, UndoError> {
         loop {
             let status = self
                 .git(index)
@@ -263,7 +265,7 @@ impl Folder {
                 }
             }
             if !listing.again {
-                return Ok(listing.left_out);
+                return Ok(listing);
             }
         }
     }
@@ -344,6 +346,20 @@ impl Folder {
         if bytes > MAX_BYTES {
             return Err(UndoError::TooBig);
         }
+        for (path, why) in &listing.left_out {
+            let matters = match why {
+                Why::Private | Why::TooLarge => true,
+                Why::Ignored => is_private_path(Path::new(path)),
+                Why::NestedRepository | Why::Unreadable => false,
+            };
+            if !matters || path.ends_with('/') {
+                continue;
+            }
+            if let Ok(meta) = self.root.join(path).symlink_metadata() {
+                let mark = (meta.len(), meta.modified()?);
+                listing.marks.insert(path.clone(), mark);
+            }
+        }
         Ok(listing)
     }
 
@@ -380,14 +396,6 @@ impl Folder {
         folders.any(|folder| self.root.join(folder).is_symlink())
     }
 
-    /// `path`, which a tool has just written, as Git names it. `None` when it is
-    /// outside this folder.
-    pub(super) fn name_of(&self, path: &Path) -> Option<String> {
-        let path = path.canonicalize().ok()?;
-        let path = path.strip_prefix(&self.root).ok()?.to_str()?;
-        Some(as_git_names(path))
-    }
-
     /// `names` as `changes` spell them. On a disk that ignores case, the copies
     /// keep the old name of a file when only its case changes.
     pub(super) fn respell(&self, names: HashSet<String>, changes: &[Change]) -> HashSet<String> {
@@ -401,6 +409,13 @@ impl Folder {
         };
         names.into_iter().map(spelled).collect()
     }
+}
+
+/// `path`, links resolved, as Git names it in the project folder `root`. `None`
+/// when it is outside.
+pub(super) fn name_in(root: &Path, path: &Path) -> Option<String> {
+    let path = path.strip_prefix(root).ok()?.to_str()?;
+    Some(as_git_names(path))
 }
 
 fn as_git_names(path: &str) -> String {

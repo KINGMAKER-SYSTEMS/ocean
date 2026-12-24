@@ -146,8 +146,9 @@ impl UndoStore {
             }
         }
         stays.push(
-            "Databases, everything outside the project and anything already sent stay \
-             as they are."
+            "Files that Git ignores, files over 32 MiB, files with credentials, \
+             repositories inside the project, databases, everything outside the project \
+             and anything already sent stay as they are."
                 .into(),
         );
 
@@ -188,6 +189,9 @@ impl UndoStore {
             }
         }
         let steps = make_room(&root, steps, &mut left_alone);
+        if steps.iter().any(|step| step.now.is_none()) {
+            stays.push("Deleted files come back with the usual permissions.".into());
+        }
         left_alone.sort_by(|a, b| a.path.cmp(&b.path));
 
         let mut turns: Vec<Uuid> = history.iter().map(|(call, _)| call.turn).collect();
