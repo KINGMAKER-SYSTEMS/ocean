@@ -1161,8 +1161,10 @@ door opens, so after a new build turn access off and on again. Without the files
 `web_app` is false: devices can connect, but there is no app to open.
 
 These files are public code, and everyone who gets to the door gets them, connected
-or not. The browser runs only Ocean's own scripts in them. Therefore a TikTok or
-Instagram card is only a link on a connected device, and there are no maps or calls.
+or not. The browser runs only Ocean's own scripts in them, and tells no other site the
+address of this computer. Therefore a TikTok or Instagram card is only a link on a
+connected device, YouTube offers a link in place of its player, and there are no maps
+or calls.
 
 Ocean keeps a list of the devices that may come in. A device joins with a
 one-time code and a yes from the owner:
