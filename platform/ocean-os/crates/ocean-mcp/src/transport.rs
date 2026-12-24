@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::backoff::Backoff;
 use crate::client::McpUnavailable;
@@ -37,20 +37,20 @@ use crate::jsonrpc::{parse_frame, Incoming};
 ///
 /// Implemented by hand (rather than via `thiserror`) so the crate keeps its
 /// lean dependency set — there is exactly one variant today.
+///
+/// Like every error of this module it leaves out the address and the command,
+/// which may hold a key. Errors reach the model and the status route.
 #[derive(Debug)]
 pub enum McpTransportError {
-    /// The HTTP transport could not establish a connection to the configured
-    /// endpoint (DNS, refused, TLS, timeout, or — until the HTTP transport is
-    /// fully built out — that it is not yet reachable). Carries the endpoint and
-    /// the underlying reason for diagnostics.
-    HttpConnectionFailed { endpoint: String, reason: String },
+    /// The HTTP transport cannot be set up for the configured endpoint.
+    HttpConnectionFailed { reason: String },
 }
 
 impl std::fmt::Display for McpTransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            McpTransportError::HttpConnectionFailed { endpoint, reason } => {
-                write!(f, "MCP HTTP connection to `{endpoint}` failed: {reason}")
+            McpTransportError::HttpConnectionFailed { reason } => {
+                write!(f, "MCP HTTP connection failed: {reason}")
             }
         }
     }
@@ -326,10 +326,7 @@ impl StdioTransport {
         let mut child = cmd
             .envs(env.iter().cloned())
             .spawn()
-            .with_context(|| match project {
-                Some(_) => "spawn project MCP server".into(),
-                None => format!("spawn MCP server `{command}`"),
-            })?;
+            .context(McpUnavailable("the program could not be started".into()))?;
 
         let stdin = child.stdin.take().context("MCP child stdin not captured")?;
         let stdout = child
@@ -461,20 +458,26 @@ impl Transport for StdioTransport {
 /// If it does, we capture it and echo it on every subsequent request, as the
 /// spec requires, next to the negotiated `MCP-Protocol-Version`. A `404` to a
 /// request carrying a session id means the session was terminated server-side;
-/// it fails with [`SessionEnded`], and the client opens a new session.
-#[derive(Debug)]
+/// it fails with [`SessionEnded`]. A new session needs a new transport.
 pub struct HttpTransport {
     poster: HttpPoster,
     inbound_rx: mpsc::UnboundedReceiver<String>,
     posts: JoinSet<()>,
-    /// The task that keeps the GET stream of the current session open.
-    listener: Option<AbortHandle>,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for HttpTransport {
+    /// Says nothing of the address and the headers, which may hold a login.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 struct HttpPoster {
     client: reqwest::Client,
     endpoint: reqwest::Url,
+    /// See [`private_words`].
+    private: Arc<[String]>,
     session: Arc<Mutex<Session>>,
     inbound_tx: mpsc::UnboundedSender<String>,
 }
@@ -510,29 +513,19 @@ impl HttpTransport {
         headers: HeaderMap,
         follow_redirects: bool,
     ) -> Result<Self, McpTransportError> {
-        let endpoint = endpoint.trim().to_string();
+        let failed = |reason: String| McpTransportError::HttpConnectionFailed { reason };
+        let endpoint = endpoint.trim();
         if endpoint.is_empty() {
-            return Err(McpTransportError::HttpConnectionFailed {
-                endpoint,
-                reason: "no endpoint URL configured".to_string(),
-            });
+            return Err(failed("no endpoint URL configured".into()));
         }
         // Reject anything that isn't an http(s) URL up front, with the same typed
         // error — a `command`-style value (e.g. `npx`) in an http server entry is
         // a config mistake we want to name loudly, not POST to.
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(McpTransportError::HttpConnectionFailed {
-                endpoint: endpoint.clone(),
-                reason: "endpoint must be an http:// or https:// URL".to_string(),
-            });
-        }
-
-        let failed = |reason: String| McpTransportError::HttpConnectionFailed {
-            endpoint: endpoint.clone(),
-            reason,
-        };
-        let url = reqwest::Url::parse(&endpoint)
-            .map_err(|e| failed(format!("endpoint is not a valid URL: {e}")))?;
+        let url = reqwest::Url::parse(endpoint)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| failed("endpoint must be an http:// or https:// URL".into()))?;
+        let private = private_words(&url, &headers);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(redirect_policy(
@@ -548,12 +541,12 @@ impl HttpTransport {
             poster: HttpPoster {
                 client,
                 endpoint: url,
+                private,
                 session: Arc::default(),
                 inbound_tx,
             },
             inbound_rx,
             posts: JoinSet::new(),
-            listener: None,
         })
     }
 
@@ -570,7 +563,7 @@ impl HttpTransport {
         let sent = serde_json::from_str::<Incoming>(json_line).ok();
         let handshake_ends = sent.as_ref().and_then(|sent| sent.method.as_deref())
             == Some("notifications/initialized");
-        let task = self.posts.spawn(async move {
+        self.posts.spawn(async move {
             let post = async {
                 let answered = tokio::time::timeout(timeout, poster.post_line(&line))
                     .await
@@ -611,11 +604,6 @@ impl HttpTransport {
                 poster.listen().await;
             }
         });
-        if handshake_ends {
-            if let Some(previous) = self.listener.replace(task) {
-                previous.abort();
-            }
-        }
     }
 }
 
@@ -638,9 +626,20 @@ fn redirect_policy(endpoint: &reqwest::Url, allow: bool) -> reqwest::redirect::P
     })
 }
 
-/// An address without the parts that may hold a login.
-fn public_address(url: &reqwest::Url) -> String {
-    format!("{}{}", url.origin().ascii_serialization(), url.path())
+/// The parts of an address and its headers that may be a key. An error page
+/// likes to repeat what was asked for.
+fn private_words(endpoint: &reqwest::Url, headers: &HeaderMap) -> Arc<[String]> {
+    const SHORTEST_KEY: usize = 8;
+    let headers = headers.values().filter_map(|value| value.to_str().ok());
+    let words = headers
+        .chain([endpoint.path()])
+        .chain(endpoint.query())
+        .chain(endpoint.password())
+        .flat_map(|text| text.split(['/', '&', '=', ' ']));
+    words
+        .filter(|word| word.len() >= SHORTEST_KEY)
+        .map(str::to_string)
+        .collect()
 }
 
 /// The server no longer knows the session this request belonged to, so it did
@@ -721,11 +720,7 @@ impl HttpPoster {
                 })
             })
         };
-        let session = if opens_session {
-            Session::default()
-        } else {
-            self.session()
-        };
+        let session = self.session();
 
         let resp = self
             .in_session(self.client.post(self.endpoint.clone()), &session)
@@ -738,9 +733,7 @@ impl HttpPoster {
             .send()
             .await
             .map_err(reqwest::Error::without_url)
-            .with_context(|| {
-                format!("POST to MCP endpoint `{}`", public_address(&self.endpoint))
-            })?;
+            .context("the request to the MCP server failed")?;
 
         let status = resp.status();
 
@@ -752,10 +745,15 @@ impl HttpPoster {
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|target| self.endpoint.join(target.to_str().ok()?).ok())
-                .map_or_else(|| "another address".into(), |url| public_address(&url));
+                .map(|target| target.origin())
+                .filter(|origin| *origin != self.endpoint.origin())
+                .map_or_else(
+                    || "another address of its own".into(),
+                    |origin| origin.ascii_serialization(),
+                );
             return Err(anyhow::anyhow!(
-                "it redirects to {target}, which Ocean does not follow; if that is the right \
-                 server, configure its address"
+                "it redirects to {target}, which Ocean does not follow; if that is right, \
+                 configure the address it redirects to"
             )
             .context(HttpResponseStatus(status)));
         }
@@ -769,9 +767,12 @@ impl HttpPoster {
             })?;
         }
         if !status.is_success() {
-            let body = read_http_body(resp)
+            let mut body = read_http_body(resp)
                 .await
                 .with_context(|| HttpResponseStatus(status))?;
+            for word in self.private.iter() {
+                body = body.replace(word, "***");
+            }
             return Err(anyhow::anyhow!("{body}").context(HttpResponseStatus(status)));
         }
 
@@ -1611,7 +1612,9 @@ mod tests {
         let slow_client = client.clone();
         let slow = tokio::spawn(async move {
             let limit = Duration::from_millis(500);
-            slow_client.call_tool("silent", json!({}), limit).await
+            slow_client
+                .call_tool("silent", json!({}), tokio::time::Instant::now() + limit)
+                .await
         });
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
@@ -1956,10 +1959,14 @@ mod tests {
             err.to_string().contains("http:// or https://"),
             "got: {err}"
         );
-        match err {
-            McpTransportError::HttpConnectionFailed { endpoint, .. } => {
-                assert_eq!(endpoint, "npx");
-            }
+    }
+
+    #[tokio::test]
+    async fn an_address_is_judged_by_its_scheme_and_not_quoted() {
+        assert!(HttpTransport::connect("HTTP://127.0.0.1/mcp").await.is_ok());
+        for address in ["ftp://user:hunter2@a.test", "HTTP://user:hunter2@:x"] {
+            let error = HttpTransport::connect(address).await.unwrap_err();
+            assert!(!format!("{error:?} {error}").contains("hunter2"));
         }
     }
 

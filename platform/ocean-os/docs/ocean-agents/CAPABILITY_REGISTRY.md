@@ -70,7 +70,8 @@ impl CapabilityRegistry {
   flattener with no notion of invalidation. `tools()` must be cheap (runs once
   per turn). Built-ins clone an `Arc` vec; the MCP provider serves the last list
   of each server. A turn waits for a handshake only while a server starts for
-  the first time, and at most 5 seconds.
+  the first time, and at most 10 seconds, or until the first attempt has ended
+  if its agent names a tool of that server.
 - **Snapshot per turn.** `tools_for_session` runs once at turn start; the owned
   `Vec` goes to `run_agent`. Tools are not live-mutable within a turn.
 - **Collisions: first-wins + `tracing::warn!`, never a hard error.** Built-ins
@@ -82,16 +83,19 @@ impl CapabilityRegistry {
 
 ## MCP client (`ocean-mcp`)
 
-- **Transport: a `Transport` trait, stdio implemented.** `StdioTransport` spawns
-  the server as a child (`kill_on_drop`), speaks newline-delimited JSON over
-  stdin/stdout, inherits the child's stderr for its logs (per the MCP stdio
-  spec). HTTP/SSE slots behind the same trait later — `McpTransportKind::Http`
-  already parses; configuring it today is a startup warning.
+- **Transport: a `Transport` trait with two implementations.** `StdioTransport`
+  spawns the server as a child (`kill_on_drop`), speaks newline-delimited JSON
+  over stdin/stdout, inherits the child's stderr for its logs (per the MCP stdio
+  spec). `HttpTransport` speaks streamable HTTP to an entry with a `url`: one
+  POST per message, answered by JSON or an event stream, and a GET stream for
+  announced changes.
 - **Protocol:** JSON-RPC 2.0. Lifecycle is `initialize` (protocolVersion
   `2025-06-18`) → `notifications/initialized` → `tools/list` (follows
-  `nextCursor` pagination) → `tools/call`. Server-initiated notifications are
-  logged and skipped. Per-request timeout (default 30s) so a hung server can't
-  block forever.
+  `nextCursor` pagination) → `tools/call`. `notifications/tools/list_changed`
+  refreshes the tools; other notifications are skipped. A server's `ping` is
+  answered, its other requests are refused with -32601 and named in the result of
+  the call. The handshake and the lists have 30 seconds, a tool call the entry's
+  `timeout_secs` or else the general tool limit (600 seconds).
 - **One provider, `McpServers` (id `mcp`), for all servers**, sorted by name.
   Tools are exposed namespaced `mcp__<name>__<tool>`, each an `AgentTool` that
   forwards `execute` to the server's present connection. MCP tools
@@ -185,10 +189,6 @@ agree with the dispatch map. Don't re-add dedup inside `run_agent`.
 
 ## What's next on this track
 
-- **HTTP/SSE transport** behind the existing `Transport` trait (hosted MCP
-  servers). Config already accepts `transport = "http"`.
-- **Re-discovery on `notifications/tools/list_changed`** (currently logged +
-  ignored; tools are snapshotted at connect).
 - **Resources + prompts** (MCP also exposes those; we consume tools only).
 - **Skills** as another `CapabilityProvider` (Phase 4) — markdown/TOML packs
   contributing tools + guidance, same seam.

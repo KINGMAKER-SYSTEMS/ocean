@@ -41,21 +41,21 @@
 //!
 //! ## Sessions
 //!
-//! An HTTP server may forget our session and then answers 404 without running
-//! the request. The client opens a new session and sends the request once more.
-//! It repeats nothing else, because any other request may have run.
+//! A client has one session, from `initialize` to its end. An HTTP server may
+//! forget it and then answers 404 without running the request. The request fails
+//! with [`SessionEnded`], and whoever keeps the connection opens a new one.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use ocean_protocol::Content;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
-use tokio::time::{error::Elapsed, sleep_until, timeout, timeout_at, Duration, Instant};
+use tokio::time::{error::Elapsed, sleep_until, timeout, Duration, Instant};
 
 use crate::jsonrpc::{parse_frame, Incoming, Notification, Request, JSONRPC_VERSION};
 use crate::result::{token, McpCallResult};
@@ -171,17 +171,13 @@ pub struct McpClient {
     /// rather than hang.
     request_timeout: Duration,
     /// Notified when the tools should be listed again: the server announced a
-    /// change (OCEAN-32), has a new session, or turned a call away. Listing is
-    /// safe to do at any time, so it also shows whether the server is still there.
+    /// change (OCEAN-32) or turned a call away. Listing is safe to do at any
+    /// time, so it also shows whether the server is still there.
     tools_changed: Arc<Notify>,
     /// Why the connection ended, once it has.
     closed: watch::Receiver<Option<String>>,
-    /// The name given to `initialize`, for opening another session.
-    client_name: OnceLock<String>,
-    /// How many times the session was replaced. A request that finds its session
-    /// gone replaces it only if no other request has done so meanwhile.
-    session: AtomicU64,
-    renewal: tokio::sync::Mutex<()>,
+    /// Notified when the server has forgotten the session.
+    session_ended: Notify,
 }
 
 impl McpClient {
@@ -217,9 +213,7 @@ impl McpClient {
                 request_timeout: Duration::from_secs(30),
                 tools_changed,
                 closed,
-                client_name: OnceLock::new(),
-                session: AtomicU64::new(0),
-                renewal: tokio::sync::Mutex::new(()),
+                session_ended: Notify::new(),
             },
             io,
         )
@@ -238,6 +232,12 @@ impl McpClient {
             .ok()
             .and_then(|reason| reason.clone())
             .unwrap_or_else(|| "the connection ended".into())
+    }
+
+    /// Waits until a request found that the server has forgotten the session.
+    /// Requests that it took before may still be answered.
+    pub(crate) async fn session_ended(&self) {
+        self.session_ended.notified().await;
     }
 
     /// The handshake and the first tool list of a new connection.
@@ -262,11 +262,6 @@ impl McpClient {
     /// `notifications/initialized` notification as required before any other
     /// requests.
     pub async fn initialize(&self, client_name: &str) -> Result<String> {
-        let client_name = self.client_name.get_or_init(|| client_name.to_string());
-        self.open_session(client_name).await
-    }
-
-    async fn open_session(&self, client_name: &str) -> Result<String> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
@@ -335,23 +330,18 @@ impl McpClient {
         Ok(all)
     }
 
-    /// Invoke a tool by its server-side name with JSON arguments, waiting at
-    /// most `limit` for its answer.
+    /// Invoke a tool by its server-side name with JSON arguments, waiting until
+    /// `deadline` for its answer.
     pub async fn call_tool(
         &self,
         name: &str,
         arguments: Value,
-        limit: Duration,
+        deadline: Instant,
     ) -> Result<McpCallResult> {
         let params = json!({ "name": name, "arguments": arguments });
         let mut refused = Vec::new();
         let result = self
-            .request_until(
-                "tools/call",
-                Some(params),
-                Instant::now() + limit,
-                &mut refused,
-            )
+            .request_until("tools/call", Some(params), deadline, &mut refused)
             .await;
         let note = (!refused.is_empty()).then(|| {
             format!(
@@ -413,52 +403,15 @@ impl McpClient {
         deadline: Instant,
         refused: &mut Vec<String>,
     ) -> Result<Value> {
-        let result = self
-            .request_in_session(method, params, deadline, refused)
-            .await;
-        if method != "tools/list" && result.as_ref().is_err_and(turned_away) {
-            self.tools_changed.notify_one();
+        let result = self.request_once(method, params, deadline, refused).await;
+        match &result {
+            Err(error) if error.is::<SessionEnded>() => self.session_ended.notify_one(),
+            Err(error) if turned_away(error) && method != "tools/list" => {
+                self.tools_changed.notify_one()
+            }
+            _ => {}
         }
         result
-    }
-
-    async fn request_in_session(
-        &self,
-        method: &str,
-        params: Option<Value>,
-        deadline: Instant,
-        refused: &mut Vec<String>,
-    ) -> Result<Value> {
-        let session = self.session.load(Ordering::Acquire);
-        let result = self
-            .request_once(method, params.clone(), deadline, refused)
-            .await;
-        match result {
-            Err(error) if error.is::<SessionEnded>() => {}
-            result => return result,
-        }
-        let renewed = timeout_at(deadline, self.renew_session(session))
-            .await
-            .map_err(|_| timed_out(method))?
-            .context("the MCP server ended the session and opened no new one")?;
-        // A server that lost its sessions was probably replaced by a newer one,
-        // so its tools are listed again, unless that is what happens here.
-        if renewed && method != "tools/list" {
-            self.tools_changed.notify_one();
-        }
-        self.request_once(method, params, deadline, refused).await
-    }
-
-    /// Replace the session numbered `ended`. False if that was done already.
-    async fn renew_session(&self, ended: u64) -> Result<bool> {
-        let _one_at_a_time = self.renewal.lock().await;
-        if self.session.load(Ordering::Acquire) != ended {
-            return Ok(false);
-        }
-        let client_name = self.client_name.get().map_or("ocean", String::as_str);
-        self.open_session(client_name).await?;
-        self.session.fetch_add(1, Ordering::Release);
-        Ok(true)
     }
 
     async fn request_once(
@@ -1275,7 +1228,7 @@ mod tests {
                 .send(r#"{"id":1,"result":{"content":[{"type":"text","text":"done"}]}}"#.into())
                 .unwrap();
         };
-        let call = client.call_tool("slow", json!({}), Duration::from_secs(600));
+        let call = client.call_tool("slow", json!({}), Instant::now() + Duration::from_secs(600));
         let (result, ()) = tokio::join!(call, answer);
         assert_eq!(result.unwrap().text(), "done");
 
@@ -1298,7 +1251,7 @@ mod tests {
             }
             lines.send(frame.to_string()).unwrap();
         };
-        let call = client.call_tool("t", json!({}), Duration::from_secs(5));
+        let call = client.call_tool("t", json!({}), Instant::now() + Duration::from_secs(5));
         let (result, ()) = tokio::join!(call, answer);
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("`sampling/createMessage`"), "{error}");
@@ -1311,7 +1264,7 @@ mod tests {
     async fn an_answer_without_content_is_an_error_not_an_empty_success() {
         let (client, lines, _) = client_with_scripted_inbound();
         lines.send(r#"{"jsonrpc":"2.0","id":1}"#.into()).unwrap();
-        let call = client.call_tool("t", json!({}), Duration::from_secs(5));
+        let call = client.call_tool("t", json!({}), Instant::now() + Duration::from_secs(5));
         let error = call.await.unwrap_err().to_string();
         assert!(error.contains("neither a result nor an error"), "{error}");
     }

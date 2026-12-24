@@ -7,26 +7,28 @@
 //!
 //! A server that is down keeps its tools. The tool list is part of the prompt a
 //! provider caches, so it must not change because a server is away for a while.
-//! A call then says why it did not run. No call is ever repeated: when a
-//! connection ends during a call, the server may have done the work already.
+//! A call then says why it did not run. No call that may have run is ever
+//! repeated: when a connection ends during a call, the server may have done the
+//! work already. Only a server that has forgotten our session says for certain
+//! that it did not; see [`send`].
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use serde::Serialize;
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Duration, Instant};
 
 use crate::backoff::Backoff;
-use crate::client::{McpClient, McpUnavailable};
+use crate::client::{McpClient, McpToolDef, McpUnavailable};
 use crate::config::McpServerConfig;
 use crate::tool::{self, ToolSpec};
 use crate::transport::{
-    http_failure_status, turned_away, HttpTransport, StdioTransport, Transport,
+    http_failure_status, turned_away, HttpTransport, SessionEnded, StdioTransport, Transport,
 };
 
 mod brave_search;
@@ -37,7 +39,7 @@ pub use brave_search::{BraveSearchError, BraveSearchHit};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a turn waits for servers that are still starting.
-const STARTING_WAIT: Duration = Duration::from_secs(5);
+const STARTING_WAIT: Duration = Duration::from_secs(10);
 
 /// Most characters of a failure that stand in a reason.
 const MAX_REASON: usize = 500;
@@ -48,12 +50,14 @@ type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// What is known about one server now.
 pub(crate) struct State {
     pub(crate) status: Status,
-    /// As last listed.
-    pub(crate) tools: Arc<Vec<Arc<ToolSpec>>>,
+    /// As last listed. None if it never was.
+    pub(crate) tools: Option<ToolList>,
 }
 
+pub(crate) type ToolList = Arc<Vec<Arc<ToolSpec>>>;
+
 pub(crate) enum Status {
-    /// The first attempt to connect is under way.
+    /// The first attempt to connect with these settings is under way.
     Starting,
     Ready(Arc<McpClient>),
     /// The server wants a login and none is configured.
@@ -67,15 +71,12 @@ pub(crate) enum Status {
 }
 
 impl State {
-    fn new(status: Status) -> Self {
-        Self {
-            status,
-            tools: Arc::default(),
-        }
-    }
-
     fn is_settled(&self) -> bool {
         !matches!(self.status, Status::Starting)
+    }
+
+    pub(crate) fn tools(&self) -> &[Arc<ToolSpec>] {
+        self.tools.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// The connection a call to `server` can use, or what to tell the model.
@@ -99,6 +100,33 @@ impl State {
             "This call did not run: the tool server `{server}` {why}"
         ))
     }
+}
+
+/// Send a request over `client`, the connection there is now.
+///
+/// A server that has forgotten the session did not run the request. Its task
+/// then opens one new session for all callers, whether or not they still wait,
+/// and the request is sent once more over that.
+pub(crate) async fn send<T, F: Future<Output = Result<T>>>(
+    server: &watch::Receiver<State>,
+    name: &str,
+    client: Arc<McpClient>,
+    deadline: Instant,
+    request: impl Fn(Arc<McpClient>) -> F,
+) -> Result<T> {
+    let error = match request(client.clone()).await {
+        Err(error) if error.is::<SessionEnded>() => error,
+        result => return result,
+    };
+    let mut server = server.clone();
+    let replaced =
+        |state: &State| !matches!(&state.status, Status::Ready(now) if Arc::ptr_eq(now, &client));
+    let next = match timeout_at(deadline, server.wait_for(replaced)).await {
+        Ok(Ok(state)) => state.client(name).map_err(McpUnavailable)?,
+        // Time is up, or the server is no longer configured like this.
+        _ => return Err(error.context("this call did not run")),
+    };
+    request(next).await
 }
 
 fn seconds_until(time: Instant) -> u64 {
@@ -142,7 +170,11 @@ impl ServerStatus {
             },
             reason: None,
             next_try_in_secs: None,
-            tools: state.tools.iter().map(|t| t.remote_name.clone()).collect(),
+            tools: state
+                .tools()
+                .iter()
+                .map(|t| t.remote_name.clone())
+                .collect(),
         };
         if let Status::Down { error, next_try } = &state.status {
             status.reason = Some(reason(error));
@@ -175,8 +207,9 @@ impl McpServers {
     }
 
     /// Run exactly these servers from now on. One whose settings are the same
-    /// stays as it is. A turn that is under way keeps the tools and connections
-    /// it started with. Must be called inside a Tokio runtime.
+    /// stays as it is, and one with new settings keeps the tools they still allow
+    /// until it lists them anew. A turn that is under way keeps the tools and
+    /// connections it started with. Must be called inside a Tokio runtime.
     pub fn apply(&self, configs: Vec<McpServerConfig>) {
         let mut wanted = BTreeMap::new();
         for config in configs {
@@ -194,7 +227,10 @@ impl McpServers {
         for (name, (config, problem)) in wanted {
             let server = match old.remove(&name) {
                 Some(server) if server.config == config && server.problem == problem => server,
-                _ => Server::start(config, problem, self.lookup.clone()),
+                old => {
+                    let tools = old.and_then(|old| old.tools_under(&config));
+                    Server::start(config, problem, tools, self.lookup.clone())
+                }
             };
             servers.insert(name, server);
         }
@@ -207,6 +243,29 @@ impl McpServers {
             .iter()
             .map(|(name, server)| ServerStatus::new(name, &server.state.borrow()))
             .collect()
+    }
+
+    /// Wait until the server that `tool` belongs to has ended its first attempt
+    /// to connect.
+    pub async fn wait_for_server_of(&self, tool: &str) {
+        let state = tool::split_name(tool).and_then(|(server, _)| self.state(server));
+        if let Some(mut state) = state {
+            let _ = state.wait_for(State::is_settled).await;
+        }
+    }
+
+    /// Whether `tool` may exist although it is not offered, because its server
+    /// has not listed any tools yet.
+    pub fn may_still_list(&self, tool: &str) -> bool {
+        let Some((server, tool)) = tool::split_name(tool) else {
+            return false;
+        };
+        let servers = self.servers.lock().unwrap();
+        servers.get(server).is_some_and(|server| {
+            let state = server.state.borrow();
+            let open = state.tools.is_none() && !matches!(state.status, Status::Off);
+            open && server.config.admits(tool)
+        })
     }
 
     fn state(&self, server: &str) -> Option<watch::Receiver<State>> {
@@ -236,26 +295,34 @@ impl CapabilityProvider for McpServers {
     }
 }
 
-/// One configured server. Dropping it ends its task; its connection ends with
-/// the last turn that uses it.
+/// One configured server. Its task and its connection end when nobody looks at
+/// `state` any more: neither this nor a turn that still has the tools.
 struct Server {
     config: McpServerConfig,
     /// Why these settings cannot be used.
     problem: Option<String>,
     state: watch::Receiver<State>,
-    task: Option<AbortHandle>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
-    }
 }
 
 impl Server {
-    fn start(config: McpServerConfig, problem: Option<String>, lookup: Lookup) -> Self {
+    /// The tools this server is known to have, as far as `config` allows them.
+    /// None if `config` turns it off or means another server.
+    fn tools_under(&self, config: &McpServerConfig) -> Option<ToolList> {
+        if !config.enabled || config.target() != self.config.target() {
+            return None;
+        }
+        let tools = self.state.borrow().tools.clone()?;
+        let allowed = tools.iter().filter(|tool| config.admits(&tool.remote_name));
+        let limited = allowed.map(|tool| Arc::new(tool.with_limit(config.call_limit())));
+        Some(Arc::new(limited.collect()))
+    }
+
+    fn start(
+        config: McpServerConfig,
+        problem: Option<String>,
+        tools: Option<ToolList>,
+        lookup: Lookup,
+    ) -> Self {
         let status = match &problem {
             Some(problem) => {
                 tracing::error!(server = %config.name, %problem, "MCP server refused");
@@ -268,34 +335,45 @@ impl Server {
             None => Status::Off,
         };
         let connect = matches!(status, Status::Starting);
-        let (tell, state) = watch::channel(State::new(status));
-        let task = connect
-            .then(|| tokio::spawn(keep_connected(config.clone(), lookup, tell)).abort_handle());
+        let (tell, state) = watch::channel(State { status, tools });
+        if connect {
+            let config = config.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tell.closed() => {}
+                    _ = keep_connected(&config, &lookup, &tell) => {}
+                }
+            });
+        }
         Self {
             config,
             problem,
             state,
-            task,
         }
     }
 }
 
-/// Connect to a server, and again whenever the connection is lost, for as long
-/// as the server is configured.
-async fn keep_connected(config: McpServerConfig, lookup: Lookup, state: watch::Sender<State>) {
+/// Connect to a server, and again whenever the connection is lost, without end.
+async fn keep_connected(config: &McpServerConfig, lookup: &Lookup, state: &watch::Sender<State>) {
     let server = &config.name;
     let mut backoff = Backoff::default();
     loop {
         let mut held = Duration::ZERO;
-        let error = match connect(&config, &lookup).await {
+        let error = match connect(config, lookup).await {
             Ok((client, tools)) => {
                 tracing::info!(%server, tools = tools.len(), "MCP server ready");
                 let since = Instant::now();
                 state.send_replace(State {
                     status: Status::Ready(client.clone()),
-                    tools,
+                    tools: Some(tools),
                 });
-                let error = watch_connection(&config, client, &state).await;
+                let Some(error) = watch_connection(config, client, state).await else {
+                    // The server is there, perhaps started anew, and calls are
+                    // waiting. Each of them brings us here twice at most.
+                    tracing::info!(%server, "MCP server forgot the session; opening a new one");
+                    backoff = Backoff::default();
+                    continue;
+                };
                 held = since.elapsed();
                 error
             }
@@ -326,10 +404,7 @@ async fn keep_connected(config: McpServerConfig, lookup: Lookup, state: watch::S
     }
 }
 
-async fn connect(
-    config: &McpServerConfig,
-    lookup: &Lookup,
-) -> Result<(Arc<McpClient>, Arc<Vec<Arc<ToolSpec>>>)> {
+async fn connect(config: &McpServerConfig, lookup: &Lookup) -> Result<(Arc<McpClient>, ToolList)> {
     let (env, missing) = config.resolve_env(|name| lookup(name));
     if !missing.is_empty() {
         tracing::warn!(
@@ -346,10 +421,7 @@ async fn connect(
             }
             None => {
                 let command = config.command.as_deref().unwrap_or_default();
-                Box::new(
-                    StdioTransport::spawn(command, &config.args, &env)
-                        .context(McpUnavailable("the program could not be started".into()))?,
-                )
+                Box::new(StdioTransport::spawn(command, &config.args, &env)?)
             }
         };
         let client = Arc::new(McpClient::new(transport));
@@ -372,18 +444,14 @@ async fn connect(
     })
 }
 
-fn offered(
-    config: &McpServerConfig,
-    mut defs: Vec<crate::client::McpToolDef>,
-) -> Arc<Vec<Arc<ToolSpec>>> {
+fn offered(config: &McpServerConfig, mut defs: Vec<McpToolDef>) -> ToolList {
     defs.retain(|def| config.admits(&def.name));
-    let limit = config
-        .timeout_secs
-        .map(|secs| Duration::from_secs(secs.get().into()));
-    tool::specs(&config.name, defs, limit)
+    tool::specs(&config.name, defs, config.call_limit())
 }
 
-/// Keep the tool list of a connection fresh until the connection is lost.
+/// Keep the tool list of a connection fresh until the connection is lost. No
+/// error if the server is there but turned a call away because it has forgotten
+/// the session.
 ///
 /// A server that fails to list its tools but answers, or is slow to, is not
 /// lost: calls may be running on this connection. It is asked again later and
@@ -392,14 +460,15 @@ async fn watch_connection(
     config: &McpServerConfig,
     client: Arc<McpClient>,
     state: &watch::Sender<State>,
-) -> anyhow::Error {
+) -> Option<anyhow::Error> {
     let changed = client.tools_changed_signal();
     let mut backoff = Backoff::default();
     let mut again = None;
     loop {
         tokio::select! {
             biased;
-            reason = client.closed() => return McpUnavailable(reason).into(),
+            reason = client.closed() => return Some(McpUnavailable(reason).into()),
+            _ = client.session_ended() => return None,
             _ = changed.notified() => {}
             _ = sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {}
         }
@@ -409,9 +478,9 @@ async fn watch_connection(
                 again = None;
                 let tools = offered(config, defs);
                 tracing::info!(server = %config.name, tools = tools.len(), "MCP tool list refreshed");
-                state.send_modify(|state| state.tools = tools);
+                state.send_modify(|state| state.tools = Some(tools));
             }
-            Err(error) if turned_away(&error) => return error,
+            Err(error) if turned_away(&error) => return Some(error),
             Err(error) => {
                 let pause = backoff.next(Duration::ZERO);
                 again = Some(Instant::now() + pause);

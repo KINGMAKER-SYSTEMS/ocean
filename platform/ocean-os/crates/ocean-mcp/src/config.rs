@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use anyhow::Context;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -103,6 +104,17 @@ impl McpServerConfig {
         self.url
             .as_deref()
             .or(command.filter(|_| self.transport == McpTransportKind::Http))
+    }
+
+    /// What identifies the server itself, whatever else the entry says.
+    pub(crate) fn target(&self) -> (Option<&str>, &[String]) {
+        (self.address().or(self.command.as_deref()), &self.args)
+    }
+
+    /// How long one call may run, if the entry says so.
+    pub(crate) fn call_limit(&self) -> Option<Duration> {
+        self.timeout_secs
+            .map(|secs| Duration::from_secs(secs.get().into()))
     }
 
     /// Why these settings cannot work, if they cannot. Never quotes a value, as

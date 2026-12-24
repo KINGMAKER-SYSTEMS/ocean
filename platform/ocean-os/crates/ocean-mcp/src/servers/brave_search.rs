@@ -1,13 +1,16 @@
 //! Adapter for the `brave_web_search` wire format of the configured
 //! `@modelcontextprotocol/server-brave-search` integration.
 
+use std::sync::Arc;
+
 use ocean_runtime::tools::citation::SourceCitation;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
-use super::{McpServers, State, Status};
-use crate::{client::McpUnavailable, jsonrpc::RpcError, transport::http_failure_status};
+use super::{send, McpServers, State, Status};
+use crate::client::{McpClient, McpUnavailable};
+use crate::{jsonrpc::RpcError, transport::http_failure_status};
 
 const REMOTE_TOOL: &str = "brave_web_search";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -31,7 +34,7 @@ pub struct BraveSearchHit {
 
 impl McpServers {
     /// Search with the server named `server`, waiting for it if it is still
-    /// starting. Never repeated: the query may have been sent.
+    /// starting.
     pub async fn brave_web_search(
         &self,
         server: &str,
@@ -48,7 +51,7 @@ impl McpServers {
             match &state.status {
                 Status::Ready(client)
                     if state
-                        .tools
+                        .tools()
                         .iter()
                         .any(|tool| tool.remote_name == REMOTE_TOOL) =>
                 {
@@ -59,12 +62,11 @@ impl McpServers {
                 Status::Starting | Status::Ready(_) => return Err(BraveSearchError::Unavailable),
             }
         };
-        let response = client
-            .call_raw_tool(
-                REMOTE_TOOL,
-                json!({"query": query, "count": count}),
-                deadline,
-            )
+        let search = |client: Arc<McpClient>| async move {
+            let arguments = json!({"query": query, "count": count});
+            client.call_raw_tool(REMOTE_TOOL, arguments, deadline).await
+        };
+        let response = send(&state, server, client, deadline, search)
             .await
             .map_err(|error| classify_mcp_error(&error))?;
         parse_response(&response, count)

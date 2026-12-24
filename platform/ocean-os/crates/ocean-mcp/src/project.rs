@@ -62,7 +62,7 @@ pub async fn connect_project(
             // Never reconnected: the lease is all there is.
             let (_, server) = watch::channel(State {
                 status: Status::Ready(client),
-                tools: tool::specs(name, defs, None),
+                tools: Some(tool::specs(name, defs, None)),
             });
             Ok((tool::tools(&server), lease))
         }

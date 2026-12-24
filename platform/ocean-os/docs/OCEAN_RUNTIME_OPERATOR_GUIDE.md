@@ -343,10 +343,10 @@ headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 
 - Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
 - An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run.
-- Servers connect side by side in the background. A turn waits up to 5 seconds for one that is still starting. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
+- Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
 - A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
-- A changed `ocean.toml` counts from the next turn. While the file is not valid, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
-- `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_error"}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`.
+- A changed `ocean.toml` counts from the next turn. A changed entry for the same server keeps its tools until the server lists them anew. While the file is not valid, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
+- `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_error"}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`. A `reason` never holds a command or the path of an address.
 
 ### Session/config directory
 

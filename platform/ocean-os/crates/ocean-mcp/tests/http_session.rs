@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Barrier};
 
 const LIMIT: Duration = Duration::from_secs(10);
+const SLOW_HANDSHAKE: Duration = Duration::from_millis(300);
 
 /// One request as the server saw it.
 #[derive(Clone, Debug)]
@@ -49,9 +50,13 @@ struct FakeState {
     seen: Vec<Seen>,
     sessions: usize,
     session: Option<String>,
+    /// The client has said that the handshake is over.
+    initialized: bool,
+    /// Answer the handshake in two parts: the session at once, the rest later.
+    slow_handshake: bool,
     /// Forget every session as soon as it exists.
     forgetful: bool,
-    /// Answer every request with this status.
+    /// Answer every request with this status and a page that repeats the address.
     refuse: Option<StatusCode>,
     tools: Vec<&'static str>,
     runs: usize,
@@ -91,11 +96,15 @@ impl Fake {
 }
 
 async fn serve(fake: Fake) -> (Arc<Fake>, String) {
+    serve_at("/mcp", fake).await
+}
+
+async fn serve_at(path: &str, fake: Fake) -> (Arc<Fake>, String) {
     let fake = Arc::new(fake);
     let app = Router::new()
-        .route("/mcp", post(on_post).get(on_get).delete(|| async {}))
+        .route(path, post(on_post).get(on_get).delete(|| async {}))
         .with_state(fake.clone());
-    (fake, listen(app).await + "/mcp")
+    (fake, listen(app).await + path)
 }
 
 /// Each test's runtime ends its servers.
@@ -140,6 +149,7 @@ fn event(message: Value) -> Result<Event, Infallible> {
 
 async fn on_post(
     State(fake): State<Arc<Fake>>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
@@ -150,7 +160,7 @@ async fn on_post(
 
     let refuse = fake.state.lock().unwrap().refuse;
     if let Some(status) = refuse {
-        return status.into_response();
+        return (status, format!("Cannot POST {uri}")).into_response();
     }
     if method == "initialize" {
         if let Some(together) = &fake.together {
@@ -160,16 +170,32 @@ async fn on_post(
         state.sessions += 1;
         let session = format!("session-{}", state.sessions);
         state.session = Some(session.clone());
+        state.initialized = false;
         let result = json!({
             "protocolVersion": fake.version,
             "capabilities": {"tools": {"listChanged": fake.changes}},
             "serverInfo": {"name": "fake", "version": "1"},
         });
-        return ([("Mcp-Session-Id", session)], Json(answer(result))).into_response();
+        let session = [("Mcp-Session-Id", session)];
+        if !state.slow_handshake {
+            return (session, Json(answer(result))).into_response();
+        }
+        let answer = answer(result);
+        let later = stream::once(async move {
+            tokio::time::sleep(SLOW_HANDSHAKE).await;
+            event(answer)
+        });
+        return (session, Sse::new(later)).into_response();
     }
     let forgetful = fake.state.lock().unwrap().forgetful;
     if !known || (forgetful && method.starts_with("tools/")) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if method == "notifications/initialized" {
+        fake.state.lock().unwrap().initialized = true;
+    } else if !fake.state.lock().unwrap().initialized {
+        let error = json!({"code": -32602, "message": "initialization is not complete"});
+        return Json(json!({"jsonrpc": "2.0", "id": id, "error": error})).into_response();
     }
     match (method.as_str(), message["params"]["name"].as_str()) {
         ("tools/list", _) => {
@@ -297,8 +323,58 @@ async fn a_forgotten_session_is_opened_again_once_for_all_calls() {
     }
     assert_eq!(fake.seen("initialize").len(), 2);
     assert_eq!(fake.state.lock().unwrap().runs, 10, "no call ran twice");
-    // The server may be a newer one, so its tools are listed again.
-    fake.wait_for("tools/list", 2).await;
+    // The server may be a newer one, so its tools were listed again.
+    assert_eq!(fake.seen("tools/list").len(), 2);
+}
+
+/// Every request after the first handshake names a version: none of them went
+/// into a session before it was open.
+fn assert_no_early_request(fake: &Fake) {
+    let state = fake.state.lock().unwrap();
+    for seen in state.seen.iter().filter(|seen| seen.what != "initialize") {
+        assert!(seen.version.is_some(), "{seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_beside_a_new_handshake_waits_for_its_end() {
+    let (fake, address) = serve(Fake::new("2025-06-18")).await;
+    let (_provider, tools) = tools(&config(&address)).await;
+    fake.state.lock().unwrap().slow_handshake = true;
+    fake.state.lock().unwrap().session = None;
+
+    let beside = async {
+        fake.wait_for("initialize", 2).await;
+        tokio::time::sleep(SLOW_HANDSHAKE / 3).await;
+        call(&tools["run"]).await
+    };
+    let (first, beside) = tokio::join!(call(&tools["run"]), beside);
+    assert_eq!(
+        (first.unwrap(), beside.unwrap()),
+        ("ran".into(), "ran".into())
+    );
+    assert_eq!(fake.seen("initialize").len(), 2);
+    assert_eq!(fake.state.lock().unwrap().runs, 2);
+    assert_no_early_request(&fake);
+}
+
+#[tokio::test]
+async fn a_new_session_is_opened_to_its_end_when_the_call_that_needed_it_is_stopped() {
+    let (fake, address) = serve(Fake::new("2025-06-18")).await;
+    let (_provider, tools) = tools(&config(&address)).await;
+    fake.state.lock().unwrap().slow_handshake = true;
+    fake.state.lock().unwrap().session = None;
+
+    tokio::select! {
+        _ = call(&tools["run"]) => panic!("the call must still wait"),
+        _ = fake.wait_for("initialize", 2) => {}
+    }
+    for _ in 0..3 {
+        assert_eq!(call(&tools["run"]).await.unwrap(), "ran");
+    }
+    assert_eq!(fake.seen("initialize").len(), 2);
+    assert_eq!(fake.state.lock().unwrap().runs, 3);
+    assert_no_early_request(&fake);
 }
 
 #[tokio::test]
@@ -309,7 +385,8 @@ async fn a_server_that_keeps_no_session_is_not_asked_forever() {
 
     let error = call(&tools["run"]).await.unwrap_err();
     assert!(error.contains("ended the session"), "{error}");
-    assert_eq!(fake.seen("tools/call").len(), 2);
+    assert!(error.contains("did not run"), "{error}");
+    assert_eq!(fake.seen("tools/call").len(), 1);
     // It is down, and is asked again after 1, 2, 4 seconds and so on.
     wait_for_state(&provider, "down").await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -420,8 +497,9 @@ async fn a_redirect_is_followed_only_inside_the_configured_server() {
     let elsewhere = listen(elsewhere).await + "/mcp";
     let error = http_client(&elsewhere).await.initialize("test").await;
     let error = format!("{:#}", error.unwrap_err());
+    let origin = address.strip_suffix("/mcp").unwrap();
     assert!(
-        error.contains(&format!("redirects to {address}")),
+        error.contains(&format!("redirects to {origin}, ")),
         "{error}"
     );
     assert!(fake.seen("initialize").is_empty());
@@ -472,7 +550,7 @@ async fn servers_connect_side_by_side_and_stand_in_the_order_of_their_names() {
 }
 
 #[tokio::test]
-async fn a_slow_server_holds_up_a_turn_for_five_seconds_and_nobody_else() {
+async fn a_slow_server_holds_up_a_turn_for_ten_seconds_and_nobody_else() {
     let mut slow = Fake::new("2025-06-18");
     slow.together = Some(Arc::new(Barrier::new(2)));
     let other = slow.together.clone().unwrap();
@@ -487,11 +565,22 @@ async fn a_slow_server_holds_up_a_turn_for_five_seconds_and_nobody_else() {
     let waited = asked.elapsed();
     assert!(names.iter().all(|name| name.starts_with("mcp__fake__")));
     assert_eq!(names.len(), 4);
-    assert!(waited > Duration::from_millis(4900), "{waited:?}");
-    assert!(waited < Duration::from_secs(9), "{waited:?}");
+    assert!(waited > Duration::from_millis(9900), "{waited:?}");
+    assert!(waited < Duration::from_secs(15), "{waited:?}");
     assert_eq!(servers.status()[1].state, "starting");
+    assert!(servers.may_still_list("mcp__slow__run"));
+    for wrong in ["mcp__fake__typo", "mcp__other__run", "run"] {
+        assert!(!servers.may_still_list(wrong), "{wrong}");
+    }
 
+    // Whoever needs a tool of that server by name can wait for longer.
+    let named = servers.wait_for_server_of("mcp__slow__run");
+    tokio::pin!(named);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut named);
+    assert!(early.await.is_err());
     other.wait().await;
+    named.await;
+    assert!(!servers.may_still_list("mcp__slow__typo"));
     assert_eq!(names_of(&servers).await.len(), 8);
 }
 
@@ -580,6 +669,78 @@ async fn a_login_is_never_sent_along_a_redirect() {
     let reason = wait_for_state(&servers, "down").await.reason.unwrap();
     assert!(reason.contains("redirects to"), "{reason}");
     assert!(fake.state.lock().unwrap().seen.is_empty());
+}
+
+#[tokio::test]
+async fn an_error_names_neither_the_address_nor_the_command() {
+    // Some hosted servers take the login as a part of the path.
+    const PATH: &str = "/api/s/PATHSECRET/mcp";
+    let (fake, address) = serve_at(PATH, Fake::new("2025-06-18")).await;
+    let (servers, tools) = tools(&config(&address)).await;
+    fake.state.lock().unwrap().refuse = Some(StatusCode::BAD_GATEWAY);
+    let refused = call(&tools["run"]).await.unwrap_err();
+    assert!(refused.contains("502") && refused.contains("Cannot POST"));
+    wait_for_state(&servers, "down").await;
+    let down = call(&tools["run"]).await.unwrap_err();
+
+    let named = |name: &str, url: Option<String>| McpServerConfig {
+        name: name.into(),
+        url,
+        ..Default::default()
+    };
+    let moved = Router::new().fallback(|| async { Redirect::temporary(PATH) });
+    let moved = listen(moved).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = format!("http://{}{PATH}", listener.local_addr().unwrap());
+    drop(listener);
+    let login = moved.replace("http://", "HTTP://user:PATHSECRET@");
+    let all = McpServers::new(|_| None);
+    all.apply(vec![
+        named("login", Some(login)),
+        named("moved", Some(moved)),
+        named("unreachable", Some(gone)),
+        McpServerConfig {
+            command: Some("/opt/private/COMMANDPATH".into()),
+            ..named("missing", None)
+        },
+    ]);
+    names_of(&all).await;
+    let mut texts = vec![refused, down];
+    for status in servers.status().into_iter().chain(all.status()) {
+        assert_eq!(status.state, "down", "{status:?}");
+        texts.push(status.reason.unwrap());
+    }
+    assert_eq!(texts.len(), 7);
+    for text in texts {
+        for private in ["PATHSECRET", "COMMANDPATH", "/api/s", "/opt"] {
+            assert!(!text.contains(private), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_changed_entry_keeps_the_tools_while_its_server_is_down() {
+    let (fake, address) = serve(Fake::new("2025-06-18")).await;
+    let mut config = config(&address);
+    let (servers, _) = tools(&config).await;
+    let before = names_of(&servers).await;
+    fake.state.lock().unwrap().refuse = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+    config.timeout_secs = NonZeroU32::new(900);
+    servers.apply(vec![config.clone()]);
+    assert_eq!(names_of(&servers).await, before);
+    assert_eq!(servers.status()[0].state, "down");
+    let limit = tools_of(&servers).await["run"].execute_timeout(&json!({}));
+    assert_eq!(limit, Duration::from_secs(905));
+
+    config.deny_tools = vec!["*a*".into()];
+    servers.apply(vec![config.clone()]);
+    assert_eq!(names_of(&servers).await, ["mcp__fake__run"]);
+
+    // Another server may have other tools.
+    config.url = Some(address.replace("/mcp", "/other"));
+    servers.apply(vec![config]);
+    assert!(names_of(&servers).await.is_empty());
 }
 
 #[tokio::test]

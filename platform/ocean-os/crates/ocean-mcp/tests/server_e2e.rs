@@ -3,7 +3,7 @@ use ocean_mcp::{McpClient, StdioTransport};
 use ocean_protocol::Content;
 use serde_json::json;
 use std::{process::Stdio, time::Duration};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, time::Instant};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -35,7 +35,7 @@ async fn actual_server_handshake_health_and_tool_errors() {
         .call_tool(
             "ocean_prompt",
             json!({"prompt":"write a file","yolo":true}),
-            LIMIT,
+            Instant::now() + LIMIT,
         )
         .await
         .unwrap();
@@ -45,7 +45,7 @@ async fn actual_server_handshake_health_and_tool_errors() {
     );
     // A refused stale call leaves this same connection usable.
     let health = client
-        .call_tool("ocean_health", json!({}), LIMIT)
+        .call_tool("ocean_health", json!({}), Instant::now() + LIMIT)
         .await
         .unwrap();
     assert!(!health.is_error);
@@ -54,7 +54,7 @@ async fn actual_server_handshake_health_and_tool_errors() {
         .call_tool(
             "ocean_room_post",
             json!({"room":"team","body":"forged","author_id":"peer"}),
-            LIMIT,
+            Instant::now() + LIMIT,
         )
         .await
         .unwrap();

@@ -3986,12 +3986,15 @@ impl AgentRuntime {
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
         };
+        let mut missing_tools = std::collections::BTreeSet::new();
         let mut tools = if tools_disabled {
             Vec::new()
         } else {
-            self.follow_tool_server_settings();
+            let named = [tool_allowlist.as_deref(), strict_tool_allowlist.as_deref()];
+            missing_tools = self.prepare_tool_servers(named, &project_cancel).await;
             self.capabilities.tools_for_session(&tool_ctx).await
         };
+        missing_tools.retain(|name| !tools.iter().any(|tool| tool.name() == name));
         if lean_tool_route(
             &snapshot.provider_config.selection,
             snapshot.model.context_window,
@@ -4119,6 +4122,8 @@ impl AgentRuntime {
                 use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
                 known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
             }
+            // Named in the system prompt instead.
+            known_tools.extend(missing_tools.iter().cloned());
             // Built-ins that only some surfaces or workspaces offer are real
             // tools: absent here, but not typos.
             known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
@@ -4182,6 +4187,7 @@ impl AgentRuntime {
         if room_mail.is_some() && !tools_disabled {
             system_prompt::append_room_mail_context(&mut system_prompt);
         }
+        system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }

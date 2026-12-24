@@ -6,9 +6,11 @@ use std::time::Duration;
 
 const RUN: &str = "mcp__alpha__run";
 
-// Ends in the middle of a call, and cannot start while the file `$1` is there.
+// Ends in the middle of a call. Cannot start while the file `$1` is there, and
+// waits while the file `$2` is.
 const SERVER: &str = r#"
 [ -e "$1" ] && exit 1
+while [ -e "$2" ]; do sleep 0.05; done
 while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$line" in
@@ -82,6 +84,10 @@ impl Chat {
 
     /// One turn. Returns every tool its first request offered, as sent.
     async fn turn(&self, control: PromptControl) -> Vec<String> {
+        self.try_turn(control).await.unwrap()
+    }
+
+    async fn try_turn(&self, control: PromptControl) -> Result<Vec<String>, String> {
         let round = self.model.0.lock().unwrap().len();
         let request = PromptRequest {
             prompt: "go".into(),
@@ -97,12 +103,14 @@ impl Chat {
             decision_token: None,
         };
         let result = self.runtime.prompt(request, control).await;
-        assert!(result.ok, "{}", result.stderr);
+        if !result.ok {
+            return Err(result.stderr);
+        }
         let rounds = self.model.0.lock().unwrap();
         let tools = rounds[round].tools.iter();
-        tools
+        Ok(tools
             .map(|tool| serde_json::to_string(tool).unwrap())
-            .collect()
+            .collect())
     }
 
     async fn wait_for_state(&self, state: &str) {
@@ -122,7 +130,7 @@ fn allow() -> PromptControl {
 
 fn configure(dir: &Path, servers: &[&str]) {
     let entries = servers.iter().map(|name| {
-        let args = ["server.sh", "broken"].map(|file| dir.join(file));
+        let args = ["server.sh", "broken", "slow"].map(|file| dir.join(file));
         format!("[[mcp.server]]\nname = '{name}'\ncommand = '/bin/sh'\nargs = {args:?}\n")
     });
     std::fs::write(dir.join("ocean.toml"), entries.collect::<String>()).unwrap();
@@ -157,6 +165,45 @@ async fn the_first_turn_waits_for_a_starting_server_unless_it_may_use_no_tools()
     let none = chat.turn(allow().without_tools()).await;
     assert!(none.is_empty(), "{none:?}");
     assert!(offers(&chat.turn(allow()).await, RUN));
+}
+
+/// An agent whose tool list names exactly `tools`.
+fn agent(tools: &[&str]) -> PromptControl {
+    let tools: Vec<_> = tools.iter().map(|tool| tool.to_string()).collect();
+    allow()
+        .with_agent_name("helper")
+        .with_tool_allowlist(tools.clone())
+        .with_strict_tool_allowlist(tools)
+}
+
+#[tokio::test]
+async fn a_turn_whose_agent_names_a_tool_waits_until_its_server_has_started() {
+    let chat = Chat::new(&[]).await;
+    let slow = chat.dir.path().join("slow");
+    std::fs::write(&slow, "").unwrap();
+    configure(chat.dir.path(), &["alpha"]);
+    // Longer than a turn waits for a server that nobody names.
+    let start = async {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        std::fs::remove_file(&slow).unwrap();
+    };
+    let (tools, ()) = tokio::join!(chat.try_turn(agent(&[RUN])), start);
+    assert!(offers(&tools.unwrap(), RUN));
+}
+
+#[tokio::test]
+async fn a_named_tool_whose_server_never_came_up_is_missing_and_not_unknown() {
+    let chat = Chat::new(&[]).await;
+    std::fs::write(chat.dir.path().join("broken"), "").unwrap();
+    configure(chat.dir.path(), &["alpha"]);
+    let tools = chat.turn(agent(&["read", RUN])).await;
+    assert!(offers(&tools, "read") && !offers(&tools, RUN));
+    let rounds = std::mem::take(&mut *chat.model.0.lock().unwrap());
+    let prompt = rounds[0].system_prompt.as_deref().unwrap();
+    assert!(prompt.contains("have not connected yet: `mcp__alpha__run`"));
+
+    let unknown = chat.try_turn(agent(&["read", "mcp__beta__run"])).await;
+    assert!(unknown.unwrap_err().contains("unknown_agent_tools"));
 }
 
 #[tokio::test]

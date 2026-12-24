@@ -24,17 +24,27 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 - Each configured server has one task that connects, lists and reconnects after 1
   second, doubling to 5 minutes. Nothing else opens a connection, and nothing
-  waits for one except `McpServers::tools`, up to 5 seconds and only while a
-  server starts for the first time.
+  waits for one except a turn while a server starts for the first time: 10
+  seconds, or until the first attempt has ended if its agent names a tool of that
+  server (`wait_for_server_of`). A named tool of a server that never listed any is
+  missing, not unknown (`may_still_list`).
 - A server that is down keeps its tools, with the same text in the same order.
   Tools are sorted by server and name, since a server may list them differently
-  after a restart. A call to a server that is down says why it did not run.
+  after a restart. A call to a server that is down says why it did not run. An
+  entry that changes but means the same server (`McpServerConfig::target`) keeps
+  the tools it still allows until the server lists them anew.
 - A tool holds its server, not a connection. Each call runs once, on the
-  connection there is at that moment. A connection that is given up lives on
-  until the calls and turns that use it end.
+  connection there is at that moment (`servers::send`). A connection that is given up lives on
+  until the calls that use it end, and the task of a changed or removed entry
+  until the turns that still have its tools end.
 - A lost program is noticed when its output ends, a lost HTTP server when it
   turns a call away; listing the tools then shows whether it is really gone. A
   timeout or a JSON-RPC error is no loss.
+- Errors reach the model, the transcript and the status route. They never hold a
+  command or the path, query or login of an address, which may be a key; the name
+  of the entry says which server it is. A redirect names at most the origin, and
+  what a server wrote about a refused request loses the words of our address and
+  headers.
 - An entry that cannot work is refused by itself (`McpServerConfig::problem`),
   without its values in the reason. `headers` may hold only `${NAME}` with a word
   before it. A server program gets `BASIC_ENV` and the variables in its `env`.
@@ -56,8 +66,9 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   a request that was sent is cancelled, and `initialize` never is.
 - After the handshake every HTTP request carries `MCP-Protocol-Version` and the
   session id. A 404 to a request with a session id means the server did not run
-  it: open one new session for all callers and send the request once more.
-  Nothing else is ever sent twice.
+  it. The server's task then opens one new session for all callers, as a new
+  `McpClient` that nobody sees before its handshake has ended, and the request is
+  sent once more over that. Nothing else is ever sent twice.
 - A server with `tools.listChanged` gets one GET stream, opened after the
   handshake and reopened after 1 second, doubling to 5 minutes. A 405 or any
   other refusal ends it.

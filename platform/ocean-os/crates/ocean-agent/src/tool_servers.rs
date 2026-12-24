@@ -1,11 +1,13 @@
 //! The configured tool servers (MCP) of a running daemon: which there are, by
 //! `ocean.toml`, and how they are doing.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use ocean_mcp::{McpServers, ServerStatus};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::DaemonConfig;
 use crate::AgentRuntime;
@@ -33,6 +35,37 @@ pub(crate) fn start(config_dir: &Path, config: &DaemonConfig) -> Arc<McpServers>
 }
 
 impl AgentRuntime {
+    /// Get the tool servers ready for a turn. `named` are the tools its agent asks
+    /// for by name: the turn waits until their servers have ended their first
+    /// attempt to connect, since an agent cannot do its work without them.
+    ///
+    /// Gives back the named tools that may exist although their servers have not
+    /// listed any yet, so that they are not taken for typing errors.
+    pub(crate) async fn prepare_tool_servers(
+        &self,
+        named: [Option<&[String]>; 2],
+        cancel: &CancellationToken,
+    ) -> BTreeSet<String> {
+        self.follow_tool_server_settings();
+        let Some(servers) = &self.tool_servers else {
+            return BTreeSet::new();
+        };
+        let named: BTreeSet<&String> = named.into_iter().flatten().flatten().collect();
+        let first_attempts = async {
+            for tool in &named {
+                servers.wait_for_server_of(tool).await;
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = first_attempts => {}
+        }
+        let unlisted = named
+            .into_iter()
+            .filter(|tool| servers.may_still_list(tool));
+        unlisted.cloned().collect()
+    }
+
     /// Let a changed `ocean.toml` count for the turn that starts now. A file
     /// that cannot be read, perhaps because it is being edited, changes nothing.
     pub(crate) fn follow_tool_server_settings(&self) {

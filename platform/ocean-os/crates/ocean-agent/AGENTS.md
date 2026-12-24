@@ -77,7 +77,9 @@ transcripts by session id.
   applies a changed `ocean.toml` at the start of each turn that may use tools. A
   file that cannot be read changes nothing. The values the entries name come from
   the process environment, or else from `tools.env`, read at every attempt to
-  connect. Verify with `cargo test --locked -p ocean-agent --lib tests::tool_servers::`.
+  connect. A turn whose agent names a tool waits for the first attempt of its
+  server. If the server has never listed its tools by then, the turn runs without
+  that tool and its system prompt says so. Verify with `cargo test --locked -p ocean-agent --lib tests::tool_servers::`.
 - `src/web_search.rs` registers one permission-gated search tool only when
   `[[web_search.providers]]` names one to three distinct configured MCP servers
   in operator order. It uses normal exact-name and Room admission. Admitting

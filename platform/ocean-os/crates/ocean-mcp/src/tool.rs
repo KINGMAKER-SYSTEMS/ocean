@@ -9,13 +9,14 @@ use ocean_runtime::capability::SharedTool;
 use ocean_runtime::types::{default_tool_timeout, AgentTool, AgentToolResult};
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
-use crate::client::{bounded_error, McpToolDef};
-use crate::servers::State;
+use crate::client::{bounded_error, McpClient, McpToolDef};
+use crate::servers::{send, State, ToolList};
 
 /// What a server said about one of its tools. It outlives the connection: a
 /// server that is down keeps its tools.
+#[derive(Clone)]
 pub(crate) struct ToolSpec {
     server: String,
     name: String,
@@ -26,13 +27,23 @@ pub(crate) struct ToolSpec {
     limit: Option<Duration>,
 }
 
+impl ToolSpec {
+    pub(crate) fn with_limit(&self, limit: Option<Duration>) -> Self {
+        Self {
+            limit,
+            ..self.clone()
+        }
+    }
+}
+
+/// The server and the server's own name of the tool `mcp__<server>__<tool>`.
+pub(crate) fn split_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("mcp__")?.split_once("__")
+}
+
 /// The tools of one server, sorted by name. A server may list them in another
 /// order after a restart, and the order is part of the cached prompt.
-pub(crate) fn specs(
-    server: &str,
-    defs: Vec<McpToolDef>,
-    limit: Option<Duration>,
-) -> Arc<Vec<Arc<ToolSpec>>> {
+pub(crate) fn specs(server: &str, defs: Vec<McpToolDef>, limit: Option<Duration>) -> ToolList {
     let mut specs: Vec<_> = defs
         .into_iter()
         .map(|def| {
@@ -53,9 +64,9 @@ pub(crate) fn specs(
 /// The tools a server offers now, each bound to the server and not to its
 /// present connection.
 pub(crate) fn tools(server: &watch::Receiver<State>) -> Vec<SharedTool> {
-    let specs = server.borrow().tools.clone();
-    specs
-        .iter()
+    let state = server.borrow();
+    let tools = state.tools().iter();
+    tools
         .map(|spec| {
             Arc::new(McpTool {
                 spec: spec.clone(),
@@ -107,9 +118,14 @@ impl AgentTool for McpTool {
     /// Runs once, on the connection there is now. A connection that ends during
     /// the call ends the call: the server may have done its work already.
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
-        let name = &self.spec.remote_name;
-        let client = self.server.borrow().client(&self.spec.server)?;
-        match client.call_tool(name, args, self.limit()).await {
+        let (server, name) = (&self.spec.server, &self.spec.remote_name);
+        let client = self.server.borrow().client(server)?;
+        let deadline = Instant::now() + self.limit();
+        let call = |client: Arc<McpClient>| {
+            let args = args.clone();
+            async move { client.call_tool(name, args, deadline).await }
+        };
+        match send(&self.server, server, client, deadline, call).await {
             Ok(res) if res.is_error => {
                 // Tool-execution error: surface as an error tool result so the
                 // model can react, not as a hard failure.

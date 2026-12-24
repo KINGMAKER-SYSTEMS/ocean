@@ -15,7 +15,7 @@
 # Never put secret *values* in this file.
 #
 # Servers connect side by side while the daemon already works; a turn waits up to
-# 5 seconds for one that is still starting. One that is down is tried again after
+# 10 seconds for one that is still starting. One that is down is tried again after
 # 1 second, doubling to 5 minutes, and keeps its tools meanwhile: a call then
 # says why it did not run. GET /v1/mcp/servers shows how each one is doing. A
 # change of these entries counts from the next turn, without a restart.
