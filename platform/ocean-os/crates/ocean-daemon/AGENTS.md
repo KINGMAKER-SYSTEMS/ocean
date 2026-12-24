@@ -187,6 +187,14 @@ target.
   Verify with the daemon filters `operator_agent_enqueue_requires_opt_in` and
   `g3_local_post_enforces_author`.
 
+- A turn that names an agent runs as that agent or not at all.
+  `turn_agent::resolve_turn_agent` resolves the name once for every caller, before
+  a session, message row, request or event exists. A folder that is missing or
+  does not load answers 400 `named_agent_unavailable` with the reason, and a wrong
+  name also lists the installed agents. A blank name means no agent.
+  `/v1/prompt`, `/v1/requests` and `/v1/agent/voice` run no agent: they take their
+  body as `PlainTurn`, which refuses a named one. A new route that starts turns
+  resolves the agent or takes `PlainTurn`. Verify with the `turn_agent` test filter.
 - For every named folder-agent turn through `/v1/agent/turns`, `resolve_turn_agent`
   reads `instructions.md` anew and `agent_turn` passes `resolved.instructions_layer`
   through `PromptControl::with_agent_instructions`, without prepending it to the
@@ -205,14 +213,15 @@ target.
   interrupted-marker and owed-record recheck through durable admission.
   Admission uses the marker cwd and the current model, permission and named-agent
   policy. An `exact_model` turn is continued on the model its marker stores, and
-  again as an exact-model turn. An unavailable named agent or model refuses
-  admission. Admission stamps `TURN_ORIGIN_CONTINUATION` so an interrupted
-  continuation is settled without scheduling another. Room work cards are
-  excluded. The continuation quotes the original request as fenced context.
-  Refusals clear the matching owed record. Only admitted continuations emit
-  session-scoped `ocean.turn_continued`. Verify with the daemon binary's
-  `turn_continuation`, `interrupted_turn` and `interrupted_exact_model_turn` test
-  filters.
+  again as an exact-model turn. Admission stamps `TURN_ORIGIN_CONTINUATION` so an
+  interrupted continuation is settled without scheduling another. Room work cards
+  are excluded. The continuation quotes the original request as fenced context.
+  When admission refuses, for example because the named agent or the model is
+  gone, the interrupted turn ends as failed with the reason, in its session and as
+  a `turn_finished` event; any other refusal only clears the matching owed record.
+  Only admitted continuations emit session-scoped `ocean.turn_continued`. Verify
+  with the daemon binary's `turn_continuation`, `interrupted_turn` and
+  `interrupted_exact_model_turn` test filters.
 - Startup holds the primary listener before runtime/store initialization or any
   restart sweep. Exclusive file custody inside the resolved session store lasts
   until process exit (including runtime teardown), so distinct config roots or
@@ -226,7 +235,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`) or, with neither, its `agent` does not resolve (`named_agent_unavailable`).
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`) or its `model_id` is blank (`model_unavailable`).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
@@ -537,6 +546,9 @@ target.
   remains a compatibility adapter and request-wire `yolo` remains inert.
   `yolo_settings::PermissionPolicyInputs` captures `OCEAN_CONFIG_DIR` and
   `OCEAN_YOLO` once per request; handlers are thin wrappers over it.
+  Direct and Room turns of an agent take theirs from `turn_permission_mode`:
+  `yolo = false` in `agent.toml` caps the turn at automatic, and no agent setting
+  raises it.
 - Test isolation for process env: unit tests share one process environment,
   so a test that writes `OCEAN_CONFIG_DIR`, `OCEAN_YOLO`, `OCEAN_MODEL` or any
   other variable the daemon reads at request time holds the single
@@ -654,14 +666,14 @@ target.
 
 - `POST /v1/ocean-buddy/events` is the deliberately narrow first Buddy ingress: it accepts only a typed mocked `attached` lifecycle event, carries attachment metadata but no image bytes, performs no camera/session/tool work, and returns a typed Watch result card. Watch approval remains in the Watch-to-iPhone adapter flow.
 - Product `AgentTurnRequest::require_named_agent` defaults false. Opt-in admission
-  requires a name, successful folder resolution and nonempty tool policy; reject
-  declared subprocess capabilities until their strict process admission is defined.
+  also requires a name and a nonempty tool policy; reject declared subprocess
+  capabilities until their strict process admission is defined.
   Refuse with fixed codes before session/lifecycle/request publication. Capture
   instructions/model/tool policy once and pass the exact tool ceiling to Agent;
   removal/editing after admission never substitutes the surface defaults. Final
-  zero-match refusal belongs to Agent tool assembly. Legacy named-agent routing
-  remains fail-open. This flag requires a supporting daemon and is not member
-  authentication, a grant, confinement, operator-context isolation or revocation.
+  zero-match refusal belongs to Agent tool assembly. This flag requires a
+  supporting daemon and is not member authentication, a grant, confinement,
+  operator-context isolation or revocation.
 - Capture a named agent's model fallback policy with its resolved profile and
   carry it into Agent for direct turns and admitted persistent Room turns.
 - Session behavior lives in `ocean-agent`; route changes must not create a separate session model.
@@ -860,7 +872,7 @@ target.
 - Federated read-cursor GET/PATCH and epoch refreshes take one per-room operation lock before credential/generation/mirror snapshots. Upstream SSE cursor values are only coalesced invalidation hints; authenticated GET supplies the current nullable value. Refresh is an epoch-owned, cancelled/joined worker, including during authenticated snapshot catch-up; denial returns to the room owner rather than calling a self-joining public revoke path. Epoch revocation revalidates generation/credential under the stable gate and store guard before closing or mutating authority. Revalidate credential identity, generation and stable/epoch admission before mirror commit; keep store guards out of network awaits. PATCH accepts explicit higher `changed:false` no-ops and empty-room `clamped:true, changed:false` null responses while rejecting unflagged mismatches.
 - Durable room failure logs carry only a fixed error code and correlation IDs; never copy response/stderr, prompt, tool, body or credential text into that durable stream.
 - Persistent-room artifact HTTP create/amend classify the roster author kind and perform the write under one store guard. Agent/System authors remain daemon-only; unreadable roster/store state fails closed.
-- Persistent-room Agent joins reject unresolved folder definitions. Executable turns capture one immutable package/profile snapshot and validate persisted generation/owner authority before request visibility or convene footprint; a valid data-only definition remains resolved. Room execution requires a usable canonical cwd and admits only its scoped capabilities. Ordinary named-agent routing stays fail-open; underlying permission-mode, YOLO and decision-token gates are preserved within the new Room admission boundary.
+- Persistent-room Agent joins reject unresolved folder definitions. Executable turns capture one immutable package/profile snapshot and validate persisted generation/owner authority before request visibility or convene footprint; a valid data-only definition remains resolved. Room execution requires a usable canonical cwd and admits only its scoped capabilities. Underlying permission-mode, YOLO and decision-token gates are preserved within the new Room admission boundary.
 - Persistent-room detail and snapshot responses expose only the bounded public participant-alias projection `{from,to,retired_at}` (including `[]` when absent) and `aliases_truncated` so clients can distinguish a complete list. `GET /v1/rooms/persistent/{key}/inspect` is a read-only, bounded identity view of room id/name, local owner member id, and aliases with the same completeness flag; it excludes transcript, workspace, and store internals. Store membership writes remain the authority that permanently refuses a retired `from_id`.
 - Persistent-room mention tokens use the canonical participant-id alphabet:
   alphanumeric, `-`, `_`, and `.`. The parser trims trailing periods before
@@ -1361,7 +1373,9 @@ anchors as mentions or confusing ticks that share an anchor. Verify with
 
 On the Foreman's home daemon, set `OCEAN_AGENTSWORLD_URL` to its floor's
 loopback control API. Declare the desired capabilities in the agent package
-and approve the same names in the seated agent's Room binding. The local
+and approve the same names in the seated agent's Room binding. The declared list
+also limits the agent's direct turns, which get no floor lever, so list the tools
+those need as well. The local
 operator who owns the seat can grant `agentsworld_status`, `agentsworld_list_jobs`,
 `agentsworld_job`, `agentsworld_stop_job`, `agentsworld_retry_job`,
 `agentsworld_answer_job`, `agentsworld_land_pr`, `agentsworld_pause_all` and
@@ -1408,6 +1422,9 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `room_agent_schedule.rs` persists a new schedule's initial deadline before
   evaluating its first tick. Polls and daemon restarts reuse that position;
   stale-generation or failed initialization writes must not dispatch a wake.
+  A refused wake stays due for the next pass. Only one whose agent folder does
+  not load moves on by one cadence, uncounted, so the room gets one refusal row
+  per planned wake.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon room_agent_schedule::tests:: -- --test-threads=1`.
 
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon steer -- --test-threads=1`
@@ -1434,6 +1451,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 - `cargo test -p ocean-daemon required_named_agent --locked -- --test-threads=1`
   — preflight changes, immutable capture and pre-lifecycle refusal fixtures.
+- `cargo test -p ocean-daemon turn_agent --locked` — a wrong or broken agent on
+  every route, a blank name, and an agent's own tool and permission limits.
 
 - `cargo test -p ocean-daemon room_summary --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon identity::tests --locked -- --test-threads=1`

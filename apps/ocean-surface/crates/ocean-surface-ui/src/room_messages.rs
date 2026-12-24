@@ -145,6 +145,10 @@ pub(crate) fn conversation_body(msg: &RoomMessage) -> String {
             "stale" => "needs its access reviewed before it can reply.",
             "workspace_unavailable" => "needs a project before it can reply.",
             "credential_slot_missing" => "needs a connection before it can reply.",
+            "agent_package_not_found" => "has no agent folder on this Ocean.",
+            code if code.starts_with("agent_package_") => {
+                "could not be loaded from its agent folder."
+            }
             _ => return msg.body.clone(),
         };
         return format!("{agent} {reason}");
@@ -322,6 +326,16 @@ mod tests {
         assert!(!is_convene_audit(&audit));
         assert!(refreshes_agent_bindings(&audit));
         assert_eq!(conversation_body(&audit), "kobe is paused in this room.");
+        audit.body = "[room agent admission refused: agent_package_not_found] kobe".into();
+        assert_eq!(
+            conversation_body(&audit),
+            "kobe has no agent folder on this Ocean."
+        );
+        audit.body = "[room agent admission refused: agent_package_unavailable] kobe".into();
+        assert_eq!(
+            conversation_body(&audit),
+            "kobe could not be loaded from its agent folder."
+        );
         audit.body = "[room agent authority audit] kobe".into();
         assert!(!is_convene_audit(&audit));
         assert!(refreshes_agent_bindings(&audit));

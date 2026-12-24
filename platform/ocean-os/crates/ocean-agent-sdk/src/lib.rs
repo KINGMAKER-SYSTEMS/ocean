@@ -344,26 +344,26 @@ pub struct AgentTurnRequest {
     /// Named folder-as-agent to run this turn (OCEAN folder-as-agent). When set,
     /// the daemon resolves `<agents_root>/<agent>/` and composes that agent's
     /// `instructions.md` as the turn's system prompt, overriding the surface
-    /// profile. `None` (the default, and every existing client) keeps today's
-    /// surface-profile behavior unchanged. Discover names via `GET /v1/agents`.
+    /// profile. A name that does not resolve is refused (400
+    /// `named_agent_unavailable`). `None` or a blank name keeps the
+    /// surface-profile behavior. Discover names via `GET /v1/agents`.
     /// See `docs/specs/folder-as-agent.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Require a resolved named agent with a nonempty exact tool ceiling.
-    /// Missing/invalid policies and unsupported subprocess capabilities refuse
-    /// admission; zero available tool matches refuse execution. This is not
-    /// caller authentication or a per-member grant. Omission keeps legacy behavior.
+    /// Require a named agent with a nonempty exact tool ceiling. A missing name
+    /// or tool list and unsupported subprocess capabilities refuse admission;
+    /// zero available tool matches refuse execution. This is not caller
+    /// authentication or a per-member grant. Omission drops these rules.
     /// Requires a supporting daemon: older servers may ignore this additive field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_named_agent: bool,
     /// Run this turn on the requested model or fail: never on another provider,
     /// whatever failover the daemon or the named agent allows. The failure is
     /// the provider's own error. Another login of the same provider may still
-    /// serve the turn. A blank `model_id`, an unknown `role` or, without either,
-    /// an `agent` that does not resolve is refused. The rule also holds when the
-    /// daemon continues the turn after a restart. Omission keeps normal
-    /// failover. `GET /v1/models` reports `exact_model: true` on a daemon that
-    /// honors it; older ones ignore it.
+    /// serve the turn. A blank `model_id` or an unknown `role` is refused. The
+    /// rule also holds when the daemon continues the turn after a restart.
+    /// Omission keeps normal failover. `GET /v1/models` reports
+    /// `exact_model: true` on a daemon that honors it; older ones ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_model: bool,
     /// Per-turn reasoning effort override. When set, the daemon applies this
