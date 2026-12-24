@@ -103,6 +103,23 @@ fn restore_lists_unpacks_and_puts_back() {
     assert!(text.contains("there is no copy 7"), "{text}");
 }
 
+/// As when the command does not get the `OCEAN_CONFIG_DIR` of the daemon.
+#[test]
+fn restore_without_a_copy_names_the_folders_that_have_some() {
+    let ocean = Ocean::copied();
+    let copies = ocean.places().copies;
+    let moved = copies.with_file_name("moved-0a1b2c3d");
+    fs::rename(&copies, &moved).unwrap();
+    fs::create_dir(copies.with_file_name("empty-0a1b2c3d")).unwrap();
+    let (output, text) = ocean.run(&["restore"], "");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("There is no copy in"), "{text}");
+    assert!(
+        text.ends_with(&format!("to see them:\n  {}\n", moved.display())),
+        "{text}"
+    );
+}
+
 #[test]
 fn restore_asks_before_it_replaces_anything() {
     let ocean = Ocean::copied();

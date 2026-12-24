@@ -560,16 +560,20 @@ ocean restore 128             # checks copy 128 and unpacks it into a new folder
 ocean restore 128 --use       # puts it in the place of the present data
 ```
 
-Run it with the same environment as the daemon. It takes the number or the name of
+Run it with the same environment as the daemon. If it finds no copy, it names the
+folders with copies of other config folders. It takes the number or the name of
 a copy, or the path of one from a second disk. Every file is compared with its
 SHA-256 first, and a copy with a changed byte is refused before anything happens.
 
-`--use` needs a stopped daemon. A supervised one starts again by itself, so stop
-its job:
+`--use` needs a stopped daemon. A supervised one starts again by itself, and the
+update schedule starts one that does not run. So disable its job too:
 
 ```bash
-launchctl bootout "gui/$(id -u)/dev.risingtides.ocean-daemon"      # macOS
-systemctl --user stop ocean-daemon                                 # Linux
+# macOS
+launchctl disable "gui/$(id -u)/dev.risingtides.ocean-daemon"
+launchctl bootout "gui/$(id -u)/dev.risingtides.ocean-daemon"
+# Linux
+systemctl --user disable --now ocean-daemon
 ```
 
 `--use` shows what it will replace and waits for a typed `yes`. The present data
@@ -579,8 +583,11 @@ A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill o
 chat misses one, take it from `replaced-<time>`. Then start the daemon again:
 
 ```bash
+# macOS
+launchctl enable "gui/$(id -u)/dev.risingtides.ocean-daemon"
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist
-systemctl --user start ocean-daemon
+# Linux
+systemctl --user enable --now ocean-daemon
 ```
 
 If a restore is cut off, for example by a power cut, neither the daemon nor a new
@@ -590,8 +597,8 @@ Delete the `replaced-` and `restored-` folders yourself when you no longer need
 them.
 
 `ocean restore --use` does not work when the data and the copies are on different
-disks. Then, and without the `ocean` program, stop the daemon and do it by hand.
-Move the present folder away and do not unpack a copy over it, because an old
+disks. Then, and without the `ocean` program, stop the daemon as above and do it by
+hand. Move the present folder away and do not unpack a copy over it, because an old
 `rooms.db-wal` damages another `rooms.db`.
 
 ```bash

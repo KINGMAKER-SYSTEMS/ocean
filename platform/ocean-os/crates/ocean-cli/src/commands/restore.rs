@@ -1,6 +1,7 @@
 //! `ocean restore`: lists the copies of the data, unpacks one, or puts one back.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ocean_store::places::Places;
@@ -52,6 +53,15 @@ fn list(places: &Places) -> anyhow::Result<()> {
     let copies = finished(&places.copies)?;
     if copies.is_empty() {
         println!("There is no copy in {}", places.copies.display());
+        let others = others(&places.copies)?;
+        if !others.is_empty() {
+            println!(
+                "Other config folders have copies. Set OCEAN_CONFIG_DIR to yours to see them:"
+            );
+        }
+        for other in others {
+            println!("  {}", other.display());
+        }
         return Ok(());
     }
     for copy in copies {
@@ -64,6 +74,21 @@ fn list(places: &Places) -> anyhow::Result<()> {
     }
     println!("\n`ocean restore <number>` unpacks a copy into a new folder; with --use it takes the place of the present data.");
     Ok(())
+}
+
+/// The folders beside `copies` with the copies of other config folders.
+fn others(copies: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut others = Vec::new();
+    // None when nothing was ever copied.
+    let folders = copies.parent().and_then(|all| all.read_dir().ok());
+    for folder in folders.into_iter().flatten() {
+        let folder = folder?.path();
+        if folder.is_dir() && !finished(&folder)?.is_empty() {
+            others.push(folder);
+        }
+    }
+    others.sort();
+    Ok(others)
 }
 
 fn put_back(places: &Places, copy: Option<&str>) -> anyhow::Result<()> {
