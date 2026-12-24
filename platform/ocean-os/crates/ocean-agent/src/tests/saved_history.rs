@@ -361,3 +361,166 @@ fn a_chat_is_not_deleted_for_its_age() {
     assert_eq!(rt.session_file_gc(), 0);
     assert!(path.exists());
 }
+
+/// Two files of one session id, each with rows that the other lacks: an earlier
+/// version could go on in the file that a changed folder had left behind.
+struct TwoCopies {
+    rt: AgentRuntime,
+    id: SessionId,
+    /// The newest copy. It has fewer rows.
+    path: PathBuf,
+    other: PathBuf,
+    other_bytes: Vec<u8>,
+    _dir: tempfile::TempDir,
+}
+
+impl TwoCopies {
+    fn new(change: impl FnOnce(&mut session::Session)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = chat(dir.path(), &Arc::default(), 200_000);
+        let start = Message::user_text("start");
+        let (id, path) = seeded_session(&rt, vec![start.clone(), Message::user_text("here")]);
+        let mut newest = stored(&rt, id);
+        newest.updated_ms += 1_000;
+        change(&mut newest);
+        session::save(dir.path(), &newest).unwrap();
+
+        let mut rows = vec![start];
+        rows.extend(rounds(100, 1));
+        newest.messages = rows;
+        newest.updated_ms -= 1_000;
+        let other = session::sessions_dir(dir.path())
+            .join("another-folder")
+            .join(format!("{id}.json"));
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        let other_bytes = serde_json::to_vec(&newest).unwrap();
+        std::fs::write(&other, &other_bytes).unwrap();
+        Self {
+            rt,
+            id,
+            path,
+            other,
+            other_bytes,
+            _dir: dir,
+        }
+    }
+
+    /// How many files there are in the two folders.
+    fn files(&self) -> usize {
+        [&self.path, &self.other]
+            .map(|path| std::fs::read_dir(path.parent().unwrap()).unwrap().count())
+            .iter()
+            .sum()
+    }
+
+    /// The other copy is set aside whole, once, and is no session anymore.
+    fn assert_kept(&self, rows: usize) {
+        assert_eq!(stored(&self.rt, self.id).messages.len(), rows);
+        let folder = self.other.parent().unwrap();
+        let kept: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let name = kept[0].file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!("{}.json.kept-", self.id)),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), self.other_bytes);
+        assert_eq!(self.rt.list_sessions(None).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_second_copy_with_rows_of_its_own_is_kept() {
+    let mut copies = TwoCopies::new(|_| {});
+    copies.assert_kept(2);
+    turn(&copies.rt, copies.id, "go on", "surface-web").await;
+    copies.assert_kept(4);
+
+    // A copy that cannot be read may hold anything.
+    let aside = std::fs::read_dir(copies.other.parent().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(aside).unwrap();
+    copies.other_bytes = b"{ not json".to_vec();
+    std::fs::write(&copies.other, &copies.other_bytes).unwrap();
+    copies.assert_kept(4);
+}
+
+#[test]
+fn a_restart_keeps_a_second_copy_with_rows_of_its_own() {
+    let copies = TwoCopies::new(|session| {
+        AgentRuntime::mark_turn_started(
+            session,
+            RequestId::new_v4(),
+            "here",
+            None,
+            None,
+            false,
+            None,
+            None,
+        );
+    });
+    // The sweep saves the newest copy without loading it by its id first.
+    assert!(copies.rt.interrupt_unfinished_turns().is_empty());
+    assert!(!copies.other.exists());
+    copies.assert_kept(2);
+    let status = stored(&copies.rt, copies.id).last_turn_status;
+    assert_eq!(status.as_deref(), Some("interrupted"));
+}
+
+/// What a changed folder leaves behind when Ocean stops between the new file and
+/// the removal of the old one.
+#[test]
+fn a_second_copy_that_adds_nothing_is_removed() {
+    let copies = TwoCopies::new(|_| {});
+    std::fs::copy(&copies.path, &copies.other).unwrap();
+    let mut session = stored(&copies.rt, copies.id);
+    assert_eq!(copies.files(), 1, "opening removes it");
+
+    // Now in the folder that the session is not in.
+    let _ = std::fs::rename(&copies.path, &copies.other);
+    session.messages.push(Message::user_text("more"));
+    session::save(&copies.rt.config_dir, &session).unwrap();
+    assert_eq!(copies.files(), 1, "saving removes it");
+    assert_eq!(stored(&copies.rt, copies.id).messages.len(), 3);
+}
+
+/// Everything that writes a session outside a model's turn.
+#[tokio::test]
+async fn no_other_writer_drops_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(
+        dir.path().to_path_buf(),
+        provider_config(ProviderId::Fake, "fake-ok", false),
+    );
+    let mut rows = vec![Message::user_text("start")];
+    rows.extend(rounds(150, 1));
+    let (id, _) = seeded_session(&rt, rows.clone());
+    turn(&rt, id, "go on", "room").await;
+    let lease = rt.session_operation(id).await;
+    assert!(rt
+        .append_session_message_with_lease(&lease, "a note".into())
+        .unwrap());
+    rt.set_session_model_with_lease(&lease, "fake-ok".into(), "fake".into())
+        .unwrap()
+        .unwrap();
+    assert!(rt.set_session_title_with_lease(&lease, "A title").unwrap());
+    rt.record_turn_started_with_lease(&lease, RequestId::new_v4(), "cut short")
+        .unwrap();
+    drop(lease);
+    assert!(rt.interrupt_unfinished_turns().is_empty());
+    let (_, owed) = rt.pending_continuations().remove(0);
+    let lease = rt.session_operation(id).await;
+    assert!(rt
+        .clear_pending_continuation_with_lease(&lease, owed.request_id, None)
+        .unwrap());
+    let saved = stored(&rt, id).messages;
+    assert_eq!(saved.len(), rows.len() + 3);
+    assert_eq!(bytes(&saved[..rows.len()]), bytes(&rows));
+}

@@ -743,25 +743,26 @@ pub fn save(config_dir: &Path, session: &Session) -> anyhow::Result<PathBuf> {
 
     // Split-brain invariant (one id == one file): a prior
     // `bind_workspace` rebind may have left this session's `<id>.json` in
-    // another bucket. Remove every other copy so the loader can never
+    // another bucket. Clear every other copy so the loader can never
     // resolve a stale empty stub over this canonical file. Best-effort —
     // a failed unlink is warned, not fatal.
-    purge_duplicate_session_files(config_dir, session.id, &path);
+    clear_duplicate_session_files(config_dir, session, &path);
 
     Ok(path)
 }
 
-/// Remove every `<id>.json` for `id` except `keep`. Best-effort: discovery
-/// failures and failed unlinks are warned, never fatal. Enforces the
-/// one-id-one-file invariant both on save (clearing the pre-rebind orphan) and as the loader's
-/// self-heal (collapsing duplicates it just resolved).
-fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) {
-    let target = format!("{id}.json");
-    let candidates = match candidate_session_paths(config_dir, &target) {
+/// Leave `keep`, which holds `session`, as the only `<id>.json` of its id. A copy
+/// whose rows are all in `session` is removed. Any other copy, also one that
+/// cannot be read, may be the only place that has some of its rows, so it is
+/// renamed to `<id>.json.kept-<ms>`, which no reader takes for a session.
+/// Best-effort: failures are warned, never fatal. Runs on save (clearing the
+/// pre-rebind orphan) and as the loader's self-heal.
+fn clear_duplicate_session_files(config_dir: &Path, session: &Session, keep: &Path) {
+    let candidates = match candidate_session_paths(config_dir, &format!("{}.json", session.id)) {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!(
-                session_id = %id,
+                session_id = %session.id,
                 error = %error,
                 "session: failed to discover orphaned duplicate session files"
             );
@@ -779,14 +780,42 @@ fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) 
         if resolved == keep {
             continue;
         }
-        if let Err(e) = std::fs::remove_file(&candidate) {
+        let cleared = if holds_rows_of(session, &candidate) {
+            std::fs::remove_file(&candidate)
+        } else {
+            let kept = candidate.with_extension(format!("json.kept-{}", ocean_protocol::now_ms()));
+            tracing::warn!(
+                session_id = %session.id,
+                kept = %kept.display(),
+                "session: another copy may have messages that this session lacks; kept it"
+            );
+            std::fs::rename(&candidate, kept)
+        };
+        if let Err(e) = cleared {
             tracing::warn!(
                 path = %candidate.display(),
                 error = %e,
-                "session: failed to remove orphaned duplicate session file"
+                "session: failed to clear orphaned duplicate session file"
             );
         }
     }
+}
+
+/// Whether `session` starts with every row of the copy at `path`.
+fn holds_rows_of(session: &Session, path: &Path) -> bool {
+    let Some(copy) = read_session_file(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Session>(&text).ok())
+    else {
+        return false;
+    };
+    let row = |message: &Message| serde_json::to_value(message).ok();
+    copy.messages.len() <= session.messages.len()
+        && copy
+            .messages
+            .iter()
+            .map(row)
+            .eq(session.messages[..copy.messages.len()].iter().map(row))
 }
 
 /// The one file read behind both the session list and the resume load.
@@ -902,16 +931,15 @@ pub fn load_resumable(config_dir: &Path, id: SessionId) -> anyhow::Result<Option
     });
     let (winner_path, winner) = parsed.into_iter().next().expect("parsed non-empty");
 
-    // Self-heal: delete every other copy so the next load is deterministic
-    // even without a follow-up save. The winner supersedes stale valid
-    // copies and any corrupt ones alike.
-    let had_duplicates = existing.len() > 1;
-    purge_duplicate_session_files(config_dir, id, &winner_path);
-    if had_duplicates {
+    // Self-heal: clear every other copy so the next load is deterministic
+    // even without a follow-up save. Only when this load ranked them: a turn may
+    // just now be saving its session into the folder it moved to.
+    if existing.len() > 1 {
+        clear_duplicate_session_files(config_dir, &winner, &winner_path);
         tracing::warn!(
             session_id = %id,
             winner = %winner_path.display(),
-            "session: multiple files found for one id; loaded the newest and removed the rest"
+            "session: multiple files found for one id; loaded the newest and cleared the rest"
         );
     }
 

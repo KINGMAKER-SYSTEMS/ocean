@@ -371,6 +371,9 @@ transcripts by session id.
     that ran into its output limit.
   - Session files are never deleted for their age unless the operator sets
     `OCEAN_SESSION_TTL_DAYS`.
+  - A second file of one session id is removed only when the file that stays has
+    all its rows. Otherwise `clear_duplicate_session_files` renames it to
+    `<id>.json.kept-<ms>`, which no reader opens.
   Verify with `cargo test --locked -p ocean-agent --lib saved_history`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
 - Hub-routed turns keep the agent loop and tools local. The relay receives

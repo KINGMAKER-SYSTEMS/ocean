@@ -6256,6 +6256,7 @@ mod tests {
         );
     }
 
+    mod saved_history;
     /// The room wire contract the Surface decodes, pinned as regenerable JSON
     /// fixtures under `tests/fixtures/room-wire/` (see the module header).
     mod wire_fixtures;
