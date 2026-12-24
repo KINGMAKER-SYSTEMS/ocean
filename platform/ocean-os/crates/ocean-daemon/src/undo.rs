@@ -25,6 +25,9 @@ const CLEAN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long shutdown waits for calls that have just ended. The next start ends
 /// the ones that are cut off.
 const SETTLE: Duration = Duration::from_secs(5);
+/// A turn is over for its client a moment before it gives the session back. An
+/// undo waits this long for that.
+const TURN_END: Duration = Duration::from_secs(2);
 
 /// Opens the store. Without it turns run as usual, and nothing is recorded. It
 /// needs to know the home folder, which holds the private folders.
@@ -83,7 +86,8 @@ pub(crate) async fn undo(
     Path(session): Path<SessionId>,
     Json(request): Json<UndoRequest>,
 ) -> Answer {
-    let Ok(lease) = state.runtime.try_session_operation(session) else {
+    let lease = state.runtime.session_operation(session);
+    let Ok(lease) = tokio::time::timeout(TURN_END, lease).await else {
         let busy = "this chat is still working; stop it or wait until it is done";
         return refuse(StatusCode::CONFLICT, busy);
     };
@@ -121,4 +125,30 @@ fn answer(session: SessionId, result: Result<Option<impl Serialize>, Refusal>) -
 
 fn refuse(status: StatusCode, error: &str) -> Answer {
     (status, Json(json!({ "ok": false, "error": error })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undo_waits_for_a_turn_that_ends_and_not_for_one_that_works() {
+        let state = crate::tests::permission_test_state();
+        let session = SessionId::new_v4();
+        let undo = || {
+            let request = UndoRequest {
+                turns: Vec::new(),
+                digest: None,
+            };
+            super::undo(State(state.clone()), Path(session), Json(request))
+        };
+        let turn = state.runtime.session_operation(session).await;
+        assert_eq!(undo().await.0, StatusCode::CONFLICT);
+        let end = async {
+            tokio::time::sleep(TURN_END / 2).await;
+            drop(turn);
+        };
+        let (answer, ()) = tokio::join!(undo(), end);
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{:?}", answer.1);
+    }
 }

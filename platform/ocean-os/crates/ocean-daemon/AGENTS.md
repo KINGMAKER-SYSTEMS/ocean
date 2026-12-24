@@ -416,9 +416,11 @@ target.
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.
   It also owns `GET /v1/sessions/{id}/changes` and `POST /v1/sessions/{id}/undo`
-  (`{turns, digest?}`). An undo needs the session's lease, so a chat that works
-  gets 409, and goes on when the client hangs up. A 500 never carries the cause.
-  Verify with `cargo test --locked -p ocean-daemon --test undo_recording`.
+  (`{turns, digest?}`). An undo needs the session's lease, which a turn gives
+  back a moment after its client sees it end. So it waits `TURN_END` for it before
+  a chat that works gets 409. It goes on when the client hangs up. A 500 never
+  carries the cause. Verify with
+  `cargo test --locked -p ocean-daemon --test undo_recording` and `--bin ocean-daemon undo`.
 - `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
   `ocean_store::snapshot`. `claim_data` runs before anything is written, the
   daemon's own log too: it takes the lock on the data and refuses a newer database

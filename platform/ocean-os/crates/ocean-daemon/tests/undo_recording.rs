@@ -201,11 +201,11 @@ async fn a_turn_is_listed_planned_and_taken_back() {
     assert_eq!(listed["turns"][0]["undoes"], json!([turn]));
     assert_eq!(listed["turns"][1]["taken_back"], true);
 
-    let (status, _) = daemon.undo(Uuid::new_v4(), act).await;
-    assert_eq!(status, 404);
+    let (status, refused) = daemon.undo(Uuid::new_v4(), act).await;
+    assert_eq!(status, 404, "{refused}");
     let (other, turn) = daemon.turn(&project, "factory", "change a file").await;
-    let (status, _) = daemon.undo(other, json!({"turns": [turn]})).await;
-    assert_eq!(status, 404);
+    let (status, refused) = daemon.undo(other, json!({"turns": [turn]})).await;
+    assert_eq!(status, 404, "{refused}");
     let listed = daemon.get(&format!("sessions/{other}/changes")).await;
     assert!(listed.unwrap()["off"].is_string());
 
