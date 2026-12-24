@@ -97,12 +97,15 @@ use ocean_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+mod database_version;
 mod room_connection;
 mod room_mail_drafts;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
 mod session_messages;
+pub mod snapshot;
+pub use database_version::{refuse_newer, SCHEMA_VERSION};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
@@ -2556,6 +2559,13 @@ impl SqliteRoomStore {
             Err(e) => return Err(e.into()),
         }
         // position (S2-P1) — already handled first (above).
+        let version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
     }
 
