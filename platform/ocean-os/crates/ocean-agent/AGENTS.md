@@ -395,9 +395,10 @@ transcripts by session id.
   line and never quote a value or the file's other lines, because the file can
   hold a key and the errors reach clients that may not read it. For the same
   reason an unnamed `[[subprocess_capability]]` whose `command` has arguments, or
-  variables before it (`TOKEN=abc ./serve`), and is no existing program is named
-  after its first word that is no variable. `agentdir::validate` reports
-  settings that parse but do nothing, such as `yolo = true`.
+  variables before it, and is no existing program is named after its first word,
+  and `TOKEN=abc ./serve` after `TOKEN`. A quoted value can have spaces, so no
+  later word is safe. `agentdir::validate` reports settings that parse but do
+  nothing, such as `yolo = true`.
 - `config_dir_from_env` delegates directory selection to
   `ocean_providers::default_config_dir`, keeping state and default auth under
   the same Windows profile. Only when that returns None does Agent retain

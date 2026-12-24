@@ -225,18 +225,19 @@ impl SubprocessCapability {
     /// Clients that may not read the agent's file see the name of a program.
     /// `command` is one path, but some files have variables before it or arguments
     /// after it, and those can hold a key. So if `root` has no such program, only
-    /// the first word that is not `NAME=value` counts.
+    /// the first word counts, and of `NAME=value` only `NAME`.
     fn leave_arguments_out_of_name(&mut self, root: &Path) {
         let named = self.name.as_ref().is_some_and(|n| !n.trim().is_empty());
-        let sets_variable = |word: &&str| {
-            word.split_once('=')
-                .is_some_and(|(name, _)| !name.contains('/'))
-        };
-        let mut words = self.command.split_whitespace().skip_while(sets_variable);
-        let program = words.next().or_else(|| self.command.split('=').next());
-        let Some(program) = program.filter(|program| !named && *program != self.command) else {
+        let Some(first) = self.command.split_whitespace().next() else {
             return;
         };
+        let program = match first.split_once('=') {
+            Some((variable, _)) if !variable.contains('/') => variable,
+            _ => first,
+        };
+        if named || program == self.command {
+            return;
+        }
         let exists = ["", std::env::consts::EXE_SUFFIX]
             .iter()
             .any(|suffix| root.join(format!("{}{suffix}", self.command)).is_file());
@@ -1141,8 +1142,9 @@ mod tests {
             (elsewhere.to_str().unwrap(), "scrape"),
             ("My Tools/en rich", "en rich"),
             ("My Tools/scrape.py KEY", "My"),
-            ("TOKEN=abc ./serve", "serve"),
-            ("TOKEN=a/KEY.x PORT=1 ./serve KEY", "serve"),
+            ("TOKEN=abc ./serve", "TOKEN"),
+            ("TOKEN=a/KEY.x PORT=1 ./serve KEY", "TOKEN"),
+            ("AUTH=\"Bearer KEY\" ./serve", "AUTH"),
             ("./a=b/serve KEY", "serve"),
             ("TOKEN=a/KEY.x", "TOKEN"),
         ] {
