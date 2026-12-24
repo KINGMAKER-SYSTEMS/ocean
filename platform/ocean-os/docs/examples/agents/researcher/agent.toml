@@ -11,13 +11,12 @@
 model = "claude-opus-5"
 description = "A careful researcher: gathers sources, verifies claims, cites."
 
-# Tool allowlist by built-in tool name (empty = inherit all). These match the
-# daemon's compiled tools — tier-0 binding, no rebuild.
+# Tool allowlist by built-in tool name (omit it to inherit all, `[]` for none).
+# These match the daemon's compiled tools — tier-0 binding, no rebuild.
 tools = ["web_fetch", "read", "grep"]
 
-# Declared capability bindings (the contract; see the spec's tier table).
-# builtin:/mcp: bind against today's registry; subprocess:/wasm: are sideloaded
-# without a daemon rebuild as those ocean-plugin lanes land.
+# The only tools this agent's turns may use, whatever `tools` says: builtin:<tool>,
+# mcp:<server> or subprocess:<plugin>. Omit it for no such limit.
 capabilities = ["builtin:web_fetch", "builtin:read", "builtin:grep"]
 
 # Tier-1 subprocess capability (A2 — shipped): a concrete, launchable spec. Each

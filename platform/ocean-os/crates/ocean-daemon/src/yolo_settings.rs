@@ -190,6 +190,15 @@ pub(super) fn effective_permission_mode() -> PermissionMode {
     PermissionPolicyInputs::from_process_env().effective_mode()
 }
 
+/// [`effective_permission_mode`] for a turn of an agent whose `agent.toml` sets
+/// `yolo` to this. `false` caps the turn at automatic; an agent never raises it.
+pub(super) fn turn_permission_mode(agent_yolo: Option<bool>) -> PermissionMode {
+    match effective_permission_mode() {
+        PermissionMode::SkipAll if agent_yolo == Some(false) => PermissionMode::Automatic,
+        mode => mode,
+    }
+}
+
 pub(super) fn permission_env_override() -> Option<PermissionMode> {
     PermissionPolicyInputs::from_process_env().env_override()
 }

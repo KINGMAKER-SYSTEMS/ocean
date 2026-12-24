@@ -13,7 +13,7 @@ A real Ocean tool plugin that lets an Ocean agent start and manage other Ocean a
 - `plugin__ocean-subagents__cancel` — cancel its active turn.
 - `plugin__ocean-subagents__list` — list durable runs.
 
-Every plugin call uses Ocean's existing permission gate. Every child has its own durable Ocean session. The fixed `ocean-subagent-worker` folder agent deliberately excludes the subagent plugin from the child's tool allowlist, preventing recursive fan-out. The daemon keeps every tool when the named agent does not resolve, when its allowlist is empty, or when its allowlist matches no tool that exists (names are exact), and it adds an agent's subprocess-capability tools after narrowing. So `spawn` and `send` first confirm the worker profile resolves, names at least one built-in tool every daemon has, names no subagent tool, and binds no subprocess capability, and refuse otherwise.
+Every plugin call uses Ocean's existing permission gate. Every child has its own durable Ocean session. The fixed `ocean-subagent-worker` folder agent deliberately excludes the subagent plugin from the child's tool allowlist, preventing recursive fan-out. The daemon refuses a turn whose agent does not resolve, but it keeps every tool for an agent without a tool allowlist, and it adds an agent's subprocess-capability tools after narrowing. So `spawn` and `send` first confirm the worker profile resolves, names at least one built-in tool every daemon has, names no subagent tool, and binds no subprocess capability, and refuse otherwise.
 
 ## Upgrade schema-1 state
 
