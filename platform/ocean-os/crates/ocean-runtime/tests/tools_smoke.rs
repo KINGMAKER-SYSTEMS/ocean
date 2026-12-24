@@ -668,7 +668,8 @@ async fn bash_timeout_kills_the_child_no_orphan() {
 
 /// Run a command that does not end by itself until it times out, with longer
 /// limits until `ready` accepts the error: login files can take seconds on a
-/// hosted runner. Every error must start with the timeout sentence; `ready` gets
+/// hosted runner. Every error must start with the timeout sentence, and with
+/// output also end with it, because some clients show only the end; `ready` gets
 /// the rest.
 #[cfg(unix)]
 async fn time_out(dir: &std::path::Path, command: &str, ready: impl Fn(&str) -> bool) -> String {
@@ -685,6 +686,10 @@ async fn time_out(dir: &std::path::Path, command: &str, ready: impl Fn(&str) -> 
         );
         rest = error
             .strip_prefix(&format!("command timed out after {limit}ms"))
+            .and_then(|rest| match rest {
+                "" => Some(rest),
+                _ => rest.strip_suffix(&format!("\n[timed out after {limit}ms]")),
+            })
             .unwrap_or_else(|| panic!("unexpected error: {error}"))
             .to_owned();
         if ready(&rest) {
@@ -705,6 +710,24 @@ async fn bash_timeout_returns_the_output_so_far() {
     .await;
 }
 
+/// The same when a process in a session of its own goes on and has the output
+/// open: nothing that was read is missing.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_returns_the_output_while_a_server_holds_it_open() {
+    let dir = scratch_dir();
+    let command = "perl -MPOSIX -e 'setsid; exec @ARGV' sh -c 'echo $$ >> pids; exec sleep 60' & \
+        until [ -s pids ]; do sleep 0.1; done; seq 1 20000; echo THE REASON; sleep 60";
+    let rest = time_out(&dir, command, |rest| rest.contains("THE REASON")).await;
+    let pids = std::fs::read_to_string(dir.join("pids")).unwrap();
+    for pid in pids.lines() {
+        // SAFETY: this call only takes numbers.
+        let killed = unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        assert_eq!(killed, 0, "the server {pid} was stopped");
+    }
+    assert!(!rest.contains("capture_failed"), "{rest}");
+}
+
 /// `cmd | tail` prints only at the end, so the filter must outlive the command,
 /// also when they are not in the process group of the shell.
 #[cfg(unix)]
@@ -723,6 +746,15 @@ async fn bash_timeout_lets_a_pipe_filter_print() {
             .collect();
         assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
     }
+}
+
+/// A filter can need a moment after the end of its input.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_lets_a_pipe_filter_finish() {
+    let command = "while :; do echo a; sleep 0.05; done \
+        | awk 'END { while (n < 1500000) n++; print n }'";
+    time_out(&scratch_dir(), command, |rest| rest == "\n1500000\n").await;
 }
 
 /// `tail -f` never ends by itself. Waiting for it like for a filter would lose
@@ -757,7 +789,8 @@ async fn bash_timeout_does_not_run_the_rest_of_the_command() {
         "trap : EXIT INT TERM; : > started; sleep 60; echo x; : > next",
         "(trap : TERM; : > started; sleep 60; echo x; : > next) | tail -n 3",
         "(trap : TERM; sleep 60 & : > started; wait; echo x; : > next) | tail -n 3",
-        "awk 'BEGIN { system(\": > started; sleep 60\"); system(\"echo x; : > next\") }'",
+        "while :; do echo a; sleep 0.05; done | awk 'END { \
+            system(\": > started; sleep 60\"); system(\"echo x; : > next\") }' | tail -n 1",
     ] {
         let dir = scratch_dir();
         let started = dir.join("started");
@@ -770,7 +803,8 @@ async fn bash_timeout_does_not_run_the_rest_of_the_command() {
 }
 
 /// Nothing survives, also when it ignores signals, does not hold the command's
-/// output open, has a process group of its own or has lost its parent.
+/// output open, has a process group of its own, has lost its parent or looks like
+/// a pipe filter.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_timeout_leaves_nothing_behind() {
@@ -778,27 +812,47 @@ async fn bash_timeout_leaves_nothing_behind() {
         "trap '' HUP TERM; sleep 60 & echo $! > child; echo $$ > parent; wait",
         "(trap '' HUP TERM; exec sleep 60) > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
         "tail -f /dev/null > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
+        "sleep 60 | tail -f /dev/null > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
         "set -m; sleep 60 > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
         "set -m; (sleep 60 > /dev/null 2>&1 & echo $! > child); echo $$ > parent; sleep 60",
     ] {
-        let dir = scratch_dir();
-        let parent_file = dir.join("parent");
-        time_out(&dir, command, |_| parent_file.exists()).await;
-        let parent = wait_for_pid(&parent_file).await;
-        let child = wait_for_pid(&dir.join("child")).await;
-        let mut cleanup = PidCleanup {
-            process_group: parent,
-            pids: vec![parent, child],
-            armed: true,
-        };
-        for pid in [parent, child] {
-            assert!(
-                wait_until_not_running(pid).await,
-                "{pid} survived the timeout of `{command}`"
-            );
-        }
-        cleanup.disarm();
+        timeout_kills_parent_and_child(command).await;
     }
+}
+
+/// macOS says less about a set-user-id program, such as `top`, than about others.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bash_timeout_stops_a_set_user_id_program() {
+    let command = "set -m; top -l 0 -s 5 > /dev/null 2>&1 & \
+        echo $! > child; echo $$ > parent; wait";
+    timeout_kills_parent_and_child(command).await;
+
+    let command = "top -l 0 -s 1 -n 2 | tail -n 3";
+    time_out(&scratch_dir(), command, |rest| rest.lines().count() == 4).await;
+}
+
+/// `command` writes the ids of its shell and of the process that it starts to the
+/// files `parent` and `child`.
+#[cfg(unix)]
+async fn timeout_kills_parent_and_child(command: &str) {
+    let dir = scratch_dir();
+    let parent_file = dir.join("parent");
+    time_out(&dir, command, |_| parent_file.exists()).await;
+    let parent = wait_for_pid(&parent_file).await;
+    let child = wait_for_pid(&dir.join("child")).await;
+    let mut cleanup = PidCleanup {
+        process_group: parent,
+        pids: vec![parent, child],
+        armed: true,
+    };
+    for pid in [parent, child] {
+        assert!(
+            wait_until_not_running(pid).await,
+            "{pid} survived the timeout of `{command}`"
+        );
+    }
+    cleanup.disarm();
 }
 
 /// Dropping the BashTool future is the runtime's Halt boundary. The direct
@@ -1056,6 +1110,46 @@ async fn bash_says_how_to_stop_a_background_process() {
     cleanup.disarm();
 }
 
+/// Without a log, nobody can read what the process prints, so it is stopped. What
+/// the command did is still reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_keeps_the_result_when_a_background_process_gets_no_log() {
+    const NAME: &str = "bash_keeps_the_result_when_a_background_process_gets_no_log";
+    if std::env::temp_dir().exists() {
+        run_again(NAME, &std::env::temp_dir().join("ocean-test-missing"));
+        return;
+    }
+    let text = run_bash("echo built; echo warned >&2; sleep 60 & echo $!; exit 3").await;
+    let (output, note) = text
+        .split_once("\n[exit 3; a background process ")
+        .expect(&text);
+    let pid = output
+        .strip_prefix("built\n")
+        .and_then(|output| output.strip_suffix("\n[stderr]\nwarned\n"))
+        .expect(&text);
+    let reason = note.strip_prefix("was stopped: no log for its output: ");
+    assert!(reason.is_some_and(|reason| reason.len() > 1), "{text}");
+    assert!(wait_until_not_running(pid.parse().unwrap()).await);
+}
+
+/// Run a test of this file in a process of its own, because the temporary folder
+/// is one for a whole process.
+#[cfg(unix)]
+fn run_again(test: &str, temp: &std::path::Path) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env("TMPDIR", temp)
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+}
+
 /// What ends with the shell, or a moment later, was not left running.
 #[cfg(unix)]
 #[tokio::test]
@@ -1135,43 +1229,44 @@ async fn run_bash(command: &str) -> String {
     result.content[0].as_text().unwrap().to_owned()
 }
 
+/// What a result says after the exit code when a pipeline hid a failure. Bash
+/// before 5.2 does not tell Ocean about it.
+#[cfg(unix)]
+fn stages(codes: &str) -> String {
+    let is_new = r#"[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 52 ]"#;
+    let mut bash = std::process::Command::new("bash");
+    match bash.args(["-c", is_new]).status().unwrap().success() {
+        true => format!("; pipeline stages exited {codes}"),
+        false => String::new(),
+    }
+}
+
 /// `cargo test | tail` returns the exit code of `tail`.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_reports_every_stage_when_a_pipeline_hides_a_failure() {
-    for (command, expected) in [
+    for (command, output, exit, codes) in [
+        ("(echo boom; exit 101) | tail -n 5", "boom\n", 0, "101 0"),
+        ("false | false", "", 1, "1 1"),
+        ("cd / && echo a | grep b | cat", "", 0, "0 1 0"),
+        // `exit` runs `~/.bash_logout` first, which would hide the stages.
         (
-            "(echo boom; exit 101) | tail -n 5",
-            "boom\n\n[exit 0; pipeline stages exited 101 0]",
+            "HOME=/nosuch; nosuch 2>/dev/null | cat; exit 3",
+            "",
+            3,
+            "127 0",
         ),
-        ("false | false", "\n[exit 1; pipeline stages exited 1 1]"),
-        (
-            "cd / && echo a | grep b | cat",
-            "\n[exit 0; pipeline stages exited 0 1 0]",
-        ),
-        (
-            "nosuch 2>/dev/null | cat; exit 3",
-            "\n[exit 3; pipeline stages exited 127 0]",
-        ),
-        (
-            "set -o pipefail; false | true",
-            "\n[exit 1; pipeline stages exited 1 0]",
-        ),
+        ("set -o pipefail; false | true", "", 1, "1 0"),
         // No redirection may replace a file here, and a failure ends the shell.
-        (
-            "set -eC; false | true",
-            "\n[exit 0; pipeline stages exited 1 0]",
-        ),
-        (
-            "echo() { :; }; false | true",
-            "\n[exit 0; pipeline stages exited 1 0]",
-        ),
+        ("set -eC; false | true", "", 0, "1 0"),
+        ("echo() { :; }; false | true", "", 0, "1 0"),
     ] {
+        let expected = format!("{output}\n[exit {exit}{}]", stages(codes));
         assert_eq!(run_bash(command).await, expected, "{command}");
     }
 
     let dir = scratch_dir();
-    let exit = "0; pipeline stages exited 1 0";
+    let exit = format!("0{}", stages("1 0"));
     Background::start(&dir, "sleep 60 & false | true", exit).await;
     time_out(&dir, "(echo boom; exit 3) | cat; sleep 60", |rest| {
         rest == "\nboom\n"
@@ -1207,6 +1302,11 @@ async fn bash_runs_a_pipeline_like_any_shell() {
         "true || true; set -x; true",
         "false | true; exec echo last",
         "kill -9 $$ | true",
+        // Here the shell itself fails, which old versions forget in a trap.
+        "set -eu; true | true; echo \"$nope\"; echo on",
+        "set -e; true | true; . ./missing.env; echo on",
+        "true | true; : \"${nope:?}\"; echo on",
+        "true | true; exec nosuch",
     ] {
         let direct = std::process::Command::new("bash")
             .args(["-lc", command])
@@ -1222,6 +1322,11 @@ async fn bash_runs_a_pipeline_like_any_shell() {
         expected.push_str(&format!("\n[exit {code}]"));
         assert_eq!(run_bash(command).await, expected, "{command}");
     }
+
+    let strict = "set -euo pipefail; echo \"$nope\" | cat; echo on";
+    let text = run_bash(strict).await;
+    let stopped = text.starts_with("[stderr]\n") && !text.contains("\n[exit 0");
+    assert!(stopped, "{text}");
 
     // Only a syntax error shows it, because it quotes the whole first line. That
     // must stay short.
@@ -1242,17 +1347,7 @@ async fn bash_leaves_no_file_behind_after_a_pipeline() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join(FOLDER);
         std::fs::create_dir(&folder).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture"])
-            .env("TMPDIR", folder)
-            .output()
-            .unwrap();
-        let text = [output.stdout, output.stderr].concat();
-        let text = String::from_utf8_lossy(&text);
-        assert!(
-            output.status.success() && text.contains("1 passed"),
-            "{text}"
-        );
+        run_again(NAME, &folder);
         return;
     }
     let is_empty = || std::fs::read_dir(&temp).unwrap().next().is_none();
@@ -1262,10 +1357,8 @@ async fn bash_leaves_no_file_behind_after_a_pipeline() {
     let text = run_bash(&format!("{command} | cat; false | true")).await;
     let expected = format!("{}/ocean-stages-", temp.display());
     assert!(text.starts_with(&expected), "{text}");
-    assert!(
-        text.ends_with("\n[exit 0; pipeline stages exited 1 0]"),
-        "{text}"
-    );
+    let end = format!("\n[exit 0{}]", stages("1 0"));
+    assert!(text.ends_with(&end), "{text}");
     assert!(is_empty(), "after its end");
 
     let expected = format!("\n{expected}");

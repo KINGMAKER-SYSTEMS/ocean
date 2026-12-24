@@ -871,7 +871,7 @@ fn a_refusal_turns_the_result_into_an_error() {
                 .await
                 .unwrap_err();
             assert!(error.starts_with("ocean: refused: "), "{error}");
-            let output = "\n\ncommand timed out after 4000ms\nbefore\n";
+            let output = "\n\ncommand timed out after 4000ms\nbefore\n\n[timed out after 4000ms]";
             assert!(error.ends_with(output), "{error}");
 
             // Without a refusal, the result is what it always was.
@@ -1137,9 +1137,13 @@ fn a_pipeline_that_hides_a_failure_reports_it() {
     in_sample_home(
         "a_pipeline_that_hides_a_failure_reports_it",
         |bed| async move {
+            // Bash before 5.2 does not tell Ocean about the stages.
+            let version = "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))";
+            let version = bed.bash(version).await.unwrap();
+            let is_old = version.lines().next().unwrap().parse::<u32>().unwrap() < 502;
             let text = bed.bash("rm missing | cat").await.unwrap();
             let end = "\n[exit 0; pipeline stages exited 1 0]";
-            assert!(text.ends_with(end), "{text}");
+            assert!(is_old || text.ends_with(end), "{text}");
         },
     );
 }

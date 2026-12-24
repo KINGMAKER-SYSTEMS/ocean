@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 
 use ocean_protocol::{Content, Message, ToolResultMessage};
 
-use crate::tools::bash::{STILL_RUNNING, TIMED_OUT};
+use crate::tools::bash::{BACKGROUND, TIMED_OUT};
 
 pub(crate) const NOTE_AFTER: u32 = 3;
 pub(crate) const SYNTHESIZE_AFTER: u32 = 6;
@@ -87,7 +87,8 @@ fn round_all_errors(messages: &[Message]) -> bool {
 /// The part of a result that counts. Of a timed-out bash command that is the
 /// text up to the end of the timeout sentence: the output after it can hold a
 /// time or a new artifact id although nothing else changed. With a background
-/// process, it is the text up to the note that names its process group and log.
+/// process, it is the text up to the note on it, which names its process group
+/// and log.
 fn compared<'a>(result: &ToolResultMessage, text: &'a str) -> &'a str {
     if result.tool_name != "bash" {
         return text;
@@ -98,7 +99,7 @@ fn compared<'a>(result: &ToolResultMessage, text: &'a str) -> &'a str {
     };
     let in_background = || {
         let trailer = text.rfind("\n[exit ")?;
-        Some(trailer + text[trailer..].find(STILL_RUNNING)?)
+        Some(trailer + text[trailer..].find(BACKGROUND)?)
     };
     let end = timed_out().or_else(in_background);
     &text[..end.unwrap_or(text.len())]
@@ -231,7 +232,7 @@ mod tests {
     fn a_new_background_process_does_not_reset() {
         let mut guard = RepeatGuard::default();
         let mut started = |printed: &str, group: u32| {
-            let note = format!("{STILL_RUNNING}; stop it with: kill -- -{group}");
+            let note = format!("{BACKGROUND} is still running; stop it with: kill -- -{group}");
             let text = format!("{printed}\n[exit 0{note}; any further output goes to /{group}]");
             let mut round = round(json!({"command": "server &"}), &text);
             set_last_result(&mut round, |r| r.tool_name = "bash".into());

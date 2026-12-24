@@ -1002,10 +1002,16 @@ async fn bash_shows_both_ends_of_a_long_failed_output() {
     assert!(body(&binary).contains("[stdout: bytes 0..10000 of 40001; "));
 }
 
-/// It does so too when the exit code hides the failure.
+/// It does so too when the exit code hides the failure, which only bash 5.2 or
+/// later tells Ocean.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_shows_both_ends_of_a_long_output_with_a_hidden_failure() {
+    let is_old = r#"[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 52 ]"#;
+    let mut version = std::process::Command::new("bash");
+    if version.args(["-c", is_old]).status().unwrap().success() {
+        return;
+    }
     let state = tempfile::tempdir().unwrap();
     let registry = durable_registry(state.path(), "");
     let bash = tool_named(&registry, &spill_ctx("bash-hidden"), "bash").await;
@@ -1053,6 +1059,7 @@ async fn bash_shows_both_ends_of_a_long_timed_out_output() {
         )));
         assert!(shown.contains(&long_output(1033..=1250)));
         assert!(!error.contains("[exit "), "{rest}");
+        assert!(error.ends_with(&format!("]\n[timed out after {limit}ms]")));
         assert!(error.len() < SPILL_THRESHOLD_BYTES);
         let id = rest.split(';').next().unwrap();
         let mut exact = long_output(1..=1250).into_bytes();

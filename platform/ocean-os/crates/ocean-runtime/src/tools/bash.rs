@@ -11,6 +11,7 @@ use futures::future::maybe_done;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
@@ -46,7 +47,7 @@ const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
 
 /// How the note on a background process starts, after the exit code.
-pub(crate) const STILL_RUNNING: &str = "; a background process is still running";
+pub(crate) const BACKGROUND: &str = "; a background process";
 
 /// Programs that end by themselves when their input does, and may only then
 /// print.
@@ -326,12 +327,13 @@ impl ProcessTreeGuard {
     /// leader must not be reaped yet, so that its id is still this command's.
     async fn stop(&self, output: impl Future<Output = ()>) {
         #[cfg(not(unix))]
-        let _ = output;
+        drop(output);
         #[cfg(unix)]
         let _ = timeout(FILTER_LIMIT, async {
             let filters = async {
                 let mut pause = Duration::from_millis(10);
-                while self.kill_once(true) {
+                let mut spared = Vec::new();
+                while self.kill_once(Some(&mut spared)) {
                     sleep(pause).await;
                     pause *= 2;
                 }
@@ -352,30 +354,39 @@ impl ProcessTreeGuard {
         #[cfg(unix)]
         for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
             std::thread::sleep(Duration::from_millis(pause));
-            if !self.kill_once(false) {
+            if !self.kill_once(None) {
                 break;
             }
         }
     }
 
-    /// Kill the processes that the command has at this moment, except pipe
-    /// filters if `spare_filters`. Returns whether there were any. If so, look
-    /// again: a process can start another one until it has really ended.
+    /// Kill the processes that the command has at this moment. Returns whether
+    /// there were any. If so, look again: a process can start another one until it
+    /// has really ended.
+    ///
+    /// With a list of `spared` processes, pipe filters are added to it and live.
+    /// A filter stays one: when its input has ended, GNU awk opens another.
     ///
     /// This must be SIGKILL, and a parent comes before its children: a shell that
     /// outlives its child, or that handles a signal, goes on with the next
     /// command. So does `awk` with `system`, so a filter that has a child is no
     /// filter.
     #[cfg(unix)]
-    fn kill_once(&self, spare_filters: bool) -> bool {
+    fn kill_once(&self, spared: Option<&mut Vec<i32>>) -> bool {
         let Some(leader) = self.leader else {
             return false;
         };
         let members = members(leader);
+        let spared = spared.map(|spared| {
+            let filters = members.iter().filter(|member| member.filter);
+            spared.extend(filters.map(|member| member.pid));
+            spared.as_slice()
+        });
+        let spared = spared.unwrap_or_default();
         let has_child = |pid| members.iter().any(|member| member.parent == pid);
         let mut targets: Vec<i32> = members
             .iter()
-            .filter(|member| !(spare_filters && member.filter) || has_child(member.pid))
+            .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
             .map(|member| member.pid)
             .collect();
         if targets.len() == members.len() {
@@ -523,9 +534,10 @@ fn about(pid: i32) -> Option<Process> {
         (written == size).then(|| info.assume_init())
     }
 
+    // The system refuses the long form for a set-user-id program such as `top`.
     // SAFETY: this is the type for this kind.
-    let process: libc::proc_bsdinfo = unsafe { info(pid, libc::PROC_PIDTBSDINFO) }?;
-    let name = process.pbi_comm.iter().take_while(|byte| **byte != 0);
+    let process: libc::proc_bsdshortinfo = unsafe { info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+    let name = process.pbsi_comm.iter().take_while(|byte| **byte != 0);
     let name: String = name.map(|byte| char::from(*byte as u8)).collect();
     let reads_other = || {
         // SAFETY: this is the type for the first entry of this list.
@@ -536,7 +548,7 @@ fn about(pid: i32) -> Option<Process> {
     };
     Some(Process {
         pid,
-        parent: process.pbi_ppid as i32,
+        parent: process.pbsi_ppid as i32,
         filter: is_filter_name(&name) && !reads_other(),
     })
 }
@@ -605,18 +617,19 @@ impl BashTool {
     }
 }
 
-/// A bounded byte capture. EOF is distinct from an I/O failure, and
-/// counting continues after the retention quota has been exhausted.
+/// What a stream gave until its end, or until the command was over. Counting
+/// continues after the retention quota has been exhausted.
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
     total: usize,
-    eof: bool,
+    /// Whether reading ended with an error.
+    failed: bool,
 }
 
 impl Capture {
     fn complete(&self) -> bool {
-        self.eof && self.bytes.len() == self.total
+        !self.failed && self.bytes.len() == self.total
     }
 
     /// The whole stream, if it is complete and can be shown as text.
@@ -654,11 +667,11 @@ async fn drain(mut stream: impl AsyncRead + Unpin, cap: usize, capture: &Mutex<C
         let read = stream.read(&mut buf).await;
         let mut capture = lock(capture);
         match read {
-            Ok(0) => {
-                capture.eof = true;
+            Ok(0) => break,
+            Err(_) => {
+                capture.failed = true;
                 break;
             }
-            Err(_) => break,
             Ok(n) => {
                 capture.total = capture.total.saturating_add(n);
                 let take = n.min(cap - capture.bytes.len());
@@ -859,6 +872,10 @@ pub(super) fn shell_command(cmd: impl AsRef<OsStr>) -> Command {
 /// of `cmd` replaces this one. Options such as `set -e`, `-C` and `-x` neither
 /// make it fail nor show it. What comes before `cmd` is short and on the same
 /// line, because errors quote the first line and count lines.
+///
+/// Bash before 5.2 gets no trap. When the shell itself fails there, as `set -u`
+/// makes it do for an unset variable, a trap can turn its exit code into 0, and
+/// the script around a failed pipeline stage goes on.
 fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
     if !cfg!(unix) || !cmd.contains('|') {
         return None;
@@ -870,9 +887,11 @@ fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
         format!(r#"{{ builtin echo "${{PIPESTATUS[@]}}" >|{path}; }} >/dev/null 2>&1 || :"#);
     let action = shell_words::quote(&action);
     let mut command = shell_command(format!(r#"eval "$OCEAN_EXIT_TRAP"; {cmd}"#));
+    let is_old = r#"[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 52 ]"#;
+    let has_trap = r#"[ "$(trap -p EXIT)" ]"#;
     command.env(
         "OCEAN_EXIT_TRAP",
-        format!(r#"unset OCEAN_EXIT_TRAP; [ "$(trap -p EXIT)" ] || trap {action} EXIT"#),
+        format!("unset OCEAN_EXIT_TRAP; {is_old} || {has_trap} || trap {action} EXIT"),
     );
     Some((command, stages))
 }
@@ -1100,10 +1119,9 @@ impl BashTool {
             );
         }));
         let in_background = tokio::select! {
-            // The timer goes first. Tokio holds back even a timer once a task has
-            // done much in one go, and output without a pause could always do that.
+            // The output goes first: once it is complete, nothing has run out of
+            // time, even when a busy computer noticed both at the same moment.
             biased;
-            ended = process_tree.out_of_time(Duration::from_millis(timeout_ms)) => ended,
             status = async {
                 // Drain both pipes before reaping the session leader. A descendant
                 // can inherit a pipe and then leave the session; retaining the
@@ -1120,6 +1138,9 @@ impl BashTool {
                 let code = status.code().unwrap_or(-1);
                 return Ok(self.render(stdout, stderr, Some(code), &hidden()));
             }
+            // Otherwise Tokio holds back even a timer once a task has done much in
+            // one go, and output without a pause could always do that.
+            ended = unconstrained(process_tree.out_of_time(Duration::from_millis(timeout_ms))) => ended,
         };
 
         if in_background {
@@ -1127,22 +1148,23 @@ impl BashTool {
             // Let that run, as it would with its output in a file. Nothing here
             // awaits, so a halt stops either everything or nothing.
             drop(output);
-            // The result is complete with what was printed until now.
-            let [stdout, stderr] = captured().map(|capture| Capture {
-                eof: true,
-                ..capture
-            });
-            let log = read_in_background(stdout_pipe, stderr_pipe, [&stdout, &stderr]).map_err(
-                |error| format!("background process stopped: no log for its output: {error}"),
-            )?;
-            let stop = process_tree.stop_command();
-            let stop = stop.map_or(String::new(), |stop| format!("; stop it with: {stop}"));
+            let [stdout, stderr] = captured();
+            let left = match read_in_background(stdout_pipe, stderr_pipe, [&stdout, &stderr]) {
+                Ok(log) => {
+                    let stop = process_tree.stop_command();
+                    let stop = stop.map_or(String::new(), |stop| format!("; stop it with: {stop}"));
+                    let log = log.display();
+                    format!(" is still running{stop}; any further output goes to {log}")
+                }
+                Err(error) => {
+                    process_tree.kill();
+                    format!(" was stopped: no log for its output: {error}")
+                }
+            };
             let status = child.try_wait().map_err(|error| format!("wait: {error}"))?;
             process_tree.disarm();
             let code = status.and_then(|status| status.code()).unwrap_or(-1);
-            let log = log.display();
-            let hidden = hidden();
-            let note = format!("{hidden}{STILL_RUNNING}{stop}; any further output goes to {log}");
+            let note = format!("{}{BACKGROUND}{left}", hidden());
             return Ok(self.render(stdout, stderr, Some(code), &note));
         }
 
@@ -1163,7 +1185,9 @@ impl BashTool {
         let [stdout, stderr] = captured();
         if stdout.total > 0 || stderr.total > 0 {
             error.push('\n');
-            let result = self.render(stdout, stderr, None, "");
+            // Said again at the end, which is all that some clients show.
+            let note = format!("timed out after {reported_timeout_ms}ms");
+            let result = self.render(stdout, stderr, None, &note);
             error.extend(result.content.iter().filter_map(|part| part.as_text()));
         }
         Err(error)
@@ -1179,7 +1203,8 @@ impl BashTool {
         exit: Option<i32>,
         note: &str,
     ) -> AgentToolResult {
-        let trailer = exit.map_or(String::new(), |code| format!("\n[exit {code}{note}]"));
+        let exit_code = exit.map_or(String::new(), |code| format!("exit {code}"));
+        let trailer = format!("\n[{exit_code}{note}]");
         // Preserve the ordinary text envelope for small complete UTF-8
         // captures, so eligible argv output can still be minimized.
         let printed = stdout.total.saturating_add(stderr.total);
@@ -1259,7 +1284,7 @@ impl BashTool {
                 name,
                 shown,
                 tail,
-                capture.eof.then_some(capture.total),
+                (!capture.failed).then_some(capture.total),
                 complete,
                 id,
             ));
@@ -1328,7 +1353,7 @@ mod tests {
         let capped = read_capped(&b"abcdef"[..], 3).await;
         assert_eq!(capped.bytes, b"abc");
         assert_eq!(capped.total, 6);
-        assert!(capped.eof);
+        assert!(!capped.failed);
         assert!(!capped.complete());
 
         struct Broken;
@@ -1344,7 +1369,7 @@ mod tests {
         let failed = read_capped((&b"abc"[..]).chain(Broken), 10).await;
         assert_eq!(failed.bytes, b"abc");
         assert_eq!(failed.total, 3);
-        assert!(!failed.eof);
+        assert!(failed.failed);
         assert!(!failed.complete());
     }
 
@@ -1377,12 +1402,54 @@ mod tests {
             .await
             .unwrap();
         let text = result.content[0].as_text().unwrap();
-        let note = format!("now\n\n[exit 0{STILL_RUNNING}; stop it with: ");
+        let note = format!("now\n\n[exit 0{BACKGROUND} is still running; stop it with: ");
         let note = text.strip_prefix(&note).expect(text);
         let (stop, log) = note.split_once("; any further output goes to ").unwrap();
         let stopped = Command::new("sh").args(["-c", stop]).status().await;
         assert!(stopped.unwrap().success(), "{stop}");
         std::fs::remove_file(log.trim_end_matches(']')).unwrap();
+    }
+
+    /// The process ends in time here, but the thread is busy until its time is up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_that_has_ended_is_not_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let ended = dir.path().join("ended");
+        let mut command = Command::new("sh");
+        command.args(["-c", "(sleep 0.5; echo late; : > ended) & echo now"]);
+        command.current_dir(dir.path());
+        let tool = BashTool::new();
+        let call = tool.run_captured(command, None, None, 60_000, 60_000);
+        let busy = async {
+            sleep(Duration::from_millis(300)).await;
+            while !ended.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(BACKGROUND_AFTER);
+        };
+        let (result, ()) = tokio::join!(call, busy);
+        let result = result.unwrap();
+        assert_eq!(result.content[0].as_text(), Some("now\nlate\n\n[exit 0]"));
+    }
+
+    /// The thread is busy here from the first look at the shell until its limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_shell_is_noticed_at_its_limit() {
+        let mut command = Command::new("cat");
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        let mut tree = ProcessTreeGuard::new(child.id());
+        let busy = async {
+            drop(child.stdin.take());
+            while !tree.leader_has_ended() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (ended, ()) = tokio::join!(tree.out_of_time(Duration::from_millis(1)), busy);
+        tree.disarm();
+        assert!(ended);
+        assert!(child.wait().await.unwrap().success());
     }
 
     /// It can be there to stop what the login files started.
