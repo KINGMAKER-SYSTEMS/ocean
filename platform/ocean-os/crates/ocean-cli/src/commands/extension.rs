@@ -1,4 +1,4 @@
-//! `ocean-rs extension`: local subprocess tool plugin authoring, plus reads of
+//! `ocean extension`: local subprocess tool plugin authoring, plus reads of
 //! daemon-owned extension state. This file only sends GET requests; it never
 //! touches the daemon's extension files.
 
@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Subcommand;
 
-use crate::{extension_author, urlencoding};
+use crate::{urlencoding, Daemon};
+
+mod author;
 
 /// Attempts while the daemon answers that a writer holds the registry.
 const BUSY_READ_ATTEMPTS: u32 = 5;
@@ -17,7 +19,7 @@ const BUSY_READ_DELAY: Duration = Duration::from_millis(300);
 /// Tool plugin authoring (`plugin.toml`) and read-only extension state
 /// (`ocean-extension.toml` packages).
 #[derive(Debug, Subcommand)]
-pub(crate) enum ExtensionCmd {
+pub enum ExtensionCmd {
     /// Scaffold a stdio tool plugin in a new directory without running a build.
     ///
     /// This writes a `plugin.toml` tool plugin. An installable extension
@@ -58,14 +60,10 @@ pub(crate) enum ExtensionCmd {
     Status { id: String },
 }
 
-pub(crate) async fn run(
-    client: &reqwest::Client,
-    base: &str,
-    command: ExtensionCmd,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(daemon: &Daemon<'_>, command: ExtensionCmd) -> anyhow::Result<()> {
     let (path, project_id) = match command {
-        ExtensionCmd::Init { name, path } => return extension_author::init(&name, path),
-        ExtensionCmd::Validate { path } => return extension_author::validate(&path),
+        ExtensionCmd::Init { name, path } => return author::init(&name, path),
+        ExtensionCmd::Validate { path } => return author::validate(&path),
         ExtensionCmd::List { project_id } => (String::new(), project_id),
         ExtensionCmd::Inspect { id, project_id } => {
             (format!("/{}/inspect", urlencoding(&id)), project_id)
@@ -75,12 +73,12 @@ pub(crate) async fn run(
         }
         ExtensionCmd::Status { id } => (format!("/{}/status", urlencoding(&id)), None),
     };
-    let mut url = format!("{base}/v1/extensions{path}");
+    let mut url = format!("{}/v1/extensions{path}", daemon.base);
     if let Some(project_id) = project_id {
         url.push_str("?project_id=");
         url.push_str(&project_id.to_string());
     }
-    let (status, body) = read(client, &url).await?;
+    let (status, body) = read(&daemon.client, &url).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
     check_response(status, &body)
 }
@@ -122,6 +120,38 @@ fn check_response(status: reqwest::StatusCode, body: &serde_json::Value) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        subcmd: ExtensionCmd,
+    }
+
+    #[test]
+    fn read_commands_parse_without_local_state_access() {
+        let project_id = uuid::Uuid::new_v4();
+        let args = [
+            "extension",
+            "inspect",
+            "example.phase-one",
+            "--project-id",
+            &project_id.to_string(),
+        ];
+        let inspect = Cli::try_parse_from(args).expect("inspect command parses");
+        assert!(matches!(
+            inspect.subcmd,
+            ExtensionCmd::Inspect { id, project_id: Some(parsed) }
+                if id == "example.phase-one" && parsed == project_id
+        ));
+
+        let doctor = Cli::try_parse_from(["extension", "doctor", "example.phase-one"])
+            .expect("doctor command parses");
+        assert!(matches!(
+            doctor.subcmd,
+            ExtensionCmd::Doctor { id, project_id: None } if id == "example.phase-one"
+        ));
+    }
 
     #[test]
     fn extension_response_exit_semantics_fail_on_http_or_doctor_error() {
