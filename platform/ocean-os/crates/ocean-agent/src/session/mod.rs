@@ -2,10 +2,13 @@ use super::*;
 use ocean_core::{ContextBreakdown, SessionGoal, SessionId};
 use std::io::{Read, Write};
 
+mod edits;
 mod goal;
 mod index;
 mod search;
 mod window;
+pub(crate) use edits::EditRecord;
+pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub(crate) use window::session_window;
@@ -134,6 +137,13 @@ pub struct Session {
     /// here, so it holds no goal. See [`Session::settle_room_use`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) room_session: bool,
+    /// Older rows are gone from `messages`: dropped at the row limit, or
+    /// replaced by a compaction without checkpoint history.
+    #[serde(default)]
+    pub(crate) rows_dropped: bool,
+    /// The files its edit tools wrote, whatever becomes of the rows.
+    #[serde(default)]
+    pub(crate) edits: EditRecord,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -194,6 +204,25 @@ struct SessionWire {
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+    #[serde(default)]
+    rows_dropped: bool,
+    #[serde(default, deserialize_with = "read_stored")]
+    edits: Option<EditRecord>,
+}
+
+impl SessionWire {
+    /// What `rows_dropped` would say in a session stored without it.
+    fn lost_rows(&self) -> bool {
+        match self.messages.first() {
+            None => false,
+            Some(Message::User { content, .. }) => {
+                content.first().and_then(Content::as_text) == Some(COMPACTED_NOTICE)
+                    || self.context_history.is_none()
+                        && self.messages.len() >= crate::MAX_SESSION_MESSAGES
+            }
+            Some(_) => true,
+        }
+    }
 }
 
 /// Read an optional field. One this daemon cannot read, such as a goal status
@@ -226,6 +255,16 @@ impl From<SessionWire> for Session {
             }
             None => None,
         };
+        // `edits` came with `rows_dropped`, and both are always written.
+        let rows_dropped = match raw.edits {
+            Some(_) => raw.rows_dropped,
+            None => raw.lost_rows(),
+        };
+        let edits = raw.edits.unwrap_or_else(|| {
+            let cwd = raw.cwd.as_ref().or(raw.workspace_root.as_ref());
+            let cwd = cwd.map(Path::new).unwrap_or(Path::new(""));
+            EditRecord::of_rows(&raw.messages, cwd, rows_dropped)
+        });
         let mut session = Self {
             id: raw.id,
             created_ms: raw.created_ms,
@@ -256,6 +295,8 @@ impl From<SessionWire> for Session {
             goal: raw.goal,
             goal_in_context: raw.goal_in_context,
             room_session: raw.room_session,
+            rows_dropped,
+            edits,
         };
         session.settle_room_use();
         session
@@ -321,6 +362,8 @@ impl Session {
             goal: None,
             goal_in_context: false,
             room_session: false,
+            rows_dropped: false,
+            edits: EditRecord::default(),
         }
     }
 
@@ -1698,6 +1741,8 @@ mod history_search_tests {
             goal: None,
             goal_in_context: false,
             room_session: false,
+            rows_dropped: false,
+            edits: EditRecord::default(),
         }
     }
 

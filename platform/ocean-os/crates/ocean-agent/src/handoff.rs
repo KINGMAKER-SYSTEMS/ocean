@@ -13,7 +13,7 @@ use ocean_context::{
     TreeSitterResolver, Velocity, WORKTREE,
 };
 use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
-use ocean_protocol::Message;
+use ocean_protocol::{Content, Message};
 
 use crate::session::{self, Session, COMPACTED_NOTICE};
 
@@ -61,13 +61,13 @@ pub(crate) fn write(
         .map(Path::new)
         .filter(|root| root.is_dir())
         .ok_or(HandoffError::NoFolder)?;
-    let requests = requests(&session.messages);
+    let requests = requests(session);
     if requests.is_empty() {
         return Err(HandoffError::NothingAsked.into());
     }
 
     let active = session.active_messages();
-    let (summary, recent) = split_summary(&active);
+    let (summary, recent) = split_summary(session, &active);
     // Paths from the root are shorter, and only those can be checked again.
     let answer = recent
         .iter()
@@ -227,9 +227,11 @@ fn text(message: &Message) -> String {
 }
 
 /// The summary that stands for compacted messages, and the messages after it.
-fn split_summary(active: &[Message]) -> (String, &[Message]) {
+fn split_summary<'a>(session: &Session, active: &'a [Message]) -> (String, &'a [Message]) {
+    let history = session.context_history.as_ref();
+    let compacted = history.is_some_and(|history| history.is_compacted());
     match active {
-        [summary @ Message::Assistant(_), recent @ ..] => (text(summary), recent),
+        [summary @ Message::Assistant(_), recent @ ..] if compacted => (text(summary), recent),
         [notice, summary @ Message::Assistant(_), recent @ ..]
             if text(notice) == COMPACTED_NOTICE =>
         {
@@ -241,15 +243,29 @@ fn split_summary(active: &[Message]) -> (String, &[Message]) {
 
 /// The user's requests, word for word: the first, and as many of the newest as
 /// fit.
-fn requests(messages: &[Message]) -> String {
-    let asked: Vec<String> = messages
+fn requests(session: &Session) -> String {
+    let mut rows: Vec<_> = session
+        .messages
         .iter()
         .filter(|message| matches!(message, Message::User { .. }))
-        .map(text)
-        .filter(|text| text != COMPACTED_NOTICE)
-        .map(|text| {
+        .map(session::transcript_entry)
+        .filter(|row| row.text != COMPACTED_NOTICE)
+        .collect();
+    let turn = session.durable_turn.as_ref();
+    if let Some(turn) = turn.filter(|turn| turn.accepted_user_boundary.is_none()) {
+        // Its request is not among the rows, or no longer.
+        let request = session::transcript_entry(&Message::User {
+            content: vec![Content::text(&turn.prompt)],
+            timestamp: turn.started_ms,
+        });
+        let place = rows.partition_point(|row| row.timestamp_ms < request.timestamp_ms);
+        rows.insert(place, request);
+    }
+    let asked: Vec<String> = rows
+        .iter()
+        .map(|row| {
             clip(
-                session::strip_continuation_preamble(&text),
+                session::strip_continuation_preamble(&row.text),
                 MAX_REQUEST_BYTES,
             )
         })
@@ -269,7 +285,12 @@ fn requests(messages: &[Message]) -> String {
         })
         .count();
     let (left_out, newest) = later.split_at(later.len() - newest);
-    let mut parts = vec![first.clone()];
+    let mut parts = Vec::new();
+    if session.rows_dropped {
+        let gap = "(Older messages are no longer stored, so earlier requests may be missing.)";
+        parts.push(gap.to_string());
+    }
+    parts.push(first.clone());
     if !left_out.is_empty() {
         parts.push(format!("({} more, left out here)", left_out.len()));
     }
@@ -300,7 +321,7 @@ fn changed_files(changes: &SessionDiff) -> String {
     if !others.is_empty() {
         let _ = write!(
             out,
-            "\nNot by its edit tools, but since it started:\n\n{}",
+            "\nChanged since it started, but not among its recorded edits:\n\n{}",
             file_list(&others)
         );
     }

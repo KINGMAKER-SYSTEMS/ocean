@@ -97,6 +97,11 @@ impl ContextHistory {
         self.compaction = Some(Compaction { elided, summary });
     }
 
+    /// Whether a summary stands for the first rows of the projected history.
+    pub fn is_compacted(&self) -> bool {
+        self.compaction.is_some()
+    }
+
     pub fn project(&self, messages: &[Message]) -> Vec<Message> {
         self.project_with(messages, |index| messages[index].clone())
             .messages

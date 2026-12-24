@@ -188,7 +188,7 @@ fn changes_list_the_files_before_their_patches() {
             " M +12 -3  src/lib.rs",
             " M         b.rs  was a.rs  a binary file",
             "",
-            " Not by its edit tools, but since it started:",
+            " Changed since it started, but not among its recorded edits:",
             " M +4   Cargo.lock",
             "",
             " src/lib.rs",

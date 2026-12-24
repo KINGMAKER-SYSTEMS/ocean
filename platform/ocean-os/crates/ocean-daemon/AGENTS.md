@@ -810,9 +810,11 @@ target.
   A refused handover is a 403 for a room session and a 409 otherwise.
 - `session_diff.rs` compares a session's folder with the commit the session
   started at, or with the one that commit shares with `HEAD` once the session has
-  moved to another branch. The session record says which files its edit tools
-  wrote; of the others, those last written before the session are left out and
-  counted. Where Git cannot compare, the recorded edits are shown. It only reads:
+  moved to another branch. The session record (`AgentRuntime::session_work`) says
+  which files its edit tools wrote, also when the messages with those edits are
+  gone; of the others, those last written before the session are left out and
+  counted. Where Git cannot compare, the edits that are still stored are shown,
+  with the number of those that are not. It only reads:
   Git runs without optional locks, external diffs, text conversion or a file
   monitor, for at most ten seconds in all. A file whose name may hold credentials
   is listed without its content, and whatever a size limit leaves out is said in

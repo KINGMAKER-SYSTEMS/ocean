@@ -35,7 +35,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    Session as StoredSession, SessionGoalError, SessionWindow, TitleSource, SESSION_GOAL_MAX_BYTES,
+    FileEdits, Session as StoredSession, SessionGoalError, SessionWindow, SessionWork, TitleSource,
+    SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -2517,6 +2518,12 @@ impl AgentRuntime {
             .map(|session| session.map(|session| session::session_window(session, window)))
     }
 
+    /// What a session did to its folder, as far as its record tells.
+    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| SessionWork::of(&session)))
+    }
+
     /// Read the persisted model/provider and explicit-pin provenance in one
     /// load so config projection and turn selection share the same authority.
     pub fn session_model_config_optional(
@@ -3339,6 +3346,7 @@ impl AgentRuntime {
                 ..split,
                 [Message::user_text(session::COMPACTED_NOTICE), summary],
             );
+            updated.rows_dropped = true;
         }
         if let Some(mut record) = updated.context.take() {
             let mut history = updated.active_messages();
@@ -3899,6 +3907,7 @@ impl AgentRuntime {
                 saved
             }
         });
+        let rows_dropped = session.rows_dropped;
         // Keep the checkpoint in uncapped coordinates while streaming; each
         // save projects it into the retained suffix, including orphan removal.
         let accepted_user_boundary = session.durable_turn.as_mut().map(|turn| {
@@ -4427,11 +4436,13 @@ impl AgentRuntime {
                         }
                         if let Some(prefix) = capped_messages.take() {
                             session.messages = prefix;
+                            session.rows_dropped = rows_dropped;
                             if let Some(turn) = session.durable_turn.as_mut() {
                                 turn.accepted_user_boundary = accepted_user_boundary;
                             }
                         }
                     }
+                    session.edits.add(&messages, Path::new(&req.cwd));
                     if let Some(capped) = &mut capped_messages {
                         capped.extend(messages);
                         replace_capped_session_history(
@@ -6972,6 +6983,7 @@ fn replace_capped_session_history(
     let original_len = messages.len();
     session.messages = cap_session_history(messages);
     let dropped = original_len - session.messages.len();
+    session.rows_dropped |= dropped > 0;
     if let Some(turn) = session.durable_turn.as_mut() {
         turn.accepted_user_boundary = accepted_user_boundary
             .and_then(|boundary| boundary.checked_sub(dropped))

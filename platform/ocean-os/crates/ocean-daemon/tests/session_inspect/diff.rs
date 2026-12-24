@@ -1,9 +1,6 @@
 //! What a session changed, against real Git repositories in temporary folders.
 
 use super::*;
-use crate::tests::detail_fixture;
-use ocean_core::SessionRunState;
-use serde_json::json;
 use std::{fs, process::Command};
 
 fn git(folder: &Path, args: &[&str]) -> String {
@@ -22,16 +19,18 @@ fn git(folder: &Path, args: &[&str]) -> String {
 struct Fixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
-    session: SessionDetail,
+    session: SessionWork,
 }
 
 impl Fixture {
     fn folder() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let mut session = detail_fixture(SessionRunState::Completed);
-        session.cwd = Some(root.display().to_string());
-        session.created_ms = chrono::Utc::now().timestamp_millis() - 60_000;
+        let session = SessionWork {
+            folder: Some(root.clone()),
+            created_ms: chrono::Utc::now().timestamp_millis() - 60_000,
+            ..SessionWork::default()
+        };
         Self {
             _dir: dir,
             root,
@@ -48,7 +47,7 @@ impl Fixture {
             fixture.write(name, text);
         }
         fixture.commit();
-        fixture.session.git_commit = Some(fixture.head()[..7].into());
+        fixture.session.start_commit = Some(fixture.head()[..7].into());
         fixture
     }
 
@@ -67,36 +66,28 @@ impl Fixture {
         fs::write(path, text).unwrap();
     }
 
-    fn record(&mut self, tool: &str, arguments: Value, is_error: bool, text: &str) {
-        let row = |kind: &str| SessionToolContext {
-            kind: kind.into(),
-            tool_call_id: "call".into(),
-            tool_name: tool.into(),
-            arguments: None,
-            is_error: None,
-            text: String::new(),
-        };
-        self.session.tool_context.extend([
-            SessionToolContext {
-                arguments: Some(arguments),
-                ..row("call")
-            },
-            SessionToolContext {
-                is_error: Some(is_error),
-                text: text.into(),
-                ..row("result")
-            },
-        ]);
+    fn edits(&mut self, name: &str) -> &mut FileEdits {
+        self.session.edits.entry(self.root.join(name)).or_default()
+    }
+
+    /// An edit tool's change to a file, as the record keeps it.
+    fn record(&mut self, name: &str, lines: &str) {
+        let edits = self.edits(name);
+        edits.count += 1;
+        edits.stored.push(lines.into());
     }
 
     /// The session's `write` tool.
     fn tool_write(&mut self, name: &str, text: &str) {
         self.write(name, text);
-        self.record("write", json!({"path": name, "content": text}), false, "");
+        self.record(name, &rows('+', text));
     }
 
     async fn diff(&self) -> SessionDiff {
-        Work::of(&self.session).expect("a folder").diff(true).await
+        Work::of(self.session.clone())
+            .expect("a folder")
+            .diff(true)
+            .await
     }
 }
 
@@ -166,7 +157,7 @@ async fn the_sessions_own_files_come_first_with_their_diffs() {
         ["Left out: 1 other changed file, last written before this session."]
     );
 
-    let list = Work::of(&fixture.session).unwrap().diff(false).await;
+    let list = Work::of(fixture.session.clone()).unwrap().diff(false).await;
     assert_eq!(list.files.len(), 3);
     assert_eq!(list.files[0].lines, counts(1, 1));
     assert_eq!(list.files[0].patch, "", "the handover asks for no diffs");
@@ -252,10 +243,7 @@ async fn a_file_git_does_not_compare_shows_each_edit() {
     let mut fixture = Fixture::repository(&[(".gitignore", "build/\n")]);
     fixture.tool_write("build/out.txt", "one\ntwo\n");
     fixture.write("build/out.txt", "one\nTWO\n");
-    let replace = json!({"path": "build/out.txt", "old_string": "two", "new_string": "TWO"});
-    fixture.record("edit", replace, false, "");
-    let refused = json!({"path": "build/out.txt", "old_string": "no", "new_string": "yes"});
-    fixture.record("edit", refused, true, "old_string not found");
+    fixture.record("build/out.txt", "-two\n+TWO\n");
     fixture.tool_write(outside.to_str().unwrap(), "outside\n");
     fixture.tool_write("build/gone.txt", "gone\n");
     fs::remove_file(fixture.root.join("build/gone.txt")).unwrap();
@@ -287,9 +275,8 @@ async fn a_folder_without_git_lists_the_recorded_edits() {
     assert_eq!(diff.files.len(), 1);
     assert_eq!(diff.files[0].patch, "@@ edit 1 of 1 @@\n+plan\n");
 
-    fixture.session.cwd = None;
-    fixture.session.workspace_root = None;
-    assert!(Work::of(&fixture.session).is_none());
+    fixture.session.folder = None;
+    assert!(Work::of(fixture.session).is_none());
 }
 
 /// The work on the other branch was there before the session moved to it.
@@ -299,7 +286,7 @@ async fn another_branch_is_compared_with_the_commit_both_share() {
     let shared = fixture.head();
     fixture.write("main.txt", "main\n");
     fixture.commit();
-    fixture.session.git_commit = Some(fixture.head());
+    fixture.session.start_commit = Some(fixture.head());
     git(&fixture.root, &["switch", "-q", "-c", "other", &shared]);
     fixture.tool_write("a.txt", "A\n");
     let diff = fixture.diff().await;
@@ -315,7 +302,7 @@ async fn another_branch_is_compared_with_the_commit_both_share() {
 
     // A start commit that is gone, or no commit at all, leaves the current one.
     for start in ["0123456789abcdef", "--output=x", ""] {
-        fixture.session.git_commit = Some(start.into());
+        fixture.session.start_commit = Some(start.into());
         let base = fixture.diff().await.base.expect("a base");
         assert_eq!((base.commit, base.session_start), (shared.clone(), false));
     }
@@ -370,62 +357,38 @@ async fn an_answer_keeps_its_size_whatever_changed() {
     assert_eq!(diff.notes, ["Only the first 300 of 301 files are listed."]);
 }
 
-#[test]
-fn every_edit_tool_is_read() {
-    let mut fixture = Fixture::folder();
-    fixture.record(
-        "hashline_edit",
-        json!({"patch": "[a.rs#1A2B]\nSWAP 2.=3:\n+new\n+\n[sub/b.rs#FFFF]\nDEL 4\n"}),
-        false,
-        "",
-    );
-    fixture.record("ast_edit", json!({"path": "c.rs"}), false, "{}");
-    fixture.record(
-        "ast_edit_apply",
-        json!({"preview_id": "x"}),
-        false,
-        r#"{"applied":true,"path":"d.rs","after_version":"v"}"#,
-    );
-    fixture.record("read", json!({"path": "e.rs"}), false, "text");
-    for first in ["renamed → new", "rename preview → old"] {
-        let renamed = format!(
-            "{first}\n{}/f.rs: 2 edit(s) applied\n",
-            fixture.root.display()
-        );
-        fixture.record("lsp", json!({"action": "rename"}), false, &renamed);
-    }
-    let edits = Work::of(&fixture.session).unwrap().edits;
-    let named: Vec<_> = edits
-        .iter()
-        .map(|(path, edits)| (name_in(&fixture.root, path), edits.concat()))
-        .collect();
-    let expected = [
-        ("a.rs", " SWAP 2.=3:\n+new\n+\n"),
-        ("d.rs", " rewritten by ast_edit\n"),
-        ("f.rs", " lsp rename, 2 edit(s) applied\n"),
-        ("sub/b.rs", " DEL 4\n"),
-    ];
-    assert_eq!(
-        named,
-        expected.map(|(name, edit)| (name.to_string(), edit.to_string()))
-    );
-}
+/// The record outlives the text of the edits.
+#[tokio::test]
+async fn an_edit_whose_text_is_gone_is_still_the_sessions() {
+    let mut fixture = Fixture::repository(&[(".gitignore", "build/\n")]);
+    fixture.write("own.txt", "own\n");
+    fixture.write("build/out.txt", "out\n");
+    fixture.write("other.txt", "other\n");
+    fixture.edits("own.txt").count = 1;
+    let edits = fixture.edits("build/out.txt");
+    edits.count = 3;
+    edits.stored = vec!["+out\n".into()];
 
-/// Some providers use a call id again, and a turn may stop before a result.
-#[test]
-fn a_result_belongs_to_the_oldest_open_call_with_its_id() {
-    let mut fixture = Fixture::folder();
-    for (name, is_error) in [("a.rs", false), ("b.rs", true), ("c.rs", false)] {
-        fixture.record("write", json!({"path": name, "content": ""}), is_error, "");
-    }
-    let rows = &mut fixture.session.tool_context;
-    // The three calls first, then their three results, then one more call.
-    rows.sort_by_key(|row| row.kind == "result");
-    rows.push(rows[0].clone());
-    let edits = Work::of(&fixture.session).unwrap().edits;
-    let named: Vec<_> = edits
+    let diff = fixture.diff().await;
+    let listed: Vec<_> = diff
+        .files
         .iter()
-        .map(|(path, edits)| (name_in(&fixture.root, path), edits.len()))
+        .map(|file| (file.path.as_str(), file.by_session, file.patch.as_str()))
         .collect();
-    assert_eq!(named, [("a.rs".to_string(), 1), ("c.rs".to_string(), 1)]);
+    assert_eq!(
+        listed,
+        [
+            ("build/out.txt", true, "@@ edit 3 of 3 @@\n+out\n"),
+            ("own.txt", true, "@@ -0,0 +1,1 @@\n+own\n"),
+            ("other.txt", false, "@@ -0,0 +1,1 @@\n+other\n"),
+        ]
+    );
+    assert_eq!(
+        diff.files[0].note.as_deref(),
+        Some("not compared by Git; 2 of 3 edits can no longer be shown")
+    );
+    assert_eq!(diff.notes, [""; 0], "the record has no gap");
+
+    fixture.session.edits_incomplete = true;
+    assert_eq!(fixture.diff().await.notes, [RECORD_GAP]);
 }

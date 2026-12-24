@@ -327,7 +327,7 @@ fn a_handover_holds_what_the_next_session_needs() {
         "## Next\n\nwrite the test first\n",
         "## Open tasks\n\n- add a test — Add test\n",
         "- src/retry.rs (changed, +3 -1)\n",
-        "Not by its edit tools, but since it started:\n\n- Cargo.lock (new)\n\n\
+        "Changed since it started, but not among its recorded edits:\n\n- Cargo.lock (new)\n\n\
          Left out: 2 older files.\n",
         "> Retry gives up too early.\n> It should wait longer.\n\n> Also log each try\n",
         "## Last answer\n\n`backoff` in src/retry.rs now doubles the wait.\n",
@@ -440,6 +440,128 @@ async fn a_compacted_session_hands_over_its_summary() {
     assert!(text.contains("## What the user asked for\n\n> go on\n"));
     assert!(!text.contains(session::COMPACTED_NOTICE));
     assert!(!text.contains("## Last answer"), "{text}");
+
+    // With checkpoint history the rows stay, and the summary is kept beside them.
+    let mut stored = session::load(&rt.config_dir, id).unwrap();
+    stored.messages = vec![
+        Message::user_text("start"),
+        Message::Assistant(scripted_assistant("An early answer.")),
+        Message::user_text("go on"),
+    ];
+    let mut history = ocean_runtime::context_checkpoint::ContextHistory::default();
+    history.compact(2, Message::Assistant(scripted_assistant("They started.")));
+    stored.context_history = Some(history);
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    assert!(text.contains("## Summary of the earlier part\n\nThey started.\n"));
+    assert!(text.contains("> start\n\n> go on\n"), "{text}");
+}
+
+fn handover(rt: &AgentRuntime, id: SessionId) -> String {
+    let written = rt.write_handoff(id, None, &SessionDiff::default());
+    std::fs::read_to_string(written.unwrap().unwrap().path).unwrap()
+}
+
+const ROWS_GONE: &str =
+    "(Older messages are no longer stored, so earlier requests may be missing.)";
+
+/// The row limit may leave an answer first, which summarises nothing.
+#[test]
+fn a_cut_history_is_not_taken_for_a_summary() {
+    let (rt, root, _guards) = workspace();
+    let id = seed(&rt, &root, vec![]);
+    let mut stored = session::load(&rt.config_dir, id).unwrap();
+    let rows = (0..301)
+        .map(|n| match n % 2 {
+            0 => Message::user_text(format!("request {n}")),
+            _ => Message::Assistant(scripted_assistant(&format!("answer {n}"))),
+        })
+        .collect();
+    replace_capped_session_history(&mut stored, rows, None);
+    assert!(matches!(stored.messages[0], Message::Assistant(_)));
+    // This turn ended before its request was among the rows.
+    let request = RequestId::new_v4();
+    AgentRuntime::mark_turn_started(
+        &mut stored,
+        request,
+        "and the docs",
+        None,
+        None,
+        false,
+        None,
+        None,
+    );
+    stored.durable_turn.as_mut().unwrap().started_ms += 1;
+    session::save(&rt.config_dir, &stored).unwrap();
+
+    let text = handover(&rt, id);
+    assert!(!text.contains("Summary of the earlier part"), "{text}");
+    let asked = format!("## What the user asked for\n\n{ROWS_GONE}\n\n> request 102\n");
+    assert!(text.contains(&asked), "{text}");
+    assert!(text.contains("> request 300\n\n> and the docs\n"), "{text}");
+    assert!(text.contains("## Last answer\n\nanswer 299\n"), "{text}");
+}
+
+#[tokio::test]
+async fn a_turn_past_the_row_limit_keeps_its_request_and_its_edits() {
+    let (mut rt, root, guards) = workspace();
+    let write = |path: String| {
+        let arguments = serde_json::json!({"path": path, "content": "text\n"});
+        answer(vec![call("c", "write", arguments)], Usage::default())
+    };
+    let mut answers = vec![write("early.txt".into())];
+    answers.extend((0..120).map(|n| write(format!("log/{n}.txt"))));
+    answers.extend([scripted_assistant("done"), scripted_assistant("one more")]);
+    rt.test_turn_provider = answering(guards[0].path(), answers).test_turn_provider;
+    let summary = vec![scripted_assistant("Files were written.")];
+    rt.test_compact_provider = answering(guards[0].path(), summary).test_turn_provider;
+
+    let id = SessionId::new_v4();
+    let ask = |prompt: &str, cwd: PathBuf| {
+        let mut req = prompt_req(prompt, Some(id));
+        req.request_id = Some(RequestId::new_v4());
+        req.cwd = cwd.display().to_string();
+        req.max_turns = Some(150);
+        rt.prompt(req, PromptControl::yolo(true))
+    };
+    let response = ask("write early.txt and the logs", root.join("src")).await;
+    assert!(response.ok, "{}", response.stderr);
+    let stored = session::load(&rt.config_dir, id).unwrap();
+    assert!(stored.messages.len() <= MAX_SESSION_MESSAGES);
+    let is_request = |row: &Message| matches!(row, Message::User { .. });
+    assert!(!stored.messages.iter().any(is_request));
+    let text = handover(&rt, id);
+    let asked = format!("{ROWS_GONE}\n\n> write early.txt and the logs\n");
+    assert!(text.contains(&asked), "{text}");
+    assert!(!text.contains("Summary of the earlier part"), "{text}");
+
+    // The record says what was written, and in which folder, whatever is left
+    // of the rows.
+    let edits_with_text = || {
+        let work = rt.session_work(id).unwrap().unwrap();
+        assert_eq!((work.edits.len(), work.edits_incomplete), (121, false));
+        let early = &work.edits[&root.join("src/early.txt")];
+        assert_eq!((early.count, early.stored.len()), (1, 0));
+        let with_text = work.edits.values().filter(|edits| !edits.stored.is_empty());
+        with_text.count()
+    };
+    assert!(edits_with_text() > 90);
+    let response = ask("go on", root.clone()).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert!(edits_with_text() > 90);
+
+    let compacted = rt.compact_session(id).await.unwrap();
+    assert!(compacted.ok, "{}", compacted.stderr);
+    assert!(edits_with_text() < 20);
+    let text = handover(&rt, id);
+    assert!(
+        text.contains(&format!("{ROWS_GONE}\n\n> go on\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains("## Summary of the earlier part\n\nFiles were written.\n"),
+        "{text}"
+    );
 }
 
 #[test]

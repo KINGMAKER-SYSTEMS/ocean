@@ -90,7 +90,7 @@ pub struct SessionDiff {
     pub base: Option<DiffBase>,
     /// The files this session's edit tools wrote, then the others.
     pub files: Vec<DiffFile>,
-    /// What the list leaves out, and why.
+    /// What the list leaves out or cannot tell, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -108,8 +108,9 @@ pub struct DiffFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
     pub change: FileChange,
-    /// Whether this session's edit tools wrote it. If not, a command it ran or
-    /// somebody else changed the file since the session started.
+    /// Whether the session's record says that its edit tools wrote it. If not,
+    /// a command it ran or somebody else changed the file since the session
+    /// started; `notes` says when the record itself has a gap.
     pub by_session: bool,
     /// Lines added and removed, where Git counted them.
     #[serde(default, skip_serializing_if = "Option::is_none")]

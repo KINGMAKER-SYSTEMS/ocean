@@ -65,8 +65,8 @@ pub(super) async fn diff(
 async fn changes(state: &AppState, id: SessionId, patches: bool) -> Result<SessionDiff, Answer> {
     let runtime = state.runtime.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let session = runtime.session_detail_optional(id)?;
-        anyhow::Ok(session.map(|session| Work::of(&session)))
+        let session = runtime.session_work(id)?;
+        anyhow::Ok(session.map(Work::of))
     });
     match read.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(Some(Some(work))) => Ok(work.diff(patches).await),

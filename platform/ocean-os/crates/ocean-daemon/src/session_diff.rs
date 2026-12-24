@@ -5,16 +5,14 @@
 //! What Git does not compare is shown as the recorded edits.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ocean_core::{
-    DiffBase, DiffFile, FileChange, LineCounts, SessionDetail, SessionDiff, SessionToolContext,
-};
-use serde_json::Value;
+use ocean_agent::{FileEdits, SessionWork};
+use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
 use tokio::time::{timeout_at, Instant};
 
 use crate::{filesystem::is_private_path, project_registry::bounded_git_output};
@@ -29,6 +27,9 @@ const PARALLEL_PATCHES: usize = 8;
 
 const PRIVATE: &str = "not shown, because a file of this name may hold credentials";
 const TOO_LARGE: &str = "too large to show";
+const RECORD_GAP: &str = "This session is older than Ocean's record of edits, and part of its \
+                          messages is gone: what its edit tools wrote back then may be \
+                          missing, or listed as not recorded.";
 const LEFT_OUT: &str = "left out, because the diff is too large or took too long";
 
 /// What the comparison needs of a session.
@@ -37,20 +38,20 @@ pub(super) struct Work {
     /// The commit its folder was at when it started.
     start: Option<String>,
     created: SystemTime,
-    /// Each file its edit tools wrote, with those edits as lines of a diff.
-    edits: BTreeMap<PathBuf, Vec<String>>,
+    /// Each file its edit tools wrote.
+    edits: BTreeMap<PathBuf, FileEdits>,
+    edits_incomplete: bool,
 }
 
 impl Work {
     /// `None` when the session has no folder.
-    pub(super) fn of(session: &SessionDetail) -> Option<Self> {
-        let folder = session.cwd.as_ref().or(session.workspace_root.as_ref())?;
-        let folder = settled(Path::new(folder));
+    pub(super) fn of(session: SessionWork) -> Option<Self> {
         Some(Self {
-            edits: recorded_edits(&session.tool_context, &folder),
-            folder,
-            start: session.git_commit.clone(),
+            folder: session.folder?,
+            start: session.start_commit,
             created: UNIX_EPOCH + Duration::from_millis(session.created_ms.max(0) as u64),
+            edits: session.edits,
+            edits_incomplete: session.edits_incomplete,
         })
     }
 
@@ -115,7 +116,7 @@ impl Work {
         mut files: Vec<DiffFile>,
         tracked: &HashSet<String>,
     ) -> SessionDiff {
-        let mut edited: BTreeMap<String, &Vec<String>> = self
+        let mut edited: BTreeMap<String, &FileEdits> = self
             .edits
             .iter()
             .map(|(path, edits)| (name_in(root, path), edits))
@@ -134,6 +135,9 @@ impl Work {
         files.sort_by(|a, b| (!a.by_session, &a.path).cmp(&(!b.by_session, &b.path)));
 
         let mut notes = Vec::new();
+        if self.edits_incomplete {
+            notes.push(RECORD_GAP.into());
+        }
         if files.len() > MAX_FILES {
             notes.push(format!(
                 "Only the first {MAX_FILES} of {} files are listed.",
@@ -217,82 +221,6 @@ fn name_in(root: &Path, path: &Path) -> String {
     }
 }
 
-/// `path` without symbolic links, as far as it exists.
-fn settled(path: &Path) -> PathBuf {
-    if let Ok(real) = path.canonicalize() {
-        return real;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(folder), Some(name)) => settled(folder).join(name),
-        _ => path.to_path_buf(),
-    }
-}
-
-fn recorded_edits(rows: &[SessionToolContext], folder: &Path) -> BTreeMap<PathBuf, Vec<String>> {
-    let mut unanswered: HashMap<&str, VecDeque<&SessionToolContext>> = HashMap::new();
-    let mut edits: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    for row in rows {
-        let calls = unanswered.entry(&row.tool_call_id).or_default();
-        if row.kind == "call" {
-            calls.push_back(row);
-        } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
-            for (path, lines) in written_by(call, &row.text) {
-                edits
-                    .entry(settled(&folder.join(path)))
-                    .or_default()
-                    .push(lines);
-            }
-        }
-    }
-    edits
-}
-
-/// The files a successful call wrote, each with the change as lines of a diff.
-fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
-    let argument = |name: &str| {
-        let value = call.arguments.as_ref().and_then(|args| args[name].as_str());
-        value.unwrap_or_default().to_string()
-    };
-    match call.tool_name.as_str() {
-        "write" => vec![(argument("path"), rows('+', &argument("content")))],
-        "edit" => vec![(
-            argument("path"),
-            rows('-', &argument("old_string")) + &rows('+', &argument("new_string")),
-        )],
-        "hashline_edit" => {
-            let mut files: Vec<(String, String)> = Vec::new();
-            for line in argument("patch").lines() {
-                let header = line.trim_end().strip_prefix('[').and_then(|line| {
-                    let (path, _hash) = line.strip_suffix(']')?.rsplit_once('#')?;
-                    Some(path.to_string())
-                });
-                if let Some(path) = header {
-                    files.push((path, String::new()));
-                } else if let Some((_, lines)) = files.last_mut() {
-                    let sigil = if line.starts_with('+') { "" } else { " " };
-                    lines.push_str(&format!("{sigil}{line}\n"));
-                }
-            }
-            files
-        }
-        // It applies a preview, so the call says nothing about the change.
-        "ast_edit_apply" => serde_json::from_str::<Value>(result)
-            .ok()
-            .and_then(|result| result["path"].as_str().map(str::to_string))
-            .map(|path| (path, " rewritten by ast_edit\n".to_string()))
-            .into_iter()
-            .collect(),
-        // A rename may touch files the call does not name.
-        "lsp" if result.starts_with("renamed ") => result
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.rsplit_once(": "))
-            .map(|(path, edits)| (path.to_string(), format!(" lsp rename, {edits}\n")))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn rows(sigil: char, text: &str) -> String {
     text.lines()
         .map(|line| format!("{sigil}{line}\n"))
@@ -300,21 +228,24 @@ fn rows(sigil: char, text: &str) -> String {
 }
 
 /// A file Git does not compare, as the session's edits describe it.
-fn recorded(name: &str, edits: &[String]) -> DiffFile {
+fn recorded(name: &str, edits: &FileEdits) -> DiffFile {
     let mut file = listed(name, FileChange::Modified);
     file.by_session = true;
-    for (n, edit) in edits.iter().enumerate() {
-        let header = format!("@@ edit {} of {} @@\n", n + 1, edits.len());
+    let count = edits.stored.len().max(edits.count as usize);
+    let gone = count - edits.stored.len();
+    for (n, edit) in edits.stored.iter().enumerate() {
+        let header = format!("@@ edit {} of {count} @@\n", gone + n + 1);
         file.patch.push_str(&header);
         file.patch.push_str(edit);
     }
-    let note = if file.patch.len() > MAX_PATCH_BYTES {
+    file.note = Some(if file.patch.len() > MAX_PATCH_BYTES {
         file.patch.clear();
-        TOO_LARGE
+        TOO_LARGE.into()
+    } else if gone > 0 {
+        format!("not compared by Git; {gone} of {count} edits can no longer be shown")
     } else {
-        "not compared by Git, so each edit is shown as it was made"
-    };
-    file.note = Some(note.into());
+        "not compared by Git, so each edit is shown as it was made".into()
+    });
     file
 }
 
@@ -364,7 +295,7 @@ const COMPARE: [&str; 7] = [
 impl Git {
     async fn open(folder: &Path, start: Option<&str>) -> Result<Self, String> {
         let root = line(run(folder, &["rev-parse", "--show-toplevel"]).await?);
-        let root = settled(Path::new(&root));
+        let root = PathBuf::from(&root).canonicalize().unwrap_or(root.into());
         // The session may have moved to another branch since: then the work of
         // that branch is not its own, and the commit both share is the base.
         let mut base = None;

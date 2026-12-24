@@ -437,7 +437,7 @@ impl Page {
         for (heading, group) in [
             ("", &files[..own]),
             (
-                "Not by its edit tools, but since it started:",
+                "Changed since it started, but not among its recorded edits:",
                 &files[own..],
             ),
         ] {

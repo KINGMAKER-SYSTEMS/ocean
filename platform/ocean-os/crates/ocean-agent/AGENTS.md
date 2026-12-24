@@ -275,14 +275,23 @@ transcripts by session id.
   read is dropped, never a failed load.
 - `system_prompt::rules_files` and the turn prompt read the instruction files
   through one function, so the list cannot differ from what a turn loads.
+- `Session.edits` (`src/session/edits.rs`) lists every file the session's edit
+  tools wrote, by its whole path. A checkpoint adds to it before the row limit
+  applies, so neither that limit nor a compaction can make an edit look like
+  somebody else's. `Session.rows_dropped` says that older rows are gone. A
+  session stored without the two gets both from the rows it has left, and
+  `/diff` then says that the record may have a gap.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal
-  and the changed files, each with a size limit. A room session is refused,
+  and the changed files, each with a size limit. A request whose row is gone is
+  taken from `durable_turn`, and only a real compaction counts as a summary of
+  the earlier part. A room session is refused,
   because a Room's words stay in the Room. Only claims that the files bear out
   when it is written are kept, so one that fails when it is opened says that the
   code has moved on. Verify
-  `cargo test --locked -p ocean-agent --lib session_inspect`.
+  `cargo test --locked -p ocean-agent --lib session_inspect` and
+  `cargo test --locked -p ocean-agent --lib session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The

@@ -1,0 +1,339 @@
+//! Which files a session's edit tools wrote.
+//!
+//! The rows that hold the edits are dropped or replaced as a session grows, so
+//! the record keeps the files by itself. The text of an edit is only in its row.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use super::*;
+
+/// How often the edit tools wrote each file, by its whole path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EditRecord {
+    files: BTreeMap<String, u32>,
+    /// Rows had been dropped before the record began, and their edits with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
+}
+
+impl EditRecord {
+    /// The record of a session stored without one.
+    pub(super) fn of_rows(rows: &[Message], cwd: &Path, incomplete: bool) -> Self {
+        let mut record = Self {
+            incomplete,
+            ..Self::default()
+        };
+        record.add(rows, cwd);
+        record
+    }
+
+    /// Adds the edits in `rows`, which were made in `cwd`.
+    pub(crate) fn add(&mut self, rows: &[Message], cwd: &Path) {
+        for (path, _) in edits_in(rows) {
+            let file = cwd.join(path).to_string_lossy().into_owned();
+            *self.files.entry(file).or_default() += 1;
+        }
+    }
+}
+
+/// What a comparison of a session's folder needs of the session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionWork {
+    pub folder: Option<PathBuf>,
+    /// The commit the folder was at when the session started.
+    pub start_commit: Option<String>,
+    pub created_ms: i64,
+    /// Each file its edit tools wrote.
+    pub edits: BTreeMap<PathBuf, FileEdits>,
+    /// Whether edits from before the record began may be missing.
+    pub edits_incomplete: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileEdits {
+    pub count: u32,
+    /// The newest of them as lines of a diff, as far as they are still stored.
+    pub stored: Vec<String>,
+}
+
+impl SessionWork {
+    pub(crate) fn of(session: &Session) -> Self {
+        let folder = session.cwd.as_ref().or(session.workspace_root.as_ref());
+        let folder = folder.map(|folder| settled(Path::new(folder)));
+        let mut edits: BTreeMap<PathBuf, FileEdits> = BTreeMap::new();
+        for (file, count) in &session.edits.files {
+            edits.entry(settled(Path::new(file))).or_default().count += count;
+        }
+        let cwd = folder.as_deref().unwrap_or(Path::new(""));
+        for (path, lines) in edits_in(&session.messages) {
+            let here = settled(&cwd.join(&path));
+            let file = if edits.contains_key(&here) {
+                Some(here)
+            } else {
+                // The session has moved to another folder since.
+                edits.keys().find(|file| file.ends_with(&path)).cloned()
+            };
+            if let Some(edits) = file.and_then(|file| edits.get_mut(&file)) {
+                edits.stored.push(lines);
+            }
+        }
+        Self {
+            folder,
+            start_commit: session.git_commit.clone(),
+            created_ms: session.created_ms,
+            edits,
+            edits_incomplete: session.edits.incomplete,
+        }
+    }
+}
+
+/// `path` without symbolic links, as far as it exists.
+fn settled(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => settled(folder).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The successful edits in `rows`: the file as the tool named it, and the change
+/// as lines of a diff.
+fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
+    let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
+    let mut edits = Vec::new();
+    for row in rows.iter().flat_map(tool_context_entries) {
+        let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
+        if row.kind == "call" {
+            calls.push_back(row);
+        } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
+            edits.extend(written_by(&call, &row.text));
+        }
+    }
+    edits
+}
+
+/// The files a successful call wrote, each with the change as lines of a diff.
+fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
+    let argument = |name: &str| {
+        let value = call.arguments.as_ref().and_then(|args| args[name].as_str());
+        value.unwrap_or_default().to_string()
+    };
+    match call.tool_name.as_str() {
+        "write" => vec![(argument("path"), signed('+', &argument("content")))],
+        "edit" => vec![(
+            argument("path"),
+            signed('-', &argument("old_string")) + &signed('+', &argument("new_string")),
+        )],
+        "hashline_edit" => {
+            let mut files: Vec<(String, String)> = Vec::new();
+            for line in argument("patch").lines() {
+                let header = line.trim_end().strip_prefix('[').and_then(|line| {
+                    let (path, _hash) = line.strip_suffix(']')?.rsplit_once('#')?;
+                    Some(path.to_string())
+                });
+                if let Some(path) = header {
+                    files.push((path, String::new()));
+                } else if let Some((_, lines)) = files.last_mut() {
+                    let sigil = if line.starts_with('+') { "" } else { " " };
+                    lines.push_str(&format!("{sigil}{line}\n"));
+                }
+            }
+            files
+        }
+        // It applies a preview, so the call says nothing about the change.
+        "ast_edit_apply" => serde_json::from_str::<Value>(result)
+            .ok()
+            .and_then(|result| result["path"].as_str().map(str::to_string))
+            .map(|path| (path, " rewritten by ast_edit\n".to_string()))
+            .into_iter()
+            .collect(),
+        // A rename may touch files the call does not name.
+        "lsp" if result.starts_with("renamed ") => result
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.rsplit_once(": "))
+            .map(|(path, edits)| (path.to_string(), format!(" lsp rename, {edits}\n")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn signed(sigil: char, text: &str) -> String {
+    text.lines()
+        .map(|line| format!("{sigil}{line}\n"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, tool: &str, arguments: Value) -> Message {
+        Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: id.into(),
+                name: tool.into(),
+                arguments,
+                thought_signature: None,
+            }],
+            api: "test".into(),
+            provider: "test".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 1,
+        })
+    }
+
+    fn result(id: &str, is_error: bool, text: &str) -> Message {
+        Message::ToolResult(ocean_protocol::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "tool".into(),
+            content: vec![Content::text(text)],
+            is_error,
+            timestamp: 1,
+        })
+    }
+
+    fn write(path: &str) -> [Message; 2] {
+        let arguments = json!({"path": path, "content": path});
+        [call("c", "write", arguments), result("c", false, "wrote")]
+    }
+
+    fn session(cwd: &Path) -> Session {
+        let mut session = Session::new(&Model::anthropic_claude_sonnet_4_6());
+        session.cwd = Some(cwd.display().to_string());
+        session
+    }
+
+    /// What a daemon without the record would have stored.
+    fn stored_before(session: &Session) -> Session {
+        let mut stored = serde_json::to_value(session).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert!(fields.remove("edits").is_some() && fields.remove("rows_dropped").is_some());
+        serde_json::from_value(stored).unwrap()
+    }
+
+    #[test]
+    fn every_edit_tool_is_read() {
+        let mut rows = Vec::new();
+        for (tool, arguments, text) in [
+            (
+                "hashline_edit",
+                json!({"patch": "[a.rs#1A2B]\nSWAP 2.=3:\n+new\n+\n[sub/b.rs#FFFF]\nDEL 4\n"}),
+                "",
+            ),
+            (
+                "edit",
+                json!({"path": "c.rs", "old_string": "a\nb", "new_string": "c"}),
+                "",
+            ),
+            ("ast_edit", json!({"path": "no.rs"}), "{}"),
+            (
+                "ast_edit_apply",
+                json!({"preview_id": "x"}),
+                r#"{"applied":true,"path":"d.rs","after_version":"v"}"#,
+            ),
+            ("read", json!({"path": "no.rs"}), "text"),
+            (
+                "lsp",
+                json!({"action": "rename"}),
+                "renamed → new\n/w/f.rs: 2 edit(s) applied\n",
+            ),
+            (
+                "lsp",
+                json!({"action": "rename"}),
+                "rename preview → old\n/w/no.rs: 2 edit(s) applied\n",
+            ),
+        ] {
+            rows.extend([call("c", tool, arguments), result("c", false, text)]);
+        }
+        let expected = [
+            ("a.rs", " SWAP 2.=3:\n+new\n+\n"),
+            ("sub/b.rs", " DEL 4\n"),
+            ("c.rs", "-a\n-b\n+c\n"),
+            ("d.rs", " rewritten by ast_edit\n"),
+            ("/w/f.rs", " lsp rename, 2 edit(s) applied\n"),
+        ];
+        assert_eq!(
+            edits_in(&rows),
+            expected.map(|(name, edit)| (name.to_string(), edit.to_string()))
+        );
+    }
+
+    /// Some providers use a call id again, and a turn may stop before a result.
+    #[test]
+    fn a_result_belongs_to_the_oldest_open_call_with_its_id() {
+        let open = |path: &str| call("c", "write", json!({"path": path, "content": ""}));
+        let answered = |is_error| result("c", is_error, "");
+        let rows = [
+            open("a.rs"),
+            open("b.rs"),
+            open("c.rs"),
+            answered(false),
+            answered(true),
+            answered(false),
+            open("a.rs"),
+        ];
+        let named: Vec<_> = edits_in(&rows).into_iter().map(|(path, _)| path).collect();
+        assert_eq!(named, ["a.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn a_relative_path_keeps_the_folder_it_was_written_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut session = session(&root);
+        for (cwd, path) in [(root.join("crates"), "src/a.rs"), (root.clone(), "b.rs")] {
+            let rows = write(path);
+            session.edits.add(&rows, &cwd);
+            session.messages.extend(rows);
+        }
+        let work = SessionWork::of(&session);
+        let listed: Vec<_> = work.edits.into_iter().collect();
+        let edit = |path: &str| FileEdits {
+            count: 1,
+            stored: vec![format!("+{path}\n")],
+        };
+        assert_eq!(
+            listed,
+            [
+                (root.join("b.rs"), edit("b.rs")),
+                (root.join("crates/src/a.rs"), edit("src/a.rs")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_stored_before_the_record_gets_one_from_its_rows() {
+        let folder = Path::new("/work");
+        let mut session = session(folder);
+        session.messages = vec![Message::user_text("go")];
+        session.messages.extend(write("a.rs"));
+        session.messages.extend(write("a.rs"));
+        let read = stored_before(&session);
+        assert_eq!(read.edits.files, BTreeMap::from([("/work/a.rs".into(), 2)]));
+        assert!(!read.edits.incomplete && !read.rows_dropped);
+
+        // Rows are gone: the notice of a compaction, a cut before an answer, and
+        // as many rows as a session keeps.
+        let mut compacted = session.clone();
+        compacted.messages[0] = Message::user_text(COMPACTED_NOTICE);
+        let mut cut = session.clone();
+        cut.messages.remove(0);
+        let mut full = session.clone();
+        full.messages
+            .resize(crate::MAX_SESSION_MESSAGES, Message::user_text("more"));
+        for session in [&compacted, &cut, &full] {
+            let read = stored_before(session);
+            assert!(read.edits.incomplete && read.rows_dropped);
+        }
+        // Checkpoint history keeps every row, however many there are.
+        full.context_history = Some(Default::default());
+        assert!(!stored_before(&full).rows_dropped);
+    }
+}
