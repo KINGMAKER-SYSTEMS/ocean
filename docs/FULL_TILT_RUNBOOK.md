@@ -84,7 +84,8 @@ Contract:
   `apps/ocean-surface/` the Surface jobs; what one compiles from the other, both.
   `.github/`, `.cargo/` and non-Markdown root files run everything.
   Documentation-only changes (repository docs, `AGENTS.md`, `events.md`) run only
-  the rules. Markdown embedded under source directories counts as code.
+  the rules. Markdown that a test reads, or that lies in a source directory,
+  counts as code.
 - The required checks `Build Ocean` and `Build Surface` judge the other jobs and
   are never skipped.
 - No test is skipped to make a pull request pass.
