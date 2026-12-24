@@ -38,6 +38,7 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
   merely from acceptance. Steering is session-scoped, not an atomic request fence.
 - Only matching request/session truth updates tracked state. Latest output must
   match the last submitted prompt digest; foreign follow-ups are not our output.
+  A `user` row with neither text nor images is a runtime note, not a prompt.
 - One lifetime SQLite writer under a separate, private local Unix state root;
   no use of `ocean-subagents/runs.json` or its unaccepted custody proposal.
   Owner-local permission admin reads this database read-only. Same-UID hostile

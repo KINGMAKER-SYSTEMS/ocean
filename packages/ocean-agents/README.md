@@ -1,17 +1,16 @@
 # ocean-agents
 
-Provider-agnostic agent package tooling and editable surface profiles for
+Provider-agnostic agent packages and package tooling for
 [Ocean OS](https://github.com/Risingtides-dev/ocean-os).
 
-This public repository contains reusable mechanisms only: composed surface
-profiles, package conventions, generic delivery transport, and reference
-packages. Credentials, destinations, organization-specific agents, production
-workflows, campaign material, and the private shared knowledge plane are not
-part of it.
+This public repository contains reusable mechanisms only: package conventions,
+generic delivery transport, and reference packages. Credentials, destinations,
+organization-specific agents, production workflows, campaign material, and the
+private shared knowledge plane are not part of it.
 
-Ocean OS is provider-neutral by design. Profiles and package protocols here do
-not depend on a specific model provider, while deterministic transport and I/O
-stay in narrow harnesses that any runtime can drive.
+Ocean OS is provider-neutral by design. Package protocols here do not depend on
+a specific model provider, while deterministic transport and I/O stay in narrow
+harnesses that any runtime can drive.
 
 **Start with [`AGENTS.md`](AGENTS.md)** for the package index and repository
 contracts.
@@ -20,7 +19,7 @@ contracts.
 
 | Group | Purpose | Included references |
 | --- | --- | --- |
-| [`assistants/`](assistants) | Editable surface behavior loaded by Ocean OS at turn time | Ten composed house profiles and the Bonzai git-hygiene specialist |
+| [`assistants/`](assistants) | Named specialists | The Bonzai git-hygiene specialist |
 | [`couriers/`](couriers) | Manifest-discovered delivery packages over shared transport | Generic `file-courier` with `/ship`, `/say`, and `/resolve` |
 
 The live courier registry comes from the manifests:
@@ -34,11 +33,7 @@ python3 couriers/hub/router.py list
 ```text
 ocean-agents/
 ├── assistants/
-│   ├── _shared/              # cross-surface identity
-│   ├── _base/<SURFACE>/      # authored per-surface sources
-│   ├── <SURFACE>/system.md   # generated profile Ocean OS loads
-│   ├── bonzai/               # public named-specialist reference
-│   └── tools/                # profile composer
+│   └── bonzai/               # public named-specialist reference
 ├── couriers/
 │   ├── hub/router.py         # manifest discovery and dispatch
 │   ├── transport/            # shared delivery transport
@@ -46,19 +41,6 @@ ocean-agents/
 ├── docs/                     # package/runtime architecture
 └── README.md
 ```
-
-## Surface profiles
-
-Published `assistants/<SURFACE>/system.md` files are generated artifacts. Edit
-`assistants/_shared/` or `assistants/_base/<SURFACE>/`, then compose and check:
-
-```bash
-make assistants-compose
-make assistants-check
-```
-
-The current profiles cover ACP, browser, CLI, canvas, GUI, mobile, Slack, TUI,
-voice, and web surfaces.
 
 ## Courier example
 
@@ -82,7 +64,7 @@ IDs; use runtime environment/configuration.
 ## Repository boundary
 
 This repository is intentionally reusable and organization-neutral. Private
-agent deployments may consume these profiles and conventions, but their SOPs,
+agent deployments may consume these packages and conventions, but their SOPs,
 media, destinations, operational ledgers, and company knowledge remain in
 private repositories and services.
 
@@ -92,7 +74,7 @@ The public Ocean repositories are:
   daemon, tools, and TUI;
 - [`ocean-surface`](https://github.com/Risingtides-dev/ocean-surface) — thin
   client surfaces; and
-- **`ocean-agents`** — profiles and reusable package conventions.
+- **`ocean-agents`** — reusable package conventions and reference packages.
 
 `ocean-bedrock` is a private, optional authenticated knowledge/data plane for
 team deployments. Ocean OS and every public package must remain useful without
