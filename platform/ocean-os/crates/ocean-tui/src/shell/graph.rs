@@ -181,14 +181,6 @@ impl ProjectGraph {
         self.nodes.get(self.selected).map(|n| n.path.clone())
     }
 
-    #[cfg(test)]
-    pub fn selected_label(&self) -> String {
-        self.nodes
-            .get(self.selected)
-            .map(|n| n.title.clone())
-            .unwrap_or_else(|| "no nodes".to_string())
-    }
-
     pub fn move_sel(&mut self, delta: isize) {
         if self.nodes.is_empty() {
             self.selected = 0;
@@ -753,24 +745,5 @@ mod tests {
         // selected = 0; only (0, 3) touches it, so (1, 2) and (2, 3) are skipped.
         let g = graph_with(make_nodes(4), vec![(1, 2), (0, 3), (2, 3)], 0);
         assert_eq!(g.neighbors_of_selected(), HashSet::from([3]));
-    }
-}
-
-#[cfg(test)]
-mod live {
-    use super::*;
-
-    /// Live scan of a real repo. Ignored by default (machine-specific).
-    #[test]
-    #[ignore]
-    fn live_scan_dump() {
-        let root = std::env::var("OCEAN_TUI_LIST_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from("/Users/risingtidesdev/dev/ocean-os/crates/ocean-tui")
-            });
-        let g = ProjectGraph::scan(&root);
-        println!("graph: {} nodes, {} edges", g.nodes.len(), g.edges.len());
-        println!("start node: {}", g.selected_label());
     }
 }

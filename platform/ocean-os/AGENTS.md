@@ -101,7 +101,8 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
   are inspected before auth for personal packages from any prefix; after install,
   all three commands must match the bin entries of the installation just updated
   before identity is written (npm package root or Bun global bin links). Never execute those commands to infer provenance.
-- For docs-only changes, run `cargo xtask docs-check`; it validates active repo-local Markdown file targets (not heading fragments), archive boundaries, canonical workspace-index parity, and non-default-member rationale.
+- For docs-only changes, run `cargo xtask docs-check`; it validates active repo-local Markdown file targets (not heading fragments), archive boundaries, canonical workspace-index parity, non-default-member rationale, and `docs/ignored-tests.txt`.
+- Repair a failing test. Only when that takes more than an hour, give it `#[ignore = "#<open issue>"]`. [`docs/ignored-tests.txt`](docs/ignored-tests.txt) names every ignored test and why; docs-check refuses one that is missing there, and more than ten that wait for a repair.
 
 ### Targeted completion checks
 
