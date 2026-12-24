@@ -6,13 +6,16 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{reset_secs, Error};
+use crate::providers::hub::HubRefusal;
 use crate::providers::native_cli::{ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT};
+use crate::retry::NEVER;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     /// Too many requests for now.
     RateLimited,
@@ -56,13 +59,14 @@ impl FailureClass {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub class: FailureClass,
-    /// Time until the limit resets, when the body stated it.
+    /// Time until the limit lifts, when the provider stated it.
     pub resets_in: Option<Duration>,
-    /// Waiting and sending again can work. True for RateLimited and Overloaded,
-    /// except Z.AI 1313, a fair-use restriction that waiting does not lift.
+    /// Waiting and sending again can work. True for RateLimited, Overloaded and
+    /// Unreachable, except Z.AI 1313, a fair-use restriction that waiting does
+    /// not lift, and a server that asked not to get the request again.
     pub wait_helps: bool,
 }
 
@@ -76,9 +80,27 @@ impl Error {
     }
 
     /// What this failure means. An exhausted request retry reads as the refusal
-    /// it ended on.
+    /// it ended on, with the wait stated beside it.
     pub fn failure(&self) -> Failure {
-        let class = match self.root() {
+        let class = match self {
+            Self::RetryExhausted {
+                retry_after,
+                source,
+                ..
+            } => {
+                let failure = source.failure();
+                return if *retry_after == Some(NEVER) {
+                    Failure {
+                        wait_helps: false,
+                        ..failure
+                    }
+                } else {
+                    Failure {
+                        resets_in: retry_after.or(failure.resets_in),
+                        ..failure
+                    }
+                };
+            }
             Self::ProviderError { status, body } => return classify(*status, body),
             Self::StreamDropped(_) => FailureClass::Interrupted,
             Self::Http(_) => FailureClass::Unreachable,
@@ -93,13 +115,16 @@ impl Error {
         Failure {
             class,
             resets_in: None,
-            wait_helps: false,
+            wait_helps: class == FailureClass::Unreachable,
         }
     }
 }
 
 /// [`Error::failure`] for an HTTP error response.
 pub(crate) fn classify(status: u16, body: &str) -> Failure {
+    if let Some(refusal) = HubRefusal::read(body) {
+        return refusal.failure;
+    }
     let json = serde_json::from_str::<Value>(body).ok();
     let class = json
         .as_ref()
@@ -110,12 +135,46 @@ pub(crate) fn classify(status: u16, body: &str) -> Failure {
         .as_ref()
         .and_then(|json| code(&json["error"]["code"]))
         .is_some_and(|code| code == "1313");
+    let passing = matches!(class, FailureClass::RateLimited | FailureClass::Overloaded);
+    let resets_in = json.as_ref().and_then(|json| {
+        let reset = reset_secs(json).map(Duration::from_secs);
+        reset.or_else(|| stated_wait(&json["error"]).filter(|_| passing))
+    });
     Failure {
         class,
-        resets_in: json.as_ref().and_then(reset_secs).map(Duration::from_secs),
-        wait_helps: matches!(class, FailureClass::RateLimited | FailureClass::Overloaded)
-            && !fair_use,
+        resets_in,
+        wait_helps: passing && !fair_use,
     }
+}
+
+/// How soon a refused request may be sent again: OpenAI says it in words
+/// ("Please try again in 11.054s"), Google in a typed detail ("34s"). It can
+/// be seconds even when the account has spent its day, so it counts only for a
+/// refusal that passes by itself.
+fn stated_wait(error: &Value) -> Option<Duration> {
+    let wait = if error["code"] == "rate_limit_exceeded" {
+        error["message"].as_str()?.split_once("try again in ")?.1
+    } else {
+        let details = error["details"].as_array()?.iter();
+        details
+            .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.RetryInfo")
+            .find_map(|detail| detail["retryDelay"].as_str())?
+    };
+    let (count, unit) = wait.split_at(wait.find(|c: char| !c.is_ascii_digit() && c != '.')?);
+    match unit.trim_start() {
+        unit if unit.starts_with("ms") => duration(count, Duration::from_millis(1)),
+        unit if unit.starts_with('s') => duration(count, Duration::from_secs(1)),
+        _ => None,
+    }
+}
+
+/// A number of `unit`s sent as text. Zero states no wait: Google cuts its
+/// waits to whole seconds.
+pub(crate) fn duration(count: &str, unit: Duration) -> Option<Duration> {
+    let count: f64 = count.trim().parse().ok()?;
+    Duration::try_from_secs_f64(count * unit.as_secs_f64())
+        .ok()
+        .filter(|wait| !wait.is_zero())
 }
 
 /// The error for an `error` value sent inside a stream that opened with HTTP
@@ -380,7 +439,6 @@ fn status_class(status: u16, body: &str) -> FailureClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retry::provider_error_body;
     use FailureClass::*;
 
     fn refused(status: u16, body: impl ToString) -> Error {
@@ -572,7 +630,9 @@ mod tests {
             let typed = in_stream_error(&error).unwrap_or_else(|| panic!("{error}"));
             assert_eq!(typed.http_status(), Some(status), "{error}");
             assert_eq!(typed.failure().class, class, "{error}");
-            let body = provider_error_body(&typed);
+            let Error::ProviderError { body, .. } = typed else {
+                panic!("{typed:?}");
+            };
             assert_eq!(body, json!({ "error": error }).to_string());
         }
         for error in [
@@ -644,6 +704,47 @@ mod tests {
         assert_failure(503, quota(typed, daily), Overloaded, true);
         let bare = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}});
         assert_failure(429, bare, RateLimited, true);
+    }
+
+    #[test]
+    fn a_refusal_that_passes_states_its_wait_in_its_own_form() {
+        let openai =
+            |message: &str| json!({"error": {"code": "rate_limit_exceeded", "message": message}});
+        let retry_info = |delay: &str| json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay});
+        let google = |details: Value| json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": details}});
+        let daily = json!({
+            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+            "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}],
+        });
+        for (body, millis) in [
+            (
+                openai("Limit 30000. Please try again in 11.054s. Visit the docs."),
+                Some(11_054),
+            ),
+            (openai("Please try again in 6ms."), Some(6)),
+            (openai("Please try again in 35 seconds."), Some(35_000)),
+            (openai("Please try again in 1m30s."), None),
+            (openai("Please try again later."), None),
+            (
+                google(json!([{"@type": "a.b/Help"}, retry_info("34.07s")])),
+                Some(34_070),
+            ),
+            // Cut to whole seconds: some fraction of one.
+            (google(json!([retry_info("0s")])), None),
+            // The next request can go out soon, but the day stays spent.
+            (google(json!([daily, retry_info("34s")])), None),
+            // The words are only known to state a wait beside their own code.
+            (
+                json!({"error": {"code": "slow_down", "message": "try again in 5s"}}),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                refused(429, &body).failure().resets_in,
+                millis.map(Duration::from_millis),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -748,17 +849,39 @@ mod tests {
         }
     }
 
-    /// An exhausted request retry is read by the refusal it ended on.
+    /// An exhausted request retry is read by the refusal it ended on, with the
+    /// wait stated beside it.
     #[test]
     fn an_exhausted_retry_reads_as_its_last_error() {
-        let exhausted = |source| Error::RetryExhausted {
+        let exhausted = |retry_after, source| Error::RetryExhausted {
             attempts: 3,
+            retry_after,
             source: Box::new(source),
         };
-        let error = exhausted(exhausted(refused(429, "slow down")));
+        let error = exhausted(None, exhausted(None, refused(429, "slow down")));
         assert_eq!(error.failure().class, RateLimited);
         assert!(error.failure().wait_helps);
-        assert_eq!(exhausted(Error::Cancelled).failure().class, Cancelled);
+        assert_eq!(exhausted(None, Error::Cancelled).failure().class, Cancelled);
+
+        let body = json!({"error": {"type": "rate_limit_error", "resets_in_seconds": 90}});
+        let secs = Duration::from_secs;
+        for (stated, resets_in, wait_helps) in [
+            (None, 90, true),
+            (Some(secs(40)), 40, true),
+            // The server does not want the request again.
+            (Some(NEVER), 90, false),
+        ] {
+            let expected = Failure {
+                class: RateLimited,
+                resets_in: Some(secs(resets_in)),
+                wait_helps,
+            };
+            assert_eq!(
+                exhausted(stated, refused(429, &body)).failure(),
+                expected,
+                "{stated:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -768,6 +891,6 @@ mod tests {
         drop(closed);
         let error = Error::from(reqwest::get(url).await.unwrap_err());
         assert_eq!(error.failure().class, Unreachable);
-        assert!(!error.failure().wait_helps);
+        assert!(error.failure().wait_helps);
     }
 }

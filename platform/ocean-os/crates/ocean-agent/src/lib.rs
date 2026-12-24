@@ -8,6 +8,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
+    clients::{self, HarnessProfile},
     ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
     PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
     SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
@@ -236,9 +237,9 @@ impl std::error::Error for HistorySearchCapacityError {}
 /// projection. `config_revision > 0` proves at least one explicit config RPC
 /// mutation; revision zero covers both inherited new sessions and legacy files.
 /// Default `client_type` stamped on newly created sessions when the caller
-/// omits `client_type` (one-shot runs and headless API turns). Kept out of
-/// `system_prompt::surface_flag` and `append_client_type_from` so prompts
-/// and tool policy stay identical to an omitted client type.
+/// omits `client_type` (one-shot runs and headless API turns). Its row in
+/// `ocean_core::clients` keeps prompts and tool policy identical to an omitted
+/// client type.
 pub const HEADLESS_CLIENT_TYPE: &str = "headless";
 
 /// Normalize an optional `client_type` for a newly created session, falling
@@ -248,6 +249,26 @@ pub fn resolve_new_session_client_type(client_type: Option<String>) -> String {
         Some(value) if !value.trim().is_empty() => value,
         _ => HEADLESS_CLIENT_TYPE.to_string(),
     }
+}
+
+/// Settle both names of a turn from `sender`: save the one its chat has from now
+/// on and return the client the turn runs as. New sessions that omit
+/// `client_type` are tagged `"headless"` so `None` stays reserved for legacy
+/// session files.
+fn settle_client(
+    session: &mut session::Session,
+    created_new: bool,
+    sender: Option<&str>,
+) -> Option<String> {
+    if created_new {
+        session.client_type = Some(resolve_new_session_client_type(sender.map(str::to_owned)));
+        return sender.map(str::to_owned);
+    }
+    // A Room that posts in a person's chat leaves the name, so mark it here.
+    session.room_session |= sender == Some(TURN_ORIGIN_ROOM);
+    let chat = session.client_type.take();
+    session.client_type = clients::chat_client(chat.as_deref(), sender).map(str::to_owned);
+    clients::turn_client(chat.as_deref(), sender).map(str::to_owned)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,10 +440,10 @@ fn paginate_by_id<T>(
 /// `data:<mime>;base64,<body>` URL; the prefix is stripped so `Content::Image`
 /// holds only the base64 body it expects.
 /// Compose the surface-switch notice (Fix 3, TASK-65) prepended to a user turn
-/// when the session's steering surface changed since the last turn. It is emitted
-/// AHEAD of the per-turn `[FLAG]` so the model leads with an explicit
-/// adjust-your-rendering cue. `flag`/`from` are canonical [`system_prompt::
-/// surface_flag`] labels (the new and previous surfaces).
+/// when the flag of the session's steering surface changed since the last turn.
+/// It is emitted AHEAD of the per-turn `[FLAG]` so the model leads with an
+/// explicit adjust-your-rendering cue. `flag`/`from` are the
+/// [`clients::Client::flag`]s of the new and previous surfaces.
 ///
 /// Single source of truth for the notice text. The rigid lead-in
 /// `[surface switch: the user is now messaging you via [` is the exact anchor the
@@ -3513,15 +3534,7 @@ impl AgentRuntime {
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
-        if created_new {
-            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
-        } else if let Some(ct) = req
-            .client_type
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            session.client_type = Some(ct.to_string());
-        }
+        settle_client(&mut session, created_new, req.client_type.as_deref());
 
         // Record what ACTUALLY ran in the separate effective fields, and any
         // failover reroute, so `GET /v1/sessions/{id}` reports the reroute.
@@ -3631,7 +3644,7 @@ impl AgentRuntime {
     #[tracing::instrument(name = "runtime.prompt", skip_all, fields(session_id = tracing::field::Empty))]
     async fn run_prompt(
         &self,
-        req: PromptRequest,
+        mut req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
@@ -3754,28 +3767,23 @@ impl AgentRuntime {
 
         // Surface identity (Fixes 1–3). The session remembers the surface it
         // was last steered from. Detect a switch (for example, from the desktop
-        // Surface to the Chrome extension) so the agent is told, then record
-        // the new surface on the session for next turn / resume. New sessions
-        // that omit `client_type` are tagged `"headless"` so `None` stays
-        // reserved for legacy session files.
+        // Surface to the Chrome extension) so the agent is told. The notice names
+        // flags only, so it is left out between clients that share one. From here
+        // on `req.client_type` is the client the turn runs as.
         let prev_surface = session.client_type.clone();
-        let explicit_client_type = req
-            .client_type
-            .as_deref()
-            .filter(|value| !value.trim().is_empty());
-        let surface_switched = matches!(
-            (prev_surface.as_deref(), explicit_client_type),
-            (Some(old), Some(new))
-                if old != new && (old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
-        );
-        if created_new {
-            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
-        } else if let Some(ct) = explicit_client_type {
-            session.client_type = Some(ct.to_string());
-        }
+        req.client_type = settle_client(&mut session, created_new, req.client_type.as_deref());
+        let flag_now = clients::client(session.client_type.as_deref()).flag;
+        let switched_from = prev_surface
+            .filter(|old| old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
+            .map(|old| clients::client(Some(&old)).flag)
+            .filter(|old| *old != flag_now);
+        let client = clients::client(req.client_type.as_deref());
+        let (client_text, client_profile) =
+            client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+        session.client_profile = client_profile;
         let native_cli = snapshot.model.api == "native-cli";
         let checkpoint_tools = !native_cli
-            && matches!(req.client_type.as_deref(), Some("tui" | "acp-zed"))
+            && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
 
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
@@ -3792,10 +3800,9 @@ impl AgentRuntime {
             session.next_goal_block()
         };
         let user_text = {
-            let flag = system_prompt::surface_flag(req.client_type.as_deref());
+            let flag = client.flag;
             let mut out = String::new();
-            if surface_switched {
-                let from = system_prompt::surface_flag(prev_surface.as_deref());
+            if let Some(from) = switched_from {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
@@ -4160,7 +4167,7 @@ impl AgentRuntime {
         };
         let mut system_prompt = system_prompt::build_turn_system_prompt(
             &req.cwd,
-            req.client_type.as_deref(),
+            client_text.as_deref(),
             &self.config_dir,
             prompt_memory,
             snapshot,
@@ -7003,6 +7010,7 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod client_names;
     mod context_checkpoint;
     #[cfg(unix)]
     mod search_engine;
@@ -12737,8 +12745,8 @@ done
                     } if !signature.is_empty()
                 )
             });
-            // The system prompt changes between the requests: the edit Ocean
-            // makes on a turn's final round.
+            // The system prompt changes between the requests, as it does
+            // between two turns when a commit was made.
             let edited = ocean_protocol::Context {
                 system_prompt: Some("You are a terse assistant. Reply in uppercase words.".into()),
                 messages: vec![
@@ -15851,6 +15859,7 @@ done
             let exhausted = anyhow::Error::new(AgentError::Provider(
                 ocean_protocol::Error::RetryExhausted {
                     attempts: 3,
+                    retry_after: None,
                     source: Box::new(ocean_protocol::Error::ProviderError {
                         status,
                         body: "synthetic refusal".into(),
@@ -17535,6 +17544,7 @@ done
     fn list_sessions_carries_client_type_cwd_and_user_count() {
         let config_dir = temp_config_dir("list-sessions-summary-fields");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+        let marker = ocean_core::CONTINUATION_MARKER;
 
         let mut s = session::Session::new(&model);
         s.workspace_root = Some("/tmp/project-a".into());
@@ -17544,6 +17554,12 @@ done
             Message::user_text("[TUI] first question"),
             Message::user_text("<environment_context>noise</environment_context>"),
             Message::user_text("second question"),
+            Message::user_text(format!("[TUI] {marker}\nIt restarted.")),
+            // How older daemons stored it: they renamed the chat.
+            Message::user_text(format!(
+                "{}[?] {marker}\nIt restarted.",
+                compose_surface_switch_notice("?", "TUI")
+            )),
         ];
         session::save(&config_dir, &s).unwrap();
 
@@ -17721,6 +17737,7 @@ pub mod project_instruction;
 mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
+mod client_text;
 mod system_prompt;
 
 #[cfg(test)]

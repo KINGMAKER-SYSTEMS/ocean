@@ -11,7 +11,7 @@ This map identifies repository boundaries. Read the target repository's
 | --- | --- | --- |
 | [`ocean-os`](https://github.com/Risingtides-dev/ocean-os) | public | Rust runtime, daemon, tools, providers, sessions, permissions, TUI/CLI/ACP, and generic coordination seams |
 | [`ocean-surface`](https://github.com/Risingtides-dev/ocean-surface) | public | Thin client surfaces: Leptos/WASM UI, Tauri and editor hosts, browser/PWA, voice and canvas presentation |
-| [`ocean-agents`](https://github.com/Risingtides-dev/ocean-agents) | public | Organization-neutral surface profiles, package conventions, generic transport, and reference packages |
+| [`ocean-agents`](https://github.com/Risingtides-dev/ocean-agents) | public | Organization-neutral package conventions, generic transport, and reference packages |
 | `risingtides-agents` | private | Rising Tides production assistants, couriers, Slack intake, SOPs, internal workflows, and deployment behavior |
 | `ocean-bedrock` | private, optional | Authenticated shared knowledge/data plane, context, handoffs, ledger, graph/search, workflows, and team records |
 
@@ -21,9 +21,9 @@ Public Ocean use must not require either private repository.
 
 | Request concerns | Start in |
 | --- | --- |
-| Runtime, daemon API, tools, permissions, models/providers, sessions, events, TUI, ACP, MCP client | `../../ocean-os` |
+| Runtime, daemon API, tools, permissions, models/providers, sessions, events, what an agent is told about its client, TUI, ACP, MCP client | `../../ocean-os` |
 | Web/native/editor/browser/mobile/voice/canvas client behavior | `../../ocean-surface` |
-| Generic surface profile, package schema, Bonzai, manifest router, file-courier, reusable transport | `../../ocean-agents` |
+| Package schema, Bonzai, manifest router, file-courier, reusable transport | `../../ocean-agents` |
 | Rising Tides content, campaign, artist, distribution, email, Slack app, production courier, factory SOP, internal workflow | `../../risingtides-agents` (authorized checkout) |
 | Shared team knowledge, context, handoff, ledger, semantic search, graph, workflow record, Bedrock API | `../../ocean-bedrock` (authorized checkout) |
 
@@ -37,7 +37,7 @@ client surfaces
             v
       ocean-os daemon :4780
             |
-            | loads reusable profile/package data
+            | loads reusable package data
             v
     public ocean-agents
 

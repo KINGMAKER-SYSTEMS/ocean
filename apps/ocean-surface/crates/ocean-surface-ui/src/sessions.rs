@@ -689,10 +689,10 @@ fn plan_collapse_priming(
 }
 
 /// The surface-origin icon for a session's `[TAG]` title prefix. The tag set
-/// mirrors ocean-agent's `surface_flag` (the canonical client_type → flag
-/// map): BRWSR/TUI/WEB/GUI/CLI/VOX/ACP/SLACK/CNVS/MOBL. Recognized surfaces
-/// get a designed mark; anything else falls back to the small text badge so
-/// future surfaces degrade legibly instead of invisibly.
+/// mirrors the flags in ocean-os `ocean_core::clients`:
+/// BRWSR/TUI/WEB/GUI/CLI/VOX/ACP/SLACK/CNVS/MOBL. Recognized surfaces get a
+/// designed mark; anything else falls back to the small text badge so future
+/// surfaces degrade legibly instead of invisibly.
 pub(crate) fn origin_icon(tag: &str) -> Option<AnyView> {
     match tag {
         "tui" | "cli" => Some(view! { <crate::icons::Terminal /> }.into_any()),
