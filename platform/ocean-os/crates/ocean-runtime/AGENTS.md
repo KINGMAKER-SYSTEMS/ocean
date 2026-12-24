@@ -322,10 +322,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   - `judge` never claims for one chat what a call of another chat may have
     changed, even one without a record. Edit tools name their files through
     `MutationSink`, also to the calls that run in another project folder; a new tool
-    that names every file it writes belongs in `EDIT_TOOLS`.
+    that names every file it writes belongs in `EDIT_TOOLS`. A call waits for the
+    edits that overlap it before it judges. A file that edits of two chats named is
+    shared, but commands do not make another chat's edit shared.
   - Only a tool whose `AgentTool::writes_files` is true is recorded. Everything that
-    changes meanwhile counts as its work, so a tool that waits, or that keeps its data
-    outside the project, must say false. Plugins say it with `writes_files`.
+    changes meanwhile counts as its work, so a tool that waits, works on another
+    machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
   - Several daemons can share one store, and any of them can stop at any time.

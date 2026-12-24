@@ -68,8 +68,8 @@ pub(super) struct Step {
     /// What the plan is made for.
     pub(super) now: Option<FileState>,
     pub(super) then: Option<FileState>,
-    /// The file can only come back when others are deleted first: one that has the
-    /// name of its folder, or those in a folder that has its name.
+    /// The file can only come back when others are deleted first: a file or a link
+    /// that has the name of its folder, or those in a folder that has its name.
     pub(super) after_deletions: bool,
     #[serde(skip)]
     action: UndoAction,
@@ -368,8 +368,8 @@ async fn merge(
 /// What is in the place of a file that the copy of the project does not have.
 enum Place {
     Free,
-    /// A link stands for one of its folders.
-    BehindLink,
+    /// This link stands for one of its folders.
+    BehindLink(String),
     /// This file has the name of one of its folders.
     BelowFile(String),
     /// A folder has its name.
@@ -382,7 +382,7 @@ fn place(root: &Path, path: &str) -> Place {
     for (end, _) in path.match_indices('/') {
         match root.join(&path[..end]).symlink_metadata() {
             Err(_) => return Place::Free,
-            Ok(meta) if meta.is_symlink() => return Place::BehindLink,
+            Ok(meta) if meta.is_symlink() => return Place::BehindLink(path[..end].into()),
             Ok(meta) if !meta.is_dir() => return Place::BelowFile(path[..end].into()),
             Ok(_) => {}
         }
@@ -402,9 +402,13 @@ fn make_room(root: &Path, steps: Vec<(Step, Place)>, left_alone: &mut Vec<LeftAl
     let room = |(mut step, place): (Step, Place)| {
         let reason = match place {
             Place::Free => return Some(step),
-            Place::BelowFile(file) if deleted.contains(&root.join(&file)) => None,
+            Place::BelowFile(path) | Place::BehindLink(path)
+                if deleted.contains(&root.join(&path)) =>
+            {
+                None
+            }
             Place::Folder if holds_only(&root.join(&step.path), &deleted) => None,
-            Place::BehindLink => Some(BEHIND_LINK),
+            Place::BehindLink(_) => Some(BEHIND_LINK),
             _ => Some(IN_THE_WAY),
         };
         let Some(reason) = reason else {

@@ -258,8 +258,10 @@ impl MutationSink for Recorder {
         let own = self.folder.get().map(|folder| &folder.root);
         self.report(own.and_then(|root| name_in(root, &path)));
         // Calls that run in another project folder must not take the file for theirs.
+        // Those in this one learn it from the record, if there is one.
+        let unrecorded = lock(&self.unrecorded).is_some();
         for (root, shared) in lock(&self.store.folders).iter() {
-            let name = name_in(root, &path).filter(|_| own != Some(root));
+            let name = name_in(root, &path).filter(|_| unrecorded || own != Some(root));
             if let Some(name) = name {
                 let edit = Running {
                     n: self.store.next_number(),
@@ -338,13 +340,13 @@ impl Opened {
         drop(copy.copies);
 
         let mut suspects = Vec::new();
-        for other in others {
+        for other in self.folder.shared.with_their_edits(others).await {
             let end = other.after.and_then(|copy| copy.tree);
             suspects.push(if !other.named.is_empty() {
                 let named = self.folder.respell(other.named, &changes);
-                Suspect::Ran(other.session, named)
-            } else if other.edits && !other.reported.is_empty() {
-                Suspect::Edited(other.session, other.reported)
+                Suspect::MayHaveEdited(other.session, named)
+            } else if let Some(edits) = other.reported.filter(|_| other.edits) {
+                Suspect::Edited(other.session, edits)
             } else {
                 // Any change between the start of the later of the two calls and
                 // the end of the earlier one may be from either.
@@ -353,8 +355,11 @@ impl Opened {
                 let from = from.as_ref().unwrap_or(&self.before.tree);
                 let to = end.as_ref().unwrap_or(&after.tree);
                 let window = repository.diff(from, to).await?;
-                let files = window.into_iter().map(|change| change.path);
-                Suspect::Ran(other.session, files.collect())
+                let files = window.into_iter().map(|change| change.path).collect();
+                match other.edits {
+                    true => Suspect::MayHaveEdited(other.session, files),
+                    false => Suspect::Ran(other.session, files),
+                }
             });
         }
         let mut verdict = judge(&Evidence {
@@ -407,10 +412,14 @@ pub(super) struct Running {
     before: Point,
     ended: bool,
     after: Option<Point>,
-    /// The changes that an edit tool reported, known together with `after`.
-    reported: Vec<Change>,
-    /// The file here that an edit tool wrote whose chat works in another folder.
+    /// What an edit tool changed in the files that it named, known together with
+    /// `after`. `None` when it named nothing.
+    reported: Option<Vec<Change>>,
+    /// The file here that an edit tool wrote whose chat works in another folder, or
+    /// whose call has no record.
     named: HashSet<String>,
+    /// The call has compared itself with the others.
+    judged: bool,
 }
 
 /// A place in the order of copies, and the copy there if it is known.
@@ -432,8 +441,21 @@ impl Point {
 impl Shared {
     /// Waits until the copy after every call that has ended by now is made.
     async fn wait_for_ended_calls(&self) {
-        let waiting = |call: &&Running| call.ended && call.after.is_none();
-        let ended: Vec<u64> = lock(&self.calls)
+        self.wait_for(|call| call.ended).await;
+    }
+
+    /// Returns the calls with these numbers, once it is known what the edit tools
+    /// among them wrote. Those take only a moment.
+    async fn with_their_edits(&self, numbers: Vec<u64>) -> Vec<Running> {
+        let asked = |call: &&Running| numbers.contains(&call.n);
+        self.wait_for(|call| call.edits && asked(&call)).await;
+        lock(&self.calls).iter().filter(asked).cloned().collect()
+    }
+
+    /// Waits until the copy after each of `these` calls is made, or will not be made.
+    async fn wait_for(&self, these: impl Fn(&Running) -> bool) {
+        let waiting = |call: &&Running| call.after.is_none() && these(call);
+        let numbers: Vec<u64> = lock(&self.calls)
             .iter()
             .filter(waiting)
             .map(|call| call.n)
@@ -443,7 +465,7 @@ impl Shared {
             if !lock(&self.calls)
                 .iter()
                 .filter(waiting)
-                .any(|call| ended.contains(&call.n))
+                .any(|call| numbers.contains(&call.n))
             {
                 return;
             }
@@ -475,14 +497,14 @@ impl Entry {
         }
     }
 
-    /// Notes the copy after this call. Returns the call, and those of other chats
-    /// that ran at some time while it did, oldest first.
+    /// Notes the copy after this call. Returns the call, and the numbers of those of
+    /// other chats that ran at some time while it did, oldest first.
     fn copied(
         &self,
         after: Point,
         changes: &[Change],
         reported: &HashSet<String>,
-    ) -> (Running, Vec<Running>) {
+    ) -> (Running, Vec<u64>) {
         let mut calls = lock(&self.shared.calls);
         let place = calls.iter().position(|call| call.n == self.n);
         let this = &mut calls[place.expect("an entry stays until it is dropped")];
@@ -490,13 +512,13 @@ impl Entry {
         let named = changes
             .iter()
             .filter(|change| reported.contains(&change.path));
-        this.reported = named.cloned().collect();
+        this.reported = (!reported.is_empty()).then(|| named.cloned().collect());
         let this = this.clone();
         let others = calls.iter().filter(|call| {
             let over = |end: &Point| end.number < this.before.number;
             call.session != this.session && !call.after.as_ref().is_some_and(over)
         });
-        let others = others.cloned().collect();
+        let others = others.map(|call| call.n).collect();
         drop(calls);
         self.shared.copied.notify_waiters();
         (this, others)
@@ -513,11 +535,12 @@ impl Drop for Entry {
                 number: newest,
                 tree: None,
             });
+            call.judged = true;
         }
         // An ended call matters only to recorded ones that ran at the same time, or
         // whose first copy was already being made.
-        let running = calls.iter().filter(|call| call.after.is_none());
-        let recorded = running.filter(|call| call.before.tree.is_some());
+        let open = calls.iter().filter(|call| !call.judged);
+        let recorded = open.filter(|call| call.before.tree.is_some());
         let oldest = recorded.map(|call| call.before.number).min();
         let oldest = oldest.unwrap_or(newest);
         calls.retain(|call| call.after.as_ref().is_none_or(|end| end.number >= oldest));
@@ -528,8 +551,10 @@ impl Drop for Entry {
 
 /// A call of another chat that ran at the same time.
 enum Suspect {
-    /// An edit tool that did not fail, and the changes it reported.
+    /// An edit tool, and what it changed in the files that it named.
     Edited(Uuid, Vec<Change>),
+    /// An edit tool without such a record, and the files that it may have written.
+    MayHaveEdited(Uuid, HashSet<String>),
     /// Anything else, and the files that changed while both calls ran.
     Ran(Uuid, HashSet<String>),
 }
@@ -580,21 +605,21 @@ fn judge(evidence: &Evidence<'_>) -> Verdict {
             verdict.left_out.insert(path.clone(), why);
             continue;
         }
-        if !evidence.reported.contains(path) {
-            // An edit tool names every file that it wrote, unless it failed.
-            if evidence.edits && !evidence.reported.is_empty() {
+        let reported = evidence.reported.contains(path);
+        // An edit tool names every file that it wrote, unless it failed.
+        let silent = evidence.edits && !reported;
+        if silent && !evidence.reported.is_empty() {
+            continue;
+        }
+        let others = match others(change, reported, evidence.suspects) {
+            Others::Did => continue,
+            Others::May(chats) => chats,
+        };
+        if !others.is_empty() {
+            if silent {
                 continue;
             }
-            let others = match others(change, evidence.suspects) {
-                Others::Did => continue,
-                Others::May(chats) => chats,
-            };
-            if !others.is_empty() {
-                if evidence.edits {
-                    continue;
-                }
-                verdict.shared.insert(path.clone(), others);
-            }
+            verdict.shared.insert(path.clone(), others);
         }
         verdict.own.push(change.clone());
     }
@@ -625,7 +650,9 @@ enum Others {
     May(BTreeSet<Uuid>),
 }
 
-fn others(change: &Change, suspects: &[Suspect]) -> Others {
+/// Who else may have made `change`. When the call `reported` the file, commands do
+/// not count, or every edit during a long build would be shared.
+fn others(change: &Change, reported: bool, suspects: &[Suspect]) -> Others {
     let mut chats = BTreeSet::new();
     let mut edited = false;
     let mut state = &change.before;
@@ -641,14 +668,15 @@ fn others(change: &Change, suspects: &[Suspect]) -> Others {
                     }
                 }
             }
-            Suspect::Ran(chat, files) => {
+            Suspect::Ran(..) if reported => {}
+            Suspect::MayHaveEdited(chat, files) | Suspect::Ran(chat, files) => {
                 if files.contains(&change.path) {
                     chats.insert(*chat);
                 }
             }
         }
     }
-    if edited && *state == change.after {
+    if edited && !reported && *state == change.after {
         Others::Did
     } else {
         Others::May(chats)
@@ -697,30 +725,43 @@ mod tests {
             let edit = change("a.txt", before, after);
             Suspect::Edited(Uuid::from_u128(chat), vec![edit])
         };
-        let ran = |chat, path: &str| {
-            let files = HashSet::from([path.to_string()]);
-            Suspect::Ran(Uuid::from_u128(chat), files)
-        };
+        let files = |path: &str| HashSet::from([path.to_string()]);
+        let ran = |chat, path| Suspect::Ran(Uuid::from_u128(chat), files(path));
+        let silent = |chat, path| Suspect::MayHaveEdited(Uuid::from_u128(chat), files(path));
         let alone = || Some(vec![]);
-        for (suspects, command, silent_edit) in [
-            (vec![], alone(), alone()),
-            (vec![ran(7, "b.txt")], alone(), alone()),
+        let with = |chats: &[u128]| Some(chats.to_vec());
+        for (suspects, command, silent_edit, edit) in [
+            (vec![], alone(), alone(), alone()),
+            (vec![ran(7, "b.txt")], alone(), alone(), alone()),
+            (vec![silent(7, "b.txt")], alone(), alone(), alone()),
             // Edits of other chats explain all of it, or only a part.
-            (vec![edited(7, "1", "3")], None, None),
-            (vec![edited(7, "1", "2"), edited(8, "2", "3")], None, None),
-            (vec![edited(7, "1", "3"), ran(8, "a.txt")], None, None),
-            (vec![edited(7, "1", "2")], Some(vec![7]), None),
-            (vec![edited(7, "2", "3")], Some(vec![7]), None),
-            // Commands do not say what they wrote.
+            (vec![edited(7, "1", "3")], None, None, with(&[7])),
+            (
+                vec![edited(7, "1", "2"), edited(8, "2", "3")],
+                None,
+                None,
+                with(&[7, 8]),
+            ),
+            (
+                vec![edited(7, "1", "3"), ran(8, "a.txt")],
+                None,
+                None,
+                with(&[7]),
+            ),
+            (vec![edited(7, "1", "2")], with(&[7]), None, with(&[7])),
+            (vec![edited(7, "2", "3")], with(&[7]), None, with(&[7])),
+            // Commands do not say what they wrote, nor do edits that failed.
             (
                 vec![ran(7, "a.txt"), ran(8, "a.txt")],
-                Some(vec![7, 8]),
+                with(&[7, 8]),
                 None,
+                alone(),
             ),
+            (vec![silent(7, "a.txt")], with(&[7]), None, with(&[7])),
         ] {
             assert_eq!(sharers(false, &[], &suspects), command);
             assert_eq!(sharers(true, &[], &suspects), silent_edit);
-            assert_eq!(sharers(true, &["a.txt"], &suspects), alone());
+            assert_eq!(sharers(true, &["a.txt"], &suspects), edit);
             assert_eq!(sharers(true, &["b.txt"], &suspects), None);
         }
     }

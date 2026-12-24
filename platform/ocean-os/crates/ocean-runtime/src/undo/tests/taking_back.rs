@@ -48,6 +48,8 @@ async fn a_turn_comes_back_byte_for_byte_and_so_does_the_undo() {
     world.write("swap", "a file\n");
     world.write("tree/x/y", "in a folder\n");
     world.write("tree/z", "in a folder\n");
+    world.write("moved/x", "in a folder\n");
+    world.write("moved/y/z", "in a folder\n");
     world.write(
         "script.sh",
         "for n in $(seq 20); do echo $n > made/$n; done\n",
@@ -66,6 +68,8 @@ async fn a_turn_comes_back_byte_for_byte_and_so_does_the_undo() {
         "mkdir made && sh script.sh",
         "chmod +x lines.txt && ln -sfn elsewhere link && rm dangling && echo x > dangling",
         "rm swap && mkdir swap && echo x > swap/inside && rm -r tree && echo x > tree",
+        "mkdir ../shared && mv moved ../shared && ln -s ../shared/moved moved",
+        "mkdir same && mv sub/run.sh same && rm -r sub && ln -s same sub",
         "echo log > new.log; printf 'more\\r\\n' >> wide.utf16; echo x > -dash",
     ] {
         let call = recorder.before("bash", "call").await.unwrap();
@@ -247,6 +251,11 @@ async fn a_plan_that_no_longer_fits_writes_nothing() {
     std::fs::rename(world.project.join("sub"), &moved).unwrap();
     symlink(&moved, world.project.join("sub")).unwrap();
     assert!(!same(1));
+    // A file or a link takes the place of the folder of a file that comes back.
+    for path in ["a.txt/x", "sub/c.txt"] {
+        let step = Step::new(path, None, state(one.clone()));
+        assert!(!project_files::is_unchanged(&world.project, &step, &seen));
+    }
     let failed = project_files::replace(&world.project, &steps, &seen, &new);
     let failed: Vec<usize> = failed.unwrap().into_iter().map(|(n, _)| n).collect();
     assert_eq!(failed, [0, 1]);
@@ -287,6 +296,35 @@ async fn a_change_that_may_be_somebody_elses_is_left_alone() {
         next.turns(chat).await.unwrap()[0].unsure.as_deref(),
         Some(why)
     );
+}
+
+#[tokio::test]
+async fn a_file_that_two_chats_edited_at_once_is_left_alone() {
+    let world = World::new(&[("a.txt", "1\n2\n3\n"), ("b.txt", "1\n")]);
+    let (chat, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (mine, theirs) = (world.turn(chat), world.turn(other));
+    let my_call = mine.before("edit", "1").await.unwrap();
+    let their_call = theirs.before("edit", "2").await.unwrap();
+    world.edit(&mine, "a.txt", "mine\n2\n3\n");
+    world.write("a.txt", "mine\n2\ntheirs\n");
+    // Only their call can say that it wrote this, and it still runs.
+    world.edit(&mine, "b.txt", "mine\n");
+    drop(my_call);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.edit(&theirs, "a.txt", "mine\n2\ntheirs\n");
+    drop(their_call);
+    let plan = world.store.plan_undo(chat, &[mine.turn]).await.unwrap();
+    assert_eq!(actions(&plan), [("b.txt", UndoAction::Restore)]);
+    let why = "another chat may have changed it at the same time";
+    assert_eq!(alone(&plan), [("a.txt", why)]);
+    assert_eq!(plan.left_alone[0].chats, [other]);
+    let plan = world.store.plan_undo(other, &[theirs.turn]).await.unwrap();
+    assert_eq!(
+        (actions(&plan), alone(&plan)),
+        (vec![], vec![("a.txt", why)])
+    );
+    assert_eq!(plan.left_alone[0].chats, [chat]);
+    assert!(calls_in_mind(&world.store) <= 1);
 }
 
 #[tokio::test]

@@ -66,7 +66,13 @@ mod unix {
 
     fn check(top: &OwnedFd, step: &Step, seen: &Path) -> Result<bool> {
         let (folders, name) = split(&step.path);
-        let Some(folder) = walk(top, folders, false)? else {
+        let folder = match walk(top, folders, false) {
+            Err(error) if error.kind() == ErrorKind::NotADirectory => {
+                return Ok(step.now.is_none() && step.after_deletions);
+            }
+            folder => folder?,
+        };
+        let Some(folder) = folder else {
             return Ok(step.now.is_none());
         };
         let meta = match statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -135,8 +141,8 @@ mod unix {
         path.rsplit_once('/').unwrap_or(("", path))
     }
 
-    /// Opens `folders` below `top` one after the other. A link among them is an
-    /// error. `None` when one is missing, or is a file.
+    /// Opens `folders` below `top` one after the other. `None` when one is missing.
+    /// `NotADirectory` when a file or a link is in the place of one.
     fn walk(top: &OwnedFd, folders: &str, create: bool) -> Result<Option<OwnedFd>> {
         let mut folder = top.try_clone()?;
         for name in folders.split('/').filter(|name| !name.is_empty()) {
@@ -154,10 +160,10 @@ mod unix {
                 Err(Errno::NOENT) => return Ok(None),
                 Err(error) => {
                     let meta = statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                    return match FileType::from_raw_mode(meta.st_mode) {
-                        FileType::RegularFile => Ok(None),
-                        _ => Err(error.into()),
-                    };
+                    return Err(match FileType::from_raw_mode(meta.st_mode) {
+                        FileType::Directory => error.into(),
+                        _ => ErrorKind::NotADirectory.into(),
+                    });
                 }
             };
         }

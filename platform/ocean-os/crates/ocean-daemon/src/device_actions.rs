@@ -1007,6 +1007,10 @@ impl AgentTool for DeviceActionTool {
             .any(DeviceActionSpec::writes)
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
         self.binding
@@ -2124,6 +2128,12 @@ mod tests {
 
             // A healthy ledger lets the same authorized action reach the device.
             assert_eq!(garden.call("heater").await.unwrap()["result"], "allowed");
+        }
+
+        #[tokio::test]
+        async fn what_changes_in_the_project_during_an_action_is_not_its_work() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            assert!(!garden.tool(None).writes_files());
         }
 
         #[tokio::test]

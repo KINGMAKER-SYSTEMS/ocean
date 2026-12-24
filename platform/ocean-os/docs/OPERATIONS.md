@@ -544,7 +544,8 @@ These are not recorded:
 - Projects with more than 50,000 files or 2 GB.
 - Factory turns, because their worktrees are thrown away.
 - What a program that a command left running writes while no tool call runs.
-- What changes while a tool only waits, for a person or for a helper.
+- What changes while a tool only waits, for a person or for a helper, or works on
+  another machine or device.
 - Anything on Windows, or when the daemon does not know the home folder (`HOME`).
 
 These files are left out of the copies, so they do not come back:
@@ -587,8 +588,9 @@ plan has changed meanwhile, it answers 409 and writes nothing.
   that the turn created is deleted.
 - When somebody edited other lines later, only the turn's own changes go.
 - When the same lines were edited later, or a file that is not text, the file is
-  left alone. So is a file that another chat may have changed at the same time, and
-  one from a call during which Ocean stopped. The plan names each with the reason.
+  left alone. So is a file that another chat may have changed at the same time, for
+  example when both edited it at once, and one from a call during which Ocean
+  stopped. The plan names each with the reason.
 - Commits, databases, everything outside the project and anything already sent
   stay. An undo never touches the project's branch or staging area.
 - A deleted file comes back with the usual permissions, because Ocean records only
@@ -597,6 +599,8 @@ plan has changed meanwhile, it answers 409 and writes nothing.
   counts as a change of the turn, because Ocean cannot tell the two apart. Look
   for such files in the plan. The same goes for what a command of a chat in
   another folder writes here. The edit tools of such a chat do name their files.
+  A tool of an MCP server counts like a command, because Ocean cannot know whether
+  it writes files.
 - A chat that still works cannot be taken back. Other chats may go on.
 
 The undo is a turn of its own in the list, so `/rewind` can take it back too. The

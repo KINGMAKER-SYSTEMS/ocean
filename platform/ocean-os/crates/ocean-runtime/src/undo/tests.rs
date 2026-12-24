@@ -944,11 +944,26 @@ exec git \"$@\"
     drop((others, call));
     assert_eq!(last_call().await, shared("d.txt"));
 
-    // Now nobody else is there.
-    let call = recorder.before("bash", "5").await.unwrap();
-    world.write("e.txt", "x");
+    // One without a record does say it.
+    let call = recorder.before("write", "5").await.unwrap();
+    let others = world.turn(other);
+    break_git();
+    assert!(others.before("write", "4").await.is_none());
+    repair_git();
+    world.edit(&recorder, "e.txt", "x");
+    world.edit(&others, "e.txt", "y");
+    world.edit(&recorder, "f.txt", "x");
     drop(call);
-    let alone = (vec!["e.txt".to_string()], BTreeMap::new());
+    let (files, chats) = last_call().await;
+    assert_eq!(files, ["e.txt", "f.txt"]);
+    assert_eq!(chats, shared("e.txt").1);
+    drop(others);
+
+    // Now nobody else is there.
+    let call = recorder.before("bash", "6").await.unwrap();
+    world.write("g.txt", "x");
+    drop(call);
+    let alone = (vec!["g.txt".to_string()], BTreeMap::new());
     assert_eq!(last_call().await, alone);
     assert!(calls_in_mind(&world.store) <= 1);
 }
