@@ -8,6 +8,8 @@
 //! env var is a per-server warning, not a manifest error — the server simply
 //! doesn't start.
 
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 /// Which transport to use for a server: `stdio` (spawn a child process) or
@@ -47,6 +49,11 @@ pub struct McpServerConfig {
     /// NEVER put secret *values* here — names only.
     #[serde(default)]
     pub env: Vec<String>,
+
+    /// How long one tool call may run, in seconds. Without it the general tool
+    /// limit applies (`OCEAN_TOOL_TIMEOUT_SECS`, 600 seconds by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<NonZeroU32>,
 
     /// Set false to keep an entry in the manifest but skip launching it.
     #[serde(default = "default_true")]
@@ -96,6 +103,7 @@ mod tests {
             command = "npx"
             args = ["-y", "@tacticlaunch/mcp-linear"]
             env = ["LINEAR_API_KEY"]
+            timeout_secs = 90
             enabled = false
         "#;
 
@@ -117,6 +125,12 @@ mod tests {
         assert!(servers[0].enabled, "enabled defaults to true");
         assert_eq!(servers[0].env, vec!["BRAVE_API_KEY".to_string()]);
         assert!(!servers[1].enabled, "explicit enabled=false respected");
+        assert_eq!(servers[0].timeout_secs, None);
+        assert_eq!(servers[1].timeout_secs, NonZeroU32::new(90));
+        assert!(
+            toml::from_str::<McpServerConfig>("name = \"x\"\ntimeout_secs = 0").is_err(),
+            "a limit of zero would stop every call"
+        );
     }
 
     #[test]
@@ -131,6 +145,7 @@ mod tests {
                 "MISSING_KEY".into(),
                 "EMPTY_KEY".into(),
             ],
+            timeout_secs: None,
             enabled: true,
         };
         let (resolved, missing) = cfg.resolve_env(|name| match name {

@@ -16,6 +16,10 @@
 # Servers connect once at startup, with a timeout, non-fatally: a server that
 # fails to start logs a warning and simply contributes no tools.
 
+# One tool call may run for 600 seconds. `timeout_secs = 1800` in an entry sets
+# another limit for that server. When the time is up, or you stop the turn, the
+# server is told to stop working.
+
 [[mcp.server]]
 name = "brave"
 command = "npx"

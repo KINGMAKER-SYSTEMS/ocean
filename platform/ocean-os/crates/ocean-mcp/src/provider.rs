@@ -15,12 +15,12 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
-use ocean_runtime::types::{AgentTool, AgentToolResult};
+use ocean_runtime::types::{default_tool_timeout, AgentTool, AgentToolResult};
 use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio::time::Duration;
 
-use crate::client::{McpClient, McpToolDef, McpUnavailable};
+use crate::client::{bounded_error, McpClient, McpToolDef, McpUnavailable};
 use crate::config::{McpServerConfig, McpTransportKind};
 use crate::transport::{HttpTransport, StdioTransport};
 
@@ -109,6 +109,10 @@ impl McpProvider {
             return Ok(Self::empty(id, BraveSearchError::Rejected));
         }
 
+        let limit = cfg
+            .timeout_secs
+            .map(|secs| Duration::from_secs(secs.get().into()));
+
         if cfg.transport == McpTransportKind::Http {
             // Streamable-HTTP transport (OCEAN-166). The endpoint URL is carried
             // in `command` for HTTP servers. Construct the transport (fails fast
@@ -135,7 +139,7 @@ impl McpProvider {
             // blocking startup.
             match Self::handshake(&cfg.name, Box::new(transport), connect_timeout).await {
                 Ok((client, defs)) => {
-                    let tools = build_tools(&cfg.name, defs, &client);
+                    let tools = build_tools(&cfg.name, defs, &client, limit);
                     tracing::info!(
                         server = %cfg.name,
                         endpoint = %endpoint,
@@ -149,7 +153,13 @@ impl McpProvider {
                     };
                     let cache: ToolCache = Arc::new(RwLock::new(Arc::new(tools)));
                     let signal = client.tools_changed_signal();
-                    spawn_tools_changed_watcher(cfg.name.clone(), client, cache.clone(), signal);
+                    spawn_tools_changed_watcher(
+                        cfg.name.clone(),
+                        client,
+                        cache.clone(),
+                        signal,
+                        limit,
+                    );
                     return Ok(Self {
                         id,
                         tools: cache,
@@ -161,7 +171,7 @@ impl McpProvider {
                     tracing::warn!(
                         server = %cfg.name,
                         endpoint = %endpoint,
-                        error = %e,
+                        error = %format!("{e:#}"),
                         "MCP HTTP server unavailable; contributing no tools"
                     );
                     return Ok(Self::empty(id, brave_search::classify_mcp_error(&e)));
@@ -191,7 +201,7 @@ impl McpProvider {
         // Everything below is best-effort; fold failures into an empty provider.
         match Self::connect_inner(&cfg.name, &command, &cfg.args, &env, connect_timeout).await {
             Ok((client, defs)) => {
-                let tools = build_tools(&cfg.name, defs, &client);
+                let tools = build_tools(&cfg.name, defs, &client, limit);
                 tracing::info!(server = %cfg.name, tools = tools.len(), "MCP server ready");
                 // A server that started cleanly but advertises no tools is
                 // reachable-but-useless: Degraded, not Ready.
@@ -204,7 +214,7 @@ impl McpProvider {
                 // Watch for tools/list_changed and refresh the cache in the
                 // background (OCEAN-32).
                 let signal = client.tools_changed_signal();
-                spawn_tools_changed_watcher(cfg.name.clone(), client, cache.clone(), signal);
+                spawn_tools_changed_watcher(cfg.name.clone(), client, cache.clone(), signal, limit);
                 Ok(Self {
                     id,
                     tools: cache,
@@ -213,7 +223,7 @@ impl McpProvider {
                 })
             }
             Err(e) => {
-                tracing::warn!(server = %cfg.name, error = %e, "MCP server unavailable; contributing no tools");
+                tracing::warn!(server = %cfg.name, error = %format!("{e:#}"), "MCP server unavailable; contributing no tools");
                 let failure = if missing.is_empty() {
                     brave_search::classify_mcp_error(&e)
                 } else {
@@ -257,7 +267,7 @@ impl McpProvider {
         let client = Arc::new(client);
         match tokio::time::timeout(timeout, Self::discover(&client)).await {
             Ok(Ok(defs)) => {
-                let tools = build_tools(name, defs, &client)
+                let tools = build_tools(name, defs, &client, None)
                     .into_iter()
                     .map(|tool| tool as SharedTool)
                     .collect();
@@ -302,9 +312,7 @@ impl McpProvider {
     /// streamable-HTTP paths (OCEAN-166) so both negotiate identically.
     ///
     /// Bounded by `connect_timeout` end-to-end so a hung server can't wedge
-    /// startup. The client keeps its default per-call timeout (30s) for live tool
-    /// calls — we deliberately do NOT shrink it to `connect_timeout`, which would
-    /// also throttle every later `tools/call` to the (short) connect budget.
+    /// startup. A later tool call brings its own limit.
     ///
     /// The client multiplexes internally (OCEAN-44): its methods take `&self` and
     /// a single I/O task owns the transport, so concurrent callers don't
@@ -335,6 +343,7 @@ fn build_tools(
     server_name: &str,
     defs: Vec<McpToolDef>,
     client: &Arc<McpClient>,
+    limit: Option<Duration>,
 ) -> Vec<Arc<McpTool>> {
     defs.into_iter()
         .map(|def| {
@@ -344,6 +353,7 @@ fn build_tools(
                 description: def.description.unwrap_or_else(|| "MCP tool".to_string()),
                 parameters: normalize_schema(def.input_schema),
                 client: client.clone(),
+                limit,
             })
         })
         .collect()
@@ -424,6 +434,7 @@ fn spawn_tools_changed_watcher(
     client: Arc<McpClient>,
     cache: ToolCache,
     signal: Arc<tokio::sync::Notify>,
+    limit: Option<Duration>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -435,7 +446,7 @@ fn spawn_tools_changed_watcher(
             match fetched {
                 Ok(defs) => {
                     let count = defs.len();
-                    let rebuilt = build_tools(&server_name, defs, &client);
+                    let rebuilt = build_tools(&server_name, defs, &client, limit);
                     // Atomic swap: replace the whole Arc under a write lock so a
                     // concurrent reader sees either the old or new list, never a
                     // partial one.
@@ -489,6 +500,18 @@ struct McpTool {
     description: String,
     parameters: Value,
     client: Arc<McpClient>,
+    /// The server's `timeout_secs`, if it has one.
+    limit: Option<Duration>,
+}
+
+/// How much later than the call itself the agent loop gives up, so that the
+/// call can say what happened.
+const TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+
+impl McpTool {
+    fn limit(&self) -> Duration {
+        self.limit.unwrap_or_else(default_tool_timeout)
+    }
 }
 
 #[async_trait]
@@ -511,29 +534,44 @@ impl AgentTool for McpTool {
         true
     }
 
+    fn execute_timeout(&self, _args: &Value) -> Duration {
+        self.limit().saturating_add(TIMEOUT_GRACE)
+    }
+
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
         // No lock across the call: the client multiplexes internally, so a slow
         // call here does not block other sessions' calls to the same server
         // (OCEAN-44).
-        match self.client.call_tool(&self.remote_name, args).await {
+        match self
+            .client
+            .call_tool(&self.remote_name, args, self.limit())
+            .await
+        {
             Ok(res) if res.is_error => {
                 // Tool-execution error: surface as an error tool result so the
                 // model can react, not as a hard failure.
-                let text = res.text();
-                Err(if text.is_empty() {
-                    format!("MCP tool `{}` reported an error", self.remote_name)
-                } else {
-                    text
-                })
+                let mut text = res.text();
+                if text.is_empty() {
+                    text = format!("MCP tool `{}` reported an error", self.remote_name);
+                }
+                let images = res.content.iter().filter(|c| c.as_text().is_none());
+                let others = images.count() + res.files.len();
+                if others > 0 {
+                    text.push_str(&format!(
+                        "\n[{others} image(s) or file(s) of this failed result were not kept]"
+                    ));
+                }
+                Err(text)
             }
             Ok(res) => Ok(AgentToolResult {
                 // Preserve the full content blocks (text + image), so image
                 // results reach the model instead of being flattened to a
                 // placeholder string.
                 content: res.content,
+                files: res.files,
                 ..Default::default()
             }),
-            Err(e) => Err(format!("MCP call failed: {e}")),
+            Err(e) => Err(bounded_error(format!("MCP call failed: {e:#}"))),
         }
     }
 }

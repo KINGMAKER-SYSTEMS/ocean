@@ -17,6 +17,7 @@
 //! - [`transport`] — the [`Transport`](transport::Transport) trait + stdio and
 //!   streamable-HTTP impls
 //! - [`client`] — [`McpClient`](client::McpClient): lifecycle, discovery, calls
+//! - [`result`] — [`McpCallResult`](result::McpCallResult): what a call returned
 //! - [`config`] — [`McpServerConfig`](config::McpServerConfig) for `[[mcp.server]]`
 //! - [`provider`] — [`McpProvider`](provider::McpProvider): the registry adapter
 
@@ -24,9 +25,11 @@ pub mod client;
 pub mod config;
 pub mod jsonrpc;
 pub mod provider;
+pub mod result;
 pub mod transport;
 
-pub use client::{McpCallResult, McpClient, McpToolDef, PROTOCOL_VERSION};
+pub use client::{McpClient, McpToolDef, PROTOCOL_VERSION};
 pub use config::{McpServerConfig, McpTransportKind};
 pub use provider::McpProvider;
+pub use result::McpCallResult;
 pub use transport::{HttpTransport, McpTransportError, StdioTransport, Transport};

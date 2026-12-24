@@ -6,12 +6,13 @@
 //! Also covers the streamable-HTTP transport (OCEAN-166) end-to-end against a
 //! mock HTTP MCP server, proving an `http`-typed config actually yields tools.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ocean_mcp::{McpProvider, McpServerConfig, McpTransportKind};
+use ocean_mcp::{McpClient, McpProvider, McpServerConfig, McpTransportKind, StdioTransport};
 use ocean_protocol::Content;
 use ocean_runtime::capability::{
-    CapabilityProvider, CapabilityRegistry, ProviderHealth, SessionContext,
+    CapabilityProvider, CapabilityRegistry, ProviderHealth, SessionContext, SharedTool,
 };
 use ocean_runtime::BuiltinProvider;
 use serde_json::json;
@@ -28,6 +29,7 @@ fn server_cfg() -> McpServerConfig {
         command: Some(fake_server_path()),
         args: vec![],
         env: vec![],
+        timeout_secs: None,
         enabled: true,
     }
 }
@@ -242,6 +244,94 @@ async fn registry_merges_builtins_with_live_mcp_server() {
     assert_eq!(sorted.len(), names.len());
 }
 
+async fn fake_tool(cfg: &McpServerConfig, name: &str) -> SharedTool {
+    let provider = McpProvider::connect(cfg, |_| None, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let tools = provider.tools(&SessionContext::default()).await;
+    let name = format!("mcp__fake__{name}");
+    tools.into_iter().find(|tool| tool.name() == name).unwrap()
+}
+
+async fn text_of(tool: &SharedTool) -> String {
+    let result = tool.execute("call", json!({})).await.unwrap();
+    let text: Vec<_> = result.content.iter().filter_map(|c| c.as_text()).collect();
+    text.join("\n")
+}
+
+#[tokio::test]
+async fn a_server_question_under_our_id_is_refused_and_named_in_the_result() {
+    // The question carries the id of our own call. Taken for its answer, the
+    // call would end as an empty success.
+    let text = text_of(&fake_tool(&server_cfg(), "ask").await).await;
+    assert!(text.contains("-32601"), "the server got a refusal: {text}");
+    assert!(
+        text.contains("the server asked Ocean for `elicitation/create`"),
+        "the model learns of it: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_ping_from_the_server_is_answered_and_not_mentioned() {
+    assert_eq!(
+        text_of(&fake_tool(&server_cfg(), "ping_back").await).await,
+        "{}"
+    );
+}
+
+#[tokio::test]
+async fn structured_data_and_files_reach_the_caller() {
+    let structured = fake_tool(&server_cfg(), "structured").await;
+    assert_eq!(text_of(&structured).await, r#"{"answer":42}"#);
+
+    let clip = fake_tool(&server_cfg(), "clip").await;
+    let result = clip.execute("call", json!({})).await.unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].bytes, [0, 255]);
+    assert_eq!(result.files[0].mime_type, "audio/wav");
+}
+
+#[tokio::test]
+async fn the_server_hears_of_a_call_that_was_stopped_or_ran_out_of_time() {
+    let mut cfg = server_cfg();
+    cfg.timeout_secs = NonZeroU32::new(1);
+    let provider = McpProvider::connect(&cfg, |_| None, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let tools = provider.tools(&SessionContext::default()).await;
+    let find = |name: &str| tools.iter().find(|tool| tool.name() == name).unwrap();
+    let hang = find("mcp__fake__hang");
+    assert!(hang.execute_timeout(&json!({})) > Duration::from_secs(1));
+
+    // Stop drops the call.
+    let stopped = hang.execute("stopped", json!({}));
+    assert!(tokio::time::timeout(Duration::from_millis(200), stopped)
+        .await
+        .is_err());
+    // The server's own limit.
+    let error = hang.execute("late", json!({})).await.unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+
+    let cancelled = find("mcp__fake__cancelled");
+    let requests: serde_json::Value = serde_json::from_str(&text_of(cancelled).await).unwrap();
+    // 1 and 2 were the handshake and the tool list.
+    assert_eq!(requests, json!({ "requests": [3, 4] }));
+}
+
+#[tokio::test]
+async fn an_older_server_works_and_an_unknown_version_is_refused_by_name() {
+    let mut cfg = server_cfg();
+    cfg.args = vec!["2024-11-05".into()];
+    let structured = fake_tool(&cfg, "structured").await;
+    assert!(text_of(&structured).await.contains("42"));
+
+    let transport = StdioTransport::spawn(&fake_server_path(), &["1999-01-01".into()], &[]);
+    let client = McpClient::new(Box::new(transport.unwrap()));
+    let error = format!("{:#}", client.initialize("test").await.unwrap_err());
+    assert!(error.contains("`1999-01-01`"), "{error}");
+    assert!(error.contains("2025-06-18, 2025-03-26"), "{error}");
+}
+
 /// OCEAN-166: an `http`-transport server must actually contribute its tools, not
 /// silently yield none. This drives `McpProvider::connect` against a mock
 /// streamable-HTTP MCP server (a raw TCP listener replying with `application/json`
@@ -324,6 +414,7 @@ async fn http_transport_provider_yields_tools() {
         command: Some(format!("http://{addr}/mcp")),
         args: vec![],
         env: vec![],
+        timeout_secs: None,
         enabled: true,
     };
 

@@ -74,6 +74,7 @@ impl Fixture {
                         reply_file.display().to_string(),
                     ],
                     env: Vec::new(),
+                    timeout_secs: None,
                     enabled: true,
                 }
             })

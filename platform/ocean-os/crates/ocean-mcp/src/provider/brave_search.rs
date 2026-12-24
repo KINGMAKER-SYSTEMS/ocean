@@ -67,12 +67,7 @@ pub(super) fn classify_mcp_error(error: &anyhow::Error) -> BraveSearchError {
     }
     if let Some(rpc) = error.downcast_ref::<RpcError>() {
         return match rpc.code {
-            -32603 => rpc
-                .data
-                .as_ref()
-                .and_then(|data| data.get("http_status"))
-                .and_then(Value::as_i64)
-                .map_or_else(|| classify_brave_error(&rpc.message), classify_status),
+            -32603 => classify_brave_error(&rpc.message),
             status => classify_status(status),
         };
     }
@@ -415,41 +410,24 @@ mod tests {
     }
 
     #[test]
-    fn classify_mcp_error_uses_rpc_data_http_status_before_message() {
-        let rpc = |message: &str, data: Option<Value>| {
+    fn classify_mcp_error_reads_the_message_of_an_internal_error() {
+        let rpc = |message: &str| {
             anyhow::Error::new(RpcError {
                 code: -32603,
                 message: message.to_string(),
-                data,
+                data: None,
             })
         };
-        // data.http_status wins over the message text.
         assert!(matches!(
-            classify_mcp_error(&rpc(
-                "Brave API error: 503",
-                Some(json!({"http_status": 429}))
-            )),
-            BraveSearchError::RateLimited
-        ));
-        assert!(matches!(
-            classify_mcp_error(&rpc("anything", Some(json!({"http_status": 503})))),
+            classify_mcp_error(&rpc("Brave API error: 503 Service Unavailable")),
             BraveSearchError::Unavailable
         ));
         assert!(matches!(
-            classify_mcp_error(&rpc("anything", Some(json!({"http_status": 401})))),
-            BraveSearchError::Rejected
-        ));
-        // Without data.http_status the message is classified.
-        assert!(matches!(
-            classify_mcp_error(&rpc("Brave API error: 503 Service Unavailable", None)),
-            BraveSearchError::Unavailable
-        ));
-        assert!(matches!(
-            classify_mcp_error(&rpc("Error: Rate limit exceeded", Some(json!({})))),
+            classify_mcp_error(&rpc("Error: Rate limit exceeded")),
             BraveSearchError::RateLimited
         ));
         assert!(matches!(
-            classify_mcp_error(&rpc("unknown failure", None)),
+            classify_mcp_error(&rpc("unknown failure")),
             BraveSearchError::Rejected
         ));
     }

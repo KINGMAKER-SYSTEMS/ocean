@@ -24,6 +24,7 @@ fn http_config(url: String, enabled: bool) -> McpServerConfig {
         command: Some(url),
         args: vec![],
         env: vec![],
+        timeout_secs: None,
         enabled,
     }
 }
