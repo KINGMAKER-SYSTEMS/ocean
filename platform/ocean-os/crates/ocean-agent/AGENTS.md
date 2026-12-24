@@ -27,11 +27,12 @@ transcripts by session id.
   broken one is off (never its default, which could allow more than the owner
   wrote), and a mistake never approves anything. Add the section's name to
   `SECTIONS`.
-- The daemon reads the file once at the start (`load_at_start`) and hands the
-  result to `AgentRuntime::with_settings`; that keeps the last good copy in the
-  state folder for a file that is not TOML. Project grants and approvals are
-  read again for each turn and never come from the copy. The `[[mcp.server]]`
-  entries are read again for each turn too.
+- The daemon reads the file at the start and hands the result to
+  `AgentRuntime::with_settings`. The `[[mcp.server]]` entries are read again for
+  each turn. Both use `load_and_keep`, which keeps the last good copy in the state
+  folder for a start with a file that is not TOML, so the copy is never older than
+  the tool servers in effect. Project grants and approvals are read again for each
+  turn too and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before any provider call or tool. The daemon has saved

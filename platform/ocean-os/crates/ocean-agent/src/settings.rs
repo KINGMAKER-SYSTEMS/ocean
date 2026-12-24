@@ -62,6 +62,8 @@ const ON_FAILURE: &str = "on_failure";
 pub struct Settings {
     pub config: DaemonConfig,
     pub problems: Vec<SettingsProblem>,
+    /// Where [`load_and_keep`](Self::load_and_keep) keeps the copy.
+    pub(crate) state_dir: Option<PathBuf>,
 }
 
 /// Something in `ocean.toml` that is not in effect. It never quotes the file,
@@ -96,21 +98,22 @@ impl fmt::Display for SettingsProblem {
 impl Settings {
     /// Read the file as it is now. Without a file every section has its default.
     pub fn load(config_dir: &Path) -> Self {
-        Self::load_at_start(config_dir, None)
+        Self::load_and_keep(config_dir, None)
     }
 
     /// [`load`](Self::load), and keep a copy of the file in `state_dir`. When
     /// the file is not TOML, the last copy that was takes its place. It does not
     /// approve projects: that may be what the owner has just taken out.
-    pub fn load_at_start(config_dir: &Path, state_dir: Option<&Path>) -> Self {
+    pub fn load_and_keep(config_dir: &Path, state_dir: Option<&Path>) -> Self {
         let copy = state_dir.map(|state_dir| copy_path(config_dir, state_dir));
         let copied = copy.as_ref().and_then(|copy| fs::read(copy).ok());
         let text = read(config_dir);
         let (cause, line) = match text.as_deref().map(parse) {
-            Ok(Ok(settings)) => {
+            Ok(Ok(mut settings)) => {
                 if let (Some(copy), Ok(text)) = (&copy, &text) {
                     keep(copy, copied.as_deref(), text);
                 }
+                settings.state_dir = state_dir.map(Path::to_owned);
                 return settings;
             }
             Ok(Err(line)) => ("not valid TOML", line),
@@ -136,6 +139,7 @@ impl Settings {
         };
 
         let mut settings = copied.map(|(settings, _)| settings).unwrap_or_default();
+        settings.state_dir = state_dir.map(Path::to_owned);
         settings.config.project_compatibility.clear();
         settings.config.project_mcp.clear();
         for problem in &mut settings.problems {
@@ -238,7 +242,11 @@ pub(crate) fn parse(text: &[u8]) -> Result<Settings, Option<usize>> {
     let config = reader.config();
     let mut problems = reader.problems;
     problems.sort_by_key(|problem| problem.line);
-    Ok(Settings { config, problems })
+    Ok(Settings {
+        config,
+        problems,
+        state_dir: None,
+    })
 }
 
 struct Reader<'d> {
@@ -655,7 +663,7 @@ protect = ["/srv/data"]
         }
 
         fn start(&self) -> Settings {
-            Settings::load_at_start(&self.config(), Some(&self.0.path().join("state")))
+            Settings::load_and_keep(&self.config(), Some(&self.0.path().join("state")))
         }
 
         /// `GOOD` with a project the owner trusts.
@@ -973,7 +981,7 @@ server = "typed"
         let other = folders.0.path().join("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join(FILE), "[roles").unwrap();
-        let settings = Settings::load_at_start(&other, Some(&state));
+        let settings = Settings::load_and_keep(&other, Some(&state));
         assert!(settings.config.hooks.stop.is_empty());
     }
 

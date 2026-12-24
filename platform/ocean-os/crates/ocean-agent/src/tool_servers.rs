@@ -24,6 +24,7 @@ pub struct ToolServers {
 #[derive(Debug)]
 pub(crate) struct ConfiguredServers {
     config_dir: PathBuf,
+    state_dir: Option<PathBuf>,
     /// That of the start, like the search tool itself.
     web_search: Option<WebSearchConfig>,
     servers: Arc<McpServers>,
@@ -42,6 +43,7 @@ impl ConfiguredServers {
         });
         let configured = Self {
             config_dir: config_dir.to_owned(),
+            state_dir: settings.state_dir.clone(),
             web_search: settings.config.web_search.clone(),
             servers: Arc::new(servers),
             problems: Mutex::new(problems_of(settings)),
@@ -67,9 +69,11 @@ impl ConfiguredServers {
 
     /// Let a changed `ocean.toml` count for the turn that starts now. A file
     /// that is not TOML, perhaps because it is being edited, changes nothing.
+    /// Any other becomes the last good copy, so that a restart with a broken file
+    /// does not bring back what the owner has taken out.
     pub(crate) fn follow(&self) {
         // Not under the lock: `/health` takes it and must not wait for a disk.
-        let settings = Settings::load(&self.config_dir);
+        let settings = Settings::load_and_keep(&self.config_dir, self.state_dir.as_deref());
         let mut problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
         let now = match settings.broken() {
             None => {

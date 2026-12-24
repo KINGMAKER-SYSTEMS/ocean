@@ -136,7 +136,8 @@ the tools it had.
 
 **Changes count from the next turn.** Each turn reads `ocean.toml` and applies
 the entries. A server whose entry is unchanged keeps its connection. A file that
-is not TOML changes nothing. At a start, the last good copy takes its place.
+is not TOML changes nothing. At a start, the last good copy takes its place: the
+file as the last turn, or the last start, could read it.
 `[web_search]` is read at the start only.
 
 ## Hardening (post-review)

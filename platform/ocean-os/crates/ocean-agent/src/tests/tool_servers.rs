@@ -304,3 +304,36 @@ async fn a_search_recipient_stays_one_until_the_search_tool_changes_too() {
     configured.follow();
     assert_eq!(configured.provider().status()[0].state, "ready");
 }
+
+#[tokio::test]
+async fn a_removed_server_stays_away_after_a_start_with_a_broken_ocean_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.sh"), SERVER).unwrap();
+    let state = dir.path().join("state");
+    let start = || {
+        let settings = Settings::load_and_keep(dir.path(), Some(&state));
+        ConfiguredServers::start(dir.path(), &settings)
+    };
+    let names = |configured: &ConfiguredServers| {
+        let servers = configured.provider().status().into_iter();
+        servers.map(|server| server.name).collect::<Vec<_>>()
+    };
+    configure(dir.path(), &["alpha", "beta"]);
+    let running = start();
+    assert_eq!(names(&running), ["alpha", "beta"]);
+    configure(dir.path(), &["beta"]);
+    running.follow();
+    assert_eq!(names(&running), ["beta"]);
+
+    std::fs::write(dir.path().join("ocean.toml"), "[[mcp.server]\n").unwrap();
+    running.follow();
+    assert_eq!(names(&running), ["beta"]);
+    let restarted = start();
+    assert_eq!(names(&restarted), ["beta"]);
+
+    // A daemon that started from the copy keeps it up to date as well.
+    configure(dir.path(), &["alpha"]);
+    restarted.follow();
+    std::fs::write(dir.path().join("ocean.toml"), "[[mcp.server]\n").unwrap();
+    assert_eq!(names(&start()), ["alpha"]);
+}

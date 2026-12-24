@@ -364,10 +364,10 @@ effect.
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
   so a mistake cannot send work or text somewhere else.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
-- A file that is not TOML: the daemon uses the last good copy, which it keeps in
-  Ocean's state folder under `settings/`, but not that copy's
-  `[[project_compatibility]]` and `[[project_mcp]]` entries. Without a copy none
-  of the settings are in effect.
+- A file that is not TOML when the daemon starts: it uses the last good copy, but
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  Without a copy none of the settings are in effect. The daemon renews the copy at
+  each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that no turn may run without it. This
   version has no hook that can enforce that, so such an entry refuses every turn
   with `policy_hook_broken` and the reason, before any model or tool runs. The
