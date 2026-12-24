@@ -89,3 +89,8 @@ timeout_secs = 15
 # [delete_guard]
 # protect = ["~/important"]      # nothing in it can be deleted
 # keep_children = ["~/projects"] # every item directly in it is kept
+
+# Once a day, the newest copy of Ocean's data also goes to a folder on another
+# disk, a separate one for each Ocean; see "Copies" in docs/OPERATIONS.md.
+# [copies]
+# second_disk = "/Volumes/Backup/ocean"

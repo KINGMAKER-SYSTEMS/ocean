@@ -9,6 +9,7 @@ use std::path::Path;
 const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-agent/src/lib.rs", 1),
     ("ocean-agent/src/session/mod.rs", 1),
+    ("ocean-cli/src/commands/doctor/jobs.rs", 1),
     ("ocean-cli/src/commands/notify.rs", 1),
     ("ocean-context/src/replay.rs", 1),
     ("ocean-context/src/seams.rs", 2),
