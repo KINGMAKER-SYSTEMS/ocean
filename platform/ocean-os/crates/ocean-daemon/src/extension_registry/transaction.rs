@@ -3914,8 +3914,10 @@ mod tests {
             );
             let deadline = Instant::now() + Duration::from_secs(20);
             let operation = loop {
-                if let Ok(ready) = fs::read_to_string(h.config.path().join(READY)) {
-                    break Uuid::parse_str(&ready).unwrap();
+                // The child creates the file before it writes the id into it.
+                let ready = fs::read_to_string(h.config.path().join(READY));
+                if let Ok(operation) = Uuid::parse_str(&ready.unwrap_or_default()) {
+                    break operation;
                 }
                 assert!(
                     child.0.try_wait().unwrap().is_none(),
