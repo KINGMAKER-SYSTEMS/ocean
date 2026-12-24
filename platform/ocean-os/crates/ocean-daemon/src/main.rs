@@ -1159,9 +1159,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
     // Exclude other addresses/config aliases before runtime/store initialization.
-    let session_config_dir = ocean_agent::config_dir_from_env();
-    acquire_session_store_lock(&session_config_dir)?;
-    copies::refuse_newer_databases()?;
+    copies::claim_data()?;
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1178,7 +1176,7 @@ async fn main() -> anyhow::Result<()> {
     let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
 
     // Before anything can run a shell command.
-    startup::install_delete_guard(&session_config_dir, short_revision());
+    startup::install_delete_guard(&ocean_agent::config_dir_from_env(), short_revision());
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -1711,28 +1709,6 @@ async fn main() -> anyhow::Result<()> {
     let plugins = plugin_shutdown.shutdown_plugins().await;
     plugin_shutdown.shutdown_browsers().await;
     plugins?;
-    Ok(())
-}
-
-/// Lock the resolved session store until process exit, independent of bind/config
-/// aliases. Runtime teardown may still be draining timed-out request writers.
-fn acquire_session_store_lock(config_dir: &std::path::Path) -> anyhow::Result<()> {
-    let store = config_dir.join("sessions");
-    std::fs::create_dir_all(&store)
-        .with_context(|| format!("creating session store {}", store.display()))?;
-    let lock_path = store.canonicalize()?.join("sessions.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening session store lock {}", lock_path.display()))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .with_context(|| format!("session store already owned: {}", config_dir.display()))?;
-    // Deliberately retain the descriptor even on an early main error. The OS
-    // releases it at process exit, never before Tokio workers have stopped.
-    std::mem::forget(lock);
     Ok(())
 }
 
@@ -3944,9 +3920,7 @@ async fn lsp_list(Query(q): Query<LspQuery>) -> Json<serde_json::Value> {
 /// under the Ocean config dir (sibling of `assistants/`). Mirrors the
 /// assistants-root resolution so operators get one predictable layout.
 fn agents_root() -> std::path::PathBuf {
-    std::env::var("OCEAN_AGENTS_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| ocean_agent::config_dir_from_env().join("agents"))
+    ocean_store::places::agents(&ocean_agent::config_dir_from_env())
 }
 
 /// `GET /v1/agents` — list the agents discoverable under the agents root.
@@ -5391,10 +5365,7 @@ impl ocean_call::EventSink for BusSink {
 /// escrow store sits right next to `rooms.db`, sessions, and projects under one
 /// config directory — the same convention `room_db_path` follows.
 fn titles_db_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("OCEAN_TITLES_DB_PATH") {
-        return std::path::PathBuf::from(p);
-    }
-    ocean_agent::config_dir_from_env().join("titles.db")
+    ocean_store::places::titles_database(&ocean_agent::config_dir_from_env())
 }
 
 async fn session(
@@ -16334,34 +16305,6 @@ mod tests {
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
         drop(sockets);
-    }
-
-    #[test]
-    fn session_store_custody_survives_runtime_teardown() {
-        const CHILD: &str = "OCEAN_TEST_SESSION_CUSTODY";
-        if let Some(path) = std::env::var_os(CHILD) {
-            let path = std::path::PathBuf::from(path);
-            acquire_session_store_lock(&path).unwrap();
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime.spawn_blocking(move || {
-                if acquire_session_store_lock(&path).is_ok() {
-                    std::process::exit(1);
-                }
-            });
-            drop(runtime);
-            return;
-        }
-        let fixture = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::session_store_custody_survives_runtime_teardown",
-            ])
-            .env(CHILD, fixture.path())
-            .status()
-            .unwrap();
-        assert!(child.success());
-        acquire_session_store_lock(fixture.path()).unwrap();
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------

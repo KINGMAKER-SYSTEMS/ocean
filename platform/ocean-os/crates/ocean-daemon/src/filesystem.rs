@@ -347,7 +347,7 @@ pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<s
     fs_dirs_in(
         std::env::var("HOME").ok().as_deref(),
         &ocean_agent::config_dir_from_env(),
-        crate::device_actions::state_dir().as_deref(),
+        ocean_providers::default_state_dir().as_deref(),
         q,
     )
 }
@@ -497,7 +497,7 @@ pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<s
     fs_file_in(
         std::env::var("HOME").ok().as_deref(),
         &ocean_agent::config_dir_from_env(),
-        crate::device_actions::state_dir().as_deref(),
+        ocean_providers::default_state_dir().as_deref(),
         &q.path,
     )
 }

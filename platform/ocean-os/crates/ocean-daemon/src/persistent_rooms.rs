@@ -581,10 +581,7 @@ pub(super) fn clamp_room_message_body(body: &str) -> std::borrow::Cow<'_, str> {
 /// (`ocean_agent::config_dir_from_env`), so the DB sits next to sessions and
 /// projects under one config directory.
 pub(super) fn room_db_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("OCEAN_DB_PATH") {
-        return std::path::PathBuf::from(p);
-    }
-    ocean_agent::config_dir_from_env().join("rooms.db")
+    ocean_store::places::rooms_database(&ocean_agent::config_dir_from_env())
 }
 
 /// Run a closure with a locked room store behind a [`RoomStoreHandle`], recovering
@@ -16068,6 +16065,7 @@ argv = ["status", "--requester", "{requester}"]
         let sources = [
             include_str!("../../ocean-store/src/database_version.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
+            include_str!("../../ocean-store/src/places.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),

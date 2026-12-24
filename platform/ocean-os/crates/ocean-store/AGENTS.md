@@ -176,7 +176,9 @@ transaction; top-level scheduled output still enforces the daily post cap.
 
 ### Copies (`src/snapshot.rs`)
 
-The daemon's `copies.rs` says what is copied, where and when.
+`src/places.rs` says where the data and its copies are. Its list of items is all
+that a restore brings back, so a new file or database of the config folder belongs
+there unless it holds logins or keys. The daemon's `copies.rs` says when to copy.
 
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
@@ -185,6 +187,11 @@ The daemon's `copies.rs` says what is copied, where and when.
   drops SQLite's locks. `metadata` is fine.
 - What cannot be read keeps its last good version and is reported. What cannot be
   written ends the round, removes `partial` and leaves the older copies.
+- `snapshot/restore.rs` puts a copy back. The rename of the folder `restore` into
+  place decides it: before that nothing has changed, and from there on every run
+  finishes the same plan while `refuse_unfinished_restore` keeps daemons and
+  copies away. It moves the present data and never deletes it. The files beside a
+  database (`-wal`) move with it.
 - `snapshot/second_disk.rs` writes to a disk that may not protect its files. A new
   table with a credential must be added to `remove_keys` there.
 - Verify with `cargo test --locked -p ocean-store --lib snapshot`.

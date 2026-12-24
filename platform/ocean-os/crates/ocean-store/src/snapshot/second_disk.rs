@@ -75,10 +75,7 @@ impl Copies {
 
         let unfinished = folder.join(UNFINISHED);
         let written = (|| {
-            let file = Hashed {
-                file: replace(&unfinished)?,
-                sha256: Sha256::new(),
-            };
+            let file = Hashed::new(replace(&unfinished)?);
             let mut archive = tar::Builder::new(BufWriter::with_capacity(1 << 20, file));
             archive.append_path_with_name(own.folder.join(LIST), format!("{day}/{LIST}"))?;
             for name in list.files.keys() {
@@ -91,10 +88,10 @@ impl Copies {
                 archive.append_path_with_name(packed(from, name), format!("{day}/{name}.gz"))?;
             }
             let archive = archive.into_inner()?.into_inner();
-            let Hashed { file, sha256 } = archive.map_err(|error| error.into_error())?;
+            let (file, sha256) = archive.map_err(|error| error.into_error())?.finish();
             file.sync_all()?;
             let mut sum = replace(&folder.join(format!("{day}.tar.sha256")))?;
-            writeln!(sum, "{:x}  {day}.tar", sha256.finalize())?;
+            writeln!(sum, "{sha256}  {day}.tar")?;
             fs::rename(&unfinished, &tar)?;
             remove_old_days(folder)
         })();
@@ -184,9 +181,22 @@ fn remove_old_days(folder: &Path) -> Result<()> {
 }
 
 /// A file that hashes what is written to it.
-struct Hashed {
+pub(super) struct Hashed {
     file: File,
     sha256: Sha256,
+}
+
+impl Hashed {
+    pub(super) fn new(file: File) -> Self {
+        Self {
+            file,
+            sha256: Sha256::new(),
+        }
+    }
+
+    pub(super) fn finish(self) -> (File, String) {
+        (self.file, format!("{:x}", self.sha256.finalize()))
+    }
 }
 
 impl Write for Hashed {

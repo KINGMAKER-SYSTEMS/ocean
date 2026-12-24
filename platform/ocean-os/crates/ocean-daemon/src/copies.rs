@@ -1,6 +1,7 @@
 //! Copies of this Ocean's data: one every 15 minutes while the daemon runs, and
 //! one on request (`ocean-daemon --copy-now`). `ocean_store::snapshot` makes
-//! them. This file says what belongs in them, where they go and when it is time.
+//! them and `ocean_store::places` lists what belongs in them. This file says what
+//! stays out and when it is time.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -11,9 +12,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ocean_agent::config_dir_from_env;
-use ocean_store::snapshot::{Copies, Kind, Round, Source, ROOMS_DATABASE};
+use ocean_store::places::Places;
+use ocean_store::snapshot::{self, Copies, Round};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -123,15 +124,32 @@ pub(crate) fn copy_now() -> Result<()> {
     complete(round)
 }
 
-/// Stops the start on data from a newer Ocean, before anything is written.
-pub(crate) fn refuse_newer_databases() -> Result<()> {
-    let memory = config_dir_from_env().join("memory.sqlite");
+/// Makes this process the only one on the data, until it ends. Stops the start,
+/// before anything is written, on data from a newer Ocean and in the middle of a
+/// restore.
+pub(crate) fn claim_data() -> Result<()> {
+    let config = config_dir_from_env();
+    let places = places().ok();
+    let restored = || {
+        let copies = places.as_ref().map(|places| places.copies.as_path());
+        copies.map_or(Ok(()), snapshot::refuse_unfinished_restore)
+    };
+    // Before the lock, which makes a folder that a restore would have to move, and
+    // after it, because a restore that runs has the lock first.
+    restored()?;
+    // Deliberately retain the descriptor even on an early main error. The OS
+    // releases it at process exit, never before Tokio workers have stopped.
+    std::mem::forget(ocean_store::places::lock_data(&config)?);
+    restored()?;
     for (database, supported) in [
         (
             crate::persistent_rooms::room_db_path(),
             ocean_store::SCHEMA_VERSION,
         ),
-        (memory, ocean_agent::MEMORY_SCHEMA_VERSION),
+        (
+            config.join("memory.sqlite"),
+            ocean_agent::MEMORY_SCHEMA_VERSION,
+        ),
         (
             crate::titles_db_path(),
             ocean_longhouse::escrow::SCHEMA_VERSION,
@@ -142,46 +160,14 @@ pub(crate) fn refuse_newer_databases() -> Result<()> {
     Ok(())
 }
 
-/// The copies of this Ocean. Only what is listed here is copied: logins, keys,
-/// environment files, extensions and the browser profile are not.
-fn open() -> Result<Copies> {
-    let data = config_dir_from_env();
-    let state = crate::device_actions::state_dir().context("there is no state folder")?;
-    let source = |name, path, kind| Source { name, path, kind };
-    let in_data = |name, kind| source(name, data.join(name), kind);
-    let sources = vec![
-        in_data("sessions", Kind::Folder),
-        source("agents", crate::agents_root(), Kind::FilteredFolder),
-        in_data("artifacts", Kind::Folder),
-        source(
-            "room-attachments",
-            crate::room_attachments::room_attachments_root(),
-            Kind::Folder,
-        ),
-        source(
-            ROOMS_DATABASE,
-            crate::persistent_rooms::room_db_path(),
-            Kind::Database,
-        ),
-        in_data("memory.sqlite", Kind::Database),
-        source("titles.db", crate::titles_db_path(), Kind::Database),
-        in_data("observatory.db", Kind::DailyDatabase),
-        in_data("ocean.toml", Kind::File),
-        in_data("projects.json", Kind::File),
-        in_data("member.toml", Kind::File),
-        in_data("devices.toml", Kind::File),
-    ];
-    Ok(Copies::new(folder(&state, &data)?, sources, can_hold_a_key))
+fn places() -> Result<Places> {
+    let state = ocean_providers::default_state_dir().context("there is no state folder")?;
+    Places::new(&config_dir_from_env(), &state)
 }
 
-/// Several daemons can share one state folder, so each data folder has its own
-/// copies, in a folder that is named after its path.
-fn folder(state: &Path, data: &Path) -> Result<PathBuf> {
-    let data: PathBuf = std::path::absolute(data)?.components().collect();
-    let name = data.file_name().unwrap_or_default().to_string_lossy();
-    let hash = Sha256::digest(data.as_os_str().as_encoded_bytes());
-    let hash = format!("{hash:x}");
-    Ok(state.join("copies").join(format!("{name}-{}", &hash[..8])))
+fn open() -> Result<Copies> {
+    let places = places()?;
+    Ok(Copies::new(places.copies, places.items, can_hold_a_key))
 }
 
 /// Files and folders of an agent that stay out of the copies. The address of a
@@ -231,15 +217,33 @@ mod tests {
     }
 
     #[test]
-    fn a_data_folder_has_its_own_copies_however_its_path_is_written() {
-        let name = |data: &str| {
-            let folder = folder(Path::new("/state"), Path::new(data)).unwrap();
-            assert_eq!(folder.parent(), Some(Path::new("/state/copies")));
-            folder.file_name().unwrap().to_str().unwrap().to_owned()
-        };
-        assert!(name("/home/ada/.config/ocean-rs").starts_with("ocean-rs-"));
-        assert_eq!(name("/data/ocean"), name("/data//ocean/"));
-        assert_ne!(name("/data/ocean"), name("/other/ocean"));
+    fn the_claim_on_the_data_survives_runtime_teardown() {
+        const CHILD: &str = "OCEAN_TEST_CLAIM";
+        let lock = ocean_store::places::lock_data;
+        if std::env::var_os(CHILD).is_some() {
+            claim_data().unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.spawn_blocking(move || {
+                if lock(&config_dir_from_env()).is_ok() {
+                    std::process::exit(1);
+                }
+            });
+            drop(runtime);
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "copies::tests::the_claim_on_the_data_survives_runtime_teardown",
+            ])
+            .env(CHILD, "1")
+            .env("OCEAN_CONFIG_DIR", home.path())
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .status()
+            .unwrap();
+        assert!(child.success());
+        lock(home.path()).unwrap();
     }
 
     #[test]

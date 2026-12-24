@@ -5,7 +5,10 @@ use ocean_core::{RoomAccessState, RoomKey, RoomMessageKind, RoomParticipantKind}
 use tempfile::TempDir;
 
 use super::*;
+use crate::places::Places;
 use crate::{RoomStore, SqliteRoomStore};
+
+mod restore;
 
 /// A data folder with one item of every kind, and its copies.
 struct Ocean {
@@ -22,21 +25,31 @@ impl Ocean {
 
     /// As a program that starts: nothing is known about the databases.
     fn open(folder: &Path) -> Copies {
+        let places = Self::places(folder);
+        Copies::new(places.copies, places.items, |path| {
+            path.ends_with("auth.json")
+        })
+    }
+
+    fn places(folder: &Path) -> Places {
         let item = |name, kind| Source {
             name,
             path: folder.join("data").join(name),
             kind,
         };
-        let sources = vec![
+        let items = vec![
             item("agents", Kind::FilteredFolder),
             item("sessions", Kind::Folder),
             item(ROOMS_DATABASE, Kind::Database),
             item("observatory.db", Kind::DailyDatabase),
             item("ocean.toml", Kind::File),
         ];
-        Copies::new(folder.join("copies"), sources, |path| {
-            path.ends_with("auth.json")
-        })
+        Places {
+            config: folder.join("data"),
+            state: folder.join("state"),
+            copies: folder.join("copies"),
+            items,
+        }
     }
 
     fn data(&self, name: &str) -> PathBuf {

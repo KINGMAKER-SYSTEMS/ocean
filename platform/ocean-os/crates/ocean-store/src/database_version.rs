@@ -9,14 +9,18 @@ use rusqlite::{Connection, OpenFlags};
 /// data: that Ocean then refuses to start.
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// The number of the database at `path`, which is not created.
+pub fn database_version(path: &Path) -> rusqlite::Result<i64> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(path, flags)?
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
 /// Refuses a database with a number above `supported`, the one this Ocean writes.
 /// Passes one that is missing or cannot be read, because opening it for use says
 /// what is wrong.
 pub fn refuse_newer(database: &Path, supported: i64) -> Result<()> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let found = Connection::open_with_flags(database, flags)
-        .and_then(|open| open.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)));
-    if let Ok(found) = found {
+    if let Ok(found) = database_version(database) {
         ensure!(
             found <= supported,
             "{} is from a newer Ocean (version {found}, this one reads up to {supported}): \

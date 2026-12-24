@@ -7,7 +7,7 @@
 //! A copy exists only after its final rename; unfinished work stands in
 //! `partial`. A round that finds nothing new makes no copy, so `last-check` holds
 //! the time of the last round, and below it one line for everything that round
-//! could not read.
+//! could not read. `restore` puts a copy back.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -25,9 +25,12 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod restore;
 mod second_disk;
 #[cfg(test)]
 mod tests;
+
+pub use restore::{refuse_unfinished_restore, unpack, Item, Ready, Restore, Restored};
 
 /// The database with the keys of shared rooms, which stay off the second disk.
 pub const ROOMS_DATABASE: &str = "rooms.db";
@@ -92,9 +95,7 @@ impl Copies {
     /// How long ago the last round was. `None` without one, or when the clock was
     /// set back since.
     pub fn since_last_check(&self) -> Option<Duration> {
-        let text = fs::read_to_string(self.root.join(LAST_CHECK)).ok()?;
-        let last: DateTime<Utc> = text.lines().next()?.parse().ok()?;
-        (Utc::now() - last).to_std().ok()
+        (Utc::now() - last_check(&self.root)?.time).to_std().ok()
     }
 
     /// Makes a copy if anything changed since the newest one, and removes the
@@ -111,6 +112,7 @@ impl Copies {
         stop: &dyn Fn() -> bool,
     ) -> Result<Round> {
         let mut last_check = lock(&self.root, stop)?;
+        refuse_unfinished_restore(&self.root)?;
         let work = Work::new(&self.root)?;
         let copies = finished(&self.root)?;
         let before = copies
@@ -160,6 +162,23 @@ impl Copies {
             problems: draft.problems,
         })
     }
+}
+
+/// The last round, as `last-check` has it.
+pub struct LastCheck {
+    pub time: DateTime<Utc>,
+    /// What it could not read, one line each.
+    pub problems: Vec<String>,
+}
+
+/// `None` before the first round has ended.
+pub fn last_check(root: &Path) -> Option<LastCheck> {
+    let text = fs::read_to_string(root.join(LAST_CHECK)).ok()?;
+    let mut lines = text.lines();
+    Some(LastCheck {
+        time: lines.next()?.parse().ok()?,
+        problems: lines.map(str::to_owned).collect(),
+    })
 }
 
 /// `list.json.gz` of a copy.
@@ -570,17 +589,21 @@ impl Drop for Work {
 
 /// A copy that is complete, known by its name.
 #[derive(Debug, Clone, PartialEq)]
-struct Finished {
-    number: u64,
-    time: DateTime<Utc>,
-    path: PathBuf,
+pub struct Finished {
+    pub number: u64,
+    pub time: DateTime<Utc>,
+    pub path: PathBuf,
 }
 
 /// All copies, newest first. The number orders them, because a clock can be set
 /// back.
-fn finished(root: &Path) -> Result<Vec<Finished>> {
+pub fn finished(root: &Path) -> Result<Vec<Finished>> {
     let mut copies = Vec::new();
-    for entry in fs::read_dir(root)? {
+    let entries = match fs::read_dir(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(copies),
+        entries => entries.with_context(|| format!("reading {}", root.display()))?,
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let parts = name.to_str().and_then(|name| name.split_once('-'));
@@ -598,6 +621,14 @@ fn finished(root: &Path) -> Result<Vec<Finished>> {
     }
     copies.sort_by_key(|copy| Reverse(copy.number));
     Ok(copies)
+}
+
+impl Finished {
+    /// How many bytes it unpacks to.
+    pub fn size(&self) -> Result<u64> {
+        let files = Before::read(&self.path)?.list.files;
+        Ok(files.values().map(|file| file.size).sum())
+    }
 }
 
 /// The copies to remove. Kept are all from the two hours before the newest one,

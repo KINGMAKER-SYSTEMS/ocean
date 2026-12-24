@@ -311,9 +311,8 @@ target.
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
 - `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
-  `ocean_store::snapshot`. Its list in `open` is all that a restore brings back,
-  so a new file or database of the config folder belongs there unless it holds
-  logins or keys. `refuse_newer_databases` runs before anything is written.
+  `ocean_store::snapshot`. `claim_data` runs before anything is written: it takes
+  the lock on the data and refuses a newer database and an unfinished restore.
   `problems` in `/health` has short codes, never a path or a name. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.

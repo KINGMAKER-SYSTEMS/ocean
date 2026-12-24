@@ -480,7 +480,7 @@ pub fn install_delete_guard(config_dir: &Path, revision: &str) {
     let section = ocean_agent::DeleteGuardSection::load(config_dir);
     // Without its own path or a state folder the guard reports `broken`.
     let program = env::current_exe().unwrap_or_default();
-    let state = crate::device_actions::state_dir().unwrap_or_default();
+    let state = ocean_providers::default_state_dir().unwrap_or_default();
     let mut config = GuardConfig::from_env(program, revision, state, config_dir.to_path_buf());
     config.protect = section.protect;
     config.keep_children = section.keep_children;
