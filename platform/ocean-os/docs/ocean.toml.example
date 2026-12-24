@@ -1,6 +1,9 @@
 # Ocean daemon config — copy to <config_dir>/ocean.toml to activate.
 #   config_dir = $OCEAN_CONFIG_DIR, else $XDG_CONFIG_HOME/ocean-rs, else ~/.config/ocean-rs
 #
+# One mistake switches off one thing: what the daemon cannot use is left out,
+# logged and listed under `settings_problems` in /health. The rest still counts.
+#
 # This file is OPTIONAL. With no ocean.toml the daemon runs with built-in tools
 # only (read/write/edit/bash/ls/grep/glob/web_fetch/todo/component_*).
 #
@@ -18,7 +21,8 @@
 # 10 seconds for one that is still starting. One that is down is tried again after
 # 1 second, doubling to 5 minutes, and keeps its tools meanwhile: a call then
 # says why it did not run. GET /v1/mcp/servers shows how each one is doing. A
-# change of these entries counts from the next turn, without a restart.
+# change of these entries counts from the next turn, without a restart. An entry
+# that cannot be used is left out by itself and listed there with the reason.
 
 # One tool call may run for 600 seconds. `timeout_secs = 1800` in an entry sets
 # another limit for that server. When the time is up, or you stop the turn, the
@@ -71,20 +75,25 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 env = ["GITHUB_TOKEN"]
 enabled = false
 
-# Runtime hooks run local commands at lifecycle points. They are plugin-agnostic:
-# Ocean writes JSON to stdin and any adapter can consume it:
-#   {"hook_event_name":"Stop","cwd":"...","session_id":"...","stop_hook_active":false,"metadata":{}}
-# Empty stdout means continue. To block/notify, print:
+# Hooks run a program when something happens in a turn. docs/HOOKS.md has the
+# events, the settings and the JSON that a program gets on stdin.
+# `ocean hooks add tell-me` writes entries like these for a desktop alert.
+[[hooks.TurnEnd]]
+name = "my-log"
+command = "~/bin/log-turn"
+match = ["failed", "interrupted"]
+kinds = ["chat", "foreman"]
+min_secs = 60
+
+# A `Stop` hook can let the turn go on. It prints
 #   {"decision":"block","reason":"..."}
-# Hooks fail open: timeouts/errors are logged and the turn still completes.
+# and nothing to let the turn end. Errors and timeouts also let it end.
 [[hooks.Stop]]
 command = "/path/to/any/plugin-or-local-adapter"
 timeout_secs = 15
 
 # Per-attempt provider round timeout ceilings in seconds (positive integers, >= 1).
-# Note: setting any key to 0 invalidates the entire ocean.toml without stopping
-# startup — the daemon logs an error, runs with built-in tools only, and drops
-# all ocean.toml timeout overrides, hooks, and MCP/offshore config.
+# A key set to 0 is left out.
 # Because this ceiling wraps each stream attempt inside the round-retry loop,
 # an interrupted attempt can be replayed once with a fresh budget plus backoff.
 # Resolution order: exact "provider/model" key -> provider key ->

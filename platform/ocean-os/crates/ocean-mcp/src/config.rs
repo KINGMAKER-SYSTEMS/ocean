@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
@@ -117,41 +117,52 @@ impl McpServerConfig {
             .map(|secs| Duration::from_secs(secs.get().into()))
     }
 
-    /// Why these settings cannot work, if they cannot. Never quotes a value, as
-    /// it may be a secret.
-    pub fn problem(&self) -> Option<String> {
-        // Anything else, above all `__`, would make `mcp__<name>__<tool>`
-        // ambiguous.
-        let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
-        if self.name.is_empty() || !self.name.bytes().all(plain) {
-            return Some("its name must consist of ASCII letters, digits and `-`".into());
+    /// Refuse settings that cannot work. An entry that is turned off only needs
+    /// its name. The error quotes nothing, as anything may be a secret.
+    pub fn check(&self) -> anyhow::Result<()> {
+        ensure!(!self.name.is_empty(), "`name` is missing");
+        ensure!(
+            is_server_name(&self.name),
+            "`name` can only have ASCII letters, digits and `-`"
+        );
+        if !self.enabled {
+            return Ok(());
         }
         let given = |value: &Option<String>| value.as_ref().is_some_and(|v| !v.trim().is_empty());
-        if self.url.is_some() && self.command.is_some() {
-            return Some("it has both `url` and `command`; keep one".into());
-        }
-        if !given(&self.url) && !given(&self.command) {
-            return Some("it needs a `url` or a `command`".into());
-        }
+        ensure!(
+            self.url.is_none() || self.command.is_none(),
+            "it has both `url` and `command`; keep one"
+        );
+        ensure!(
+            given(&self.url) || given(&self.command),
+            "it needs a `url` or a `command`"
+        );
         let Some(address) = self.address() else {
-            return (!self.headers.is_empty())
-                .then(|| "`headers` are for a server with a `url`".into());
+            ensure!(
+                self.headers.is_empty(),
+                "`headers` are for a server with a `url`"
+            );
+            return Ok(());
         };
-        let web = |url: &reqwest::Url| matches!(url.scheme(), "http" | "https");
-        if !reqwest::Url::parse(address.trim()).is_ok_and(|url| web(&url)) {
-            return Some("its address is not a valid http:// or https:// address".into());
-        }
-        self.headers.iter().find_map(|(header, value)| {
-            if HeaderName::from_bytes(header.as_bytes()).is_err() {
-                return Some(format!("{header:?} is not the name of a header"));
-            }
-            named_value(value).is_none().then(|| {
-                format!(
-                    "write the value of the header `{header}` into tools.env and name it here, \
-                     as in \"Bearer ${{NAME}}\""
-                )
-            })
-        })
+        let web = |url: reqwest::Url| matches!(url.scheme(), "http" | "https");
+        ensure!(
+            reqwest::Url::parse(address.trim()).is_ok_and(web),
+            "its address is not a valid http:// or https:// address"
+        );
+        ensure!(
+            self.headers
+                .keys()
+                .all(|name| HeaderName::from_bytes(name.as_bytes()).is_ok()),
+            "`headers` has something that is not the name of a header"
+        );
+        ensure!(
+            self.headers
+                .values()
+                .all(|value| named_value(value).is_some()),
+            "a value is written out in `headers`; put it into tools.env and name it here, as in \
+             \"Bearer ${{NAME}}\""
+        );
+        Ok(())
     }
 
     /// Whether the agent may see the server's tool `name`.
@@ -197,6 +208,13 @@ impl McpServerConfig {
         }
         Ok(headers)
     }
+}
+
+/// Anything else in a name, above all `__`, would make `mcp__<name>__<tool>`
+/// ambiguous.
+pub fn is_server_name(name: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    !name.is_empty() && name.bytes().all(plain)
 }
 
 /// Split `Bearer ${NAME}` into `Bearer ` and `NAME`. None if anything else is
@@ -309,10 +327,10 @@ mod tests {
         ] {
             let cfg = remote(toml);
             assert_eq!(cfg.address(), Some("https://a.test/mcp"));
-            assert_eq!(cfg.problem(), None);
+            cfg.check().unwrap();
         }
         assert_eq!(remote("command = \"npx\"").address(), None);
-        assert_eq!(remote("command = \"npx\"").problem(), None);
+        remote("command = \"npx\"").check().unwrap();
     }
 
     #[test]
@@ -325,18 +343,20 @@ mod tests {
             ("transport = \"http\"\ncommand = \"npx\"", "address"),
             ("command = \"npx\"\nheaders = {A = \"${B}\"}", "`url`"),
             (
-                "url = \"https://a.test\"\nheaders = {\"a b\" = \"${B}\"}",
+                "url = \"https://a.test\"\nheaders = {\"a hunter2\" = \"${B}\"}",
                 "name of a header",
             ),
         ] {
-            let problem = remote(toml).problem().unwrap();
+            let problem = remote(toml).check().unwrap_err().to_string();
             assert!(problem.contains(expected), "{toml}: {problem}");
             assert!(!problem.contains("hunter2"), "{problem}");
         }
+        remote("enabled = false").check().unwrap();
         for name in ["", "a__b", "a_b", "a b", "ä"] {
             let mut cfg = remote("command = \"npx\"");
             cfg.name = name.into();
-            assert!(cfg.problem().unwrap().contains("name"), "{name:?}");
+            let problem = cfg.check().unwrap_err().to_string();
+            assert!(problem.contains("`name`"), "{name:?}: {problem}");
         }
     }
 
@@ -353,7 +373,7 @@ mod tests {
             ("${TOKEN}", "hunter2"),
         ] {
             let cfg = with(value);
-            assert_eq!(cfg.problem(), None);
+            cfg.check().unwrap();
             let headers = cfg.resolve_headers(lookup).unwrap();
             assert_eq!(headers["authorization"], sent);
             assert!(!format!("{headers:?}").contains("hunter2"));
@@ -366,7 +386,10 @@ mod tests {
             "${hunter2-}",
             "${}",
         ] {
-            let problem = with(written_out).problem().expect(written_out);
+            let problem = with(written_out)
+                .check()
+                .expect_err(written_out)
+                .to_string();
             assert!(problem.contains("tools.env") && !problem.contains("hunter2"));
         }
         let error = with("Bearer ${OTHER}").resolve_headers(lookup).unwrap_err();

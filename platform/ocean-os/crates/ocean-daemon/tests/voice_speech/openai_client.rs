@@ -1,6 +1,10 @@
 use super::*;
 use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 const AUDIO: &[u8] = b"synthetic audio\x00\x01";
 
@@ -333,12 +337,13 @@ async fn openai_success_non_json_is_malformed_without_fallback() {
 
 #[tokio::test]
 async fn openai_connection_refused_is_transport_with_fallback() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Bound but not listening: it refuses connections, and no other test can get its port.
+    let refusing = TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let url = format!(
         "http://{}/v1/audio/transcriptions",
-        listener.local_addr().unwrap()
+        refusing.local_addr().unwrap()
     );
-    drop(listener);
     let error = transcribe_openai_at(&client(), &url, "fixture-key", AUDIO, SttAudioFormat::Wav)
         .await
         .unwrap_err();

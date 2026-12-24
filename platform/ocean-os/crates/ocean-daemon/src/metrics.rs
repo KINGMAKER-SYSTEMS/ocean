@@ -176,8 +176,8 @@ impl TurnMetrics {
 
     /// Record a finished turn: fold `wall_ms` into the latency histogram + sum and
     /// bump the ok/error counter. Pure relaxed `fetch_add`s — cheap enough to sit
-    /// directly on the turn-finish path. Called once per turn, right where
-    /// `wall_ms`/`ok` are already computed for the "agent turn finished" log.
+    /// directly on the turn-finish path. Called once per turn, as soon as its
+    /// `wall_ms`/`ok` are known.
     pub(super) fn record_turn(&self, wall_ms: u64, ok: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         if ok {

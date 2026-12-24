@@ -22,11 +22,12 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 ## Local Contracts
 
-- Each configured server has one task that connects, lists and reconnects after 1
-  second, doubling to 5 minutes. Nothing else opens a connection, and nothing
+- Each configured server has one task that connects, lists and reconnects after
+  1 second, doubling to 5 minutes. Nothing else opens a connection, and nothing
   waits for one except a turn while a server starts for the first time: 10
-  seconds, or until the first attempt has ended if its agent names a tool of that
-  server (`wait_for_server_of`). A named tool of a server that never listed any is
+  seconds (`wait_for_start`; `tools` itself never waits), or until the first
+  attempt has ended if its agent names a tool of that server
+  (`wait_for_server_of`). A named tool of a server that never listed any is
   missing, not unknown (`may_still_list`).
 - A server that is down keeps its tools, with the same text in the same order.
   Tools are sorted by server and name, since a server may list them differently
@@ -45,9 +46,12 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   of the entry says which server it is. A redirect names at most the origin, and
   what a server wrote about a refused request loses the words of our address and
   headers.
-- An entry that cannot work is refused by itself (`McpServerConfig::problem`),
-  without its values in the reason. `headers` may hold only `${NAME}` with a word
-  before it. A server program gets `BASIC_ENV` and the variables in its `env`.
+- `ocean.toml` is read and its entries are checked in ocean-agent, with
+  `McpServerConfig::check`, which quotes nothing of the entry.
+  `McpServers::apply` takes the entries that passed and the names of those that
+  did not; a refused one is down with the reason and keeps the tools it had.
+  `headers` may hold only `${NAME}` with a word before it. A server program gets
+  `BASIC_ENV` and the variables in its `env`.
 - A server program's stdin has a writer task of its own, so a server that is
   busy and does not read cannot keep its answers from being taken.
 - An answer has an id and a `result` or an `error`. A server numbers its own
@@ -85,9 +89,11 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 - Room inspection composes snapshot, bindings, resource metadata and slot status
   from their actual read routes. The migration `/inspect` route is not an agent
   execution summary. Missing reads must not become "no authorized agents".
-- Transcript reads use supported forward `after_seq`/`next_seq` pagination.
-  Reject the older bridge's unsupported `before_seq`; do not label a prefix as
-  the newest messages. Preserve thread/session links and room/session cursors.
+- A room read without a cursor holds the newest messages (`tail=true`);
+  `before_seq`/`prev_seq` page back and `after_seq`/`next_seq` forward, never both
+  at once. An older daemon ignores the backward reads and sends no `prev_seq`:
+  refuse that answer, do not label a prefix as the newest messages. Preserve
+  thread/session links and room/session cursors.
 - Project stdio uses a clean child environment and an explicit project cwd.
   The turn lease cancels I/O and waits for the direct child to be reaped.
   Verify with `cargo test --locked -p ocean-mcp --lib project_stdio`.

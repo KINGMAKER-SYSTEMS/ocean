@@ -19,9 +19,8 @@
 //!   daemon's router registers with that method.
 //!
 //! Ported from Risingtides-dev/ocean-surface#228 against the monorepo wire:
-//! this surface opens rooms off `GET /v1/rooms/persistent/{key}` (not the
-//! snapshot route) and never calls `/transcript` or `/snapshot` itself, so the
-//! legacy hydration claims were re-derived rather than copied.
+//! this surface opens rooms off `GET /v1/rooms/persistent/{key}` and never calls
+//! `/snapshot`, so the legacy hydration claims were re-derived rather than copied.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

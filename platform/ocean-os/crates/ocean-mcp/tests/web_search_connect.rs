@@ -9,7 +9,7 @@ use axum::{
     Router,
 };
 use ocean_mcp::{McpServerConfig, McpServers};
-use ocean_runtime::capability::{CapabilityProvider, SessionContext};
+use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use tokio::net::TcpListener;
 
 fn http_config(url: String, enabled: bool) -> McpServerConfig {
@@ -40,15 +40,20 @@ async fn serve(
     (url, requests)
 }
 
+async fn offered(servers: &McpServers) -> Vec<SharedTool> {
+    servers.wait_for_start().await;
+    servers.tools(&SessionContext::default()).await
+}
+
 #[tokio::test]
 async fn disabled_server_returns_no_tools_without_sending_a_request() {
     let (url, requests) = serve(|| StatusCode::BAD_REQUEST.into_response()).await;
     let cfg = http_config(url, false);
 
     let servers = McpServers::new(|_| None);
-    servers.apply(vec![cfg]);
+    servers.apply(vec![cfg], Default::default());
 
-    assert!(servers.tools(&SessionContext::default()).await.is_empty());
+    assert!(offered(&servers).await.is_empty());
     assert_eq!(
         requests.load(Ordering::Relaxed),
         0,
@@ -65,9 +70,9 @@ async fn cross_origin_redirect_returns_no_tools_without_contacting_target() {
     let cfg = http_config(url, true);
 
     let servers = McpServers::new(|_| None);
-    servers.apply(vec![cfg]);
+    servers.apply(vec![cfg], Default::default());
 
-    assert!(servers.tools(&SessionContext::default()).await.is_empty());
+    assert!(offered(&servers).await.is_empty());
     assert_eq!(
         source_requests.load(Ordering::Relaxed),
         1,

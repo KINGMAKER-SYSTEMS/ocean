@@ -57,7 +57,7 @@ impl Fixture {
         let script = dir.path().join("fixture.sh");
         let log = dir.path().join("calls");
         std::fs::write(&script, SCRIPT).unwrap();
-        let servers = replies
+        let servers: Vec<_> = replies
             .iter()
             .rev()
             .map(|(_, server, reply)| {
@@ -76,9 +76,9 @@ impl Fixture {
                 }
             })
             .collect();
-        let config = DaemonConfig {
-            mcp: McpSection { server: servers },
-            web_search: enabled.then(|| WebSearchConfig {
+        let mut config = json!({"mcp": {"server": servers}});
+        if enabled {
+            config["web_search"] = json!(WebSearchConfig {
                 providers: replies
                     .iter()
                     .map(|(name, server, _)| SearchProviderConfig {
@@ -87,9 +87,8 @@ impl Fixture {
                         server: (*server).into(),
                     })
                     .collect(),
-            }),
-            ..Default::default()
-        };
+            });
+        }
         std::fs::write(
             dir.path().join("ocean.toml"),
             toml::to_string(&config).unwrap(),

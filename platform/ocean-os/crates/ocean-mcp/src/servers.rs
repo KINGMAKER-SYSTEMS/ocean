@@ -206,31 +206,30 @@ impl McpServers {
         }
     }
 
-    /// Run exactly these servers from now on. One whose settings are the same
-    /// stays as it is, and one with new settings keeps the tools they still allow
-    /// until it lists them anew. A turn that is under way keeps the tools and
-    /// connections it started with. Must be called inside a Tokio runtime.
-    pub fn apply(&self, configs: Vec<McpServerConfig>) {
-        let mut wanted = BTreeMap::new();
-        for config in configs {
-            let problem = if wanted.contains_key(&config.name) {
-                Some("more than one tool server has this name".to_string())
-            } else if config.enabled {
-                config.problem()
-            } else {
-                None
-            };
-            wanted.insert(config.name.clone(), (config, problem));
-        }
+    /// Run exactly these servers from now on. `refused` are the names of entries
+    /// that cannot be used, and why: they are down until that changes. A server
+    /// whose settings are the same stays as it is, and one with new settings keeps
+    /// the tools they still allow until it lists them anew. A turn that is under
+    /// way keeps the tools and connections it started with. Must be called inside
+    /// a Tokio runtime.
+    pub fn apply(&self, configs: Vec<McpServerConfig>, refused: BTreeMap<String, String>) {
         let mut servers = self.servers.lock().unwrap();
         let mut old = std::mem::take(&mut *servers);
-        for (name, (config, problem)) in wanted {
+        for config in configs {
+            let name = config.name.clone();
             let server = match old.remove(&name) {
-                Some(server) if server.config == config && server.problem == problem => server,
+                Some(server) if server.refused.is_none() && server.config == config => server,
                 old => {
                     let tools = old.and_then(|old| old.tools_under(&config));
-                    Server::start(config, problem, tools, self.lookup.clone())
+                    Server::start(config, tools, self.lookup.clone())
                 }
+            };
+            servers.insert(name, server);
+        }
+        for (name, why) in refused {
+            let server = match old.remove(&name) {
+                Some(server) if server.refused.as_ref() == Some(&why) => server,
+                old => Server::refuse(why, old),
             };
             servers.insert(name, server);
         }
@@ -243,6 +242,18 @@ impl McpServers {
             .iter()
             .map(|(name, server)| ServerStatus::new(name, &server.state.borrow()))
             .collect()
+    }
+
+    /// Wait up to 10 seconds for the servers that are still starting.
+    pub async fn wait_for_start(&self) {
+        let servers: Vec<_> = {
+            let servers = self.servers.lock().unwrap();
+            servers.values().map(|s| s.state.clone()).collect()
+        };
+        let deadline = Instant::now() + STARTING_WAIT;
+        for mut server in servers {
+            let _ = timeout_at(deadline, server.wait_for(State::is_settled)).await;
+        }
     }
 
     /// Wait until the server that `tool` belongs to has ended its first attempt
@@ -280,31 +291,44 @@ impl CapabilityProvider for McpServers {
         "mcp"
     }
 
+    /// What the servers are known to offer now; see [`Self::wait_for_start`].
     async fn tools(&self, _ctx: &SessionContext) -> Vec<SharedTool> {
-        let servers: Vec<_> = {
-            let servers = self.servers.lock().unwrap();
-            servers.values().map(|s| s.state.clone()).collect()
-        };
-        let deadline = Instant::now() + STARTING_WAIT;
-        let mut tools = Vec::new();
-        for mut server in servers {
-            let _ = timeout_at(deadline, server.wait_for(State::is_settled)).await;
-            tools.extend(tool::tools(&server));
-        }
-        tools
+        let servers = self.servers.lock().unwrap();
+        servers
+            .values()
+            .flat_map(|s| tool::tools(&s.state))
+            .collect()
     }
 }
 
 /// One configured server. Its task and its connection end when nobody looks at
 /// `state` any more: neither this nor a turn that still has the tools.
 struct Server {
+    /// Of a refused entry, the last settings that could be used.
     config: McpServerConfig,
-    /// Why these settings cannot be used.
-    problem: Option<String>,
+    /// Why the entry cannot be used.
+    refused: Option<String>,
     state: watch::Receiver<State>,
 }
 
 impl Server {
+    /// A server whose entry cannot be used. It keeps the tools it had.
+    fn refuse(why: String, old: Option<Self>) -> Self {
+        let tools = old
+            .as_ref()
+            .and_then(|old| old.state.borrow().tools.clone());
+        let status = Status::Down {
+            error: anyhow::anyhow!("{why}"),
+            next_try: None,
+        };
+        let (_, state) = watch::channel(State { status, tools });
+        Self {
+            config: old.map(|old| old.config).unwrap_or_default(),
+            refused: Some(why),
+            state,
+        }
+    }
+
     /// The tools this server is known to have, as far as `config` allows them.
     /// None if `config` turns it off or means another server.
     fn tools_under(&self, config: &McpServerConfig) -> Option<ToolList> {
@@ -317,26 +341,14 @@ impl Server {
         Some(Arc::new(limited.collect()))
     }
 
-    fn start(
-        config: McpServerConfig,
-        problem: Option<String>,
-        tools: Option<ToolList>,
-        lookup: Lookup,
-    ) -> Self {
-        let status = match &problem {
-            Some(problem) => {
-                tracing::error!(server = %config.name, %problem, "MCP server refused");
-                Status::Down {
-                    error: anyhow::anyhow!("{problem}"),
-                    next_try: None,
-                }
-            }
-            None if config.enabled => Status::Starting,
-            None => Status::Off,
+    fn start(config: McpServerConfig, tools: Option<ToolList>, lookup: Lookup) -> Self {
+        let status = if config.enabled {
+            Status::Starting
+        } else {
+            Status::Off
         };
-        let connect = matches!(status, Status::Starting);
         let (tell, state) = watch::channel(State { status, tools });
-        if connect {
+        if config.enabled {
             let config = config.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -347,7 +359,7 @@ impl Server {
         }
         Self {
             config,
-            problem,
+            refused: None,
             state,
         }
     }

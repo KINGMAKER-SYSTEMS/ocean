@@ -34,7 +34,7 @@ mod tool;
 pub mod transport;
 
 pub use client::{McpClient, McpToolDef, PROTOCOL_VERSION};
-pub use config::{McpServerConfig, McpTransportKind};
+pub use config::{is_server_name, McpServerConfig, McpTransportKind};
 pub use result::McpCallResult;
 pub use servers::{McpServers, ServerStatus};
 pub use transport::{HttpTransport, McpTransportError, StdioTransport, Transport};

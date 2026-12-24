@@ -254,18 +254,20 @@ fn config(address: &str) -> McpServerConfig {
 
 async fn tools(config: &McpServerConfig) -> (McpServers, HashMap<String, SharedTool>) {
     let servers = McpServers::new(|_| None);
-    servers.apply(vec![config.clone()]);
+    servers.apply(vec![config.clone()], Default::default());
     let tools = tools_of(&servers).await;
     (servers, tools)
 }
 
 async fn tools_of(servers: &McpServers) -> HashMap<String, SharedTool> {
+    servers.wait_for_start().await;
     let tools = servers.tools(&SessionContext::default()).await;
     let named = |tool: SharedTool| (tool.name().replace("mcp__fake__", ""), tool);
     tools.into_iter().map(named).collect()
 }
 
 async fn names_of(servers: &McpServers) -> Vec<String> {
+    servers.wait_for_start().await;
     let tools = servers.tools(&SessionContext::default()).await;
     tools.iter().map(|tool| tool.name().to_string()).collect()
 }
@@ -544,7 +546,7 @@ async fn servers_connect_side_by_side_and_stand_in_the_order_of_their_names() {
         configs.push(config);
     }
     let servers = McpServers::new(|_| None);
-    servers.apply(configs);
+    servers.apply(configs, Default::default());
     let expected = ["a", "b", "c"].map(|s| [format!("mcp__{s}__one"), format!("mcp__{s}__two")]);
     assert_eq!(names_of(&servers).await, expected.concat());
 }
@@ -558,7 +560,7 @@ async fn a_slow_server_holds_up_a_turn_for_ten_seconds_and_nobody_else() {
     slow.name = "slow".into();
     let (_fake, address) = serve(Fake::new("2025-06-18")).await;
     let servers = McpServers::new(|_| None);
-    servers.apply(vec![slow, config(&address)]);
+    servers.apply(vec![slow, config(&address)], Default::default());
 
     let asked = std::time::Instant::now();
     let names = names_of(&servers).await;
@@ -620,7 +622,7 @@ async fn a_header_goes_with_every_request_and_a_refused_login_is_named() {
         let token: Option<&str> = *known.lock().unwrap();
         token.filter(|_| name == "TOKEN").map(str::to_string)
     });
-    servers.apply(vec![config]);
+    servers.apply(vec![config], Default::default());
 
     let status = wait_for_state(&servers, "down").await;
     assert_eq!(status.reason.as_deref(), Some("TOKEN has no value"));
@@ -665,7 +667,7 @@ async fn a_login_is_never_sent_along_a_redirect() {
     let mut config = config(&(listen(app).await + "/mcp"));
     config.headers.insert("X-Key".into(), "${KEY}".into());
     let servers = McpServers::new(|_| Some("value".into()));
-    servers.apply(vec![config]);
+    servers.apply(vec![config], Default::default());
     let reason = wait_for_state(&servers, "down").await.reason.unwrap();
     assert!(reason.contains("redirects to"), "{reason}");
     assert!(fake.state.lock().unwrap().seen.is_empty());
@@ -695,15 +697,18 @@ async fn an_error_names_neither_the_address_nor_the_command() {
     drop(listener);
     let login = moved.replace("http://", "HTTP://user:PATHSECRET@");
     let all = McpServers::new(|_| None);
-    all.apply(vec![
-        named("login", Some(login)),
-        named("moved", Some(moved)),
-        named("unreachable", Some(gone)),
-        McpServerConfig {
-            command: Some("/opt/private/COMMANDPATH".into()),
-            ..named("missing", None)
-        },
-    ]);
+    all.apply(
+        vec![
+            named("login", Some(login)),
+            named("moved", Some(moved)),
+            named("unreachable", Some(gone)),
+            McpServerConfig {
+                command: Some("/opt/private/COMMANDPATH".into()),
+                ..named("missing", None)
+            },
+        ],
+        Default::default(),
+    );
     names_of(&all).await;
     let mut texts = vec![refused, down];
     for status in servers.status().into_iter().chain(all.status()) {
@@ -727,65 +732,46 @@ async fn a_changed_entry_keeps_the_tools_while_its_server_is_down() {
     fake.state.lock().unwrap().refuse = Some(StatusCode::SERVICE_UNAVAILABLE);
 
     config.timeout_secs = NonZeroU32::new(900);
-    servers.apply(vec![config.clone()]);
+    servers.apply(vec![config.clone()], Default::default());
     assert_eq!(names_of(&servers).await, before);
     assert_eq!(servers.status()[0].state, "down");
     let limit = tools_of(&servers).await["run"].execute_timeout(&json!({}));
     assert_eq!(limit, Duration::from_secs(905));
 
     config.deny_tools = vec!["*a*".into()];
-    servers.apply(vec![config.clone()]);
+    servers.apply(vec![config.clone()], Default::default());
     assert_eq!(names_of(&servers).await, ["mcp__fake__run"]);
 
     // Another server may have other tools.
     config.url = Some(address.replace("/mcp", "/other"));
-    servers.apply(vec![config]);
+    servers.apply(vec![config], Default::default());
     assert!(names_of(&servers).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_bad_entry_is_refused_by_itself() {
+async fn a_refused_entry_is_down_with_its_reason_and_keeps_its_tools() {
     let (fake, address) = serve(Fake::new("2025-06-18")).await;
-    let named = |name: &str| McpServerConfig {
-        name: name.into(),
-        ..config(&address)
-    };
-    let mut written_out = named("written-out");
-    let secret = "Bearer hunter2".to_string();
-    written_out.headers.insert("Authorization".into(), secret);
-    let servers = McpServers::new(|_| None);
-    servers.apply(vec![
-        named("twice"),
-        named("a__b"),
-        written_out,
-        named("good"),
-        named("twice"),
-    ]);
+    let config = config(&address);
+    let (servers, _) = tools(&config).await;
+    let before = names_of(&servers).await;
 
-    let names = names_of(&servers).await;
-    assert_eq!(names.len(), 4);
-    assert!(names.iter().all(|name| name.starts_with("mcp__good__")));
-    assert_eq!(fake.seen("initialize").len(), 1);
-    let status = servers.status();
-    let states: Vec<_> = status.iter().map(|s| (s.name.as_str(), s.state)).collect();
-    assert_eq!(
-        states,
-        [
-            ("a__b", "down"),
-            ("good", "ready"),
-            ("twice", "down"),
-            ("written-out", "down")
-        ]
-    );
-    for (refused, why) in [(0, "its name"), (2, "more than one"), (3, "tools.env")] {
-        let status = &status[refused];
-        let reason = status.reason.as_deref().unwrap();
-        assert!(
-            reason.contains(why) && !reason.contains("hunter2"),
-            "{reason}"
-        );
+    let refused = ["fake", "new"].map(|name| (name.to_string(), "`command` is wrong".into()));
+    servers.apply(Vec::new(), refused.into());
+    assert_eq!(names_of(&servers).await, before);
+    for (status, name) in servers.status().iter().zip(["fake", "new"]) {
+        assert_eq!((status.name.as_str(), status.state), (name, "down"));
+        assert_eq!(status.reason.as_deref(), Some("`command` is wrong"));
         assert_eq!(status.next_try_in_secs, None);
     }
+    let error = call(&tools_of(&servers).await["run"]).await.unwrap_err();
+    assert!(error.contains("settings have to be corrected"), "{error}");
+    assert!(servers.may_still_list("mcp__new__run"));
+    assert!(!servers.may_still_list("mcp__fake__other"));
+
+    servers.apply(vec![config], Default::default());
+    assert_eq!(names_of(&servers).await, before);
+    assert_eq!(servers.status()[0].state, "ready");
+    assert_eq!(fake.seen("initialize").len(), 2);
 }
 
 #[tokio::test]
@@ -795,18 +781,18 @@ async fn changed_settings_count_from_the_next_turn() {
     let (servers, tools) = tools(&config).await;
 
     // The same settings leave the connection alone.
-    servers.apply(vec![config.clone()]);
+    servers.apply(vec![config.clone()], Default::default());
     names_of(&servers).await;
     assert_eq!(fake.seen("initialize").len(), 1);
 
     let mut narrowed = config.clone();
     narrowed.tools = Some(vec!["*a*".into(), "run".into()]);
     narrowed.deny_tools = vec!["ask".into()];
-    servers.apply(vec![narrowed]);
+    servers.apply(vec![narrowed], Default::default());
     let expected = ["mcp__fake__break_off", "mcp__fake__hang", "mcp__fake__run"];
     assert_eq!(names_of(&servers).await, expected);
 
-    servers.apply(Vec::new());
+    servers.apply(Vec::new(), Default::default());
     assert!(names_of(&servers).await.is_empty() && servers.status().is_empty());
     // A turn that began before keeps what it had.
     assert_eq!(call(&tools["run"]).await.unwrap(), "ran");

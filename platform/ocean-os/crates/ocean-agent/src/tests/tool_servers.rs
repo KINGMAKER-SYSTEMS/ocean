@@ -214,18 +214,58 @@ async fn a_changed_ocean_toml_counts_from_the_next_turn() {
     configure(chat.dir.path(), &["alpha", "beta"]);
     let both = chat.turn(allow()).await;
     assert!(offers(&both, RUN) && offers(&both, "mcp__beta__look"));
-    assert!(chat.runtime.tool_servers().settings_error.is_none());
+    assert_eq!(chat.runtime.tool_servers().settings_problems, []);
 
     // Half written: nothing changes, and the owner can see why.
-    std::fs::write(chat.dir.path().join("ocean.toml"), "[[mcp.server]\n").unwrap();
+    let settings = chat.dir.path().join("ocean.toml");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(&settings, format!("{text}[[mcp.server]\n")).unwrap();
     assert_eq!(chat.turn(allow()).await, both);
     let report = chat.runtime.tool_servers();
-    assert_eq!(report.servers.len(), 2);
-    assert!(report.settings_error.is_some());
+    assert!(report.servers.iter().all(|server| server.state == "ready"));
+    let [problem] = &report.settings_problems[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        (problem.section.as_str(), problem.line),
+        ("ocean.toml", Some(9))
+    );
+
+    // One wrong entry: its server is down and keeps its tools.
+    let wrong = text.replacen("command = '/bin/sh'", "command = 5", 1);
+    std::fs::write(&settings, wrong).unwrap();
+    assert_eq!(chat.turn(allow()).await, both);
+    let report = chat.runtime.tool_servers();
+    let states: Vec<_> = report.servers.iter().map(|server| server.state).collect();
+    assert_eq!(states, ["down", "ready"]);
+    assert_eq!(report.settings_problems, chat.runtime.settings_problems());
+    assert_eq!(report.settings_problems[0].line, Some(3));
 
     configure(chat.dir.path(), &["beta"]);
     let one = chat.turn(allow()).await;
     assert!(!offers(&one, RUN) && offers(&one, "mcp__beta__run"));
+    assert_eq!(chat.runtime.settings_problems(), []);
+}
+
+#[tokio::test]
+async fn stop_ends_the_wait_for_a_starting_server() {
+    let chat = Chat::new(&[]).await;
+    std::fs::write(chat.dir.path().join("slow"), "").unwrap();
+    configure(chat.dir.path(), &["alpha"]);
+    let cancel = CancellationToken::new();
+    let asked = std::time::Instant::now();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    };
+    let turn = chat.try_turn(allow().with_cancel(cancel.clone()));
+    let _ = tokio::join!(turn, stop);
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(chat.runtime.tool_servers().servers[0].state, "starting");
 }
 
 #[tokio::test]
@@ -241,8 +281,26 @@ async fn tool_servers_join_in_when_a_broken_ocean_toml_is_corrected() {
     let runtime = runtime.with_extensions(None).await;
     assert!(runtime.tool_servers().servers.is_empty());
     configure(dir.path(), &["alpha"]);
-    runtime.follow_tool_server_settings();
+    let cancel = CancellationToken::new();
+    runtime.prepare_tool_servers([None, None], &cancel).await;
     let context = SessionContext::default();
     let tools = runtime.capabilities.tools_for_session(&context).await;
     assert!(tools.iter().any(|tool| tool.name() == RUN));
+}
+
+#[tokio::test]
+async fn a_search_recipient_stays_one_until_the_search_tool_changes_too() {
+    let search = "[[web_search.providers]]\nname = 'p'\nadapter = 'brave_mcp'\nserver = 'alpha'\n";
+    let chat = Chat::new(&["alpha"]).await;
+    let settings = chat.dir.path().join("ocean.toml");
+    let servers = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(&settings, format!("{servers}{search}")).unwrap();
+    let start = Settings::load(chat.dir.path());
+    let configured = ConfiguredServers::start(chat.dir.path(), &start);
+    configured.provider().wait_for_start().await;
+
+    // Any other settings for the server would open a new connection.
+    std::fs::write(&settings, servers).unwrap();
+    configured.follow();
+    assert_eq!(configured.provider().status()[0].state, "ready");
 }

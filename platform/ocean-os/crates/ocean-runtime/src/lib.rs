@@ -16,6 +16,7 @@ pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
 mod repeat_guard;
+mod request_measure;
 mod round_retry;
 mod step_warnings;
 mod tool_files;
@@ -37,6 +38,7 @@ pub use fake_tool_provider::{
     FAKE_TOOL_CALL_ID, FAKE_TOOL_CONTENT, FAKE_TOOL_MODEL, FAKE_TOOL_TARGET_PATH,
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
+pub use request_measure::{MessageSizes, RequestMeasure, BYTES_PER_TOKEN};
 pub use tool_files::ToolFile;
 pub use tool_hints::closest_names;
 pub use types::{
