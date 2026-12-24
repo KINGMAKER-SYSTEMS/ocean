@@ -75,13 +75,16 @@ const ROOM_FIXTURES: &[&str] = &[
     "room_events_tail",
     "room_get",
     "room_get_not_found",
+    "room_get_tail",
     "room_invite",
     "room_invite_redeem",
     "room_join",
     "room_read_cursor_get",
     "room_read_cursor_patch",
     "room_transcript_last_page",
+    "room_transcript_older_page",
     "room_transcript_page",
+    "room_transcript_thread",
     "rooms_list_last_page",
     "rooms_list_page",
 ];
@@ -159,8 +162,7 @@ fn room_open_response_decodes_with_transcript_and_access() {
             ("researcher", RoomParticipantKind::Agent)
         ]
     );
-    assert!(!open.has_more);
-    assert_eq!(open.next_seq, None);
+    assert_eq!(open.prev_seq, None);
     assert_eq!(open.access.state, RoomAccessState::Local);
     assert_eq!(open.access.caller_member_id, None);
     assert!(open.access.members.is_empty() && open.access.outbox.is_empty());
@@ -211,12 +213,11 @@ fn room_open_error_decodes() {
 }
 
 #[test]
-fn transcript_pages_decode_with_the_cursor_pair() {
+fn transcript_pages_decode_with_the_forward_cursor() {
     let first: RoomTranscriptPageResponse = decode("room_transcript_page");
     assert!(first.ok);
     assert_eq!(first.error, None);
     assert_eq!(first.transcript.len(), 2);
-    assert!(first.has_more);
     assert_eq!(first.next_seq, Some(1));
     assert_eq!(first.transcript.last().map(|m| m.seq), first.next_seq);
 
@@ -224,8 +225,34 @@ fn transcript_pages_decode_with_the_cursor_pair() {
     assert!(last.ok);
     assert_eq!(last.transcript.first().map(|m| m.seq), Some(2));
     assert_eq!(last.transcript.len(), 5);
-    assert!(!last.has_more);
     assert_eq!(last.next_seq, None);
+}
+
+#[test]
+fn a_room_opened_at_its_newest_rows_joins_the_page_before_them() {
+    let open: RoomGetResponse = decode("room_get_tail");
+    let older: RoomTranscriptPageResponse = decode("room_transcript_older_page");
+    assert!(open.ok && older.ok);
+    assert_eq!(open.transcript.len(), 2);
+    assert_eq!(open.transcript.first().map(|m| m.seq), open.prev_seq);
+    assert_eq!(older.prev_seq, None);
+    let whole: RoomGetResponse = decode("room_get");
+    let joined: Vec<RoomMessage> = older
+        .transcript
+        .into_iter()
+        .chain(open.transcript)
+        .collect();
+    assert_eq!(joined, whole.transcript);
+}
+
+#[test]
+fn a_thread_decodes_as_its_root_and_replies() {
+    let thread: RoomTranscriptPageResponse = decode("room_transcript_thread");
+    assert!(thread.ok);
+    assert_eq!(thread.next_seq, None);
+    let whole: RoomGetResponse = decode("room_get");
+    assert_eq!(thread.transcript, thread_rows(&[], &whole.transcript, 2));
+    assert_eq!(thread.transcript.len(), 3);
 }
 
 #[test]

@@ -3,6 +3,7 @@
   "has_more": false,
   "next_seq": null,
   "ok": true,
+  "prev_seq": null,
   "transcript": [
     {
       "author_id": "john",

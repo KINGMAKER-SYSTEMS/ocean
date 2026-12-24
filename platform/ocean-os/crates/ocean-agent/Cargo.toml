@@ -54,6 +54,8 @@ toml_edit.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 fs2.workspace = true
+# The derived session index; ocean-memory already links the same bundled SQLite.
+rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Safe descriptor-relative contributed-folder reads; already in the lockfile.

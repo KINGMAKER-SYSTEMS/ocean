@@ -414,10 +414,11 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-Two additional SQLite databases live alongside sessions and the config dir:
+Three SQLite databases live alongside sessions in the config dir:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
+- `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy: leave it out of backups if you like, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
 
 ### Federated-room Bedrock bridge
 
@@ -893,7 +894,7 @@ POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled 
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
 GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
-GET    /v1/agent/sessions                 list agent sessions
+GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it)
 GET    /v1/agent/sessions/{id}            agent session detail
 GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
 PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
@@ -901,6 +902,8 @@ PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (c
                                           (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
                                           403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
+GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>)
+GET    /v1/agent/handoff                  newest handover in the workspace of ?cwd=<folder>, checked against its files (null when none)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
 
@@ -970,7 +973,7 @@ GET    /v1/rooms/connection                            operator-owned first team
 PUT    /v1/rooms/connection                            set the first team-service origin {origin} once; refuses already-configured/existing federation; requires X-Ocean-Operator; activates at restart
 GET    /v1/rooms/persistent               list persistent rooms (each room carries additive owner-local "muted")
 POST   /v1/rooms/persistent               create a room { key, name, trigger_policy?, workspace_root? }
-GET    /v1/rooms/persistent/{key}         room + transcript
+GET    /v1/rooms/persistent/{key}         room + one page of its transcript (query as for /transcript)
 PATCH  /v1/rooms/persistent/{key}         update mutable metadata { name?, trigger_policy?, workspace_root? }; an absent field is unchanged, trigger_policy: null clears the policy, an unknown field is a 400 invalid_request; 200 { room }, 404 unknown/closed room. workspace_root binds or REBINDS the room's workspace after creation, on the same canonicalization and the same 400 invalid_workspace_root create answers — workspace_root: null (or a blank string, matching create) unbinds. Absent is unchanged rather than a clear precisely because an unbound room's agent turns all fail closed with 503 workspace_unavailable, so a plain rename must never silently switch a room's agents off. A policy enabling on_ci_failure is refused exactly as create refuses it (400 trigger_policy_unwired, nothing written)
 POST   /v1/rooms/persistent/{key}/close  soft-close; flush final marker and cancel this Room’s active turns
 GET    /v1/rooms/persistent/{key}/agents  read bindings; no operator key required
@@ -1004,12 +1007,12 @@ GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slo
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
 POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is always authored by the daemon owner (author_id ignored)
 GET    /v1/rooms/persistent/{key}/board                   project the room transcript into a card board
-GET    /v1/rooms/persistent/{key}/transcript              read transcript (?after_seq=N&limit=M)
+GET    /v1/rooms/persistent/{key}/transcript              read one page, oldest row first (?limit=M): ?after_seq=N for the rows after N, ?before_seq=N for the newest ones before N, ?tail=true for the newest of all; next_seq / prev_seq lead on and back; ?thread=N reads the thread that starts at row N
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown
 POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
-GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+has_more (?after_seq=N&limit=M)
+GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+prev_seq+has_more (query as for /transcript)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames
 POST   /v1/rooms/persistent/{key}/runs/{run_id}/permission  owner approve/deny for the run's pending tool permission ({permission_id, tool?, decision: allow|allow_session|deny, by_person?}); requires X-Ocean-Operator; 409 unless permission_id is the one pending now, or needs_person
@@ -1031,10 +1034,13 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
 # Sessions (legacy view)
-GET    /v1/sessions                       list sessions
-GET    /v1/sessions/{id}                  session detail / transcript
+GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
+GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
+POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
+                                          (403 once a room has used the session, 409 with nothing to hand over)
 
 # Folder-as-agent definitions
 GET    /v1/agents                         list discoverable agent folders

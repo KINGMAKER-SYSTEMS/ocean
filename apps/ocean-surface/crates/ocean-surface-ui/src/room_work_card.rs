@@ -60,13 +60,14 @@ pub(crate) fn elapsed_label(ms: f64) -> String {
     }
 }
 
-/// Assistant turns for this run, bounded by the next user turn.
+/// Assistant turns for this run, bounded by the next user turn. `None` when its
+/// prompt is not among `turns`.
 ///
 /// New prompts carry the work card's unique run ID, including scheduled wakes
 /// that may share a transcript anchor. Older mention prompts retain the legacy
 /// `[#<seq>] … «— mention` lookup. An explicit different run ID never falls
 /// back to the transcript anchor.
-pub(crate) fn run_turns(turns: &[Turn], trigger_seq: u64, run_id: &str) -> Vec<Turn> {
+pub(crate) fn run_turns(turns: &[Turn], trigger_seq: u64, run_id: &str) -> Option<Vec<Turn>> {
     let needle = format!("[#{trigger_seq}] ");
     let marker = format!("Room agent run: {run_id}");
     let marks = |turn: &Turn, legacy: bool| {
@@ -93,18 +94,17 @@ pub(crate) fn run_turns(turns: &[Turn], trigger_seq: u64, run_id: &str) -> Vec<T
                 .iter()
                 .any(|line| line.starts_with(&needle) && line.ends_with("«— mention"))
     };
-    let Some(start) = turns
+    let start = turns
         .iter()
         .rposition(|turn| marks(turn, false))
-        .or_else(|| turns.iter().rposition(|turn| marks(turn, true)))
-    else {
-        return Vec::new();
-    };
-    turns[start + 1..]
-        .iter()
-        .take_while(|turn| turn.role == Role::Assistant)
-        .cloned()
-        .collect()
+        .or_else(|| turns.iter().rposition(|turn| marks(turn, true)))?;
+    let steps = turns[start + 1..].iter();
+    Some(
+        steps
+            .take_while(|turn| turn.role == Role::Assistant)
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Both successful and failed fetches belong only to the latest open card request.
@@ -193,7 +193,10 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
         let base = rooms.url.get();
         let request_ticket = request_ticket.clone();
         spawn_local(async move {
-            let result = crate::daemon::fetch_session_turns(&base, &r.session_id).await;
+            let result = crate::daemon::fetch_run_turns(&base, &r.session_id, |turns| {
+                run_turns(turns, r.trigger_seq, &r.run_id)
+            })
+            .await;
             let latest = request_ticket.load(Ordering::SeqCst);
             if ticket != latest {
                 return;
@@ -212,7 +215,7 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
             }
             match result {
                 Ok(turns) => {
-                    steps.set(run_turns(&turns, r.trigger_seq, &r.run_id));
+                    steps.set(turns);
                     steps_error.set(None);
                 }
                 Err(e) => steps_error.set(Some(e)),
@@ -497,6 +500,7 @@ mod tests {
             assistant("third"),
         ];
         let got: Vec<_> = run_turns(&turns, 9, "legacy")
+            .unwrap()
             .into_iter()
             .map(|t| match &t.blocks[0] {
                 Block::Text(s) => s.clone(),
@@ -504,10 +508,10 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec!["second step", "second answer"]);
-        assert_eq!(run_turns(&turns, 3, "legacy").len(), 1);
-        assert!(run_turns(&turns, 99, "legacy").is_empty());
+        assert_eq!(run_turns(&turns, 3, "legacy").unwrap().len(), 1);
+        assert!(run_turns(&turns, 99, "legacy").is_none());
         // `[#8] … ` context lines that are not the mention never match.
-        assert!(run_turns(&turns, 8, "legacy").is_empty());
+        assert!(run_turns(&turns, 8, "legacy").is_none());
     }
 
     #[test]
@@ -528,25 +532,25 @@ mod tests {
             user(&format!("Room agent run: later-mention\n{}", prompt(9))),
             assistant("later mention"),
         ];
-        assert_eq!(run_turns(&turns, 9, "first").len(), 2);
+        assert_eq!(run_turns(&turns, 9, "first").unwrap().len(), 2);
         assert!(matches!(
-            &run_turns(&turns, 9, "second")[0].blocks[0],
+            &run_turns(&turns, 9, "second").unwrap()[0].blocks[0],
             Block::Text(text) if text == "second update"
         ));
         assert!(matches!(
-            &run_turns(&turns, 9, "later-mention")[0].blocks[0],
+            &run_turns(&turns, 9, "later-mention").unwrap()[0].blocks[0],
             Block::Text(text) if text == "later mention"
         ));
         assert!(matches!(
-            &run_turns(&turns, 9, "legacy")[0].blocks[0],
+            &run_turns(&turns, 9, "legacy").unwrap()[0].blocks[0],
             Block::Text(text) if text == "mention"
         ));
-        assert!(run_turns(&turns[2..], 9, "missing").is_empty());
+        assert!(run_turns(&turns[2..], 9, "missing").is_none());
         let empty = vec![
             user("scheduled wake\nRoom agent run: empty"),
             assistant("empty room update"),
         ];
-        assert_eq!(run_turns(&empty, 0, "empty").len(), 1);
+        assert_eq!(run_turns(&empty, 0, "empty").unwrap().len(), 1);
     }
 
     #[test]

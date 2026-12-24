@@ -38,14 +38,9 @@ fn workspace() -> String {
 
 /// Mutation responses must not start a second forward reader. The SSE tail
 /// owns ordered replay and resumes from its own cursor after a reconnect; a
-/// request-time `/transcript` read after join, leave, agent add or post races
-/// that stream for the same rows.
-///
-/// The one permitted `/transcript` reader is the open catch-up: a bounded,
-/// one-time fold over the pages behind the daemon's capped open response, run
-/// before the open publishes its transcript and before the tail starts. It is
-/// not polling and it is not a mutation re-read; see
-/// `open_catch_up_is_the_only_transcript_reader_and_lands_before_the_tail`.
+/// request-time forward read after join, leave, agent add or post races that
+/// stream for the same rows. `/transcript` serves two reads that cannot: the
+/// page before the loaded rows, and one picked thread.
 #[test]
 fn mutation_responses_leave_forward_ingest_to_the_live_tail() {
     let rooms = rooms();
@@ -54,14 +49,22 @@ fn mutation_responses_leave_forward_ingest_to_the_live_tail() {
         "mutation responses must not reintroduce the competing forward reader; \
          the room SSE tail is the sole forward-ingest path",
     );
-    // The brace form is the URL as code builds it; doc comments name the
-    // route without one.
+    // The call form is the code; doc comments name the route without it.
+    let reads: Vec<&str> = rooms
+        .match_indices("fetch_transcript_page(")
+        .map(|(at, _)| &rooms[at..at + 48])
+        .filter(|call| !call.contains("base:&str"))
+        .collect();
     assert_eq!(
-        rooms.matches("/transcript?after_seq={").count(),
-        1,
-        "exactly one production path reads `/transcript` forward (the open \
-         catch-up); everything after open resumes from `/events?after_seq=`",
+        reads,
+        [
+            "fetch_transcript_page(&base,&key,&query).await;i",
+            "fetch_transcript_page(base,key,&query).await?;ro",
+        ],
+        "`load_older` and `fetch_thread` are the only `/transcript` readers",
     );
+    assert!(rooms.contains("letquery=format!(\"before_seq={before_seq}&limit={ROOM_PAGE}\");"));
+    assert!(rooms.contains("format!(\"thread={root}&limit=1000\")"));
     assert!(
         rooms.contains(
             "letevents_url=format!(\"{base}/v1/rooms/persistent/{}/events\",encode(&key));"
@@ -70,54 +73,46 @@ fn mutation_responses_leave_forward_ingest_to_the_live_tail() {
     );
 }
 
-/// The open catch-up (`OpenCatchUp` + `fetch_open_catch_up_page`) is reached
-/// from `open_room` alone, and `open_room` lands the folded transcript before
-/// it publishes rows or starts the tail, so the first fill is the newest,
-/// contiguous transcript and the tail resumes from its real frontier.
+/// `open_room` makes one bounded read of the newest rows, publishes it once and
+/// only then starts the tail, which resumes from the newest row held.
 #[test]
-fn open_catch_up_is_the_only_transcript_reader_and_lands_before_the_tail() {
+fn a_room_opens_with_one_read_of_its_newest_rows_and_then_tails() {
     let rooms = rooms();
-    let reader = "{base}/v1/rooms/persistent/{}/transcript?after_seq={after_seq}&limit={OPEN_CATCH_UP_PAGE_LIMIT}";
-    assert!(
-        rooms.contains(reader),
-        "the catch-up asks for the daemon's page ceiling from the held frontier",
-    );
-    let call = "fetch_open_catch_up_page(&base,&key,after_seq).await";
-    assert_eq!(
-        rooms.matches(call).count(),
-        1,
-        "the forward transcript page is fetched from exactly one call site",
-    );
     let open_start = rooms
         .find("pubfnopen_room(&self,key:String){")
         .expect("open_room exists");
     let open_end = rooms[open_start..]
-        .find("pubfnclose_room(&self){")
+        .find("pub(crate)fnload_older(")
         .map(|offset| open_start + offset)
-        .expect("close_room follows open_room");
+        .expect("load_older follows open_room");
     let open = &rooms[open_start..open_end];
-    let call_at = open
-        .find(call)
-        .expect("the one call site is inside open_room");
+    let at = |needle: &str| {
+        assert_eq!(open.matches(needle).count(), 1, "{needle}");
+        open.find(needle).unwrap()
+    };
+    let read = at("letget_url=room_url(&base,&key,ROOM_PAGE);");
+    let published = at("me.transcript.set(opened.transcript.clone());");
+    let older = at("me.older.set(OlderRows::remain(opened.prev_seq.is_some()));");
+    let tail = at("me.start_live_tail(key,generation_id);");
+    assert!(read < published && published < older && older < tail);
+    assert!(rooms.contains("\"{base}/v1/rooms/persistent/{}?tail=true&limit={limit}\""));
+}
+
+/// Reading back is one page at a time, dropped when the room changed meanwhile,
+/// and tells the view right before the rows move.
+#[test]
+fn older_rows_land_in_the_room_they_were_asked_for() {
+    let rooms = rooms();
     assert!(
-        open.contains(
-            "whileletSome(after_seq)=catch_up.next_after_seq(){letpage=fetch_open_catch_up_page(&base,&key,after_seq).await;if!me.room_is_current(generation_id,&key){return;}"
+        rooms.contains(
+            "if!me.room_is_current(generation_id,&key){return;}matchpage{Ok(page)=>{before_insert();me.land_older(before_seq,page);}"
         ),
-        "each page is followed by the room-identity check that cancels a \
-         stale open on room switch",
+        "a page of the previous room is dropped, and the view measures its place \
+         before the rows are put in front",
     );
-    let landed = open[call_at..]
-        .find("lettranscript=catch_up.finish();")
-        .expect("the fold lands after the last page");
-    let published = open[call_at..]
-        .find("me.transcript.set(transcript.clone());")
-        .expect("the landed transcript is what gets published");
-    let tail = open[call_at..]
-        .find("me.start_live_tail(key,generation_id);")
-        .expect("the tail starts after the open publishes");
     assert!(
-        landed < published && published < tail,
-        "land the whole transcript, publish it once, then tail from its frontier",
+        rooms.contains("if!OlderRows::claim(self.older){return;}"),
+        "a page on its way is not asked for again",
     );
 }
 
@@ -141,7 +136,9 @@ fn live_follow_raises_the_jump_and_never_moves_a_scrolled_reader() {
 
 /// Every programmatic scroll write in the workspace is one of two: the pin and
 /// the jump button. A third is a new way to move a reader who did not ask to
-/// move, and must be reconciled with DoD 1.5 before this count changes.
+/// move, and must be reconciled with DoD 1.5 before this count changes. The one
+/// that keeps a reader's place when older rows land above it is in `older.rs`,
+/// shared with the session transcript.
 #[test]
 fn the_transcript_scrolls_itself_in_exactly_two_places() {
     let workspace = workspace();
@@ -161,6 +158,26 @@ fn the_transcript_scrolls_itself_in_exactly_two_places() {
     );
 }
 
+/// Rows read back land above the reader: measured from the end before they land,
+/// the place on screen is the same after. Sessions and rooms load them this way.
+#[test]
+fn older_rows_never_move_the_reader() {
+    let older = production("older.rs");
+    assert!(older.contains(
+        "lethold_place=move||{letfrom_end=el.scroll_height()-el.scroll_top();request_animation_frame(move||el.set_scroll_top(el.scroll_height()-from_end));};self.load.with_value(|load|load(Box::new(hold_place)));"
+    ));
+    assert_eq!(older.matches("set_scroll_top(").count(), 1);
+    for (view, load) in [
+        ("rooms_workspace/mod.rs", "ReadBack::new(rooms.older,list_ref,transcript_follow_pinned,move|before_insert|rooms.load_older(before_insert),)"),
+        ("transcript.rs", "ReadBack::new(older.rows,container,pinned,move|before_insert|{daemon_for_older.load_older_turns(before_insert)})"),
+    ] {
+        let view = production(view);
+        assert!(view.contains(load));
+        assert!(view.contains("{read_back.button()}"));
+        assert!(view.contains("read_back.if_near_top();"));
+    }
+}
+
 /// Return-to-latest: the jump button and a manual scroll to the bottom both
 /// restore follow intent, and the pass consumes that captured intent rather
 /// than post-render geometry.
@@ -176,14 +193,14 @@ fn return_to_latest_scrolls_to_the_newest_row_and_re_pins() {
     );
     assert!(
         workspace.contains(
-            "letat_bottom=transcript_is_near_bottom(el.scroll_height(),el.scroll_top(),el.client_height(),120,);transcript_follow_pinned.set(at_bottom);ifat_bottom{new_below.set(false);queue_bottom_read_advance();}"
+            "letat_bottom=transcript_is_near_bottom(el.scroll_height(),el.scroll_top(),el.client_height(),120,);transcript_follow_pinned.set(at_bottom);ifat_bottom{new_below.set(false);queue_bottom_read_advance();}read_back.if_near_top();"
         ),
-        "the scroll handler is where follow intent is captured, and scrolling \
-         back down by hand clears the affordance",
+        "the scroll handler is where follow intent is captured, scrolling back \
+         down by hand clears the affordance, and scrolling up reads back",
     );
     assert!(
         workspace.contains(
-            "letfollow_pinned=transcript_follow_pinned.get_untracked();matchtranscript_pass_action(len,prev_len,el.is_some(),follow_pinned)"
+            "letfollow_pinned=transcript_follow_pinned.get_untracked();matchtranscript_pass_action(newest,prev_newest,el.is_some(),follow_pinned)"
         ),
         "the pass that decides pin-or-jump must consume intent captured before \
          the append changed layout; post-render geometry alone misclassifies a \

@@ -8,11 +8,11 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
-    clients::{self, HarnessProfile},
-    ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
-    PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
-    SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
-    TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    clients::{self, HarnessProfile, ProfileSource},
+    HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
+    PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
+    SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
+    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -36,7 +36,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    Session as StoredSession, SessionGoalError, TitleSource, SESSION_GOAL_MAX_BYTES,
+    FileEdits, Session as StoredSession, SessionGoalError, SessionWindow, SessionWork, TitleSource,
+    SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -58,7 +59,10 @@ pub mod advisor_activity;
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
+mod context_record;
 mod durable;
+mod handoff;
+pub use handoff::HandoffError;
 mod memory_tools;
 pub mod settings_file;
 mod turn_hooks;
@@ -215,29 +219,8 @@ pub const MAX_LIST_LIMIT: usize = 1000;
 /// Default and maximum result counts for transcript history search.
 pub const DEFAULT_HISTORY_SEARCH_LIMIT: usize = 20;
 pub const MAX_HISTORY_SEARCH_LIMIT: usize = 50;
-/// Bound request work before any transcript files are opened.
+/// Bound request work before any transcript text is read.
 pub const MAX_HISTORY_SEARCH_QUERY_CHARS: usize = 512;
-/// Maximum cumulative size of persisted session files searched by one request.
-pub const MAX_HISTORY_SEARCH_STORE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Search-capacity error returned before raw session files are deserialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistorySearchCapacityError {
-    pub observed_bytes: u64,
-    pub max_bytes: u64,
-}
-
-impl std::fmt::Display for HistorySearchCapacityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "transcript history store is {} bytes; search budget is {} bytes",
-            self.observed_bytes, self.max_bytes
-        )
-    }
-}
-
-impl std::error::Error for HistorySearchCapacityError {}
 
 /// Persisted session-model configuration used by daemon selection and config
 /// projection. `config_revision > 0` proves at least one explicit config RPC
@@ -324,8 +307,8 @@ impl SessionModelConfig {
     }
 }
 
-/// Classification of a deterministic transcript-text match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Classification of a deterministic transcript-text match, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryMatchKind {
     Exact,
@@ -402,7 +385,7 @@ fn sort_projects_newest_first(projects: &mut [Project]) {
 /// This is the in-memory counterpart to the store's SQL `LIMIT + 1` sentinel:
 /// the file-backed session/project stores load their (already bounded by the
 /// filesystem) set and slice it here, so a single response is still capped.
-fn paginate_by_id<T>(
+pub fn paginate_by_id<T>(
     items: Vec<T>,
     after: Option<&str>,
     limit: Option<usize>,
@@ -692,6 +675,8 @@ impl OwnedPlugins {
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
+    /// Answers for the whole session store without reading every file.
+    session_index: Arc<session::SessionIndex>,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -813,6 +798,7 @@ impl AgentRuntime {
         let state = build_state_from_env(&config_dir)?;
         let runtime = Self {
             config_dir: config_dir.clone(),
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -2303,10 +2289,22 @@ impl AgentRuntime {
         &self,
         workspace_root: Option<&str>,
     ) -> anyhow::Result<Vec<SessionSummary>> {
-        session::list(&self.config_dir, workspace_root)
+        self.session_index.list(workspace_root, None)
     }
 
-    /// Test-only observation: how often the session list and the resume load
+    /// The whole list for the page after `cursor`, a session id. A later page gets
+    /// it as the page before it did, so that reading a long list looks through the
+    /// store once.
+    pub fn list_sessions_for_page(
+        &self,
+        workspace_root: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        let after = cursor.and_then(|cursor| SessionId::parse_str(cursor).ok());
+        self.session_index.list(workspace_root, after)
+    }
+
+    /// Test-only observation: how often the session index and the resume load
     /// have read each session file in this runtime's store. Compiled only for
     /// this crate's own tests or under the `test-observe` feature, which
     /// production builds never enable.
@@ -2327,31 +2325,12 @@ impl AgentRuntime {
             query.chars().count() <= MAX_HISTORY_SEARCH_QUERY_CHARS,
             "history search query exceeds {MAX_HISTORY_SEARCH_QUERY_CHARS} characters",
         );
-        session::search_history(
-            &self.config_dir,
+        self.session_index.search(
             query,
             limit
                 .unwrap_or(DEFAULT_HISTORY_SEARCH_LIMIT)
                 .clamp(1, MAX_HISTORY_SEARCH_LIMIT),
         )
-    }
-
-    /// One bounded page of sessions (OCEAN-250), optionally scoped to a workspace.
-    ///
-    /// Sessions come back newest-first (`updated_ms DESC, id DESC`) exactly as
-    /// [`Self::list_sessions`] orders them; this slices that order by the `after`
-    /// cursor (a session id) and caps the page via [`clamp_list_limit`]. The
-    /// returned [`Page`] carries `next_cursor` (the last returned session's id, to
-    /// replay as the next `after`) and `has_more`. Page to the end by repeating
-    /// with `after = next_cursor` until `has_more` is false.
-    pub fn list_sessions_page(
-        &self,
-        workspace_root: Option<&str>,
-        after: Option<&str>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Page<SessionSummary>> {
-        let all = session::list(&self.config_dir, workspace_root)?;
-        Ok(paginate_by_id(all, after, limit, |s| s.id.to_string()))
     }
 
     /// Resolve the workspace root for an arbitrary cwd. Exposed so callers
@@ -2588,6 +2567,24 @@ impl AgentRuntime {
             .map(|session| session.map(session::session_detail))
     }
 
+    /// Part of a session: what a client needs to open one of any length at its
+    /// newest messages and scroll back. Unlike the whole detail it leaves out
+    /// the raw persisted messages.
+    pub fn session_window(
+        &self,
+        id: SessionId,
+        window: SessionWindow,
+    ) -> anyhow::Result<Option<SessionDetail>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| session::session_window(session, window)))
+    }
+
+    /// What a session did to its folder, as far as its record tells.
+    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| SessionWork::of(&session)))
+    }
+
     /// Read the persisted model/provider and explicit-pin provenance in one
     /// load so config projection and turn selection share the same authority.
     pub fn session_model_config_optional(
@@ -2698,6 +2695,36 @@ impl AgentRuntime {
             session::save(&self.config_dir, &session)?;
         }
         Ok(Some((SessionModelConfig::from_session(session), changed)))
+    }
+
+    /// Write a handover of a session into its workspace, for the next session to
+    /// start from. `changes` is what the session changed there. Returns
+    /// `Ok(None)` when no such session exists, and a [`HandoffError`] when it
+    /// cannot be handed over.
+    pub fn write_handoff(
+        &self,
+        id: SessionId,
+        note: Option<&str>,
+        changes: &SessionDiff,
+    ) -> anyhow::Result<Option<HandoffFile>> {
+        session::load_resumable(&self.config_dir, id)?
+            .map(|session| handoff::write(&session, note, changes))
+            .transpose()
+    }
+
+    /// The newest handover in the workspace that holds `cwd`.
+    pub fn latest_handoff(&self, cwd: &Path) -> anyhow::Result<Option<HandoffFile>> {
+        handoff::latest(&session::workspace_root(cwd))
+    }
+
+    /// The instruction files a turn in `cwd` loads, in the order the model
+    /// reads them.
+    pub fn rules_files(
+        &self,
+        cwd: &Path,
+        client_type: Option<&str>,
+    ) -> anyhow::Result<Vec<RulesFile>> {
+        system_prompt::rules_files(cwd, client_type, &self.config_dir)
     }
 
     /// Read the authoritative public session projection under the same mutation
@@ -2910,7 +2937,8 @@ impl AgentRuntime {
     /// persisted identity from here, then still runs the sweep. An unreadable
     /// store yields nothing here and is reported by the sweep.
     pub fn interrupted_turn_sessions(&self) -> Vec<session::Session> {
-        session::recovery_candidates(&self.config_dir)
+        self.session_index
+            .unfinished()
             .map(|(sessions, _)| sessions)
             .unwrap_or_default()
     }
@@ -2920,7 +2948,7 @@ impl AgentRuntime {
     /// failure for one session is returned in the error list without stopping
     /// recovery of later sessions.
     pub fn interrupt_unfinished_turns(&self) -> Vec<anyhow::Error> {
-        let (sessions, mut errors) = match session::recovery_candidates(&self.config_dir) {
+        let (sessions, mut errors) = match self.session_index.unfinished() {
             Ok(result) => result,
             Err(error) => return vec![error],
         };
@@ -3009,8 +3037,9 @@ impl AgentRuntime {
     /// Startup only, read-only: every authoritative session copy the last
     /// sweep left owing a restart continuation.
     pub fn pending_continuations(&self) -> Vec<(SessionId, PendingContinuation)> {
-        session::pending_continuations(&self.config_dir)
-            .map(|sessions| {
+        self.session_index
+            .owing_continuation()
+            .map(|(sessions, _)| {
                 sessions
                     .into_iter()
                     .filter_map(|session| {
@@ -3193,10 +3222,7 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let mut active_messages = match &session.context_history {
-            Some(history) => history.project(&session.messages),
-            None => session.messages.clone(),
-        };
+        let mut active_messages = session.active_messages();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, None, &mut active_messages);
         let split = compact_protected_split(&active_messages, model.context_window);
@@ -3384,14 +3410,18 @@ impl AgentRuntime {
             }
             updated.messages.splice(
                 ..split,
-                [
-                    Message::user_text(
-                        "The session was compacted. Below is a summary of the \
-                                    conversation that was replaced to save context.",
-                    ),
-                    summary,
-                ],
+                [Message::user_text(session::COMPACTED_NOTICE), summary],
             );
+            updated.rows_dropped = true;
+        }
+        if let Some(mut record) = updated.context.take() {
+            let mut history = updated.active_messages();
+            strip_unsent_thinking(&selection.provider, None, &mut history);
+            if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+                strip_assistant_thinking_content(&mut history);
+            }
+            context_record::compacted(&mut record, &history);
+            updated.context = Some(record);
         }
         updated.updated_ms = ocean_protocol::now_ms();
         session::save(&self.config_dir, &updated)?;
@@ -3825,8 +3855,15 @@ impl AgentRuntime {
         let client = clients::client(req.client_type.as_deref());
         let (client_text, client_profile) =
             client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+        let client_file = client_profile
+            .as_ref()
+            .is_some_and(|told| told.source == ProfileSource::File);
         session.client_profile = client_profile;
         let native_cli = snapshot.model.api == "native-cli";
+        if native_cli {
+            // Its requests are not measured, so the record would go stale.
+            session.context = None;
+        }
         let checkpoint_tools = !native_cli
             && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
@@ -3925,6 +3962,7 @@ impl AgentRuntime {
                 saved
             }
         });
+        let rows_dropped = session.rows_dropped;
         // Keep the checkpoint in uncapped coordinates while streaming; each
         // save projects it into the retained suffix, including orphan removal.
         let accepted_user_boundary = session.durable_turn.as_mut().map(|turn| {
@@ -4211,7 +4249,7 @@ impl AgentRuntime {
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
         };
-        let mut system_prompt = system_prompt::build_turn_system_prompt(
+        let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
             &req.cwd,
             client_text.as_deref(),
             &self.config_dir,
@@ -4233,6 +4271,10 @@ impl AgentRuntime {
         }
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
+            rules += instructions.len();
+        }
+        if client_file {
+            rules += client_text.as_ref().map_or(0, String::len);
         }
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
@@ -4375,6 +4417,10 @@ impl AgentRuntime {
                 let _ = sink.send(ev.clone());
             }
             match ev {
+                AgentEvent::RequestMeasured { request, .. } => {
+                    session.context =
+                        Some(context_record::measured(&request, rules, &snapshot.model));
+                }
                 AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
                 AgentEvent::TurnStart { .. } => {
                     native_usage = None;
@@ -4449,11 +4495,13 @@ impl AgentRuntime {
                         }
                         if let Some(prefix) = capped_messages.take() {
                             session.messages = prefix;
+                            session.rows_dropped = rows_dropped;
                             if let Some(turn) = session.durable_turn.as_mut() {
                                 turn.accepted_user_boundary = accepted_user_boundary;
                             }
                         }
                     }
+                    session.edits.add(&messages, Path::new(&req.cwd));
                     if let Some(capped) = &mut capped_messages {
                         capped.extend(messages);
                         replace_capped_session_history(
@@ -6987,6 +7035,7 @@ fn replace_capped_session_history(
     let original_len = messages.len();
     session.messages = cap_session_history(messages);
     let dropped = original_len - session.messages.len();
+    session.rows_dropped |= dropped > 0;
     if let Some(turn) = session.durable_turn.as_mut() {
         turn.accepted_user_boundary = accepted_user_boundary
             .and_then(|boundary| boundary.checked_sub(dropped))
@@ -7035,6 +7084,7 @@ mod tests {
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
+    mod session_inspect;
     #[cfg(unix)]
     mod turn_hooks;
     #[cfg(unix)]
@@ -12537,6 +12587,7 @@ done
         let state = state_from_provider_config(provider_config).unwrap();
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -17532,55 +17583,6 @@ done
     }
 
     #[test]
-    fn list_sessions_page_is_bounded_and_pageable() {
-        let config_dir = temp_config_dir("list-sessions-page");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-
-        // Three sessions in the same workspace (the default cwd ".").
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let (id, _, _) = runtime.create_session(".", None).unwrap();
-            ids.push(id);
-        }
-
-        // Page of 2 then the rest via the cursor; union is all three, no dupes.
-        // (scope = None ⇒ all workspaces.)
-        let page1 = runtime.list_sessions_page(None, None, Some(2)).unwrap();
-        assert_eq!(page1.items.len(), 2);
-        assert!(page1.has_more);
-        let cursor = page1.next_cursor.clone().expect("more ⇒ cursor");
-
-        let page2 = runtime
-            .list_sessions_page(None, Some(&cursor), Some(2))
-            .unwrap();
-        assert_eq!(
-            page2.items.len(),
-            1,
-            "one session left after the first page"
-        );
-        assert!(!page2.has_more);
-        assert_eq!(page2.next_cursor, None);
-
-        let mut seen: Vec<SessionId> = page1.items.iter().map(|s| s.id).collect();
-        seen.extend(page2.items.iter().map(|s| s.id));
-        seen.sort();
-        let mut expected = ids.clone();
-        expected.sort();
-        assert_eq!(seen, expected, "paging covers every session exactly once");
-
-        // Default cap is bounded (not unbounded): with 3 sessions and no limit,
-        // the first default page holds all three and reports no more.
-        let page_default = runtime.list_sessions_page(None, None, None).unwrap();
-        assert_eq!(page_default.items.len(), 3);
-        assert!(!page_default.has_more);
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
     fn list_sessions_carries_client_type_cwd_and_user_count() {
         let config_dir = temp_config_dir("list-sessions-summary-fields");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
@@ -17608,7 +17610,9 @@ done
         legacy.updated_ms = s.updated_ms - 1;
         session::save(&config_dir, &legacy).unwrap();
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let got = listed.iter().find(|x| x.id == s.id).unwrap();
         assert_eq!(got.client_type.as_deref(), Some("tui"));
         assert_eq!(got.cwd.as_deref(), Some("/tmp/project-a/app"));
@@ -17651,7 +17655,9 @@ done
             session::save(&config_dir, session).unwrap();
         }
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let roots: Vec<&str> = listed
             .iter()
             .map(|session| session.workspace_root.as_deref().unwrap_or(""))

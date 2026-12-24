@@ -256,7 +256,7 @@ async fn stale_resume_discovery_reconciles_confirmed_rename_without_overwriting_
 }
 
 #[tokio::test]
-async fn rename_rail_miss_defers_while_hidden_and_loads_async_when_shown() {
+async fn rename_rail_miss_waits_while_hidden_and_loads_async_when_shown() {
     let mut app = launch_app();
     let session = resumable_session(13, "Brand new");
     let sid = AgentSessionId(uuid::Uuid::parse_str(&session.id).unwrap());
@@ -264,16 +264,16 @@ async fn rename_rail_miss_defers_while_hidden_and_loads_async_when_shown() {
     app.show_sessions = false;
     while app.actions_rx.try_recv().is_ok() {}
 
-    // Cache miss while rail is hidden: marks dirty, does NOT spawn discovery.
+    // Cache miss while rail is hidden: does NOT spawn discovery.
     app.apply_confirmed_session_title(sid, "Brand new");
-    assert!(app.rail_dirty);
     assert!(!app.rail_loading);
     assert!(app.actions_rx.try_recv().is_err());
 
     // Opening the rail kicks off off-thread discovery through Action::RailSessionsLoaded.
     app.set_sessions_visible(true);
     assert!(app.rail_loading);
-    assert!(!app.rail_dirty);
+    let screen = render_app_to_string(&mut app, 120, 24);
+    assert!(screen.contains("Loading sessions"), "{screen}");
     let action = tokio::time::timeout(Duration::from_secs(60), app.actions_rx.recv())
         .await
         .expect("async rail discovery")
@@ -299,6 +299,18 @@ async fn rename_rail_miss_defers_while_hidden_and_loads_async_when_shown() {
     assert!(app.actions_rx.try_recv().is_err());
     let screen = render_app_to_string(&mut app, 120, 24);
     assert!(screen.contains("Cached update"), "{screen}");
+
+    // A refresh asked for while one runs starts another one after it.
+    app.dispatch(Action::RefreshRailSessions);
+    app.dispatch(Action::RefreshRailSessions);
+    let first = app.rail_refresh_generation;
+    app.dispatch(Action::RailSessionsLoaded {
+        generation: first,
+        title_epoch: app.session_title_epoch,
+        sessions: Vec::new(),
+    });
+    assert!(app.rail_loading);
+    assert_eq!(app.rail_refresh_generation, first + 1);
 }
 
 #[test]

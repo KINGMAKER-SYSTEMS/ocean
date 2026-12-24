@@ -4,7 +4,7 @@
 //! A project is a name + a `workspace_root` + optional config. It does **not**
 //! own a separate session store: a project's sessions are simply the sessions in
 //! its `workspace_root` bucket under the existing per-workspace session layout
-//! (`session::list(config_dir, Some(&workspace_root))`). So projects are a thin
+//! (`AgentRuntime::list_sessions(Some(&workspace_root))`). So projects are a thin
 //! index on top of the session store, not a parallel one.
 //!
 //! Storage is a single `<config_dir>/projects.json` array, written with the same

@@ -8,6 +8,7 @@
   "has_more": false,
   "next_seq": null,
   "ok": true,
+  "prev_seq": null,
   "room": {
     "created_at": "2026-10-23T12:00:00.123456Z",
     "id": "wire-room",
