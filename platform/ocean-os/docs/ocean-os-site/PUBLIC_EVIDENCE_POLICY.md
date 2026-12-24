@@ -68,4 +68,4 @@ descriptions remain.
 4. Record capture date, command/route, demo status, and any redaction.
 5. Label the evidence class in the page caption.
 6. Verify the asset renders and the page has no broken local links.
-7. Record meaningful public-evidence changes in the root `events.md`.
+7. Record meaningful public-evidence changes as one new file in the root `events/` folder.

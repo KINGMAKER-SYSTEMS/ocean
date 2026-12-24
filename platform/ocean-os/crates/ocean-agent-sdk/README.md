@@ -55,12 +55,16 @@ implicitly (submit a turn with `session_id: None`).
   `session_id` to continue an existing session; omit it (`None`) to create one.
   Other optional fields include `guidance`, `project_id`, `client_type`,
   `agent`, `thinking_level`, `model_id`, `role`, `images`, `decision_token`,
-  `client_context`, `advisor`, and `message_id`. With a `message_id` of your
-  own you can send the same request again after a lost reply; see
+  `client_context`, `advisor`, `create_if_missing`, `message_id` and
+  `on_restart`. With a `message_id` of your own you can send the same request
+  again after a lost reply, wait for the turn and read its result with
+  `GET /v1/messages/{id}`, and choose with `on_restart` whether a daemon restart
+  resumes the turn; see
   [the ecosystem contract](../../docs/OCEAN_ECOSYSTEM_CONTRACT.md#sending-a-turn-again-after-a-lost-reply).
 - Response: [`AgentTurnResponse`] — `{ ok, turn_id, session_id, status,
-  event_id_prefix, error?, message_id?, repeated? }`. `event_id_prefix` is the first 8 chars of the
-  turn id, so you can correlate this HTTP response with its SSE events.
+  event_id_prefix, error?, message_id?, repeated?, on_restart? }`.
+  `event_id_prefix` is the first 8 chars of the turn id, so you can correlate
+  this HTTP response with its SSE events.
 
 This call returns once the turn has been accepted/run; the *streamed* output
 (assistant text, tool activity) arrives on the event stream below.

@@ -8,8 +8,8 @@
 
 ## 1. Decision sought
 
-Build Ocean Observatory as a truthful operator view of root agents, extension-owned
-subagents, their relationships, and their current work. The downloaded Claude
+Build Ocean Observatory as a truthful operator view of root agents, ~~extension-owned~~
+subagents (amended 2026-12-23, see section 3), their relationships, and their current work. The downloaded Claude
 Design `Agent Floor` export is disposable concept evidence only. Its implementation,
 mock event model, pixel office, fixed rooms, inferred state, and cross-session
 controls are not an implementation foundation.
@@ -52,9 +52,14 @@ Owns:
 - snapshot and live-stream consistency;
 - existing permission and cancellation enforcement.
 
-Ocean OS is the observation authority, not the orchestration authority. It must not
+Ocean OS is the observation authority, not the orchestration authority. ~~It must not
 add a core scheduler, `spawn_worker`, named-subagent runtime, join/retry policy,
-worker budgets, or result aggregation.
+worker budgets, or result aggregation.~~
+
+**Amended 2026-12-23:** Ocean OS owns messages and tasks between sessions
+([`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md)). It must not add a fleet
+scheduler, named-subagent runtime, join/retry policy, worker budgets, or result
+aggregation.
 
 ### Orchestration extensions
 
@@ -377,7 +382,8 @@ Initial acceptance targets:
 - Product use of `/v1/agent/events?all=1`.
 - Mirroring raw runtime, transcript, permission, or extension payloads.
 - Client-side authorization after receiving a global feed.
-- Core-owned subagent scheduling or lifecycle policy.
+- Core-owned subagent scheduling or lifecycle policy. (Tasks between sessions are core since
+  2026-12-23; which work they carry is not.)
 - Parent/state inference from names, prompts, tools, paths, proximity, or timeout.
 - Random UUID event IDs as the only recovery position.
 - Joining independent streams by client timestamps.

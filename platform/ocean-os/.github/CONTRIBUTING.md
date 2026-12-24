@@ -28,7 +28,7 @@ See the cross-crate change-impact matrix in `crates/AGENTS.md` before changing e
 - Behavior-neutral extraction must have an extraction manifest and must not bundle redesign, renames, or opportunistic fixes.
 - Add focused regression tests for behavior changes.
 - Keep public errors and operator-visible fallback behavior honest.
-- Update owning docs and append `events.md` after meaningful work.
+- Update owning docs and add one new file in the repository-root `events/` folder after meaningful work.
 
 ## Contribution licensing
 

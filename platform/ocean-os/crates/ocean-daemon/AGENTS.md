@@ -275,8 +275,12 @@ target.
   `strip_folder_agent_block` for legacy transcript display. The shared delivery
   regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Restart continuation (#943, #987): after building `AppState`, startup
-  schedules `continue_after_restart` in the background. Each owed session
-  queues on `turn_limiter` and holds the session operation lease from the
+  schedules `turn_continuation::take_up` in the background: first the turns with
+  a row in `session_messages`, then `continue_after_restart` for the sessions
+  whose interrupted turn has none. A turn with a row is never continued by its
+  session's owed record; `SessionMessages::open` clears that. Nothing is taken up
+  once shutdown began, and what is left stays saved for the next start. Each owed
+  session queues on `turn_limiter` and holds the session operation lease from the
   interrupted-marker and owed-record recheck through durable admission.
   Admission uses the marker cwd and the current model, permission and named-agent
   policy. An `exact_model` turn is continued on the model its marker stores, and
@@ -341,19 +345,46 @@ target.
 - `session_messages.rs` lets that caller send the turn again. With a
   `message_id`, `agent_turn` looks the id up before it needs a turn slot and
   holds a per-id lock through admission, so a repeat gets the first answer. The
-  id is the turn id. The row is written under the session lease before
-  `DurableTurnGuard` records the turn, and settled under the same lease through
-  `DurableTurnGuard::finish_message` or its abandoned path. Admission refuses
-  only before the session file records the turn, and a refusal deletes the row.
+  id is also the id of its first turn. The row is written under the session lease
+  before `DurableTurnGuard` records the turn, and settled under the same lease
+  through `DurableTurnGuard::finish_message` or its abandoned path. Admission
+  refuses only before the session file records the turn, and a refusal deletes the
+  row, or ends it when the turn was to be resumed. While that is not saved, the
+  next daemon could still run the turn, so the answer is `message_lookup_failed`.
   Failed writes stay in memory, are retried after 1 to 60 seconds and count as
   `message_writes_pending` in `/health`.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
-  `SessionMessages::open` settles rows a dead daemon left `running` from the
-  session file, before intake. A restart may still continue the interrupted
-  turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
-  Turns without a `message_id` use none of this. Verify with
+  A turn with a row never runs twice, except that a restart resumes it once.
+  `after_restart` is the one place that decides this, from the row and the
+  session file: before intake for every row a dead daemon left `running`, and
+  again under the session lease just before the turn is admitted. It resumes only
+  a turn that was certainly cut off or never started. The saved request is the
+  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  uses it up in the same update that gives the row its new turn id. It names the
+  config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
+  nothing. The resumed turn has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt. A cancel saves `cancel_ms`
+  before it signals the turn. A turn that ends cancelled without it while the
+  daemon shuts down leaves its row `running` for the next start.
+  The final state is saved in one update with the turn's result, which
+  `GET /v1/messages/{id}` returns. A result holds at most 32 KiB of text and
+  never a provider's error body (`PromptResponse::saved_failure`); the live
+  message comes from the request list while that has it. A request held with
+  `after` and `wait` listens to one `Notify` and reads again, and never polls.
+  The permission hook of the turn notifies, and so does dropping the settled
+  `RunningMessage`, which the turn task does last: a caller finds the request list
+  final and the session free. Until then `SessionMessages::unfinished` has the
+  message, and every read shows it as `running`, whoever woke the caller. The same
+  map tells a cancel which turn to stop, so that a turn without a `message_id` is
+  cancelled without touching the table. Resuming a row notifies as well.
+  Whatever else changes a `rev` has to do the same. Results go after 7 days and
+  rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
+  routes.
+  Turns without a `message_id` use none of this. `docs/SESSION_MESSAGES.md`
+  has the design of the whole system and marks what is built; a test here
+  compares its marks with the code. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
@@ -986,7 +1017,7 @@ target.
   the answer. Verify both with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_inspect` and
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_diff`.
-- Subagent roles, dispatch, lifecycle, and orchestration are extension-owned. Do not add daemon-native `task`/`spawn_worker`/fleet machinery. The daemon may expose generic permission-gated turn, cancellation, capability-provider, and extension event/tool seams; current `/v1/subagents/spec` and folder-agent subagent metadata remain compatibility surfaces until a separately approved extension migration.
+- Session messages and tasks are core; see the Work Guidance in `platform/ocean-os/AGENTS.md`. Roles, joins, retries, budgets and graphs are not. `/v1/subagents/spec` and the subagent metadata of folder agents are compatibility surfaces that start nothing.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction. Run `cargo test -p ocean-daemon model_roles` for turn precedence and empty session pin behavior.

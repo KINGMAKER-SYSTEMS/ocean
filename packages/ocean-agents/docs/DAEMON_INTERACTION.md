@@ -99,8 +99,10 @@ The daemon's `PromptRequest` carries `prompt`, `cwd`, optional `session_id`,
 - The canonical field is **`prompt`**, not `text`; the daemon does not declare a
   serde alias for `text`. Callers must send `prompt`, and supply `client_type`
   for surface-aware behavior on this route (the router does both).
-- `/v1/prompt` is the older steering API; new conversational surfaces should
-  prefer `/v1/agent/turns` with an explicit session.
+- `/v1/prompt` is the older steering API, and goes once its callers have moved. A
+  new surface or program uses `/v1/agent/turns` with an explicit session, and a
+  program sends a `message_id` with it; see
+  [`SESSION_MESSAGES.md`](../../../platform/ocean-os/docs/SESSION_MESSAGES.md).
 
 ---
 
