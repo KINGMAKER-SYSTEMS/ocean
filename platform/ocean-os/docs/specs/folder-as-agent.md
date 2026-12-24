@@ -79,10 +79,15 @@ capabilities = [
 
 A list with entries is the whole set: a tool it does not cover is not offered. The
 agent's own `[[subprocess_capability]]` tools need no entry. An omitted or empty
-list sets no limit. `tools` narrows as well, so a tool has to pass both. A Room
-turn is limited by what the Room's owner granted instead; Room and device grants
-in the list count only there. As with `tools`, a limited turn cannot run on a model
-that a native command-line tool serves. The field loads nothing.
+list sets no limit. `tools` narrows as well, so a tool has to pass both. As with
+`tools`, a limited turn cannot run on a model that a native command-line tool
+serves. The field loads nothing.
+
+Room and device grants, such as `room_post` or `device:studio:status`, belong in the
+same list. A Room's owner approves them, and that approval limits the Room turn
+instead. They give a direct turn no tool, so a list of nothing else leaves it
+without tools. `ocean agents lint` reports such a list, and an entry it does not
+recognise.
 
 ## Why this split (agents = data, capabilities = crates)
 

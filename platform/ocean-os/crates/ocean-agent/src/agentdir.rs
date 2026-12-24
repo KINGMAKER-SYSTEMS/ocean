@@ -57,9 +57,10 @@ pub struct AgentConfig {
     /// - `mcp:<server>` — every tool of that MCP server
     /// - `subprocess:<name>` — every tool of that plugin
     ///
-    /// The agent's own [`Self::subprocess_capabilities`] need no entry. A room
-    /// turn is limited by what the room's owner granted instead; room and device
-    /// grants listed here count only there.
+    /// The agent's own [`Self::subprocess_capabilities`] need no entry. Room and
+    /// device grants belong here too, for a room's owner to approve; a room turn
+    /// is limited by that approval instead. They give a direct turn no tool, so a
+    /// list of nothing else leaves it without tools, which [`validate`] reports.
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Tier-1 **subprocess** capabilities the agent binds when it runs a turn.
@@ -631,6 +632,43 @@ pub fn builtin_tool_names() -> std::collections::HashSet<&'static str> {
     .collect()
 }
 
+/// What is wrong with an entry of [`AgentConfig::capabilities`], if it cannot be
+/// recognised. Providers are only known at run time, so their names pass.
+fn capability_problem(entry: &str) -> Option<String> {
+    let (kind, name) = entry.split_once(':').unwrap_or(("builtin", entry));
+    if matches!(kind, "mcp" | "subprocess" | "device") {
+        return None;
+    }
+    if kind != "builtin" {
+        return Some(format!(
+            "capability {entry:?} gives nothing: an entry is a tool name or starts \
+             with \"builtin:\", \"mcp:\", \"subprocess:\" or \"device:\""
+        ));
+    }
+    let mut known = builtin_tool_names();
+    known.extend(crate::TURN_GATED_TOOL_NAMES);
+    known.extend(crate::room_owned_tool_names());
+    if known.contains(name) || name.starts_with("mcp__") || name.starts_with("plugin__") {
+        return None;
+    }
+    let hint = ocean_runtime::closest_names(name, known)
+        .first()
+        .map(|nearest| format!("; did you mean {nearest:?}?"))
+        .unwrap_or_default();
+    Some(format!(
+        "capability {entry:?} is not a known builtin or Room tool, so it gives nothing \
+         unless something else provides that tool{hint}"
+    ))
+}
+
+/// Whether a capability gives a tool in Room turns only.
+fn only_for_rooms(entry: &str) -> bool {
+    let name = entry.strip_prefix("builtin:").unwrap_or(entry);
+    entry.starts_with("device:")
+        || crate::ROOM_RESERVED_TOOL_NAMES.contains(&name)
+        || crate::ROOM_TURN_TOOL_NAMES.contains(&name)
+}
+
 /// Lint a resolved [`AgentDef`] and return all findings.
 ///
 /// `validate` is side-effect-free: it reads skill file bodies
@@ -711,6 +749,23 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
                 ),
             ));
         }
+    }
+
+    // --- capabilities ------------------------------------------------------
+    for entry in &def.config.capabilities {
+        if let Some(problem) = capability_problem(entry) {
+            diags.push(Diagnostic::warn_at(def.root.join("agent.toml"), problem));
+        }
+    }
+    let no_tools_wanted = def.effective_tools().is_some_and(|tools| tools.is_empty());
+    if limit.is_some_and(|limit| limit.iter().all(|entry| only_for_rooms(entry)))
+        && !no_tools_wanted
+    {
+        diags.push(Diagnostic::warn_at(
+            def.root.join("agent.toml"),
+            "`capabilities` lists only Room and device grants, so a direct turn has no \
+             tools; add entries like \"builtin:read\" for the tools it needs",
+        ));
     }
 
     // --- yolo --------------------------------------------------------------
@@ -1392,6 +1447,42 @@ mod tests {
         assert_eq!(outside.len(), 1, "{outside:?}");
         assert!(outside[0].starts_with("warn: tool \"bash\" is in `tools` but not in"));
         assert!(findings("tools = ['read']\ncapabilities = ['read']").is_empty());
+
+        // Entries that no tool answers to.
+        for (entry, reason) in [
+            ("builtin:raed", "; did you mean \"read\"?"),
+            ("file_isue", "; did you mean \"file_issue\"?"),
+            ("scrape_pages", "unless something else provides that tool"),
+            (
+                "tool:read",
+                "gives nothing: an entry is a tool name or starts",
+            ),
+        ] {
+            let found = findings(&format!("capabilities = ['builtin:edit', '{entry}']"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with(&format!("warn: capability {entry:?} ")));
+            assert!(found[0].contains(reason), "{found:?}");
+        }
+
+        // Lists that give a direct turn no tool, and lists that do.
+        for rooms_only in [
+            "capabilities = ['file_issue', 'room_post', 'web_fetch']",
+            "capabilities = ['device:studio:status']",
+            "tools = ['web_fetch']\ncapabilities = ['builtin:web_fetch']",
+        ] {
+            let found = findings(rooms_only);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("a direct turn has no tools"), "{found:?}");
+        }
+        for fine in [
+            "capabilities = ['file_issue', 'builtin:read']",
+            "capabilities = ['room_post', 'mcp:linear']",
+            "capabilities = ['room_post', 'subprocess:scrape', 'lsp', 'recall']",
+            "capabilities = ['room_post']\n[[subprocess_capability]]\ncommand = 'scrape'",
+            "tools = []\ncapabilities = ['room_post']",
+        ] {
+            assert_eq!(findings(fine), [""; 0], "{fine}");
+        }
     }
 
     #[test]
