@@ -6,7 +6,7 @@ product
 
 ## Users
 
-Ocean Surface is for operators and developers supervising one or more local AI-agent executions across projects, workspaces, sessions, tools, and extension-owned subagents. They use it during active work to understand what needs attention, inspect truthful execution state, replay what happened, and move into the authoritative transcript when content or control is needed.
+Ocean Surface is for operators and developers supervising one or more local AI-agent executions across projects, workspaces, sessions, tools, and subagents. They use it during active work to understand what needs attention, inspect truthful execution state, replay what happened, and move into the authoritative transcript when content or control is needed.
 
 Rooms also serves coworkers on Macs and Windows coordinating real project work.
 They must be able to join, speak, receive an agent reply and return to the same

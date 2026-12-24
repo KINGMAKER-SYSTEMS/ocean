@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
-use ocean_spawn::{command, Group, Purpose};
+use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
@@ -489,6 +489,19 @@ impl AgentTool for BashTool {
         args: Value,
         progress: ToolProgress,
     ) -> Result<ToolExecutionResult, String> {
+        let result = self.run_guarded(id, &args, progress).await;
+        stay_if_the_process_ends().await;
+        result.map(ToolExecutionResult::plain)
+    }
+}
+
+impl BashTool {
+    async fn run_guarded(
+        &self,
+        id: &str,
+        args: &Value,
+        progress: ToolProgress,
+    ) -> Result<AgentToolResult, String> {
         let launch = match self.guard() {
             Some(guard) => {
                 guard
@@ -497,16 +510,13 @@ impl AgentTool for BashTool {
             }
             None => None,
         };
-        let result = self.run(launch.as_ref(), &args, progress).await;
-        let result = match launch {
+        let result = self.run(launch.as_ref(), args, progress).await;
+        match launch {
             Some(launch) => launch.finish(result),
             None => result,
-        };
-        result.map(ToolExecutionResult::plain)
+        }
     }
-}
 
-impl BashTool {
     async fn run(
         &self,
         launch: Option<&Launch>,
@@ -678,12 +688,10 @@ async fn resolve_login_path_probe(
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
-    command.kill_on_drop(true);
 
-    let Ok(mut child) = command.spawn() else {
+    let Ok((mut child, mut process_tree)) = Group::start(&mut command) else {
         return Ok(None);
     };
-    let mut process_tree = Group::new(child.id());
     let Some(stdout) = child.stdout.take() else {
         return Ok(None);
     };
@@ -802,14 +810,12 @@ impl BashTool {
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
-        // The child dies with its handle. Without this, a timed-out command —
-        // or one whose turn is CANCELLED (the loop drops in-flight tool futures
-        // on cancel) — kept running as an orphan forever: `sleep 600` outliving
-        // the turn, a hung server surviving the session.
-        command.kill_on_drop(true);
-
-        let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
-        let mut process_tree = Group::new(child.id());
+        // The command dies with its handles. Without this, a timed-out one — or
+        // one whose turn is CANCELLED (the loop drops in-flight tool futures on
+        // cancel) — kept running as an orphan forever: `sleep 600` outliving the
+        // turn, a hung server surviving the session.
+        let (mut child, mut process_tree) =
+            Group::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
         if let Some(launch) = launch {
             launch.started(child.id());
         }
@@ -1151,8 +1157,7 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_a_shell_is_noticed_at_its_limit() {
         let mut command = Command::new("cat");
-        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
-        let mut tree = Group::new(child.id());
+        let (mut child, mut tree) = Group::start(command.stdin(Stdio::piped())).unwrap();
         let busy = async {
             drop(child.stdin.take());
             while !tree.leader_has_ended() {

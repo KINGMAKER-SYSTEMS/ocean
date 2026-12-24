@@ -399,9 +399,10 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 ```
 
 - `local`, `local_mode = "shared"` (default): one visible Chrome for every session on the persistent `<config_dir>/chrome-profile`, with the cockpit extension; logins persist and `/v1/browser/screencast` works. `max_sessions`, `idle_secs`, `headful` and `seed_profile` do not apply.
-- `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`. `/v1/browser/screencast` and `/v1/browser/input` take an optional `session_id` and attach only to that session's Chrome; omit it and they follow the most recently active session. A session with no live browser answers `no-browser`. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; on the remote backend it names a profile on the pool host and works today, while the local copy step is not implemented yet and the value is ignored there.
+- `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`. `/v1/browser/screencast` and `/v1/browser/input` take an optional `session_id` and attach only to that session's Chrome; omit it and they follow the most recently active session. A session with no live browser answers `no-browser`. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; locally it is copied into each session's private profile, without the files of a running Chrome, and is never written to, so every session starts with its logins; an everyday Chrome profile is refused. On the remote backend it names a profile on the pool host.
 - `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back `release_after_turn_secs` after the session's last turn finished (Ocean has no "session ended" event, so this stands in for it; a later turn simply leases again), when the browser idles out, or when the daemon stops. `/v1/browser/screencast` and `/v1/browser/input` report `no-browser` in this mode, even if a Chrome from an earlier shared-mode run is still open. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}` (`api_key` also works); it is never set in `ocean.toml`.
 - With `remote`, every session turn also gets the `desktop_*` tools (screenshot, click, move, drag, type, key, scroll) for the whole leased computer, not only its browser page; with `phones = true` it also gets the `phone_*` tools, and the phone is leased the first time one runs. They are plain HTTP to the pool and work in default builds. Their errors start with `desktop_` or `phone_` followed by `host_unavailable:`, `busy:`, `invalid_request:`, `action_failed:` or `operator_control:`. The phone, and a computer only the `desktop_*` tools used, are given back after `idle_secs` unused or `release_after_turn_secs` after the session's last turn, and at daemon shutdown. The pool must be new enough to have these routes: against an older pool the tools answer `desktop_host_unavailable:` / `phone_host_unavailable:` and say to update the pool.
+- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
@@ -442,7 +443,7 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
@@ -628,7 +629,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -693,7 +694,8 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 A daemon that runs on but no longer answers does not exit, so its supervisor
 does not restart it. The daemon therefore asks itself `/health` every 30
 seconds. After four misses in a row it writes down what each of its threads is
-doing, logs an error and exits with code 75, and its supervisor starts it again.
+doing, logs an error, kills the shell commands that its turns wait for, and exits
+with code 75. Its supervisor starts it again.
 The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
 
 A round does not count if the computer slept, or if its load is above 8 per
@@ -731,8 +733,18 @@ The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
-unwind, and then exits, so a stuck turn can't hang shutdown. `TurnEnd` hooks that
-still run then get up to 5s while the daemon closes its plugins and browsers.
+unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
+resumes those of them that were sent with `on_restart: "resume"`, once. The others
+do not run again. See
+[When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
+`TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
+plugins and browsers.
+
+A second signal while the daemon waits for its turns ends it at once with code 75,
+and so does a stage 2 that takes too long all the same. The daemon first kills the
+shell commands that its turns wait for, so that none of them goes on beside a
+second try. What a command had left running in the background stays, and so does the
+program of a hook that has not ended yet.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -930,7 +942,9 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, on_restart, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
+GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1003,7 +1017,7 @@ POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope
 POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request
+POST   /v1/requests/{id}/cancel           cancel an in-flight request; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
@@ -1038,7 +1052,7 @@ GET    /v1/rooms/persistent/{key}/attachments/{attachment_id}  download attachme
 DELETE /v1/rooms/persistent/{key}/attachments/{attachment_id}  remove an attachment
 POST   /v1/rooms/maintenance/run             run a retention/orphan sweep now (operator lane)
 GET    /v1/rooms/persistent/{key}/resources   list contributed-folder grants (safe projection)
-POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision)
+POST   /v1/rooms/persistent/{key}/resources   grant a canonical local folder to room agents (operator decision); their read tool opens no handover (`*.handoff.md`) in a folder below it
 GET    /v1/rooms/persistent/{key}/resources/{resource_id}  one grant (safe projection, no local_root)
 DELETE /v1/rooms/persistent/{key}/resources/{resource_id}  revoke a grant
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/suspend  suspend a grant
@@ -1169,7 +1183,7 @@ POST   /v1/longhouse/prepare              read-only pre-turn prep: compact skill
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (no spawn; extension migration pending)
+POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -1195,6 +1209,10 @@ diagnostics, names and descriptions, never template bodies. No invocation is
 supported by this endpoint.
 
 ### Synchronous prompt
+
+This call and the next one are for a quick try by hand. Both go once their
+callers have moved. A program sends `POST /v1/agent/turns` with a `message_id`
+instead; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
 
 ```bash
 curl -sS http://127.0.0.1:4780/v1/prompt \

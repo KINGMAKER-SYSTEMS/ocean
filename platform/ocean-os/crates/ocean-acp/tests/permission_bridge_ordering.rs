@@ -159,22 +159,11 @@ async fn agent_turn(
                 tokens_per_second: None,
                 context_usage: None,
             });
-            return Json(AgentTurnResponse {
-                ok: false,
+            return Json(AgentTurnResponse::refused(
                 turn_id,
                 session_id,
-                status: AgentTurnStatus::Failed,
-                event_id_prefix: String::new(),
-                error: Some("permission never decided".into()),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-                wall_ms: None,
-                message_id: None,
-                repeated: false,
-            });
+                "permission never decided",
+            ));
         }
     };
 
@@ -197,19 +186,8 @@ async fn agent_turn(
     });
     Json(AgentTurnResponse {
         ok: allowed,
-        turn_id,
-        session_id,
         status: AgentTurnStatus::Completed,
-        event_id_prefix: String::new(),
-        error: None,
-        output_tokens: None,
-        input_tokens: None,
-        cache_read_tokens: None,
-        tokens_per_second: None,
-        context_usage: None,
-        wall_ms: None,
-        message_id: None,
-        repeated: false,
+        ..AgentTurnResponse::accepted(turn_id, session_id)
     })
 }
 

@@ -5,8 +5,11 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::process::Command;
 #[cfg(unix)]
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
+use tokio::process::Child;
 #[cfg(unix)]
 use tokio::time::{sleep, timeout};
 
@@ -38,37 +41,81 @@ pub enum Purpose {
     Probe,
 }
 
-/// A command that will run `program` in a Unix session of its own. Give the id of
-/// the started process to a [`Group`].
-///
-/// A process keeps its session when it makes a process group, as `timeout` does,
-/// and when its parent has ended. One that leaves it does so on purpose, as a
-/// server does that puts itself in the background. The session has no terminal,
-/// also when the daemon has one, so a password prompt fails instead of waiting for
-/// the time limit.
+/// A command that will run `program`. Start it with [`Group::start`].
 ///
 /// The purpose changes nothing yet. Every start names it here, so that a limit on
 /// one kind of program needs no other place.
 pub fn command(program: impl AsRef<OsStr>, _purpose: Purpose) -> Command {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut command = Command::new(program);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid` is allowed between fork and exec.
-        unsafe {
-            command.pre_exec(|| match libc::setsid() {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
-            });
-        }
-    }
-    command
+    Command::new(program)
 }
 
-/// The processes of a program that [`command`] started. Dropping it kills them,
-/// also those that the program started itself, while Tokio's `kill_on_drop` and
-/// `Child::kill` only reach the program. Without Unix sessions it does nothing.
+/// The groups that somebody waits for at this moment.
+#[cfg(unix)]
+struct Running {
+    leaders: Vec<i32>,
+    /// How many are being started and have no leader here yet.
+    starting: usize,
+    /// Whether [`kill_running_commands`] was called.
+    ending: bool,
+}
+
+/// Never hold this while a program starts: that hangs in a folder on a disk that
+/// does not answer, and every other start would hang with it.
+#[cfg(unix)]
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    leaders: Vec::new(),
+    starting: 0,
+    ending: false,
+});
+
+#[cfg(unix)]
+fn running() -> MutexGuard<'static, Running> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long [`kill_running_commands`] waits for programs that are being started.
+/// One that takes longer runs nothing any more; see [`lead_session`].
+#[cfg(unix)]
+const START_LIMIT: Duration = Duration::from_secs(1);
+
+/// Kill every [`Group`] that is still armed. This is for a daemon that is about to
+/// end without dropping its turns: the next one takes them for interrupted, and a
+/// command must not go on beside a second try. What a command has left in the
+/// background goes on.
+///
+/// The process has to end right after this. No group starts any more, and whoever
+/// waited for a killed one must not go on; see [`stay_if_the_process_ends`].
+pub fn kill_running_commands() {
+    #[cfg(unix)]
+    {
+        running().ending = true;
+        let begin = Instant::now();
+        loop {
+            let (leaders, starting) = {
+                let mut running = running();
+                (std::mem::take(&mut running.leaders), running.starting)
+            };
+            kill_commands(leaders);
+            if starting == 0 || begin.elapsed() > START_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Never returns once [`kill_running_commands`] was called. Await this before the
+/// result of a command goes to somebody who would do the next thing with it.
+pub async fn stay_if_the_process_ends() {
+    #[cfg(unix)]
+    if running().ending {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A program and everything that it started. Dropping it kills them all, while
+/// Tokio's `kill_on_drop` and `Child::kill` only reach the program. Without Unix
+/// sessions it does nothing.
 pub struct Group {
     /// The direct child, whose id is also that of the session and of its first
     /// process group. `None` once it has ended and what is left may go on.
@@ -77,12 +124,29 @@ pub struct Group {
 }
 
 impl Group {
-    pub fn new(pid: Option<u32>) -> Self {
+    /// Start `command` in a Unix session of its own. Dropping the child kills it,
+    /// and dropping the group kills all of the command.
+    pub fn start(command: &mut tokio::process::Command) -> std::io::Result<(Child, Self)> {
+        command.kill_on_drop(true);
         #[cfg(not(unix))]
-        let _ = pid;
-        Self {
-            #[cfg(unix)]
-            leader: pid.and_then(|pid| i32::try_from(pid).ok()),
+        return Ok((command.spawn()?, Self {}));
+        #[cfg(unix)]
+        {
+            lead_session(command);
+            {
+                let mut running = running();
+                if running.ending {
+                    return Err(std::io::Error::other("Ocean is ending"));
+                }
+                running.starting += 1;
+            }
+            let child = command.spawn();
+            let mut running = running();
+            running.starting -= 1;
+            let child = child?;
+            let leader = child.id().and_then(|pid| i32::try_from(pid).ok());
+            running.leaders.extend(leader);
+            Ok((child, Self { leader }))
         }
     }
 
@@ -90,8 +154,8 @@ impl Group {
     /// because its id can then belong to another process.
     pub fn disarm(&mut self) {
         #[cfg(unix)]
-        {
-            self.leader = None;
+        if let Some(leader) = self.leader.take() {
+            running().leaders.retain(|other| *other != leader);
         }
     }
 
@@ -141,7 +205,10 @@ impl Group {
             let filters = async {
                 let mut pause = Duration::from_millis(10);
                 let mut spared = Vec::new();
-                while self.kill_once(Some(&mut spared)) {
+                while self
+                    .leader
+                    .is_some_and(|leader| kill_once(leader, Some(&mut spared)))
+                {
                     sleep(pause).await;
                     pause *= 2;
                 }
@@ -160,62 +227,93 @@ impl Group {
     /// gone: mostly a few milliseconds, and at most about 0.1 seconds.
     pub fn kill(&self) {
         #[cfg(unix)]
-        for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
-            std::thread::sleep(Duration::from_millis(pause));
-            if !self.kill_once(None) {
-                break;
-            }
-        }
+        kill_commands(self.leader.into_iter().collect());
     }
+}
 
-    /// Kill the processes that the command has at this moment. Returns whether
-    /// there were any. If so, look again: a process can start another one until it
-    /// has really ended.
-    ///
-    /// With a list of `spared` processes, pipe filters are added to it and live.
-    /// A filter stays one: when its input has ended, GNU awk opens another.
-    ///
-    /// This must be SIGKILL, and a parent comes before its children: a shell that
-    /// outlives its child, or that handles a signal, goes on with the next
-    /// command. So does `awk` with `system`, so a filter that has a child is no
-    /// filter.
-    #[cfg(unix)]
-    fn kill_once(&self, spared: Option<&mut Vec<i32>>) -> bool {
-        let Some(leader) = self.leader else {
-            return false;
-        };
-        let members = members(leader);
-        let spared = spared.map(|spared| {
-            let filters = members.iter().filter(|member| member.filter);
-            spared.extend(filters.map(|member| member.pid));
-            spared.as_slice()
-        });
-        let spared = spared.unwrap_or_default();
-        let has_child = |pid| members.iter().any(|member| member.parent == pid);
-        let mut targets: Vec<i32> = members
-            .iter()
-            .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
-            .map(|member| member.pid)
-            .collect();
-        if targets.len() == members.len() {
-            // The whole group also has what was started since `members` looked,
-            // and is all there is where the system does not list processes.
-            targets.push(-leader);
+/// Kill every process of the commands with these leaders, as [`Group::kill`] does.
+#[cfg(unix)]
+fn kill_commands(mut leaders: Vec<i32>) {
+    for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
+        std::thread::sleep(Duration::from_millis(pause));
+        leaders.retain(|leader| kill_once(*leader, None));
+        if leaders.is_empty() {
+            break;
         }
-        for target in targets {
-            // SAFETY: this call only takes numbers. An id does not belong to
-            // another process yet, because the system gives them out in turn.
-            unsafe {
-                libc::kill(target, libc::SIGKILL);
-            }
-        }
-        !members.is_empty()
     }
+}
+
+/// Kill the processes that the command of `leader` has at this moment. Returns
+/// whether there were any. If so, look again: a process can start another one
+/// until it has really ended.
+///
+/// With a list of `spared` processes, pipe filters are added to it and live. A
+/// filter stays one: when its input has ended, GNU awk opens another.
+///
+/// This must be SIGKILL, and a parent comes before its children: a shell that
+/// outlives its child, or that handles a signal, goes on with the next command.
+/// So does `awk` with `system`, so a filter that has a child is no filter.
+#[cfg(unix)]
+fn kill_once(leader: i32, spared: Option<&mut Vec<i32>>) -> bool {
+    let members = members(leader);
+    let spared = spared.map(|spared| {
+        let filters = members.iter().filter(|member| member.filter);
+        spared.extend(filters.map(|member| member.pid));
+        spared.as_slice()
+    });
+    let spared = spared.unwrap_or_default();
+    let has_child = |pid| members.iter().any(|member| member.parent == pid);
+    let mut targets: Vec<i32> = members
+        .iter()
+        .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
+        .map(|member| member.pid)
+        .collect();
+    if targets.len() == members.len() {
+        // The whole group also has what was started since `members` looked, and
+        // is all there is where the system does not list processes.
+        targets.push(-leader);
+    }
+    for target in targets {
+        // SAFETY: this call only takes numbers. An id does not belong to another
+        // process yet, because the system gives them out in turn.
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+    !members.is_empty()
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
         self.kill();
+        self.disarm();
+    }
+}
+
+/// Make the program the leader of a new Unix session.
+///
+/// A process keeps its session when it makes a process group, as `timeout` does,
+/// and when its parent has ended. One that leaves it does so on purpose, as a
+/// server does that puts itself in the background. The session has no terminal,
+/// also when the daemon has one, so a password prompt fails instead of waiting for
+/// the time limit.
+#[cfg(unix)]
+fn lead_session(command: &mut tokio::process::Command) {
+    let daemon = std::process::id();
+    // SAFETY: both calls are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            // The process is in its folder now. That can take as long as a disk
+            // does not answer, and nobody waits for the command of a daemon that
+            // has ended.
+            if libc::getppid() != daemon as i32 {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
     }
 }
 
@@ -353,6 +451,69 @@ fn about(_pid: i32) -> Option<Process> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn tokio_command(program: &str) -> tokio::process::Command {
+        command(program, Purpose::Program).into()
+    }
+
+    /// As in a folder on a disk that does not answer. The test runs again as a
+    /// process of its own, which ends as a daemon does that must not wait.
+    #[test]
+    fn a_start_that_hangs_holds_up_no_other_command_and_not_the_end() {
+        const RAN: &str = "OCEAN_SPAWN_HANGING_START";
+        let Some(ran) = std::env::var_os(RAN) else {
+            let folder = tempfile::tempdir().unwrap();
+            let ran = folder.path().join("ran");
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("tests::a_start_that_hangs_holds_up_no_other_command_and_not_the_end")
+                .env(RAN, &ran)
+                // The hanging command has this output open too, so this also waits
+                // for the end of that.
+                .output()
+                .unwrap();
+            assert_eq!(ended.status.code(), Some(75), "{ended:?}");
+            assert!(!ran.exists(), "it ran after its daemon had ended");
+            return;
+        };
+
+        let daemon = std::process::id() as i32;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(async move {
+                let mut command = tokio_command("touch");
+                command.arg(ran);
+                // SAFETY: these calls are allowed between fork and exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        // It hangs for as long as there is a daemon.
+                        while libc::getppid() == daemon {
+                            libc::poll(std::ptr::null_mut(), 0, 5);
+                        }
+                        Ok(())
+                    });
+                }
+                let _ = Group::start(&mut command);
+            });
+            while running().starting == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..8 {
+                let (mut child, mut group) = Group::start(&mut tokio_command("true")).unwrap();
+                let ended = timeout(Duration::from_secs(60), child.wait()).await;
+                assert!(ended.unwrap().unwrap().success());
+                group.disarm();
+            }
+        });
+        let begin = Instant::now();
+        kill_running_commands();
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        std::process::exit(75);
+    }
 
     #[test]
     fn a_parent_comes_before_its_children() {

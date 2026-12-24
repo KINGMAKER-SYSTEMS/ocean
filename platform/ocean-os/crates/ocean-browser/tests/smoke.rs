@@ -3,7 +3,9 @@
 
 #![cfg(feature = "legacy-chromium")]
 
-use ocean_browser::{read_budget, BrowserError, BrowserHandle, LaunchConfig};
+use ocean_browser::{
+    read_budget, BrowserError, BrowserHandle, LaunchConfig, PageRead, ReadRequest,
+};
 
 #[tokio::test]
 #[ignore]
@@ -23,15 +25,20 @@ async fn navigate_and_screenshot() {
     assert!(shot.data.len() > 100);
 }
 
+async fn read(h: &BrowserHandle, context_window: Option<u32>) -> PageRead {
+    let budget = read_budget(context_window);
+    h.read_page(&budget, ReadRequest::default()).await.unwrap()
+}
+
 #[tokio::test]
 #[ignore]
 async fn read_page_finds_link() {
     // A page of our own: example.com no longer has a link.
     let html = "<p>An example.</p><a href='#more'>More</a>";
     let h = open("link", html).await;
-    let read = h.read_page(&read_budget(None)).await.expect("read");
-    assert!(read.text.to_lowercase().contains("example"));
-    assert!(read
+    let page = read(&h, None).await;
+    assert!(page.text.to_lowercase().contains("example"));
+    assert!(page
         .elements
         .iter()
         .any(|e| e.role == "a" || e.role == "link"));
@@ -71,18 +78,18 @@ async fn a_ref_clicks_its_own_element_or_nothing() {
         card(2)
     );
     let h = open("refs", &html).await;
-    let read = h.read_page(&read_budget(None)).await.unwrap();
-    assert_eq!(read.elements.len(), 3);
-    assert_ne!(read.elements[0].r#ref, read.elements[1].r#ref);
-    assert_eq!(read.elements[2].text, "", "a password is not read out");
-    assert!(read.truncated.is_none());
+    let page = read(&h, None).await;
+    assert_eq!(page.elements.len(), 3);
+    assert_ne!(page.elements[0].r#ref, page.elements[1].r#ref);
+    assert_eq!(page.elements[2].text, "", "a password is not read out");
+    assert!(page.truncated.is_none());
 
-    h.click_selector(&read.elements[1].r#ref).await.unwrap();
+    h.click_selector(&page.elements[1].r#ref).await.unwrap();
     assert_eq!(h.eval_js("document.title").await.unwrap(), "\"2\"");
 
     // Read again: the first read's refs are over, even with the page unchanged.
-    let again = h.read_page(&read_budget(None)).await.unwrap();
-    let old = h.click_selector(&read.elements[0].r#ref).await;
+    let again = read(&h, None).await;
+    let old = h.click_selector(&page.elements[0].r#ref).await;
     assert!(matches!(old, Err(BrowserError::StaleRef)), "{old:?}");
     // Redraw the page: the new refs are over too.
     h.eval_js(
@@ -122,7 +129,7 @@ async fn a_small_model_gets_a_shorter_read_that_says_so() {
         "word ".repeat(2_000)
     );
     let h = open("budget", &html).await;
-    let small = h.read_page(&read_budget(Some(8_192))).await.unwrap();
+    let small = read(&h, Some(8_192)).await;
     assert_eq!(small.elements.len(), 40);
     assert_eq!(small.text.chars().count(), 1_500);
     let truncated = small.truncated.unwrap();
@@ -198,4 +205,111 @@ async fn a_key_press_never_types_its_name() {
     h.press_key("Shift+1").await.unwrap();
     assert_eq!(h.eval_js(value).await.unwrap(), "\"caf\u{e9}!\"");
     h.close().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_closed_browser_forgets_what_it_captured() {
+    let root = std::env::temp_dir().join(format!("ocean-smoke-closed-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("page.html"), "<p>captured").unwrap();
+    let h = BrowserHandle::launch_isolated(
+        LaunchConfig {
+            profile_dir: Default::default(),
+            profile_directory: None,
+            extension_dir: None,
+            chrome_executable: None,
+            headless: true,
+            port: 0,
+        },
+        Some(root.clone()),
+        None,
+        None,
+    )
+    .await
+    .expect("launch");
+    let profile = h.profile_dir().unwrap();
+    // A second client recognises a real Chrome by its profile.
+    assert!(ocean_browser::launch::attach_running_dir(&profile)
+        .await
+        .is_some());
+    h.start_netcap(10).await.unwrap();
+    h.navigate(&format!("file://{}", root.join("page.html").display()))
+        .await
+        .unwrap();
+    assert_eq!(h.captured_requests().await.unwrap().requests.len(), 1);
+
+    let other = h.clone();
+    futures::join!(h.close(), other.close());
+    assert!(!profile.exists());
+    assert!(matches!(
+        h.captured_requests().await,
+        Err(BrowserError::NoCapture)
+    ));
+    assert!(matches!(
+        h.start_netcap(10).await,
+        Err(BrowserError::Closed)
+    ));
+    assert!(matches!(
+        h.download_list(Default::default()).await,
+        Err(BrowserError::Closed)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What a daemon that was killed leaves: a Chrome on a private profile.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn the_next_ocean_ends_the_chrome_of_a_killed_one() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("ocean-smoke-left-{}", std::process::id()));
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let profile = root.join(format!("ocean-chrome-{}-1a-0", gone.id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let cfg = LaunchConfig {
+        profile_dir: profile.clone(),
+        profile_directory: None,
+        extension_dir: None,
+        chrome_executable: None,
+        headless: true,
+        port: 0,
+    };
+    let chrome = chromiumoxide::detection::default_executable(Default::default()).unwrap();
+    let mut chrome = Command::new(chrome)
+        .args(cfg.to_args())
+        .arg("--no-sandbox")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if profile.join("DevToolsActivePort").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(chrome.try_wait().unwrap().is_none());
+
+    ocean_browser::remove_leftovers(&root);
+
+    assert!(!profile.exists());
+    assert_eq!(chrome.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let name = profile.to_string_lossy().into_owned();
+    let still_there = || {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten();
+        processes
+            .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
+            .any(|line| String::from_utf8_lossy(&line).contains(&name))
+    };
+    for _ in 0..100 {
+        if !still_there() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!still_there(), "a helper of Chrome is left");
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -43,11 +43,13 @@ struct Focused {
 /// JS that reads a [`PageState`]. `selector` is the clicked ref, if there is one.
 #[cfg(feature = "legacy-chromium")]
 fn page_state_js(selector: Option<&str>) -> String {
+    use ocean_browser::perception::FIND_ONE_FN;
     let selector = serde_json::Value::from(selector);
     format!(
         r#"(() => {{
   const selector = {selector};
-  const el = document.activeElement;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
   let focused = null;
   if (el && el !== document.body && el !== document.documentElement) {{
     const kind = el.tagName === 'INPUT' ? el.type : '';
@@ -64,7 +66,8 @@ fn page_state_js(selector: Option<&str>) -> String {
   }}
   let target_present = null;
   if (selector !== null) {{
-    try {{ target_present = !!document.querySelector(selector); }} catch (_) {{}}
+    const match = ({FIND_ONE_FN})(selector);
+    target_present = match !== 0 && match !== -1;
   }}
   return JSON.stringify({{ url: location.href, title: document.title, focused, target_present }});
 }})()"#,

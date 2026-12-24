@@ -141,6 +141,8 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  The marker keeps the turn's cwd, agent and strict flag from the first turn of a
+  session on, so a continuation cannot widen a restricted agent's tools.
   `clear_pending_continuation_with_lease` takes the reason when the daemon cannot
   continue such a turn, and then ends it as failed in the same save.
   Recovery takes its candidates from the session index, which ranks ID-named
@@ -150,13 +152,14 @@ transcripts by session id.
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request
   writer shutdown. Verify with
-  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
+  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery` and
+  `cargo test --locked -p ocean-agent --lib first_turn_of_a_session`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step
   (handled the same way). Store the failure classification (including the terminal HTTP status,
-  even when wrapped by exhausted provider retries) without retaining raw provider
-  error text. Verify with
+  even when wrapped by exhausted provider retries) from `PromptResponse::saved_failure`,
+  without retaining raw provider error text. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated
   checkpoint usage without replaying the turn. The failed prompt response keeps
@@ -331,13 +334,14 @@ transcripts by session id.
   call: the user's requests word for word, the last answer, open tasks, the goal
   and the changed files, each with a size limit. A request whose row is gone is
   taken from `durable_turn`, and only a real compaction counts as a summary of
-  the earlier part. A runtime note and the daemon's continuation of a turn are no
-  requests. A room session is refused,
-  because a Room's words stay in the Room. Only claims that the files bear out
-  when it is written are kept, so one that fails when it is opened says that the
-  code has moved on. Verify
-  `cargo test --locked -p ocean-agent --lib session_inspect` and
-  `cargo test --locked -p ocean-agent --lib session::edits`.
+  the earlier part. A runtime note and the daemon's continuation of a turn are
+  no requests. A room session is refused, because a Room's words stay in the
+  Room. The other way round, `confine` in `room_resources.rs` refuses a
+  handover below a contributed folder, by its name. Only claims that the files bear out when it
+  is written are kept, so one that fails when it is opened says that the code
+  has moved on. Verify `cargo test --locked -p ocean-agent --lib
+  session_inspect` and `cargo test --locked -p ocean-agent --lib
+  session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The

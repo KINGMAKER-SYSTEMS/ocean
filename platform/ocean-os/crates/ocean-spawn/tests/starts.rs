@@ -1,6 +1,6 @@
-//! Every program that Ocean runs should start through [`ocean_spawn::command`], so
-//! that one place can decide what it may do and what ends with it. These files do
-//! not do so yet.
+//! Every program that Ocean runs should come from [`ocean_spawn::command`] and start
+//! with [`ocean_spawn::Group::start`], so that one place can decide what it may do
+//! and what ends with it. These files do not do so yet.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,6 +9,7 @@ use std::path::Path;
 const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-agent/src/lib.rs", 1),
     ("ocean-agent/src/session/mod.rs", 1),
+    ("ocean-browser/src/launch.rs", 1),
     ("ocean-cli/src/commands/doctor/jobs.rs", 1),
     ("ocean-cli/src/commands/notify.rs", 1),
     ("ocean-context/src/replay.rs", 1),
@@ -60,8 +61,8 @@ fn no_file_starts_more_programs_by_itself() {
         .collect();
     assert_eq!(
         found, listed,
-        "Start new programs with ocean_spawn::command. When a file starts fewer by \
-         itself than before, correct the list."
+        "Start new programs with ocean_spawn::command and Group::start. When a file \
+         starts fewer by itself than before, correct the list."
     );
 }
 

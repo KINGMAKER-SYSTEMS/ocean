@@ -3574,6 +3574,7 @@ dependencies = [
  "chromiumoxide",
  "futures",
  "libc",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3581,6 +3582,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "tungstenite 0.28.0",
 ]
 
 [[package]]
@@ -3692,6 +3694,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-spawn",
  "ocean-store",
  "ocean-surface-proxy",
  "regex",
@@ -4035,6 +4038,7 @@ name = "ocean-spawn"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tempfile",
  "tokio",
 ]
 

@@ -76,6 +76,7 @@ ocean-protocol.workspace = true
 ocean-oauth.workspace = true
 ocean-providers.workspace = true
 ocean-runtime.workspace = true
+ocean-spawn = { path = "../ocean-spawn" }
 ocean-store.workspace = true
 moka.workspace = true
 serde.workspace = true

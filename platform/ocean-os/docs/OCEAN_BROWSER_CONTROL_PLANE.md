@@ -169,7 +169,8 @@ context**, not a new transport or protocol.
 **Baseline contract (keep it).** Read tools (`browser_read_page`, `browser_screenshot`,
 `browser_console`, `browser_network`, `browser_scroll`) stay **ungated**; mutating tools
 (`browser_navigate`, `browser_click`, `browser_type`, `browser_key`, `browser_eval_js`) stay
-**permission-gated** via `requires_permission()`.
+**permission-gated** via `requires_permission()`. In the shared browser the read tools only
+reach tabs that Ocean has used, and starting a network capture is gated too.
 
 **Manifest escalation map.** Each Chrome permission a phase forces is a user-visible escalation —
 defer each until the phase that needs it:
@@ -182,10 +183,10 @@ defer each until the phase that needs it:
 
 **Audit.** Every browser tool that performs a *live browser action* (a CDP round-trip)
 emits a `ToolSideEffect::BrowserActivity { active: true }` side-effect via the
-`active_result` helper in `tools/browser/mod.rs`. Two tools are deliberately exempt —
-`browser_captured_requests` and `browser_downloads` — because they read a purely in-memory
-buffer with no CDP round-trip (the live action that populated the buffer already flagged
-activity). Note this side-effect is a *handoff/active flag*, not a record of what the agent
+`active_result` helper in `tools/browser/mod.rs`. Four tools are deliberately exempt —
+`browser_captured_requests`, `browser_response_body`, `browser_downloads` and
+`browser_enable_downloads` — because they only touch what is in memory, with no CDP
+round-trip. Note this side-effect is a *handoff/active flag*, not a record of what the agent
 did. As the plane gains power, extend this into a real per-action audit trail (which action,
 which tab, when).
 

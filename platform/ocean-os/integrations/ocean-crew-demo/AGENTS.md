@@ -22,6 +22,7 @@ This directory owns a tangible local proof that coordinates existing Ocean daemo
 
 ## Work Guidance
 
+- This demo is one of the exceptions that [`docs/SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md) lists. It goes together with the subagent plugin.
 - Use only the Python standard library so the demo can run immediately.
 - Keep the default workflow to three low-cost Ocean turns: two parallel workers and one dependent synthesis.
 

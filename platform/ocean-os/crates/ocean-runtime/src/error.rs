@@ -2,8 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// Build it with `AgentError::from`, which tells a cancel apart.
     #[error("provider error: {0}")]
-    Provider(#[from] ocean_protocol::Error),
+    Provider(#[source] ocean_protocol::Error),
 
     #[error("tool '{tool}' failed: {message}")]
     Tool { tool: String, message: String },
@@ -25,6 +26,17 @@ pub enum AgentError {
 
     #[error("{0}")]
     Other(String),
+}
+
+/// A provider reports a cancelled request as an error of its own, wherever the
+/// token tripped. That is [`AgentError::Cancelled`], not a provider failure.
+impl From<ocean_protocol::Error> for AgentError {
+    fn from(error: ocean_protocol::Error) -> Self {
+        match error {
+            ocean_protocol::Error::Cancelled => Self::Cancelled,
+            error => Self::Provider(error),
+        }
+    }
 }
 
 impl AgentError {
@@ -56,7 +68,7 @@ mod tests {
 
     #[test]
     fn provider_without_http_status_returns_none() {
-        let error = AgentError::Provider(ocean_protocol::Error::Cancelled);
+        let error = AgentError::Provider(ocean_protocol::Error::StreamDropped("cut".into()));
         assert_eq!(error.http_status(), None);
     }
 

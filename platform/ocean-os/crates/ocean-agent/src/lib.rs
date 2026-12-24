@@ -3017,10 +3017,7 @@ impl AgentRuntime {
             .clone()
             .or_else(|| session.cwd.clone())
             .or_else(|| session.workspace_root.clone())?;
-        let (context, full_request) = match turn.accepted_user_boundary {
-            None => (turn.prompt.clone(), true),
-            Some(_) => (Self::excerpt(&turn.prompt), false),
-        };
+        let (context, full_request) = turn.quoted_request();
         Some(PendingContinuation {
             request_id: turn.request_id,
             cwd,
@@ -3030,17 +3027,6 @@ impl AgentRuntime {
             context,
             full_request,
         })
-    }
-
-    /// First line of a request, trimmed to a short excerpt for the
-    /// continuation prompt.
-    fn excerpt(prompt: &str) -> String {
-        const EXCERPT_CHARS: usize = 280;
-        let single = prompt.lines().next().unwrap_or("").trim();
-        match single.char_indices().nth(EXCERPT_CHARS) {
-            Some((cut, _)) => single[..cut].to_string(),
-            None => single.to_string(),
-        }
     }
 
     /// Test seam: load a session's authoritative copy for direct mutation,
@@ -3139,15 +3125,7 @@ impl AgentRuntime {
             }
             .into(),
         );
-        session.last_turn_error = (!result.ok).then(|| {
-            // Persist the terminal HTTP status, never a raw provider body.
-            if result.stop_reason == "provider_rejected" {
-                if let Some(code) = result.code {
-                    return format!("provider returned an error (status {code})");
-                }
-            }
-            result.stop_reason.clone()
-        });
+        session.last_turn_error = result.saved_failure();
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
         *lease.ended.lock().unwrap() = self.turn_hooks.ended(&session, now);
@@ -5821,6 +5799,11 @@ impl Drop for BrowserTurn {
     }
 }
 
+/// Where the files that chats download from private browsers are kept.
+pub fn browser_files_dir() -> Option<PathBuf> {
+    ocean_providers::default_state_dir().map(|dir| dir.join("browser-files"))
+}
+
 /// Turn the `[browser]` table into the provider's settings. The pool token is
 /// looked up on every pool call (auth file `browser-pool` block or
 /// `OCEAN_BROWSER_POOL_TOKEN`), never stored here.
@@ -5859,6 +5842,7 @@ fn browser_provider_config(
         max_sessions: section.max_sessions,
         idle_secs: section.idle_secs,
         temp_root: None,
+        files_root: browser_files_dir(),
         extension_dir,
         chrome_executable: resolve_chrome_for_testing(config_dir),
         remote,
@@ -6494,8 +6478,13 @@ async fn approve_sandboxed_native_cli(
     if !control.permission.should_check("native_cli", &args, true) {
         return Ok(());
     }
+    let cancel = control.cancel.as_ref();
     match control.permission.check("native_cli", &args).await {
         PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        // A cancel answers the open question with a refusal.
+        PermissionDecision::Deny { .. } if cancel.is_some_and(|cancel| cancel.is_cancelled()) => {
+            Err(AgentError::Cancelled.into())
+        }
         PermissionDecision::Deny { reason } => {
             anyhow::bail!("native_cli_permission_denied: {reason}")
         }
@@ -9306,6 +9295,43 @@ mod tests {
         std::fs::remove_dir_all(config_dir).unwrap();
     }
 
+    #[test]
+    fn the_first_turn_of_a_session_is_continued_as_the_agent_it_ran_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_with_env(
+            dir.path().into(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(ProviderEnv::default()),
+        );
+        let (session_id, turn_id) = (SessionId::new_v4(), RequestId::new_v4());
+        let cwd = dir.path().to_str().unwrap();
+        let lease = rt.try_session_operation(session_id).unwrap();
+        rt.record_new_provenanced_turn_started_with_lease(
+            &lease,
+            turn_id,
+            "read it",
+            cwd,
+            Some("test".into()),
+            Some("reader".into()),
+            true,
+            Some("fake/fake-ok".into()),
+            None,
+        )
+        .unwrap();
+        drop(lease);
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        let owed = PendingContinuation {
+            request_id: turn_id,
+            cwd: cwd.into(),
+            agent: Some("reader".into()),
+            agent_strict: true,
+            exact_model: Some("fake/fake-ok".into()),
+            context: "read it".into(),
+            full_request: true,
+        };
+        assert_eq!(rt.pending_continuations(), [(session_id, owed)]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn durable_turn_boot_recovery_aliases_and_broken_bucket() {
@@ -12058,6 +12084,7 @@ done
         );
         assert!(!per_session.is_shared() && per_session.shared_profile.is_none());
         assert_eq!(per_session.release_after_turn_secs, 45);
+        assert!(per_session.files_root.unwrap().ends_with("browser-files"));
         assert_eq!(default_cfg.release_after_turn_secs, 300);
         let remote_cfg = browser_provider_config(
             &local,
@@ -15780,10 +15807,7 @@ done
         for status in [400, 404, 422, 429, 500, 503] {
             assert_eq!(auth_rejection_status(&provider_refusal_error(status)), None);
         }
-        for error in [
-            AgentError::Timeout { secs: 300 },
-            AgentError::Provider(ocean_protocol::Error::Cancelled),
-        ] {
+        for error in [AgentError::Timeout { secs: 300 }, AgentError::Cancelled] {
             assert_eq!(auth_rejection_status(&anyhow::Error::new(error)), None);
         }
         assert_eq!(
@@ -17668,6 +17692,13 @@ mod native_cli_tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = deny.clone().with_cancel(token);
+        let error = approve_sandboxed_native_cli(&model(), &cancelled, "/tmp")
+            .await
+            .unwrap_err();
+        assert_eq!(prompt_error_status(&error), (1, "cancelled"));
         // Skip-all never asks (its `check` panics), and unsandboxed routes are not asked here.
         let skip = PromptControl::new(Arc::new(SkipAll));
         approve_sandboxed_native_cli(&model(), &skip, "/tmp")
