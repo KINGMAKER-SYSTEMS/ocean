@@ -1550,10 +1550,7 @@ mod tests {
             return;
         };
 
-        use std::os::fd::AsRawFd as _;
-        // Reading ends when this process does.
-        let (reader, writer) = std::io::pipe().unwrap();
-        let pipe = (reader.as_raw_fd(), writer.as_raw_fd());
+        let daemon = std::process::id() as i32;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -1566,9 +1563,10 @@ mod tests {
                 // SAFETY: these calls are allowed between fork and exec.
                 unsafe {
                     command.pre_exec(move || {
-                        let mut byte = 0_u8;
-                        libc::close(pipe.1);
-                        libc::read(pipe.0, (&raw mut byte).cast(), 1);
+                        // It hangs for as long as there is a daemon.
+                        while libc::getppid() == daemon {
+                            libc::poll(std::ptr::null_mut(), 0, 5);
+                        }
                         Ok(())
                     });
                 }
