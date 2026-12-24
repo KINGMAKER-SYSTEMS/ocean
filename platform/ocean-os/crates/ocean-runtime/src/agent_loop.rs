@@ -1846,7 +1846,7 @@ pub async fn run_agent_with_history(
                 futs.push(async move {
                     let mut outcome = run.await;
                     if let Some(hint) = hint {
-                        outcome.content.push(Content::text(hint));
+                        Content::push_line(&mut outcome.content, hint);
                     }
                     outcome
                 });
@@ -2238,7 +2238,7 @@ async fn run_one(
                         projection,
                     ) = execution.into_parts();
                     // Only a turn without an artifact store still has files here.
-                    content.extend(StoredFiles::put(files, &name, None).notice());
+                    StoredFiles::put(files, &name, None).add_notice(&mut content);
                     Outcome {
                         content,
                         is_error: false,

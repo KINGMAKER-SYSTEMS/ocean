@@ -1233,7 +1233,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
     // Exclude other addresses/config aliases before runtime/store initialization.
-    // It comes before the log: why a daemon does not start is always said in the
+    // It comes before the log: why a daemon may not use its data is said in the
     // output it was given.
     copies::claim_data()?;
     #[cfg(unix)]
