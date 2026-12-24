@@ -169,12 +169,13 @@ mod tests {
         answer("test", Content::text(text), total_tokens, 0)
     }
 
-    fn tool_round(id: usize, tokens: usize) -> [Message; 2] {
+    /// A call of about `asked` estimated tokens and a result of about `told`.
+    fn tool_round(id: usize, asked: usize, told: usize) -> [Message; 2] {
         let id = format!("call_{id}");
         let call = Content::ToolCall {
             id: id.clone(),
             name: "read".into(),
-            arguments: json!({}),
+            arguments: json!({"path": "p".repeat(asked * 4)}),
             thought_signature: None,
         };
         [
@@ -182,7 +183,7 @@ mod tests {
             Message::ToolResult(ToolResultMessage {
                 tool_call_id: id,
                 tool_name: "read".into(),
-                content: vec![Content::text("x".repeat(tokens * 4))],
+                content: vec![Content::text("x".repeat(told * 4))],
                 is_error: false,
                 timestamp: 0,
             }),
@@ -191,7 +192,7 @@ mod tests {
 
     /// `count` rounds of a tool, each about 1,000 estimated tokens.
     fn rounds(count: usize) -> impl Iterator<Item = Message> {
-        (0..count).flat_map(|id| tool_round(id, 950))
+        (0..count).flat_map(|id| tool_round(id, 0, 950))
     }
 
     fn text(message: &Message) -> String {
@@ -334,6 +335,18 @@ mod tests {
         let rows = [Message::user_text("hi"), said("hello", 0)];
         assert!(history.hide_oldest(&rows, &rows, &config).is_none());
         assert!(!history.has_projection());
+    }
+
+    #[test]
+    fn a_step_never_parts_a_result_from_its_call() {
+        // The room ends inside a large call, right before its small result.
+        let mut rows = vec![Message::user_text("start")];
+        rows.extend((0..100).flat_map(|id| tool_round(id, 950, 0)));
+        rows.push(Message::user_text("continue"));
+        let mut history = ContextHistory::default();
+        history.hide_oldest(&rows, &rows, &config()).unwrap();
+        let view = history.project(&rows);
+        assert!(view.len() < 70 && matches!(view[1], Message::Assistant(_)));
     }
 
     #[test]

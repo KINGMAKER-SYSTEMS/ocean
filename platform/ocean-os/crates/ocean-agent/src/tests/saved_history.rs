@@ -5,12 +5,19 @@ use super::session_goal::{bytes, turn, Requests};
 use super::*;
 use ocean_protocol::AssistantMessageEvent;
 
-/// A keyless runtime whose model is served by `requests` and has `window`.
+/// A runtime whose model is served by `requests` and has `window`.
 fn chat(dir: &Path, requests: &Arc<Requests>, window: u32) -> AgentRuntime {
-    let mut rt = runtime(
-        dir.to_path_buf(),
-        provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
-    );
+    let route = provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false);
+    chat_on(route, dir, requests, window)
+}
+
+fn chat_on(
+    route: ProviderConfig,
+    dir: &Path,
+    requests: &Arc<Requests>,
+    window: u32,
+) -> AgentRuntime {
+    let mut rt = runtime(dir.to_path_buf(), route);
     {
         let model = &mut rt.state.write().unwrap().model;
         model.context_window = window;
@@ -49,7 +56,7 @@ fn rounds(count: usize, kb: usize) -> Vec<Message> {
 async fn every_turn_only_adds_rows() {
     for (provider, model) in [
         (ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL),
-        (ProviderId::ClaudeCode, "claude-haiku-5-5"),
+        (ProviderId::Anthropic, "claude-haiku-5-5"),
         (ProviderId::MiniMax, "MiniMax-M2"),
         (ProviderId::Glm, "glm-5.4"),
     ] {
@@ -58,10 +65,8 @@ async fn every_turn_only_adds_rows() {
             let dir = tempfile::tempdir().unwrap();
             let requests = Arc::new(Requests::default());
             let open = || {
-                let rt = chat(dir.path(), &requests, window);
-                rt.state.write().unwrap().provider_config =
-                    provider_config(provider.clone(), model, true);
-                rt
+                let route = provider_config(provider.clone(), model, true);
+                chat_on(route, dir.path(), &requests, window)
             };
             let mut rows = vec![Message::user_text("the first request")];
             rows.extend(rounds(124, 1));
@@ -80,9 +85,10 @@ async fn every_turn_only_adds_rows() {
                 rows = saved.messages;
             }
             let sent = bytes(&requests.0.lock().unwrap()[0].messages);
-            assert_eq!(sent.contains("Ocean hid the oldest"), window == 64_000);
+            let hidden = sent.contains("Ocean hid the oldest");
+            assert_eq!(hidden, window == 64_000, "{model}, {window}");
             let whole = sent.matches(&"x".repeat(1024)).count();
-            assert_eq!(whole == 124, window == 1_000_000, "{whole}");
+            assert_eq!(whole == 124, window == 1_000_000, "{model}: {whole}");
         }
     }
 }
@@ -93,9 +99,8 @@ async fn every_turn_only_adds_rows() {
 async fn a_small_window_gets_old_tool_output_blanked_and_the_chat_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
     let requests = Arc::new(Requests::default());
-    let rt = chat(dir.path(), &requests, 16_384);
-    rt.state.write().unwrap().provider_config =
-        provider_config(ProviderId::Ollama, "fixture", false);
+    let route = provider_config(ProviderId::Ollama, "fixture", false);
+    let rt = chat_on(route, dir.path(), &requests, 16_384);
     let mut rows = vec![Message::user_text("start")];
     rows.extend(rounds(10, 4));
     let (id, _) = seeded_session(&rt, rows.clone());
