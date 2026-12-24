@@ -37,7 +37,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ocean_core::{RoomMessageKind, RoomParticipantKind};
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 
 use crate::room_agent_authority::{ApiError, MapOnly, RoomAgentAdmission};
 use crate::AppState;
@@ -62,8 +61,8 @@ const MAX_AUDIT_ARGS_BYTES: usize = 16 * 67 + 64;
 const MAX_AUDIT_NAMES: usize = 16;
 /// Upper bound of the reason the model gives.
 const MAX_REASON_CHARS: usize = 500;
-/// The `status` of a reservation row: written before ssh so a concurrent
-/// attempt in another room sees the cap already spent.
+/// The `status` of a reservation row: written before the action is sent so a
+/// concurrent attempt in another room sees the cap already spent.
 const RESERVATION_STATUS: &str = "reserved";
 /// The number of in-flight reservations per (requester, grant), across every
 /// room of this daemon. Each counter also serializes admission for that key.
@@ -258,6 +257,8 @@ struct InFlightReservation {
     count: Arc<Mutex<usize>>,
     /// The UTC day whose cap it spent.
     day: NaiveDate,
+    /// Whether it counts as [`Quota::pending`] too.
+    writes: bool,
 }
 
 impl Drop for InFlightReservation {
@@ -284,9 +285,9 @@ fn reservation_count(requester: &str, grant: &str) -> Arc<Mutex<usize>> {
 ///
 /// A ledger that cannot be read to its end refuses: an unknown count proves
 /// no headroom, and an unknown last attempt cannot be shown to have cooled.
-/// The reservation row itself must land durably before ssh runs: a ledger
-/// that cannot be written, or written and not yet on the storage the next
-/// boot will read, proves no future reader a spent cap, so the attempt is
+/// The reservation row itself must land durably before the action is sent: a
+/// ledger that cannot be written, or written and not yet on the storage the
+/// next boot will read, proves no future reader a spent cap, so the attempt is
 /// refused rather than run uncounted. Every append is flushed to stable
 /// storage while the write lock is held, and a ledger created by this append
 /// has its directory flushed too, so the new file's name survives as well.
@@ -301,11 +302,8 @@ fn reserve(
     let now = Utc::now();
     let mut quota = load_quota(ledger, now.date_naive(), &record.requester, &grant)
         .map_err(|_| "ledger_unreadable")?;
-    if quota.pending > *in_flight as u64 {
-        if action_spec.writes() {
-            return Err("cooldown_active"); // An unfinished or unrecorded dispatch never ages out.
-        }
-        quota.pending = *in_flight as u64; // A read that was cut off did no harm.
+    if action_spec.writes() && quota.pending > *in_flight as u64 {
+        return Err("cooldown_active"); // An unfinished or unrecorded dispatch never ages out.
     }
     if action_spec.daily_cap().is_some_and(|cap| quota.used >= cap) {
         return Err("daily_cap_reached");
@@ -320,7 +318,7 @@ fn reserve(
         }
     }
     quota.used += 1;
-    quota.pending += 1;
+    quota.pending += u64::from(action_spec.writes());
     save_quota(ledger, &record.requester, &grant, &quota).map_err(|_| "ledger_unwritable")?;
     // The reservation claims the cap now. It is never shown in the room.
     let mut reservation = record.clone();
@@ -332,6 +330,7 @@ fn reserve(
     Ok(InFlightReservation {
         count,
         day: quota.day,
+        writes: action_spec.writes(),
     })
 }
 
@@ -343,7 +342,7 @@ static LEDGER_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append one attempt to the ledger, whole, in order and on stable storage.
 /// Returns `Err` when the record could not be written or could not be made
-/// durable; `reserve` turns that into a refusal before anything reaches the
+/// durable; `reserve` turns that into a refusal before the action reaches the
 /// device, and every other caller treats the outcome already decided as final
 /// and logs the miss. The record and its newline are one buffer under one
 /// lock, written with one `write_all`, so two concurrent attempts can never
@@ -431,7 +430,7 @@ fn record_ledger(
         let mut quota = load_quota(path, Utc::now().date_naive(), &record.requester, &grant)?;
         quota.pending = quota
             .pending
-            .checked_sub(1)
+            .checked_sub(u64::from(reservation.writes))
             .ok_or_else(|| std::io::Error::other("missing dispatch fence"))?;
         if record.status != "refused" {
             quota.last = Some(Utc::now());
@@ -453,6 +452,8 @@ struct Quota {
     day: NaiveDate,
     used: u64,
     last: Option<DateTime<Utc>>,
+    /// Writing actions that were reserved and not settled. A read that is cut
+    /// off does no harm.
     pending: u64,
 }
 
@@ -541,8 +542,8 @@ pub(crate) struct LedgerUnreadable;
 /// Live admission reads only the bounded snapshot, never the shared audit file.
 ///
 /// One unit of usage is one `reserved` row: every attempt that claims the cap
-/// writes exactly one before ssh, and its settled `ok`/`failed` row carries the
-/// same `attempt_id`, so the settled row adds nothing to the count. (A settled
+/// writes exactly one before it is sent, and its settled `ok`/`failed` row carries
+/// the same `attempt_id`, so the settled row adds nothing to the count. (A settled
 /// row with no reservation of its own still counts, so a ledger written before
 /// attempt ids existed cannot read as unused.) The settled row is what dates
 /// the attempt: the most recent time comes from whichever row of an attempt is
@@ -643,7 +644,7 @@ pub(crate) enum Outcome {
     /// A writing action was sent, but its end was not seen: the time limit
     /// passed, the connection broke, or the turn was stopped.
     NotKnown,
-    /// ssh did not log in, for this reason. Nothing ran.
+    /// There was no connection to send the action over, for this reason.
     CouldNotConnect(&'static str),
     /// Nothing ran, for this reason.
     Refused(&'static str),
@@ -681,6 +682,10 @@ impl Outcome {
                 "the machine did not accept this device's key. Nothing ran. Tell the person; \
                  do not retry."
             }
+            Self::CouldNotConnect("connection_lost") => {
+                "the connection broke, or 30 seconds passed, while Ocean checked that this \
+                 device's key is limited. The action was not sent; try again later."
+            }
             Self::CouldNotConnect(_) => {
                 "the machine did not answer. Nothing ran. It may be off or out of reach; \
                  try again later."
@@ -703,11 +708,15 @@ impl Outcome {
                 "`reason` is required for this action: state why, in one or two sentences."
             }
             Self::Refused("reason_too_long") => "`reason` is too long: shorten it.",
+            Self::Refused("invalid_reason") => {
+                "`reason` must not contain line breaks or other control characters."
+            }
             Self::Refused("daily_cap_reached") => {
                 "this action has used its daily cap. It resets at 00:00 UTC; do not retry."
             }
             Self::Refused("cooldown_active") => {
-                "this action is still running or cooling down. Do not retry yet."
+                "this action is still running or cooling down. Do not retry yet. If this \
+                 outlasts the cooldown, tell the person: the last run may have been cut off."
             }
             Self::Refused("ledger_unreadable") => {
                 "the device action ledger could not be read to its end, so the daily cap \
@@ -741,7 +750,9 @@ impl Outcome {
                 "Ocean could not start ssh on its own computer; its log says why. Nothing ran. \
                  Tell the person; do not retry."
             }
-            Self::Refused("interrupted") => "stopped before anything was sent to the device.",
+            Self::Refused("devices_need_unix") => {
+                "device actions work only when Ocean runs on macOS or Linux. Nothing ran."
+            }
             _ => "the device action did not run",
         }
     }
@@ -974,7 +985,7 @@ impl AgentTool for DeviceActionTool {
                 "reason": {
                     "type": "string",
                     "maxLength": MAX_REASON_CHARS,
-                    "description": "Why you are running this action, in one or two sentences."
+                    "description": "Why you are running this action, in one or two sentences on one line."
                 }
             },
             "required": ["device", "action"],
@@ -1128,7 +1139,7 @@ async fn owner_action_with(
     }
 }
 
-/// Decide and run one attempt in a fixed order, so that nothing reaches the
+/// Decide and run one attempt in a fixed order, so that no action reaches the
 /// device before every refusal has had its chance:
 ///
 /// 1. the live binding is current and holds this exact grant;
@@ -1136,10 +1147,12 @@ async fn owner_action_with(
 ///    and the owner, who needs no grant, asks for a reading one;
 /// 3. the reason, when the action requires one, is present and bounded;
 /// 4. every argument passes its rule and the fixed argv is built;
-/// 5. the day's cap, if configured, and the cooldown, if configured, are
+/// 5. the device shows that it holds Ocean's key to the agreed actions. This
+///    may take a while and runs no action, so nothing is reserved yet: a
+///    reservation that Ocean dies on blocks a writing action for good;
+/// 6. the day's cap, if configured, and the cooldown, if configured, are
 ///    checked and the reservation is written durably. The reservation stays
 ///    active per (requester, grant) until the attempt has been recorded;
-/// 6. the device shows that it holds Ocean's key to the agreed actions;
 /// 7. the authority is re-checked immediately before the side effect, and
 ///    once more against this turn's cancellation.
 ///
@@ -1152,20 +1165,15 @@ async fn do_run(
     let binding = guard.binding;
     let grant = guard.record.grant();
     binding.authorize(&grant)?;
-    let (requester, cancellation, undeclared) = match &binding.caller {
+    let (requester, undeclared) = match &binding.caller {
         Caller::Room(admission) if admission.package.package_id == OWNER => {
             return Err(Outcome::Refused("package_name_not_allowed"));
         }
         Caller::Room(admission) => (
             admission.package.package_id.as_str(),
-            admission.operation_cancel.clone(),
             Outcome::Refused("device_grant_required"),
         ),
-        Caller::Owner => (
-            OWNER,
-            CancellationToken::new(),
-            Outcome::Refused("device_action_unknown"),
-        ),
+        Caller::Owner => (OWNER, Outcome::Refused("device_action_unknown")),
     };
     let device = binding
         .registry
@@ -1192,17 +1200,16 @@ async fn do_run(
         .state_dir
         .as_deref()
         .ok_or(Outcome::Refused("ledger_unwritable"))?;
-    guard.reservation = Some(
-        reserve(&state_dir.join(LEDGER_FILE), action, &guard.record).map_err(Outcome::Refused)?,
-    );
     let ssh = Ssh {
         program: &binding.ssh_program,
         state_dir,
         device,
-        cancellation: &cancellation,
     };
     ssh.check_limits().await?;
-    // A revocation during validation must not slip through.
+    guard.reservation = Some(
+        reserve(&state_dir.join(LEDGER_FILE), action, &guard.record).map_err(Outcome::Refused)?,
+    );
+    // A grant that was taken away during the check must not slip through.
     binding.authorize(&grant)?;
     // Attach validated reason only when dispatching, never to a reservation.
     guard.record.reason = reason.to_string();
@@ -1228,7 +1235,12 @@ async fn do_run(
         answer["exit_code"] = json!(code);
     }
     if exit_code.is_some() && !action.output().is_empty() {
-        answer["output"] = action.read_output(&stdout);
+        match action.read_output(&stdout) {
+            Some(output) => answer["output"] = output,
+            None => {
+                answer["note"] = json!("The answer was not one JSON object of at most 64 KiB.");
+            }
+        }
     }
     if outcome == Outcome::NotKnown {
         answer["note"] = json!("Not known whether it ran. Do not try again; tell the person.");
@@ -1805,22 +1817,43 @@ mod tests {
     #[test]
     fn a_read_runs_again_after_a_crash_and_a_write_does_not() {
         let registry = registry();
-        for (action, writes) in [("status", false), ("heater", true)] {
+        let [reads, writes] = ["status", "heater"].map(|action| {
+            let grant = format!("device:greenhouse:{action}");
+            registry.action_for_grant(&grant).unwrap()
+        });
+        for (name, before, after, blocked) in [
+            ("read", reads, reads, false),
+            ("write", writes, writes, true),
+            ("marked as writing after the crash", reads, writes, false),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let ledger = tmp.path().join(LEDGER_FILE);
-            let spec = registry
-                .action_for_grant(&format!("device:greenhouse:{action}"))
-                .unwrap();
             let mut record = record_of("ok", "allowed");
-            record.requester = format!("crash-{action}");
-            record.action = action.into();
-            // Dropped without settling, as when the daemon stops.
-            drop(reserve(&ledger, spec, &record).unwrap());
-            let again = reserve(&ledger, spec, &record);
-            assert_eq!(again.is_err(), writes, "{action}");
-            let quota = quota_of(&ledger, &record);
-            assert_eq!(quota.pending, 1, "only a live attempt is pending");
+            record.requester = name.into();
+            // Dropped without settling, as in a crash.
+            drop(reserve(&ledger, before, &record).unwrap());
+            let again = reserve(&ledger, after, &record);
+            assert_eq!(again.is_err(), blocked, "{name}");
         }
+    }
+
+    #[test]
+    fn a_person_can_clear_a_write_as_the_guide_says() {
+        let registry = registry();
+        let heater = registry
+            .action_for_grant("device:greenhouse:heater")
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join(LEDGER_FILE);
+        let mut record = record_of("ok", "allowed");
+        record.requester = "cleared-by-hand".into();
+        drop(reserve(&ledger, heater, &record).unwrap());
+        let again = || reserve(&ledger, heater, &record).err();
+        assert_eq!(again(), Some("cooldown_active"));
+        let counts = quota_path(&ledger, &record.requester, &record.grant());
+        let text = std::fs::read_to_string(&counts).unwrap();
+        std::fs::write(&counts, text.replace(r#""pending":1"#, r#""pending":0"#)).unwrap();
+        assert_eq!(again(), None);
     }
 
     #[test]
@@ -2009,8 +2042,23 @@ mod tests {
                 (status.as_u16(), answer)
             }
 
+            /// The remote commands, without the check of the limits.
+            fn actions(&self) -> Vec<String> {
+                let mut commands = self.fake.commands();
+                commands.retain(|command| !command.starts_with("echo "));
+                commands
+            }
+
             fn ledger(&self) -> Vec<Value> {
                 ledger_lines(&self.state_dir().join(LEDGER_FILE))
+            }
+
+            /// The counts of the agent's `heater` or `status`, as stored.
+            fn quota(&self, action: &str) -> Quota {
+                let mut record = record_of("", "");
+                record.requester = AGENT.into();
+                record.action = action.into();
+                quota_of(&self.state_dir().join(LEDGER_FILE), &record)
             }
 
             /// `status` and `result` of every settled attempt.
@@ -2060,7 +2108,7 @@ mod tests {
             let refused = garden.call("heater").await.unwrap_err();
             drop(fault);
             assert!(refused.starts_with("ledger_unwritable:"), "{refused}");
-            assert!(garden.fake.commands().is_empty(), "ssh never ran");
+            assert!(garden.actions().is_empty());
             let rows = garden.ledger();
             assert_eq!(rows.len(), 1, "quota failed before the audit reservation");
             assert_eq!(rows[0]["status"], "refused");
@@ -2104,12 +2152,13 @@ mod tests {
                     "action": "heater",
                 })
             );
-            let commands = garden.fake.commands();
-            assert_eq!(commands.len(), 2);
-            assert!(commands[0].starts_with("echo "), "limits are checked first");
+            assert!(
+                garden.fake.commands()[0].starts_with("echo "),
+                "limits are checked first"
+            );
             assert_eq!(
-                commands[1],
-                "'device-gate' 'heater' 'on' '--requester' 'gardener'"
+                garden.actions(),
+                ["'device-gate' 'heater' 'on' '--requester' 'gardener'"]
             );
             for row in garden.ledger() {
                 assert_eq!(row["requester"], AGENT);
@@ -2199,9 +2248,64 @@ mod tests {
                 let error = garden.call("heater").await.unwrap_err();
                 assert!(error.starts_with("machine_not_limited:"), "{error}");
             }
-            let commands = garden.fake.commands();
-            assert_eq!(commands.len(), 3);
-            assert!(commands.iter().all(|command| command.starts_with("echo ")));
+            assert_eq!(garden.fake.commands().len(), 3);
+            assert!(garden.actions().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_grant_that_is_taken_away_during_the_check_stops_the_action() {
+            let fake = FakeSsh::new(
+                r#"echo "$login" >&2
+                : > "$folder/ready"
+                until [ -e "$folder/revoked" ]; do sleep 0.01; done
+                exit 1"#,
+            );
+            let garden = Garden::new(AGENT, fake).await;
+            let revoke = async {
+                garden.fake.ready().await;
+                crate::persistent_rooms::with_rooms(&garden.state, |store| {
+                    store.set_room_agent_binding_status(
+                        &garden.room,
+                        AGENT,
+                        ocean_store::SetAgentBindingStatusInput {
+                            status: ocean_store::AgentBindingStatus::Revoked,
+                            actor: "fixture-operator".into(),
+                            decision_id: "revoke-device".into(),
+                            request_digest: "revoke-device-digest".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .expect("revoked");
+                std::fs::write(garden.fake.folder().join("revoked"), "").unwrap();
+            };
+            let (refused, ()) = tokio::join!(garden.call("heater"), revoke);
+            let refused = refused.unwrap_err();
+            assert!(refused.starts_with("authority_changed:"), "{refused}");
+            assert!(garden.actions().is_empty());
+            let quota = garden.quota("heater");
+            assert_eq!((quota.used, quota.pending, quota.last), (0, 0, None));
+        }
+
+        #[tokio::test]
+        async fn a_refusal_says_in_its_own_text_what_is_wrong() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("")).await;
+            let call = json!({
+                "device": "greenhouse",
+                "action": "heater",
+                "args": {"state": "on"},
+                "reason": "Frost tonight.\n\nThe seedlings would not survive it."
+            });
+            let tool = garden.tool(Some(garden.state_dir()));
+            let refused = tool.execute("call-1", call).await.unwrap_err();
+            assert_eq!(
+                refused,
+                "invalid_reason: `reason` must not contain line breaks or other control characters."
+            );
+            assert!(garden.fake.commands().is_empty());
+            // Only a build for another system gives this one.
+            let refused = Outcome::Refused("devices_need_unix").refusal();
+            assert!(refused.contains("macOS or Linux"), "{refused}");
         }
 
         #[tokio::test]
@@ -2230,13 +2334,15 @@ mod tests {
 
         #[tokio::test]
         async fn a_dropped_call_is_recorded_as_what_it_may_have_done() {
-            for (script, action, status, result, used) in [
+            // `unfinished` is what a crash at the same moment would leave behind.
+            for (script, action, unfinished, status, result, used) in [
                 // Dropped while the action runs.
                 (
                     r#"echo "$login" >&2
                     case "$command" in echo\ *) exit 1;; esac
                     : > "$folder/ready"; exec sleep 60"#,
                     "heater",
+                    1,
                     "failed",
                     "not_known_whether_it_ran",
                     1,
@@ -2245,6 +2351,7 @@ mod tests {
                 (
                     r#"echo "$login" >&2; : > "$folder/ready"; exec sleep 60"#,
                     "heater",
+                    0,
                     "refused",
                     "interrupted",
                     0,
@@ -2254,22 +2361,25 @@ mod tests {
                     case "$command" in echo\ *) exit 1;; esac
                     : > "$folder/ready"; exec sleep 60"#,
                     "status",
+                    0,
                     "failed",
                     "interrupted",
                     1,
                 ),
             ] {
                 let garden = Garden::new(AGENT, FakeSsh::new(script)).await;
-                tokio::select! {
+                let while_it_runs = async {
+                    garden.fake.ready().await;
+                    garden.quota(action).pending
+                };
+                let pending = tokio::select! {
                     ended = garden.call(action) => panic!("ended early: {ended:?}"),
-                    () = garden.fake.ready() => {}
-                }
+                    pending = while_it_runs => pending,
+                };
+                assert_eq!(pending, unfinished, "{action} {result}");
                 assert_eq!(garden.results(), [(status.to_string(), result.to_string())]);
                 assert_eq!(garden.room_lines().len(), 1);
-                let mut record = record_of("", "");
-                record.requester = AGENT.into();
-                record.action = action.into();
-                let quota = quota_of(&garden.state_dir().join(LEDGER_FILE), &record);
+                let quota = garden.quota(action);
                 assert_eq!((quota.used, quota.pending), (used, 0), "{action} {result}");
             }
         }
@@ -2368,18 +2478,53 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_answer_that_is_not_one_object_says_so() {
+            for script in [
+                r#"echo 'Warning: the disk is nearly full'; echo '{"temperature": 21}'"#,
+                r#"echo '{"temperature": }'"#,
+                r#"printf '{"temperature": 21, "log": "%070000d"}' 0"#,
+            ] {
+                let garden = Garden::new(AGENT, FakeSsh::gated(script)).await;
+                assert_eq!(
+                    garden.call("status").await.unwrap(),
+                    json!({
+                        "status": "ok",
+                        "result": "allowed",
+                        "device": "greenhouse",
+                        "action": "status",
+                        "note": "The answer was not one JSON object of at most 64 KiB.",
+                    }),
+                    "{script}"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn the_owner_learns_why_a_machine_cannot_be_used() {
-            for (script, error, reason) in [
+            for (script, error, reason, advice) in [
                 (
                     "echo 'Host key verification failed.' >&2; exit 255",
                     "could_not_connect",
                     json!("wrong_host_key"),
+                    "do not retry",
                 ),
-                ("exit 255", "could_not_connect", json!("unreachable")),
+                (
+                    "exit 255",
+                    "could_not_connect",
+                    json!("unreachable"),
+                    "try again later",
+                ),
+                (
+                    r#"echo "$login" >&2; exit 255"#,
+                    "could_not_connect",
+                    json!("connection_lost"),
+                    "try again later",
+                ),
                 (
                     r#"echo "$login" >&2; eval "$command""#,
                     "machine_not_limited",
                     Value::Null,
+                    "do not retry",
                 ),
             ] {
                 let garden = Garden::new(AGENT, FakeSsh::new(script)).await;
@@ -2389,14 +2534,8 @@ mod tests {
                     (&answer["error"], &answer["reason"]),
                     (&json!(error), &reason)
                 );
-                assert!(
-                    answer["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("Tell the person")
-                        || reason == json!("unreachable"),
-                    "{answer}"
-                );
+                let message = answer["message"].as_str().unwrap();
+                assert!(message.contains(advice), "{answer}");
             }
         }
     }

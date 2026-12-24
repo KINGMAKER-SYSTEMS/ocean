@@ -88,8 +88,9 @@ printf '{"disks":[{"name":"/","free_gb":%s}],"memory_free_gb":%s,"uptime_hours":
 - The word after `--requester` says who asks: `owner` for you, otherwise the
   package name of the agent, here `gardener`. A gate that checks names must know
   every one of them.
-- The answer is one JSON object on stdout. What the gate prints on stderr goes to
-  Ocean's log only.
+- The answer is one JSON object on stdout, of at most 64 KiB and with no other text
+  around it. If it is not, the result has a `note` in place of `output`. What the
+  gate prints on stderr goes to Ocean's log only.
 - Refuse everything else with an exit code other than 0 and 255. ssh itself ends
   with 255 when a connection breaks, so Ocean takes that for a broken connection.
 - A gate that reads arguments must split the text itself. Never hand it to `eval`
@@ -120,7 +121,7 @@ the broken rule.
 | `output` | The fields of the answer that are passed on, for example `memory_free_gb`, `services.main`, or `disks.*.free_gb` for that field of every entry in a list. Numbers, true and false, and texts of up to 64 characters from `A-Za-z0-9 ._:/%+-` get through, and 32 entries of a list. Without `output`, only the exit code is passed on |
 | `writes` | `true` for an action that changes something. It then needs a cap and a cooldown |
 | `daily_cap`, `cooldown_minutes` | Uses per UTC day (1 to 10,000) and minutes between two uses (1 to 527,040). Each requester has its own count |
-| `reason_required` | `true` if the caller must say why |
+| `reason_required` | `true` if the caller must say why. A reason is one line of up to 500 characters |
 
 | `[[devices.<device>.actions.arg]]` | |
 | --- | --- |
@@ -139,18 +140,19 @@ and 64 words and 32 arguments per action.
 | --- | --- |
 | `allowed` | The action ran and ended with exit code 0 |
 | `device_failed` | It ran and ended with `exit_code` |
-| `could_not_connect` | Ocean did not log in, so nothing ran, and the use is not counted. The reason is `wrong_host_key` (another machine answered, or the machine has a new key), `key_refused` (`authorized_keys` does not have the key) or `unreachable` (for example switched off) |
+| `could_not_connect` | The action was not sent, and the use is not counted. The reason is `wrong_host_key` (another machine answered, or the machine has a new key), `key_refused` (`authorized_keys` does not have the key), `unreachable` (for example switched off) or `connection_lost` (the connection broke, or 30 seconds passed, before the machine had answered the test command; if this happens every time, the gate hangs or ends with 255) |
 | `machine_not_limited` | The machine did not clearly refuse the test command, so the action was not sent. Check the line in `authorized_keys`. Some networks answer port 22 themselves and skip that file, as Tailscale SSH does: turn that off for this machine, or use another port |
-| `not_known_whether_it_ran` | An action that writes was sent, but then the connection broke, 30 seconds passed, or the turn was stopped. Look at the machine before anybody tries again |
-| `interrupted` | The same for an action that reads. It can be asked again |
+| `not_known_whether_it_ran` | An action that writes was on its way or running when the connection broke, 30 seconds passed, or the turn was stopped. Look at the machine before anybody tries again |
+| `interrupted` | The same for an action that reads, or the turn was stopped before any action was sent. It can be asked again |
 | `key_missing`, `key_not_a_file`, `key_not_yours`, `key_open_to_others` | The key file breaks its rule, and ssh was not started |
-| `daily_cap_reached`, `cooldown_active` | The limit from the file. A writing action that Ocean lost sight of when it stopped also counts as still running |
+| `daily_cap_reached`, `cooldown_active` | The limit from the file. An action that writes also counts as still running if Ocean could not record its end, for example because the power went out. Look at the machine, then change `"pending":1` to `"pending":0` in the `device-quota-*.json` file that has it (see [Records](#records)) |
 | `ledger_unreadable`, `ledger_unwritable` | Ocean cannot count uses, so nothing ran |
 
 Every other refusal says in its own text what is wrong; nothing ran then either.
 
-Ocean never repeats an action by itself. The daemon log has the words of ssh and
-of the machine, in the line `ssh to a device ended`.
+Ocean never repeats an action by itself. The daemon log has what ssh and the
+machine printed on stderr, in the line `ssh to a device ended`, but never the
+answer from stdout.
 
 ## Records
 

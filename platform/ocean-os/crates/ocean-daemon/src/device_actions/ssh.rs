@@ -18,7 +18,6 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdout, Command},
     time::timeout,
 };
-use tokio_util::sync::CancellationToken;
 
 use super::{
     execution::Outcome,
@@ -64,12 +63,11 @@ fn limited() -> MutexGuard<'static, BTreeMap<String, (Device, SystemTime)>> {
     LIMITED.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// The way to one device. An `Err` from it means that nothing ran there.
+/// The way to one device. An `Err` from it means that no action ran there.
 pub(super) struct Ssh<'a> {
     pub(super) program: &'a Path,
     pub(super) state_dir: &'a Path,
     pub(super) device: &'a Device,
-    pub(super) cancellation: &'a CancellationToken,
 }
 
 impl Ssh<'_> {
@@ -85,17 +83,18 @@ impl Ssh<'_> {
             return Ok(());
         }
         let digits = uuid::Uuid::new_v4().simple().to_string();
-        let session = self.connect(&format!("echo {digits}")).await?;
-        if self.cancellation.is_cancelled() {
-            return Err(Outcome::Refused("interrupted"));
-        }
+        let command = format!("echo {digits}");
+        let session = self.connect(&command).await?;
         let (stdout, stderr) = (session.stdout.text(), session.stderr.text());
         // A start-up file may print something first. A gate may repeat the
         // command it refuses.
         let echoed = stdout.lines().any(|line| {
             let line = line.trim_end();
-            line.ends_with(&digits) && !line.contains("echo")
+            line.ends_with(&digits) && !line.ends_with(&command)
         });
+        if session.exit_code.is_none() && !echoed {
+            return Err(Outcome::CouldNotConnect("connection_lost"));
+        }
         let logins: Vec<_> = stderr
             .lines()
             .filter(|line| line.contains(LOGIN_LINE))
@@ -104,8 +103,7 @@ impl Ssh<'_> {
             && logins
                 .iter()
                 .all(|line| line.trim_end().ends_with(r#"using "publickey"."#));
-        let answered = session.exit_code.is_some() && !session.stdout.cut && !session.stderr.cut;
-        if !answered || !by_key || echoed {
+        if echoed || !by_key || session.stdout.cut || session.stderr.cut {
             return Err(Outcome::Refused("machine_not_limited"));
         }
         let device = self.device.clone();
@@ -128,9 +126,6 @@ impl Ssh<'_> {
             tracing::warn!(%device, %error, "the device's known-hosts file cannot be written");
             Outcome::Refused("known_hosts_unusable")
         })?;
-        if self.cancellation.is_cancelled() {
-            return Err(Outcome::Refused("interrupted"));
-        }
         let mut ssh = Command::new(self.program);
         ssh.env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -151,17 +146,11 @@ impl Ssh<'_> {
             tracing::warn!(%device, %error, "ssh cannot be started");
             Outcome::Refused("ssh_not_started")
         })?;
-        let mut status = tokio::select! {
-            () = self.cancellation.cancelled() => None,
-            ended = timeout(COMMAND_TIMEOUT, session.follow()) => ended.ok().flatten(),
-        };
+        let mut status = session.follow(COMMAND_TIMEOUT).await;
         if status.is_none() {
             // Read on: the login line decides whether anything can have run.
             let _ = session.child.start_kill();
-            status = timeout(CLEANUP_TIMEOUT, session.follow())
-                .await
-                .ok()
-                .flatten();
+            status = session.follow(CLEANUP_TIMEOUT).await;
         }
         session.exit_code = status
             .and_then(|status| status.code())
@@ -173,15 +162,14 @@ impl Ssh<'_> {
         if session.exit_code.is_some() || !heard_all || stderr.contains(LOGIN_LINE) {
             return Ok(session);
         }
-        Err(if self.cancellation.is_cancelled() {
-            Outcome::Refused("interrupted")
-        } else if stderr.contains("Host key verification failed") {
-            Outcome::CouldNotConnect("wrong_host_key")
+        let reason = if stderr.contains("Host key verification failed") {
+            "wrong_host_key"
         } else if stderr.contains("Permission denied (") {
-            Outcome::CouldNotConnect("key_refused")
+            "key_refused"
         } else {
-            Outcome::CouldNotConnect("unreachable")
-        })
+            "unreachable"
+        };
+        Err(Outcome::CouldNotConnect(reason))
     }
 }
 
@@ -211,10 +199,11 @@ impl Session {
         })
     }
 
-    /// Follow ssh to its end. What was read stays when the caller stops waiting.
-    async fn follow(&mut self) -> Option<ExitStatus> {
-        let (status, (), ()) =
-            tokio::join!(self.child.wait(), self.stdout.fill(), self.stderr.fill());
+    /// Follow ssh to its end, but no longer than `limit`. What was read stays.
+    async fn follow(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let ended =
+            async { tokio::join!(self.child.wait(), self.stdout.fill(), self.stderr.fill()) };
+        let (status, (), ()) = timeout(limit, ended).await.ok()?;
         status.ok()
     }
 }
@@ -490,12 +479,11 @@ mod tests {
             registry.device(id).unwrap().clone()
         }
 
-        /// A fake ssh, a device to reach with it, and a token to stop it.
+        /// A fake ssh and a device to reach with it.
         struct Reach {
             fake: FakeSsh,
             state_dir: PathBuf,
             device: Device,
-            cancellation: CancellationToken,
         }
 
         impl Reach {
@@ -503,7 +491,6 @@ mod tests {
                 Self {
                     state_dir: fake.folder().join("state"),
                     device: device(id, &fake.key()),
-                    cancellation: CancellationToken::new(),
                     fake,
                 }
             }
@@ -524,7 +511,6 @@ mod tests {
                     program,
                     state_dir: &self.state_dir,
                     device: &self.device,
-                    cancellation: &self.cancellation,
                 }
             }
         }
@@ -682,55 +668,27 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_stopped_ssh_counts_as_sent_only_after_the_login() {
-            let quiet = ": > \"$folder/ready\"; exec sleep 60";
-            let logged_in = "echo \"$login\" >&2; : > \"$folder/ready\"; exec sleep 60";
-            for (script, cancelled, timed_out) in [
-                (
-                    quiet,
-                    Err(Outcome::Refused("interrupted")),
-                    Err(Outcome::CouldNotConnect("unreachable")),
-                ),
-                (logged_in, Ok((None, Vec::new())), Ok((None, Vec::new()))),
+        async fn ssh_that_takes_too_long_counts_as_sent_only_after_the_login() {
+            let sent = Ok((None, Vec::new()));
+            for (before, expected) in [
+                ("", Err(Outcome::CouldNotConnect("unreachable"))),
+                ("echo \"$login\" >&2", sent.clone()),
+                // A pipe that stays open could still have brought the login line.
+                ("sleep 9 &", sent),
             ] {
-                for by_time in [false, true] {
-                    let reach = Reach::new(FakeSsh::new(script), "printer");
-                    let run = reach.run(&["gate"]);
-                    tokio::pin!(run);
-                    tokio::select! {
-                        ended = &mut run => panic!("ended early: {ended:?}"),
-                        () = reach.fake.ready() => {}
-                    }
-                    if by_time {
-                        tokio::time::pause();
-                        tokio::time::advance(COMMAND_TIMEOUT).await;
-                        tokio::time::resume();
-                        assert_eq!(run.await, timed_out);
-                    } else {
-                        reach.cancellation.cancel();
-                        assert_eq!(run.await, cancelled);
-                    }
+                let script = format!("{before}\n: > \"$folder/ready\"; exec sleep 60");
+                let reach = Reach::new(FakeSsh::new(&script), "printer");
+                let run = reach.run(&["gate"]);
+                tokio::pin!(run);
+                tokio::select! {
+                    ended = &mut run => panic!("ended early: {ended:?}"),
+                    () = reach.fake.ready() => {}
                 }
+                tokio::time::pause();
+                tokio::time::advance(COMMAND_TIMEOUT).await;
+                tokio::time::resume();
+                assert_eq!(run.await, expected, "{before}");
             }
-            // A pipe that stays open could still have brought the login line.
-            let held = "sleep 9 & : > \"$folder/ready\"; exec sleep 60";
-            let reach = Reach::new(FakeSsh::new(held), "printer");
-            let stop = async {
-                reach.fake.ready().await;
-                reach.cancellation.cancel();
-            };
-            let (ended, ()) = tokio::join!(reach.run(&["gate"]), stop);
-            assert_eq!(ended, Ok((None, Vec::new())));
-
-            let reach = Reach::new(FakeSsh::gated(""), "printer");
-            reach.cancellation.cancel();
-            let refused = Err(Outcome::Refused("interrupted"));
-            assert_eq!(reach.run(&["gate"]).await, refused);
-            assert_eq!(
-                reach.check_limits().await,
-                Err(Outcome::Refused("interrupted"))
-            );
-            assert!(reach.fake.commands().is_empty());
         }
 
         #[tokio::test]
@@ -746,6 +704,7 @@ mod tests {
         #[tokio::test]
         async fn only_a_clear_refusal_shows_that_a_machine_is_limited() {
             let unlimited = Err(Outcome::Refused("machine_not_limited"));
+            let lost = Err(Outcome::CouldNotConnect("connection_lost"));
             let none = r#"Authenticated to box ([192.0.2.1]:22) using "none"."#;
             let unnamed = "Authenticated to box ([192.0.2.1]:22).";
             for (script, expected) in [
@@ -771,6 +730,10 @@ mod tests {
                     unlimited,
                 ),
                 (
+                    r#"echo "$login" >&2; printf 'Try echo. '; eval "$command""#.into(),
+                    unlimited,
+                ),
+                (
                     r#"echo "$login" >&2; printf '%s\r\n' "${command#echo }""#.into(),
                     unlimited,
                 ),
@@ -778,8 +741,8 @@ mod tests {
                     r#"echo "$login" >&2; head -c 70000 /dev/zero; eval "$command""#.into(),
                     unlimited,
                 ),
-                // A login that skipped the key, also behind a banner that claims one,
-                // and an ssh that does not say.
+                // A login that skipped the key, also behind a banner that claims one
+                // or hides it, and an ssh that does not say.
                 (format!("echo '{none}' >&2; exit 1"), unlimited),
                 (
                     format!("echo \"$login\" >&2; echo '{none}' >&2; exit 1"),
@@ -789,10 +752,20 @@ mod tests {
                     format!("printf '%s ' \"$login\" >&2; echo '{none}' >&2; exit 1"),
                     unlimited,
                 ),
+                (
+                    format!(
+                        "echo \"$login\" >&2; head -c 70000 /dev/zero >&2; echo '{none}' >&2; exit 1"
+                    ),
+                    unlimited,
+                ),
                 (format!("echo '{unnamed}' >&2; exit 1"), unlimited),
                 ("exit 1".to_string(), unlimited),
-                // No answer.
-                (r#"echo "$login" >&2; exit 255"#.into(), unlimited),
+                // A connection that broke, before and after the answer.
+                (r#"echo "$login" >&2; exit 255"#.into(), lost),
+                (
+                    r#"echo "$login" >&2; eval "$command"; exit 255"#.into(),
+                    unlimited,
+                ),
             ] {
                 let reach = Reach::new(FakeSsh::new(&script), "printer");
                 assert_eq!(reach.check_limits().await, expected, "{script}");

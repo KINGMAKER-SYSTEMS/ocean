@@ -478,17 +478,14 @@ impl DeviceActionSpec {
         &self.output
     }
 
-    /// The declared fields of `stdout`, which must be one JSON object. Nothing
-    /// else of it is passed on; `null` means it was not such an object.
-    pub(super) fn read_output(&self, stdout: &[u8]) -> Value {
+    /// The declared fields of `stdout`, and nothing else of it. `None` means
+    /// that it was not one JSON object.
+    pub(super) fn read_output(&self, stdout: &[u8]) -> Option<Value> {
         let mut wanted = OutputFields::default();
         for path in &self.output {
             wanted.insert(path);
         }
-        serde_json::from_slice(stdout)
-            .ok()
-            .and_then(|answer| wanted.pick(&answer))
-            .unwrap_or(Value::Null)
+        wanted.pick(&serde_json::from_slice(stdout).ok()?)
     }
 
     pub(super) fn reason_required(&self) -> bool {
@@ -836,12 +833,12 @@ mod tests {
                     "motd": "hello"
                 }"#
             ),
-            json!({
+            Some(json!({
                 "disks": [{"name": "/", "free_gb": 120.5}],
                 "memory_free_gb": 9,
                 "uptime_hours": 700,
                 "services": {"main": "running"},
-            })
+            }))
         );
     }
 
@@ -1205,7 +1202,7 @@ argv = ["device-gate", "pump", "--requester", "{requester}", "pause", "--pump", 
             .action_for_grant("device:printer:print_status")
             .unwrap();
         assert_eq!(status.output().len(), 6);
-        let read = |answer: Value| status.read_output(answer.to_string().as_bytes());
+        let read = |answer: Value| status.read_output(answer.to_string().as_bytes()).unwrap();
         // The fields of one entry stay together; everything undeclared is dropped.
         assert_eq!(
             read(json!({
@@ -1268,11 +1265,7 @@ argv = ["device-gate", "pump", "--requester", "{requester}", "pause", "--pump", 
         assert_eq!(kept["queue"].as_array().unwrap(), &queue[..32]);
         // Anything but one JSON object is no answer.
         for stdout in ["", "ok", "[1]", "7", "{\"pages\":1} extra", "{\"pages\":"] {
-            assert_eq!(
-                status.read_output(stdout.as_bytes()),
-                Value::Null,
-                "{stdout}"
-            );
+            assert_eq!(status.read_output(stdout.as_bytes()), None, "{stdout}");
         }
     }
 

@@ -54,10 +54,11 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 - `ssh.rs` starts ssh with fixed options and one device's settings: one identity
   through `-o IdentityFile=`, which unlike `-i` has no fallback to a person's own
   keys, and one host key in a known-hosts file that Ocean writes. Every remote word
-  is quoted. An `Err` means that nothing ran. If ssh ends without an exit code, its
-  login line decides between "nothing ran" and "nobody knows". `check_limits` sends
-  a harmless command that no gate allows before the first action after a start or
-  an edit, and daily; only a clear refusal after a login by key passes.
+  is quoted. An `Err` means that no action ran. If ssh ends without an exit code,
+  its login line decides between "nothing ran" and "nobody knows". `check_limits`
+  sends a harmless command that no gate allows before the first action after a start
+  or an edit, and daily; only a clear refusal after a login by key passes. A
+  connection that breaks before the answer is `connection_lost`, not a failed check.
 - `device_actions.rs` authorizes, reserves, runs and records one attempt, for a Room
   agent (`Caller::Room`) or for `POST /v1/devices/{device}/actions/{action}`
   (`Caller::Owner`: reading actions only, no Room line). The device hears the
@@ -73,11 +74,15 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 - The audit payload (#601) has only the input kind, up to 16 checked ASCII argument
   names and an omission flag (1136 serialized bytes at most). A reason is attached
   only at dispatch and serialized only for attempts that were sent.
-- Every attempt is reserved in the durable ledger before ssh starts (#602), against
-  bounded snapshots per requester and grant; legacy rows are streamed once. An
-  attempt that did not run gives its use back and starts no cooldown. An unfinished
-  reservation blocks a writing action, not a reading one. Without an absolute Ocean
+- Every attempt is reserved in the durable ledger after `check_limits` and before the
+  action is sent (#602), against bounded snapshots per requester and grant; legacy
+  rows are streamed once. An attempt that did not run gives its use back and starts
+  no cooldown. `pending` counts writing actions only: one that a crash cut off blocks
+  the next until a person clears it as the reference says. Without an absolute Ocean
   state path the ledger falls back to the daemon's config folder.
+- A stopped turn drops the whole call. `AttemptGuard` then records what may have
+  happened: `not_known_whether_it_ran` for a writing action from the moment its ssh
+  starts, with or without a login.
 - Tests put a script in the place of ssh (`ssh::fake::FakeSsh`). None may contact a
   machine. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_`.
 
