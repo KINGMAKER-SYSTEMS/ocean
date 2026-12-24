@@ -23,6 +23,7 @@ use turn::{Outcome, Waiting};
 
 /// Default timeout for one hook command, the same as Claude Code's.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+/// The most a hook of a newer event than `Stop` may ask for.
 const MAX_HOOK_TIMEOUT_SECS: u64 = 600;
 /// The `version` of every payload. New fields do not change it.
 pub const PAYLOAD_VERSION: u32 = 1;
@@ -101,7 +102,7 @@ pub struct HookCommand {
     /// Names of variables to pass on besides the basic environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
-    /// Per-command timeout in seconds, at most 600.
+    /// Per-command timeout in seconds, at most 600 except for `Stop`.
     #[serde(
         default = "default_hook_timeout_secs",
         skip_serializing_if = "is_default_timeout"
@@ -168,6 +169,10 @@ impl HookCommand {
                 .all(|name| subjects.contains(&name.as_str())),
             "unknown name in `match`, expected one of `{}`",
             subjects.join("`, `")
+        );
+        ensure!(
+            (1..=MAX_HOOK_TIMEOUT_SECS).contains(&self.timeout_secs),
+            "`timeout_secs` must be from 1 to {MAX_HOOK_TIMEOUT_SECS}"
         );
         Ok(())
     }
@@ -746,6 +751,26 @@ esac
             "timed-out hook PID {} must be killed and reaped before returning",
             pid.trim()
         );
+    }
+
+    /// Such as a test suite that decides whether the turn may end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_hook_gets_all_the_time_it_asks_for() {
+        let hook = HookCommand {
+            args: vec!["60".into()],
+            timeout_secs: 1800,
+            ..HookCommand::new("sleep")
+        };
+        hook.validate(HookEvent::Stop).unwrap();
+        let config = HooksConfig {
+            stop: vec![hook],
+            ..HooksConfig::default()
+        };
+        let context = HookContext::new("/", "ses_long");
+        let result = run_hooks(&config, HookEvent::Stop, &context, false).await;
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("timed out after 1800s"));
     }
 
     #[tokio::test]

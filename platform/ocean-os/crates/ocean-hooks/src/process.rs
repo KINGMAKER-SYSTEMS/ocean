@@ -10,7 +10,7 @@ use tokio::{
     time,
 };
 
-use crate::{HookCommand, HookEvent, MAX_HOOK_TIMEOUT_SECS};
+use crate::{HookCommand, HookEvent};
 
 /// How long output may still arrive after the program has ended. A program that
 /// it left running can hold the pipe open for longer.
@@ -87,7 +87,7 @@ pub(crate) async fn run(
         .spawn()
         .with_context(|| format!("spawn hook `{}`", hook.command))?;
     let mut group = Group(child.id());
-    let limit = Duration::from_secs(hook.timeout_secs.clamp(1, MAX_HOOK_TIMEOUT_SECS));
+    let limit = Duration::from_secs(hook.timeout_secs.max(1));
 
     let mut child_stdin = child.stdin.take().expect("hook stdin is piped");
     let child_stdout = child.stdout.take().expect("hook stdout is piped");
