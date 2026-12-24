@@ -7455,6 +7455,8 @@ pub(crate) async fn agent_turn_admission(
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
         model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
+    let exact_name =
+        (exact_model && model_resolved).then(|| model_resolution.announced_model.clone());
     let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
         if model_resolution.role_unresolved {
             "unknown_model_role"
@@ -7470,6 +7472,13 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
         {
             return Err("model_unavailable".into());
+        }
+        if let Some(model) = exact_name {
+            if let Some(successor) = admission_state.runtime.successor_of(&model) {
+                return Err(format!(
+                    "model_retired: {successor} took the place of {model}"
+                ));
+            }
         }
         resolved_lifecycle_project_id(&admission_state, project_id, &workspace)
     })
@@ -9095,24 +9104,33 @@ impl SessionModelRejection {
 }
 
 /// The durable (wire model, provider) pair for a requested session model: a
-/// catalog id (legacy or provider-qualified), else a bare id that already
-/// routes to one of the daemon's configured local, OpenAI-compatible or mesh
-/// endpoints (`ocean_providers::discovered_bare_model`). `GET /v1/models`
-/// lists a discovered model's bare `id`, so the session endpoints accept that
-/// id back instead of refusing what the daemon listed. The static catalog
-/// always wins; the endpoints are consulted only on a miss.
+/// catalog id (legacy or provider-qualified), else an id that already routes to
+/// one of the daemon's configured local, OpenAI-compatible or mesh endpoints
+/// (`ocean_providers::discovered_bare_model`). `GET /v1/models` lists a
+/// discovered model's bare `id`, so the session endpoints accept that id back
+/// instead of refusing what the daemon listed.
+///
+/// The endpoints are consulted on a miss, and for every qualified id that is not
+/// exactly a menu route's: a server can list `openai/<model>` as its own id, and
+/// that model must not move to the hosted provider of the same name.
 async fn resolve_session_model(
     requested: &str,
 ) -> Result<ocean_providers::KnownModel, SessionModelRejection> {
-    if let Some(known) = ocean_providers::catalog_model(requested) {
-        return Ok(known);
+    let catalog = ocean_providers::catalog_model(requested);
+    if let Some(known) = catalog.as_ref().filter(|_| {
+        !requested.contains('/')
+            || ocean_providers::model_routes()
+                .iter()
+                .any(|route| route.id == requested)
+    }) {
+        return Ok(known.clone());
     }
     match model_catalog::discovered_bare_model(requested).await {
         ocean_providers::BareLocalModel::Route(known) => Ok(known),
         ocean_providers::BareLocalModel::NeedsQualifiedId(candidates) => {
             Err(SessionModelRejection::NeedsQualifiedId(candidates))
         }
-        ocean_providers::BareLocalModel::NotServed => Err(SessionModelRejection::Unknown),
+        ocean_providers::BareLocalModel::NotServed => catalog.ok_or(SessionModelRejection::Unknown),
     }
 }
 
@@ -18456,7 +18474,7 @@ mod tests {
         let routes = top["routes"].as_array().expect("auth routes array");
         for (id, tier) in [
             ("openai-codex/gpt-6.3-astra", "featured"),
-            ("glm/glm-5.1", "standard"),
+            ("glm/glm-5.3", "standard"),
             ("kimi-coding/kimi-for-coding", "legacy"),
             ("openai-codex/codex-auto-review", "internal"),
         ] {
@@ -19437,10 +19455,12 @@ esac
         .unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["models"], expected_static.0);
-        // A client ignoring tier must still receive the entire static catalog.
+        // Without what the daemon adds to a row, it is the entire static catalog.
         let mut routes = body["routes"].clone();
         for route in routes.as_array_mut().unwrap() {
-            assert!(route.as_object_mut().unwrap().remove("tier").is_some());
+            for added in ["tier", "facts"] {
+                assert!(route.as_object_mut().unwrap().remove(added).is_some());
+            }
         }
         assert_eq!(routes, expected_static.1);
 
@@ -19629,6 +19649,88 @@ esac
         let changed = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(changed.model, "mimo-v2.6:9b-nvfp4");
         assert_eq!(changed.provider, "openai-compatible");
+
+        // A server's own id can begin with the name of a hosted provider. The
+        // pin does not move that model to the provider; the reply names the id
+        // of the server's model, and the session stays as it was. That holds for
+        // an id no build knows, a retired one, one off the menu and another
+        // spelling of a menu id.
+        let codex = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(
+            codex.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-9-test"}]}"#,
+        )
+        .unwrap();
+        let tools: &[&str] = &["completion", "tools"];
+        let own = [
+            "openai/gpt-oss-20b",
+            "minimax/minimax-m2",
+            "openai/gpt-5.5",
+            "anthropic/claude-haiku-4.5",
+        ];
+        let listed = [own.as_slice(), &["gpt-9-test"]].concat();
+        let capabilities: Vec<_> = listed.iter().map(|id| (*id, tools)).collect();
+        let gateway = stub_endpoint(&listed, Some(&capabilities)).await;
+        for ambient in [None, Some("openai-compatible")] {
+            use_local_endpoint(&gateway.base_url);
+            if let Some(provider) = ambient {
+                std::env::set_var("OCEAN_PROVIDER", provider);
+            }
+            for id in own {
+                let qualified = format!("openai-compatible/{id}");
+                let (status, rejected) = create(id).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {ambient:?}");
+                assert_eq!(
+                    rejected.error,
+                    Some(format!(
+                        "model id needs its provider; pick one: {qualified}"
+                    ))
+                );
+                let (status, raw) = session_config_http_request(
+                    app.clone(),
+                    Method::PATCH,
+                    uri.clone(),
+                    Some(json!({ "model": id })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+                assert_eq!(
+                    session_config_response_json(&raw)["valid_models"],
+                    json!([qualified])
+                );
+                let kept = state.runtime.session_detail(session_id).unwrap();
+                assert_eq!(kept.model, "mimo-v2.6:9b-nvfp4");
+                assert_eq!(kept.provider, "openai-compatible");
+            }
+
+            // The server's qualified id, hosted models that it does not list (a
+            // newer one and one off the menu), and a bare id on the menu keep
+            // their provider.
+            for (requested, provider, model) in [
+                (
+                    "openai-compatible/openai/gpt-oss-20b",
+                    "openai-compatible",
+                    "openai/gpt-oss-20b",
+                ),
+                ("anthropic/claude-opus-7", "anthropic", "claude-opus-7"),
+                (
+                    "anthropic/claude-haiku-4-5",
+                    "anthropic",
+                    "claude-haiku-4-5",
+                ),
+                ("gpt-9-test", "openai-codex", "gpt-9-test"),
+            ] {
+                let (status, created) = create(requested).await;
+                assert_eq!(status, StatusCode::OK, "{requested}: {:?}", created.error);
+                let pinned = state
+                    .runtime
+                    .session_detail(core_sid(created.session_id))
+                    .unwrap();
+                assert_eq!(pinned.provider, provider, "{requested}");
+                assert_eq!(pinned.model, model, "{requested}");
+            }
+        }
 
         // The same endpoint as a mesh peer of a daemon with no local seat. A
         // bare wire id routes nowhere here, so it is not pinned on the peer
@@ -20024,6 +20126,13 @@ esac
                  installed agents: none",
             ),
             (None, None, Some("  "), "model_unavailable"),
+            // This one would run on the model that took its place.
+            (
+                None,
+                None,
+                Some("kimi/kimi-k2"),
+                "model_retired: kimi/kimi-k3.1-pro took the place of kimi/kimi-k2",
+            ),
         ] {
             let mut turn = turn.clone();
             turn.role = role.map(Into::into);
@@ -24997,7 +25106,7 @@ esac
                         let answer = if system.contains("small council answering a question") {
                             // Round 1: propose. Two models commit the same
                             // ANSWER key; the third commits a genuine rival.
-                            if model == "glm-4.5-flash" {
+                            if model == "glm-5.4" {
                                 "ANSWER: Proposal B\nA different tradeoff with lower cost."
                                     .to_string()
                             } else {
@@ -25084,7 +25193,7 @@ esac
                 json!({
                     "question": "ship it?",
                     "federation": "dev",
-                    "models": ["glm-5.3", "glm-5.3-flash", "glm-4.5-flash"],
+                    "models": ["glm-5.3", "glm-5.3-flash", "glm-5.4"],
                 })
                 .to_string(),
             ))
@@ -25141,7 +25250,7 @@ esac
             members.sort_unstable();
             assert_eq!(
                 members,
-                ["glm-4.5-flash", "glm-5.3", "glm-5.3-flash"],
+                ["glm-5.3", "glm-5.3-flash", "glm-5.4"],
                 "the roster is the requested ready-model set"
             );
             assert!(matches!(

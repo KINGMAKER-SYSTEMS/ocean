@@ -394,9 +394,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   When `query` is missing or blank, search the newest user message instead,
   with the tools it names first; the result says so in `note` and never copies
   the message. Only already permitted tools can match.
-- Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
-  the synthetic permission-free `search_tools` globally and return at most eight
-  deterministic matches per search. Durable search results persist names only;
+- Turns on a model of the `kimi` K3 series use bounded dynamic tool discovery:
+  expose only the synthetic permission-free `search_tools` globally and return at
+  most eight deterministic matches per search. Durable search results persist
+  names only;
   every run starts by reconstructing up to sixteen loaded definitions / 512 KiB
   from session transcript truth and then pins activations for that run. Retain
   each search epoch as a separate declaration after its result and before later

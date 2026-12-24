@@ -306,7 +306,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`) or its `model_id` is blank (`model_unavailable`).
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`) its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
@@ -502,7 +502,10 @@ target.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance, exposes
   each credentialed provider's token-free login labels and readiness in
   `provider_accounts`, and additively exposes provider-owned `effort_levels` (an empty list is
-  authoritative: that route sends no effort parameter); the route fixture verifies
+  authoritative: that route sends no effort parameter). The hosted rows of `routes` and `picker`
+  carry `facts` from the table in `ocean-providers`: context window, reply length, picture and
+  cache support, and the API's list price (`null` when none is known). Local rows keep `local`,
+  which says what their server serves and the price that a gateway lists; the route fixture verifies
   canonical metadata and ordering without performing inference. Legacy `models`
   stays intact. The discovered-model round-trip fixture checks the exact
   top-level field names. Additive `routes` and `current.route` carry provider-qualified
@@ -904,8 +907,12 @@ target.
   returning or publishing `SessionCreated`; unknown model ids fail 400 without
   creating a session. This is the first-turn pin path, not a create→PATCH pair.
 - Session create and session-config `PATCH` resolve the requested model through
-  `resolve_session_model`: the static catalog first, then, only on a miss, a
-  bare id through `ocean_providers::discovered_bare_model`. `GET /v1/models`
+  `resolve_session_model`: the static catalog for a bare id or the exact id of a
+  `model_routes` row, else the configured endpoints through
+  `ocean_providers::discovered_bare_model` and then the catalog. A server may
+  list `openai/<model>` as its own id, also one that the model table knows as
+  off the menu, retired or spelled another way; such a pin is a 400 naming the
+  server's qualified id, never a move to the hosted provider. `GET /v1/models`
   lists a discovered model with a bare `id` (`<name>`, or `<name>@<peer>` on a
   mesh peer), so a client that sends it back is not refused. A bare id is
   pinned only as the local route `resolve_model_selection` already gives it in
