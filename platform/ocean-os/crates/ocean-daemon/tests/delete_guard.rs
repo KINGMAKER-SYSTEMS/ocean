@@ -865,15 +865,14 @@ fn a_refusal_turns_the_result_into_an_error() {
             let (_, other) = tokio::join!(bed.refused(clean), bed.bash("sleep 1; echo fine"));
             assert_eq!(other.unwrap(), "fine\n\n[exit 0]");
 
-            // A command that times out still reports its refusal.
-            let error = run_tool(
-                &bed.tool(),
-                json!({ "command": "rm -rf ~/.config/gh; sleep 30", "timeout_ms": 4000 }),
-            )
-            .await
-            .unwrap_err();
+            // A command that times out still reports its refusal, and its output.
+            let slow = "echo before; rm -rf ~/.config/gh 2>/dev/null; sleep 30";
+            let error = run_tool(&bed.tool(), json!({ "command": slow, "timeout_ms": 4000 }))
+                .await
+                .unwrap_err();
             assert!(error.starts_with("ocean: refused: "), "{error}");
-            assert!(error.ends_with("command timed out after 4000ms"), "{error}");
+            let output = "\n\ncommand timed out after 4000ms\nbefore\n\n[timed out after 4000ms]";
+            assert!(error.ends_with(output), "{error}");
 
             // Without a refusal, the result is what it always was.
             let plain = BashTool::for_cwd(bed.working.clone());
@@ -936,6 +935,34 @@ fn refusals_are_recorded_and_counted() {
         assert_eq!(status.refusals_since_start, 42);
         assert_eq!(status.last_refusal_at.unwrap(), record[42]["time"]);
     });
+}
+
+#[test]
+fn a_background_process_is_guarded_after_its_call() {
+    in_sample_home(
+        "a_background_process_is_guarded_after_its_call",
+        |bed| async move {
+            let before = bed.snapshot();
+            let wait = "for i in $(seq 300); do [ -e \"$TMPDIR/go\" ] && break; sleep 0.1; done";
+            let command = format!("({wait}; rm -rf ~/.config/gh) &");
+            let text = bed.bash(&command).await.unwrap();
+            let (_, log) = text.split_once("any further output goes to ").expect(&text);
+            std::fs::write(bed.root.join("tmp/go"), "").unwrap();
+            let log = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let log = std::fs::read_to_string(log.trim_end_matches(']')).unwrap();
+                    if log.ends_with("[background process ended, or closed its output]\n") {
+                        return log;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let log = log.await.expect("the background process did not end");
+            assert!(log.contains("ocean: refused: this rm would "), "{log}");
+            assert_eq!(bed.snapshot(), before);
+            assert_eq!(bed.guard.status().refusals_since_start, 1);
+        },
+    );
 }
 
 #[test]
@@ -1101,6 +1128,22 @@ fn a_failure_reaches_the_traps_of_a_script() {
                 .refused("trap 'rm -rf ~/.config/gh || echo status=$?' EXIT; true")
                 .await;
             assert!(error.contains("status=1"), "{error}");
+        },
+    );
+}
+
+#[test]
+fn a_pipeline_that_hides_a_failure_reports_it() {
+    in_sample_home(
+        "a_pipeline_that_hides_a_failure_reports_it",
+        |bed| async move {
+            // Bash before 5.2 does not tell Ocean about the stages.
+            let version = "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))";
+            let version = bed.bash(version).await.unwrap();
+            let is_old = version.lines().next().unwrap().parse::<u32>().unwrap() < 502;
+            let text = bed.bash("rm missing | cat").await.unwrap();
+            let end = "\n[exit 0; pipeline stages exited 1 0]";
+            assert!(is_old || text.ends_with(end), "{text}");
         },
     );
 }

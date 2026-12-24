@@ -154,12 +154,23 @@ so a permission decision is bound to the submitting bridge. If the editor
 cancels or the permission round-trip fails, the bridge denies the request so the
 daemon waiter is released.
 
+The request's title and content both hold every field of the call. An allow is
+posted with `by_person: true`, because it is the answer given in the editor. A
+call that always needs a person also has `_meta.ocean.person_required: true`: an
+editor that can answer by itself must leave that request to a person. Ocean
+cannot tell a person from an editor that ignores the mark, so do not combine such
+calls with an editor setting that allows every tool.
+
+Questions do not wait for each other. When the daemon settles a call without the
+editor, for example after ten minutes without an answer, the bridge marks the
+question's tool call as failed with the reason, and a late answer is dropped.
+
 `session/cancel` is also live. The bridge learns the active daemon `turn_id` from
 `TurnStarted` and forwards cancellation to
 `POST /v1/requests/{turn_id}/cancel` without blocking the ACP dispatch loop.
 
 If the daemon operator explicitly enables global yolo mode, tool gates are
-bypassed and no permission request is emitted.
+bypassed and only a call that always needs a person emits a permission request.
 
 ## Limitations / next steps
 

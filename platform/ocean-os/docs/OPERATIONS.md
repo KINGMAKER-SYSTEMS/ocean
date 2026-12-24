@@ -218,12 +218,12 @@ operator approval (see the trust boundary in
 A supervised hub is not supported yet. The shipped LaunchAgent leaves
 `OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
 hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` and
-`ops/update-ocean-daemon.sh` need for their `/health` and `/ready` checks. Until
-the daemon can listen on both, run the hub as an operator-started daemon outside
-launchd, in place of the supervised daemon on that host, with the approved
-`OCEAN_BIND` on its tailnet address and the caller-facing hostname in
-`OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay supervised.
+loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
+and `/ready` checks. Until the daemon can listen on both, run the hub as an
+operator-started daemon outside launchd, in place of the supervised daemon on
+that host, with the approved `OCEAN_BIND` on its tailnet address and the
+caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
+supervised.
 
 On every other host set:
 
@@ -261,7 +261,9 @@ one on Gemini through the mini's daemon.
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
 The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
-to make an automation stop prompting.
+to make an automation stop prompting. No mode approves a
+[call that needs a person](OCEAN_RUNTIME_OPERATOR_GUIDE.md#calls-that-need-a-person);
+a scripted run is denied such a call at once.
 
 ### Delete guard
 
@@ -364,7 +366,8 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it.
+record, `/health` and the daemon log show it. The same is true for a background
+process once its call has returned.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -597,6 +600,11 @@ curl -fsS http://127.0.0.1:4780/health
 
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
+
+A process that an agent left in the background survives a restart. But if it
+prints to the log that Ocean keeps for it, and not to a file of its own, nobody
+reads its output any more: it gets an error when it prints, which ends most
+programs.
 
 Inspect service state and logs:
 

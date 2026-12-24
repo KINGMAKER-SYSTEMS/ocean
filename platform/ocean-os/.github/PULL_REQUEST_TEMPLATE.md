@@ -8,7 +8,7 @@ Brief description of what this PR changes and why.
 
 ## Verification
 
-What checks were run? (e.g., `cargo xtask ci`, `make assistants-check`, `node scripts/check-asset-provenance.mjs`)
+What checks were run? (e.g., `cargo xtask ci`, `node scripts/check-asset-provenance.mjs`)
 
 ## Type
 

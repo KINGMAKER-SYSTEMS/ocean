@@ -345,7 +345,18 @@ transcripts by session id.
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
   authority boundary, not project-less sessions.
 - Turn persistence is incremental: save the accepted user message before provider execution, then save only at provider-valid round boundaries where every assistant tool call has its ordered tool result. Never persist an orphan tool-call batch.
-- For eligible operator TUI/ACP turns, persist the checkpoint history projection
+- `settle_client` settles both names of a turn by `ocean_core::clients`: the one
+  its chat is saved under and the client it runs as. The flag, client text and
+  rewind tools follow the second; a "surface switch" line is written exactly when
+  the flag of the first changes. A wake changes neither, so with the same `PromptControl` the
+  system prompt and tools stay the same bytes. Verify with `cargo test --locked -p ocean-agent --lib client_names`.
+- `client_text.rs` picks the "Current client" section of a turn's system prompt: a
+  non-empty `assistants/<FLAG>/system.md`, or else the text in `ocean_core::clients`
+  plus "Nobody can answer here." where the row says so. A client name never reaches
+  the prompt. The session keeps `client_profile` (name, `built-in` or `file`, first
+  8 digits of the text's SHA-256) of its latest turn, and the session detail shows
+  it. Verify with `cargo test --locked -p ocean-agent --lib client_`.
+- For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
   with the original transcript under the existing session operation lease. After
   the first successful mark, the session retains original rows across model/surface changes,
   automatic tool-result elision, and explicit compaction. Session detail and
@@ -539,6 +550,12 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
+- `SessionDetail.transcript` has one entry for each saved message, because an
+  entry's index is its message's index (search hits and accepted-user boundaries
+  use it). The entry of a runtime note (`Message::is_runtime_note`) has role
+  `user`, no text and no images. Titles, user-turn counts, the auto-title
+  excerpt, the sync snapshot and history search leave notes out. Verify with
+  `cargo test --locked -p ocean-agent --lib runtime_note`.
 - The shared session mutation mutex exposes an opaque operation lease for
   daemon admission. Interactive product/legacy/call turns and config/message/
   compact/sync routes acquire it non-blockingly before lifecycle or mutation;
@@ -583,7 +600,8 @@ transcripts by session id.
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
   moves to the next login with the same model and context. Limited logins rest
-  in daemon-wide memory until a bounded reset. A login that lacks the model does
+  in daemon-wide memory until a bounded reset, and a burst limit rests for a
+  minute at least. A login that lacks the model does
   not rest; the turn only stops asking it for that model. Rejected credentials
   are skipped for the daemon's lifetime and appear as rejected in login status.
   A fresh token under the same label is eligible again. Each turn starts in
@@ -591,8 +609,11 @@ transcripts by session id.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
-  log line. When every login is refused the last refusal reaches the turn and
-  cross-provider failover applies as before. Native CLI routes and single
+  log line. When no ready login takes a request, it goes to the resting login
+  that is back first, once if a ready one was asked before it. When that one
+  refuses too, the refusal of the login that is back first reaches the turn and
+  cross-provider failover applies as before, so a turn that waits for a limit to
+  lift waits for the right login. Native CLI routes and single
   logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
   sub-second rounding, and daemon-wide shared-state reporting. Verify with
   `cargo test --locked -p ocean-agent --lib account_pool`.

@@ -11,7 +11,7 @@ Ocean is four connected repositories with separate authorities:
   events, TUI, CLI, ACP, and local coordination primitives;
 - `ocean-surface` — the Leptos product UI and its browser, extension, proxy, and
   Tauri shells;
-- `ocean-agents` — editable profiles, named specialist packages, and couriers;
+- `ocean-agents` — named specialist packages and couriers;
 - `ocean-bedrock` — authenticated shared files, ledger, ingest, graph, and
   semantic-search services (private repository; optional team service).
 

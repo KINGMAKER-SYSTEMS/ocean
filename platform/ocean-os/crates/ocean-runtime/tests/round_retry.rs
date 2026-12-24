@@ -2,12 +2,14 @@
 //!
 //! Provider round timing and replay through the runtime's normal entry point.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
+use ocean_protocol::retry::{with_retry_observed, Attempt, RetryConfig};
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, Context,
     Error as ProtocolError, Message, Model, Provider, StopReason, StreamOptions, Usage,
@@ -38,6 +40,13 @@ fn done(content: Vec<Content>, stop: StopReason) -> AssistantMessageEvent {
 
 fn text_delta(s: &str) -> AssistantMessageEvent {
     AssistantMessageEvent::TextDelta {
+        content_index: 0,
+        delta: s.into(),
+    }
+}
+
+fn thinking_delta(s: &str) -> AssistantMessageEvent {
+    AssistantMessageEvent::ThinkingDelta {
         content_index: 0,
         delta: s.into(),
     }
@@ -171,32 +180,30 @@ async fn clean_round_transient_failure_is_retried_to_success() {
 }
 
 // ===========================================================================
-// 2 — A round that already streamed text is NOT retried: the partial reached
-// the user; replaying would duplicate it. The turn fails with the error.
+// 2 — A round that already streamed text is replayed once, like a dropped
+// stream: its partial text is not part of the answer. A second failure is final.
 // ===========================================================================
-#[tokio::test]
-async fn partially_streamed_round_is_not_retried() {
-    let provider = Arc::new(FlakyProvider {
-        calls: AtomicUsize::new(0),
-        fail_first: 1,
-        pre_error_events: vec![text_delta("partial ")],
-        error_is_transient: true,
-    });
-    let cfg = config(provider.clone());
-
-    let err = ocean_runtime::run_agent(&cfg, user("hi"), None)
-        .await
-        .err()
-        .expect("a partially-streamed round must fail, not silently retry");
-    assert!(
-        format!("{err}").contains("overloaded"),
-        "the transient error must surface, got: {err}"
-    );
-    assert_eq!(
-        provider.call_count(),
-        1,
-        "a dirty round must not be re-attempted"
-    );
+#[tokio::test(start_paused = true)]
+async fn a_partially_streamed_round_is_replayed_once() {
+    for (fail_first, expected_answer) in [(1, Some("recovered")), (2, None)] {
+        let provider = Arc::new(FlakyProvider {
+            calls: AtomicUsize::new(0),
+            fail_first,
+            pre_error_events: vec![text_delta("partial ")],
+            error_is_transient: true,
+        });
+        let run = ocean_runtime::run_agent(&config(provider.clone()), user("hi"), None).await;
+        assert_eq!(provider.call_count(), 2);
+        match (run, expected_answer) {
+            (Ok(run), Some(expected)) => assert!(matches!(
+                run.messages.as_slice(),
+                [Message::User { .. }, Message::Assistant(answer)]
+                    if answer.content.len() == 1 && answer.content[0].as_text() == Some(expected)
+            )),
+            (Err(error), None) => assert!(error.to_string().contains("overloaded"), "{error}"),
+            (run, _) => panic!("{fail_first}: {:?}", run.map(|run| run.messages)),
+        }
+    }
 }
 
 // ===========================================================================
@@ -245,7 +252,7 @@ async fn persistent_transient_failure_exhausts_budget_and_fails() {
     assert_eq!(
         provider.call_count(),
         3,
-        "exactly MAX_ROUND_ATTEMPTS provider calls, then give up"
+        "exactly three provider calls, then give up"
     );
 }
 
@@ -288,6 +295,7 @@ async fn a_spent_quota_and_an_exhausted_request_loop_are_sent_once() {
     fn exhausted() -> ProtocolError {
         ProtocolError::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(limited()),
         }
     }
@@ -492,7 +500,7 @@ async fn an_overload_inside_the_stream_is_retried_to_success() {
             "{api}"
         );
         // The provider's own words stay out of the retry event.
-        assert_eq!(reasons, ["provider error"], "{api}");
+        assert_eq!(reasons, ["server error"], "{api}");
     }
 }
 
@@ -521,6 +529,84 @@ async fn refused_content_inside_the_stream_is_sent_once() {
         assert_eq!(calls, 1, "{error}");
         assert!(error.to_string().contains(text), "{error}");
         assert!(reasons.is_empty(), "{reasons:?}");
+    }
+}
+
+/// A server that restarts closes connections without an answer. No request loop
+/// sees that, with or without a hub, and finished rounds are worth the wait.
+#[tokio::test]
+async fn a_request_without_an_answer_is_sent_again_like_a_failed_connection() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = |content: Content, stop| {
+        let event = done(vec![content], stop);
+        format!("{}\n", serde_json::to_string(&event).unwrap())
+    };
+    let call = Content::ToolCall {
+        id: "echo-1".into(),
+        name: "echo".into(),
+        arguments: json!({}),
+        thought_signature: None,
+    };
+    let sse = |choice: Value| format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [choice]}));
+    for (api, first, last) in [
+        (
+            "ocean-hub",
+            hub(call, StopReason::ToolUse),
+            hub(Content::text("recovered"), StopReason::Stop),
+        ),
+        (
+            "openai-completions",
+            sse(
+                json!({"delta": {"tool_calls": [{"index": 0, "id": "echo-1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}),
+            ),
+            sse(json!({"delta": {"content": "recovered"}, "finish_reason": "stop"})),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = turn_of(40);
+        cfg.model = Model::openai_gpt_4o_mini();
+        cfg.model.api = api.into();
+        cfg.model.base_url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.stream_options.api_key = Some("synthetic-key".into());
+        let tool = Arc::new(EchoTool::default());
+        let cfg = cfg.with_tools(vec![tool.clone()]);
+        let server = async {
+            for reply in [Some(first), None, None, Some(last)] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                if let Some(body) = reply {
+                    socket.write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes()).await.unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let turn =
+            async { tokio::join!(ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)), server) };
+        let (run, ()) = tokio::time::timeout(Duration::from_secs(30), turn)
+            .await
+            .expect("the turn asks four times");
+        let run = run.unwrap_or_else(|error| panic!("{api}: {error}"));
+        assert!(
+            matches!(run.messages.last(), Some(Message::Assistant(answer))
+                if answer.content[0].as_text() == Some("recovered")),
+            "{api}"
+        );
+        assert_eq!(tool.0.load(Ordering::SeqCst), 1, "{api}");
+        let retries: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetrying {
+                    reason, delay_ms, ..
+                } => Some((reason, delay_ms)),
+                _ => None,
+            })
+            .collect();
+        let failed = |delay| ("connection failed".to_string(), delay);
+        assert_eq!(retries, [failed(500), failed(1_000)], "{api}");
     }
 }
 
@@ -666,4 +752,330 @@ async fn unfinished_round_retries_once_with_completed_tool_result() {
         }
         assert_eq!(retries, [expected_reason]);
     }
+}
+
+/// One reply of a [`Route`] to one request.
+enum Reply {
+    /// HTTP 429 with this body, and the seconds its headers state.
+    Limited(&'static str, Option<u64>),
+    /// Final for the account.
+    Spent,
+    Unreachable,
+    Events(Vec<ocean_protocol::Result<AssistantMessageEvent>>),
+}
+
+fn slow_down(secs: Option<u64>) -> Reply {
+    Reply::Limited("slow down", secs)
+}
+
+fn echo_call() -> Reply {
+    let call = Content::ToolCall {
+        id: "echo-1".into(),
+        name: "echo".into(),
+        arguments: json!({}),
+        thought_signature: None,
+    };
+    Reply::Events(vec![Ok(done(vec![call], StopReason::ToolUse))])
+}
+
+fn answer() -> Reply {
+    let text = vec![Content::text("recovered")];
+    Reply::Events(vec![Ok(done(text, StopReason::Stop))])
+}
+
+/// A reply that shows `delta` and then fails with `error`.
+fn broken_off(delta: AssistantMessageEvent, error: ProtocolError) -> Reply {
+    Reply::Events(vec![Ok(delta), Err(error)])
+}
+
+fn dropped() -> ProtocolError {
+    ProtocolError::StreamDropped("cut".into())
+}
+
+/// Answers each request with its next reply, behind the request loop that the
+/// HTTP providers use.
+struct Route(Mutex<VecDeque<Reply>>);
+
+#[async_trait]
+impl Provider for Route {
+    async fn stream(
+        &self,
+        _model: &Model,
+        _context: &Context,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        with_retry_observed(
+            options.effective_retry_config(),
+            options.cancel.as_ref(),
+            options.retry_observer.as_ref(),
+            |_| {
+                let limit = |body: &str| ProtocolError::ProviderError {
+                    status: 429,
+                    body: body.into(),
+                };
+                let reply = self.0.lock().unwrap().pop_front();
+                std::future::ready(match reply.expect("one request too many") {
+                    Reply::Limited(body, secs) => Attempt::Retry {
+                        error: limit(body),
+                        retry_after: secs.map(Duration::from_secs),
+                    },
+                    Reply::Spent => Attempt::Fatal(limit("usage_limit_reached")),
+                    Reply::Unreachable => {
+                        let nowhere = reqwest::Client::new().get("nowhere").build();
+                        Attempt::Retry {
+                            error: nowhere.unwrap_err().into(),
+                            retry_after: None,
+                        }
+                    }
+                    Reply::Events(events) => Attempt::Ok(stream::iter(events).boxed()),
+                })
+            },
+        )
+        .await
+    }
+}
+
+/// How a turn over a [`Route`] went.
+struct Turn {
+    run: ocean_runtime::Result<ocean_runtime::AgentRun>,
+    /// The replies that no request asked for.
+    left: usize,
+    tool_runs: usize,
+    /// Every announced wait, as "scope: reason, milliseconds".
+    waits: Vec<String>,
+    secs: u64,
+}
+
+impl Turn {
+    /// The answer, after one run of the tool and as many requests as replies.
+    fn answer(&self) -> &str {
+        assert_eq!((self.left, self.tool_runs), (0, 1), "{:?}", self.waits);
+        let run = self.run.as_ref().expect("the turn completes");
+        match run.messages.last() {
+            Some(Message::Assistant(answer)) => answer.content[0].as_text().unwrap(),
+            last => panic!("{last:?}"),
+        }
+    }
+
+    /// The error, after as many requests as replies.
+    fn error(&self) -> &ocean_runtime::AgentError {
+        assert_eq!(self.left, 0, "{:?}", self.waits);
+        self.run.as_ref().err().expect("the turn fails")
+    }
+}
+
+/// A turn of at most `max_turns` rounds, whose request loop makes three
+/// attempts.
+fn turn_of(max_turns: u32) -> AgentConfig {
+    let mut cfg =
+        AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test").with_max_turns(max_turns);
+    cfg.stream_options.retry_config = Some(RetryConfig {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(400),
+        max_delay: Duration::from_secs(8),
+    });
+    cfg
+}
+
+/// Run a turn on these replies, and cancel it after `cancel_after`.
+async fn take(cfg: AgentConfig, cancel_after: Option<Duration>, replies: Vec<Reply>) -> Turn {
+    let route = Arc::new(Route(Mutex::new(replies.into())));
+    let tool = Arc::new(EchoTool::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut cfg = cfg
+        .with_tools(vec![tool.clone()])
+        .with_provider(route.clone());
+    cfg.stream_options.cancel = Some(cancel.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let started = tokio::time::Instant::now();
+    let turn = async {
+        let run = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)).await;
+        (run, started.elapsed().as_secs())
+    };
+    let stop = async {
+        if let Some(after) = cancel_after {
+            tokio::time::sleep(after).await;
+            cancel.cancel();
+        }
+    };
+    let ((run, secs), ()) = tokio::join!(turn, stop);
+    let waits = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
+        AgentEvent::ProviderRetrying {
+            scope,
+            reason,
+            delay_ms,
+            ..
+        } => Some(format!("{}: {reason}, {delay_ms}", scope.as_str())),
+        _ => None,
+    });
+    let left = route.0.lock().unwrap().len();
+    Turn {
+        run,
+        left,
+        tool_runs: tool.0.load(Ordering::SeqCst),
+        waits: waits.collect(),
+        secs,
+    }
+}
+
+/// A limit that outlasts the request loop does not throw away a finished round:
+/// the turn waits, asks once after each wait, and completes.
+#[tokio::test(start_paused = true)]
+async fn a_limit_after_a_finished_round_is_waited_out() {
+    for max_turns in [40, 2] {
+        let mut replies = vec![echo_call()];
+        replies.extend((0..5).map(|_| slow_down(None)));
+        replies.push(answer());
+        let turn = take(turn_of(max_turns), None, replies).await;
+        assert_eq!(turn.answer(), "recovered", "{max_turns}");
+        assert_eq!(
+            turn.waits,
+            [
+                "request: rate limited, 800",
+                "request: rate limited, 1600",
+                "round: rate limited, 30000",
+                "round: rate limited, 60000",
+                "round: rate limited, 60000",
+            ],
+            "{max_turns}"
+        );
+    }
+}
+
+/// An outage usually cuts off a reply and then refuses every connection.
+#[tokio::test(start_paused = true)]
+async fn an_outage_after_a_finished_round_is_waited_out() {
+    let mut replies = vec![echo_call(), broken_off(text_delta("partial "), dropped())];
+    replies.extend((0..4).map(|_| Reply::Unreachable));
+    replies.push(answer());
+    let turn = take(turn_of(40), None, replies).await;
+    assert_eq!(turn.answer(), "recovered");
+    assert_eq!(
+        turn.waits,
+        [
+            "round: stream dropped, 500",
+            "request: connection failed, 800",
+            "request: connection failed, 1600",
+            "round: connection failed, 30000",
+            "round: connection failed, 60000",
+        ]
+    );
+}
+
+/// Waiting lifts neither a spent quota nor Z.AI's fair-use restriction, and a
+/// last round with finished work before it does not change that.
+#[tokio::test(start_paused = true)]
+async fn a_limit_that_waiting_does_not_lift_ends_the_turn() {
+    const FAIR_USE: &str = r#"{"error":{"code":"1313"}}"#;
+    for max_turns in [40, 2] {
+        let turn = take(turn_of(max_turns), None, vec![echo_call(), Reply::Spent]).await;
+        let error = turn.error().to_string();
+        assert!(error.contains("usage_limit_reached"), "{error}");
+        assert_eq!(turn.waits, [""; 0], "{max_turns}");
+
+        let mut replies = vec![echo_call()];
+        replies.extend((0..3).map(|_| Reply::Limited(FAIR_USE, None)));
+        let turn = take(turn_of(max_turns), None, replies).await;
+        let error = turn.error().to_string();
+        assert!(error.contains("1313"), "{error}");
+        assert_eq!(
+            turn.waits,
+            ["request: rate limited, 800", "request: rate limited, 1600"],
+            "{max_turns}"
+        );
+    }
+}
+
+/// Blank text or thinking leaves a round its quick attempts. Any other takes them
+/// away: the round is replayed once.
+#[tokio::test(start_paused = true)]
+async fn only_visible_output_costs_a_round_its_quick_attempts() {
+    for shown in [text_delta, thinking_delta] {
+        let fails_after = |output| broken_off(shown(output), transient_err());
+
+        let replies = vec![
+            echo_call(),
+            fails_after(" \n"),
+            fails_after(" \n"),
+            answer(),
+        ];
+        let turn = take(turn_of(40), None, replies).await;
+        assert_eq!(turn.answer(), "recovered");
+        assert_eq!(
+            turn.waits,
+            ["round: server error, 500", "round: server error, 1000"]
+        );
+
+        let replies = vec![echo_call(), fails_after("partial"), fails_after("partial")];
+        let turn = take(turn_of(40), None, replies).await;
+        let error = turn.error().to_string();
+        assert!(error.contains("overloaded"), "{error}");
+        assert_eq!(turn.waits, ["round: server error, 500"]);
+    }
+}
+
+/// A native client runs its own tools while it replies, so any output of it,
+/// even a blank one, rules out a second run.
+#[tokio::test(start_paused = true)]
+async fn a_native_client_is_not_started_again_after_any_output() {
+    for shown in [text_delta, thinking_delta] {
+        let mut cfg = turn_of(40);
+        cfg.model.api = "native-cli".into();
+        let turn = take(cfg, None, vec![broken_off(shown(" "), dropped())]).await;
+        let error = turn.error().to_string();
+        assert!(error.contains("cut"), "{error}");
+        assert_eq!(turn.waits, [""; 0]);
+    }
+}
+
+/// Each run of a native client is a new process with retries of its own.
+#[tokio::test(start_paused = true)]
+async fn a_native_client_gets_no_long_wait() {
+    let mut cfg = turn_of(40);
+    cfg.model.api = "native-cli".into();
+    let mut replies = vec![echo_call()];
+    replies.extend((0..3).map(|_| slow_down(None)));
+    let turn = take(cfg, None, replies).await;
+    let error = turn.error().to_string();
+    assert!(error.contains("slow down"), "{error}");
+    assert_eq!(
+        turn.waits,
+        ["request: rate limited, 800", "request: rate limited, 1600"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stated_waits_are_obeyed_for_five_minutes_at_most() {
+    let replies = vec![echo_call(), slow_down(Some(200)), slow_down(Some(200))];
+    let turn = take(turn_of(40), None, replies).await;
+    let error = turn.error().to_string();
+    assert!(error.contains("slow down"), "{error}");
+    assert_eq!(turn.waits, ["round: rate limited, 200000"]);
+    assert_eq!(turn.secs, 200);
+}
+
+/// Nothing is lost when the first round fails, so failover gets its chance
+/// after a minute at most.
+#[tokio::test(start_paused = true)]
+async fn a_limited_first_round_ends_after_a_minute_of_stated_waiting() {
+    let replies = vec![slow_down(Some(60)), slow_down(Some(60))];
+    let turn = take(turn_of(40), None, replies).await;
+    assert!(
+        matches!(turn.error(), ocean_runtime::AgentError::Provider(error)
+            if error.is_retryable_availability()
+                && error.failure().resets_in == Some(Duration::from_secs(60))),
+        "{}",
+        turn.error()
+    );
+    assert_eq!(turn.waits, ["request: rate limited, 60000"]);
+    assert_eq!(turn.secs, 60);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_ends_a_long_wait_at_once() {
+    let replies = vec![echo_call(), slow_down(Some(100))];
+    let turn = take(turn_of(40), Some(Duration::from_secs(10)), replies).await;
+    assert!(matches!(turn.error(), ocean_runtime::AgentError::Cancelled));
+    assert_eq!(turn.waits, ["round: rate limited, 100000"]);
+    assert_eq!(turn.secs, 10);
 }

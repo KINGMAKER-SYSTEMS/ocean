@@ -24,8 +24,8 @@ Bedrock data plane:
 
 - [`ocean-surface`](https://github.com/Risingtides-dev/ocean-surface) owns the
   Leptos UI and its browser, extension, and Tauri hosts.
-- [`ocean-agents`](https://github.com/Risingtides-dev/ocean-agents) owns editable
-  assistant profiles, specialist packages, and couriers.
+- [`ocean-agents`](https://github.com/Risingtides-dev/ocean-agents) owns
+  specialist packages and couriers.
 - `ocean-bedrock` (private) owns the authenticated shared files, ledger,
   ingest, graph, and semantic-search plane. It is an optional team knowledge
   service; Ocean OS runs fully without it.

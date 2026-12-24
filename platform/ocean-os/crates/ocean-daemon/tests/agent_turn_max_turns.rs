@@ -49,17 +49,40 @@ fn text_round_sse(text: &str) -> Response {
 
 #[derive(Clone, Copy)]
 enum Mode {
-    /// Obeys tools-off on the synthesis round (3 rounds total for max_turns=3).
-    /// Each call differs from the one before, so the repeat guard stays out of it.
-    ObeyNoTools,
-    /// Makes the very same call every round until tools are taken away.
+    /// Stops calling tools when the last round's note says so (3 rounds total
+    /// for max_turns=3). Each call differs from the one before, so the repeat
+    /// guard stays out of it.
+    ObeyNote,
+    /// Makes the very same call every round until that note comes.
     RepeatSameCall,
     /// Attempts one more tool call on the synthesis round, then summarizes on
-    /// the extra tools-off round (4 rounds total for max_turns=3).
+    /// the extra round (4 rounds total for max_turns=3).
     ToolOnSynthesisThenSummary,
     /// Finishes immediately on round 1 without hitting the cap.
     FinishEarly,
 }
+
+/// What one round sent to the provider.
+struct SentRound {
+    system_and_tools: String,
+    told_to_wrap_up: bool,
+    max_tokens: Option<u64>,
+}
+
+impl SentRound {
+    fn of(request: &Value) -> Self {
+        Self {
+            system_and_tools: json!([request["messages"][0], request["tools"]]).to_string(),
+            told_to_wrap_up: request["messages"]
+                .to_string()
+                .contains("[Ocean runtime: this turn's tool budget is used up."),
+            max_tokens: request["max_tokens"].as_u64(),
+        }
+    }
+}
+
+/// A turn of 105 rounds can take more than half a minute on a busy machine.
+const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
 async fn read_turn_finished_sse(
     client: &reqwest::Client,
@@ -78,7 +101,7 @@ async fn read_turn_finished_sse(
         .unwrap();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(TURN_TIMEOUT, async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.unwrap();
             buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -104,33 +127,29 @@ async fn read_turn_finished_sse(
 #[tokio::test]
 async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mode = Arc::new(Mutex::new(Mode::ObeyNoTools));
-    let saw_empty_tools = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(Mutex::new(Mode::ObeyNote));
+    let sent = Arc::new(Mutex::new(Vec::<SentRound>::new()));
 
     let counter = calls.clone();
     let mode_ref = mode.clone();
-    let empty_tools_ref = saw_empty_tools.clone();
+    let sent_ref = sent.clone();
     let upstream = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(request): Json<Value>| {
             let call = counter.fetch_add(1, Ordering::SeqCst);
             let current_mode = *mode_ref.lock().unwrap();
-            let has_tools = request
-                .get("tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| !tools.is_empty());
-            if !has_tools {
-                empty_tools_ref.fetch_add(1, Ordering::SeqCst);
-            }
+            let round = SentRound::of(&request);
+            let told_to_wrap_up = round.told_to_wrap_up;
+            sent_ref.lock().unwrap().push(round);
             async move {
                 match current_mode {
                     Mode::FinishEarly => text_round_sse("All done early."),
-                    Mode::ObeyNoTools | Mode::RepeatSameCall => {
-                        if has_tools {
-                            let vary = matches!(current_mode, Mode::ObeyNoTools) && call % 2 == 1;
-                            tool_round_sse(call, if vary { "./" } else { "." })
-                        } else {
+                    Mode::ObeyNote | Mode::RepeatSameCall => {
+                        if told_to_wrap_up {
                             text_round_sse("Summary at budget boundary.")
+                        } else {
+                            let vary = matches!(current_mode, Mode::ObeyNote) && call % 2 == 1;
+                            tool_round_sse(call, if vary { "./" } else { "." })
                         }
                     }
                     Mode::ToolOnSynthesisThenSummary => {
@@ -193,7 +212,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
     let base = format!("http://{address}");
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(30))
+        .timeout(TURN_TIMEOUT)
         .build()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -213,19 +232,18 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
     .await
     .expect("fixture daemon startup");
 
-    for (case_mode, max_turns, expected_rounds, expected_stop_reason) in [
-        (Mode::ObeyNoTools, 3u32, 3u32, "max_turns"),
-        (Mode::ToolOnSynthesisThenSummary, 3u32, 4u32, "max_turns"),
-        (Mode::FinishEarly, 3u32, 1u32, "completed"),
+    for (case_mode, max_turns, expected_rounds, summary_rounds, expected_stop_reason) in [
+        (Mode::ObeyNote, 3u32, 3u32, 1, "max_turns"),
+        (Mode::ToolOnSynthesisThenSummary, 3u32, 4u32, 2, "max_turns"),
+        (Mode::FinishEarly, 3u32, 1u32, 0, "completed"),
         // Exceeds MAX_SESSION_MESSAGES (200) so the stored transcript is
         // trimmed, yet model_rounds and last_turn_model_rounds still report the
         // true round count.
-        (Mode::ObeyNoTools, 105u32, 105u32, "max_turns"),
-        // Six identical rounds in a row, then the no-tools summary round.
-        (Mode::RepeatSameCall, 105u32, 7u32, "repeat"),
+        (Mode::ObeyNote, 105u32, 105u32, 1, "max_turns"),
+        // Six identical rounds in a row, then the summary round.
+        (Mode::RepeatSameCall, 105u32, 7u32, 1, "repeat"),
     ] {
         calls.store(0, Ordering::SeqCst);
-        saw_empty_tools.store(0, Ordering::SeqCst);
         *mode.lock().unwrap() = case_mode;
 
         let ack: Value = client
@@ -260,12 +278,18 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         }
         assert_eq!(finished["stop_reason"], expected_stop_reason, "{finished}");
         assert_eq!(finished["model_rounds"], expected_rounds, "{finished}");
-        if matches!(expected_stop_reason, "max_turns" | "repeat") {
-            assert!(
-                saw_empty_tools.load(Ordering::SeqCst) >= 1,
-                "max_turns cap must run a no-tools summary round"
-            );
-        }
+        let rounds = std::mem::take(&mut *sent.lock().unwrap());
+        let (working, summary) = rounds.split_at(rounds.len() - summary_rounds);
+        assert!(!working.iter().any(|round| round.told_to_wrap_up));
+        assert!(working.iter().all(|round| round.max_tokens.is_none()));
+        assert!(summary.iter().all(|round| round.told_to_wrap_up));
+        assert!(summary.iter().all(|round| round.max_tokens == Some(32_768)));
+        assert!(
+            rounds
+                .iter()
+                .all(|round| round.system_and_tools == rounds[0].system_and_tools),
+            "the system prompt and the tools must stay the same in every round"
+        );
 
         // The message has ended once the turn has given its session up.
         let message = tokio::time::timeout(Duration::from_secs(35), async {

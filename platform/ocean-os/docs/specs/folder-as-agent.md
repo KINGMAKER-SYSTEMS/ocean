@@ -4,12 +4,11 @@
 
 ## Context
 
-Today Ocean derives an agent's identity from the **surface** it's invoked
-through: `client_type` (TUI/WEB/CLI/voice/…) maps to
-`assistants/<DIR>/system.md`, composed onto the compiled `BASE_SYSTEM_PROMPT`
-(`crates/ocean-agent/src/lib.rs`, `build_system_prompt_from` /
-`load_surface_profile_from`). There is no notion of a *named agent* with its own
-config, tools, skills, and child agents.
+Without a folder, all an agent is told besides the compiled `BASE_SYSTEM_PROMPT`
+is which **client** it speaks through: `client_type` (TUI/WEB/CLI/voice/…) finds a
+row in `ocean_core::clients`, and `crates/ocean-agent/src/client_text.rs` adds that
+row's text. A client is not a *named agent* with its own config, tools, skills,
+and child agents.
 
 The goal: make an agent a **folder on disk** — the way an eve.dev / Next.js app
 is a folder — Rust-native, read by the daemon, with identity derived from the

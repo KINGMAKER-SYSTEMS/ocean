@@ -15,14 +15,16 @@ pub enum ReadinessReason {
     NoBalance,
     NoSubscription,
     QuotaExhausted,
-    /// A rate limit that outlasted the whole retry loop. Short cooling only:
-    /// per-minute limits clear on their own, so this must not hide the model
-    /// for long — but the next turn should route around it instead of burning
-    /// another full retry loop on a provider that just refused eight times.
+    /// A rate limit that outlasted the whole retry loop. Short cooling, unless
+    /// the provider stated a longer wait: per-minute limits clear on their own,
+    /// so this must not hide the model for long — but the next turn should route
+    /// around it instead of burning another full retry loop on a provider that
+    /// just refused eight times.
     RateLimited,
 }
 
-/// How long a [`ReadinessReason::RateLimited`] observation cools the account.
+/// How long a [`ReadinessReason::RateLimited`] observation cools the account at
+/// least.
 pub const RATE_LIMIT_COOLING_SECS: i64 = 90;
 
 /// How long a spent quota or balance rests the account when the provider
@@ -124,7 +126,7 @@ fn classify_limit(error: &Error, body: &str) -> Option<ReadinessObservation> {
     let failure = error.failure();
     let resets_at = failure
         .resets_in
-        .map(|wait| now.saturating_add(wait.as_secs() as i64));
+        .map(|wait| now.saturating_add_unsigned(wait.as_secs()));
     // Z.AI states its reset only inside the message ("Your limit will reset
     // at ..."), in no documented format or time zone. It is not parsed, so the
     // default applies.
@@ -145,7 +147,7 @@ fn classify_limit(error: &Error, body: &str) -> Option<ReadinessObservation> {
         _ if matches!(error, Error::RetryExhausted { .. }) => (
             ReadinessReason::RateLimited,
             false,
-            Some(now.saturating_add(RATE_LIMIT_COOLING_SECS)),
+            resets_at.max(Some(now.saturating_add(RATE_LIMIT_COOLING_SECS))),
         ),
         _ => return None,
     };
@@ -211,7 +213,7 @@ pub(crate) async fn observe(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
 
     use super::*;
 
@@ -271,6 +273,7 @@ mod tests {
         }
         let wrapped = Error::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(Error::ProviderError {
                 status: 403,
                 body: "model-a access denied".into(),
@@ -285,28 +288,36 @@ mod tests {
         // quota marker. After the full retry loop it must still be recorded,
         // provider-wide, with a short horizon — so the next turn reroutes at
         // selection instead of spending another minute on the same wall.
-        let before = crate::now_ms() / 1_000;
-        let exhausted = Error::RetryExhausted {
-            attempts: 8,
-            source: Box::new(Error::ProviderError {
-                status: 429,
-                body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.into(),
-            }),
+        let cooled_for = |retry_after| {
+            let before = crate::now_ms() / 1_000;
+            let exhausted = Error::RetryExhausted {
+                attempts: 8,
+                retry_after,
+                source: Box::new(Error::ProviderError {
+                    status: 429,
+                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.into(),
+                }),
+            };
+            let observation = classify(&exhausted, "claude-opus-5-5").expect("recorded");
+            assert_eq!(observation.reason, ReadinessReason::RateLimited);
+            assert!(
+                !observation.model_scoped,
+                "cools the account, not one model"
+            );
+            observation.ready_again_at.expect("short horizon") - before
         };
-        let observation = classify(&exhausted, "claude-opus-5-5").expect("recorded");
-        assert_eq!(observation.reason, ReadinessReason::RateLimited);
-        assert!(
-            !observation.model_scoped,
-            "cools the account, not one model"
-        );
-        let ready_again_at = observation.ready_again_at.expect("short horizon");
-        assert!(
-            (before + RATE_LIMIT_COOLING_SECS..=before + RATE_LIMIT_COOLING_SECS + 5)
-                .contains(&ready_again_at)
-        );
+        let short = RATE_LIMIT_COOLING_SECS..=RATE_LIMIT_COOLING_SECS + 5;
+        assert!(short.contains(&cooled_for(None)));
+        assert!(short.contains(&cooled_for(Some(Duration::from_secs(5)))));
+        // A limit that lasts for hours keeps its own horizon.
+        let hours = cooled_for(Some(Duration::from_secs(4 * 3_600)));
+        assert!((14_400..=14_405).contains(&hours), "{hours}");
+
+        let before = crate::now_ms() / 1_000;
         // A quota 429 with a reset time keeps its longer, provider-supplied horizon.
         let quota = Error::RetryExhausted {
             attempts: 8,
+            retry_after: None,
             source: Box::new(Error::ProviderError {
                 status: 429,
                 body: r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#.into(),
@@ -314,7 +325,7 @@ mod tests {
         };
         let observation = classify(&quota, "gpt-6-astra").expect("recorded");
         assert_eq!(observation.reason, ReadinessReason::QuotaExhausted);
-        assert!(observation.ready_again_at.unwrap() > ready_again_at);
+        assert!(observation.ready_again_at.unwrap() >= before + 3_600);
     }
 
     /// A spent quota or balance with no stated reset is remembered for 30
@@ -388,6 +399,7 @@ mod tests {
         };
         let expected = Error::RetryExhausted {
             attempts: 2,
+            retry_after: None,
             source: Box::new(Error::ProviderError {
                 status: 401,
                 body: "invalid token".into(),

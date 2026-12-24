@@ -1,8 +1,10 @@
 //! Shared retry helper used by HTTP-backed providers.
 //!
-//! Retries on transient failures (5xx, 429) with exponential back-off. If the
-//! response includes a `Retry-After` header, the delay honors it (capped at
-//! `max_retry_delay`).
+//! Retries on transient failures (5xx, 429) with exponential back-off. A wait
+//! that the server states is obeyed in full instead, while the stated waits of
+//! one loop add up to at most [`MAX_STATED_WAIT`]. A longer one ends the loop at
+//! once and travels with the error, so the caller can use the time better: with
+//! another login or provider, or by waiting when finished work is at stake.
 //!
 //! # Operator overrides (OCEAN-259)
 //!
@@ -16,7 +18,7 @@
 //! |--------------------------------|---------------|---------|-----------------------------------------|
 //! | `OCEAN_RETRY_MAX_ATTEMPTS`     | `max_attempts`| `3`     | Clamped to `>= 1` (1 = no retries).     |
 //! | `OCEAN_RETRY_BASE_BACKOFF_MS`  | `base_delay`  | `500`   | First-step back-off, in milliseconds.   |
-//! | `OCEAN_RETRY_MAX_BACKOFF_MS`   | `max_delay`   | `60000` | Per-wait ceiling, in milliseconds.      |
+//! | `OCEAN_RETRY_MAX_BACKOFF_MS`   | `max_delay`   | `60000` | Back-off ceiling, in milliseconds.      |
 //!
 //! Unparseable or out-of-range values fall back to the field default and log a
 //! warning; they never panic and never disable retries entirely.
@@ -24,6 +26,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use reqwest::header::HeaderMap;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -35,8 +38,15 @@ use crate::failure::{self, FailureClass};
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// Default first-step exponential back-off.
 pub const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(500);
-/// Default ceiling applied to any single back-off / `Retry-After` wait.
+/// Default ceiling applied to any single back-off.
 pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// How long the waits that a server states may hold up one request loop, all
+/// together.
+pub const MAX_STATED_WAIT: Duration = Duration::from_secs(60);
+/// The stated wait of a server that asks not to get the request again: longer
+/// than any limit.
+pub const NEVER: Duration = Duration::MAX;
 
 /// Env var overriding [`RetryConfig::max_attempts`] (clamped to `>= 1`).
 pub const ENV_MAX_ATTEMPTS: &str = "OCEAN_RETRY_MAX_ATTEMPTS";
@@ -245,30 +255,70 @@ pub enum Attempt<T> {
     Ok(T),
     /// Permanent failure — return immediately.
     Fatal(Error),
-    /// Transient failure — try again. `retry_after` is the server-hinted delay.
+    /// Transient failure — try again. `retry_after` is the wait the server
+    /// stated.
     Retry {
         error: Error,
         retry_after: Option<Duration>,
     },
 }
 
-pub async fn with_retry<T, F, Fut>(
-    cfg: &RetryConfig,
-    cancel: Option<&CancellationToken>,
-    f: F,
-) -> Result<T>
-where
-    F: FnMut(u32) -> Fut,
-    Fut: std::future::Future<Output = Attempt<T>>,
-{
-    with_retry_observed(cfg, cancel, None, f).await
+impl Attempt<reqwest::Response> {
+    /// What sending one request came to, for every HTTP provider.
+    pub(crate) async fn from_send(sent: reqwest::Result<reqwest::Response>) -> Self {
+        let response = match sent {
+            Ok(response) if response.status().is_success() => return Self::Ok(response),
+            Ok(response) => response,
+            Err(error) if error.is_timeout() || error.is_connect() => {
+                return Self::Retry {
+                    error: error.into(),
+                    retry_after: None,
+                }
+            }
+            Err(error) => return Self::Fatal(error.into()),
+        };
+        let status = response.status().as_u16();
+        let stated = stated_wait(response.headers());
+        Self::refused(status, stated, response.text().await.unwrap_or_default())
+    }
 }
 
-/// [`with_retry`], plus an optional [`RetryObserver`] notified before each
-/// backoff sleep.
-///
-/// Split from `with_retry` rather than added as a parameter so call sites with
-/// no user-facing stream to report to (e.g. `ocean-mcp`) stay untouched.
+impl<T> Attempt<T> {
+    /// A refused request, read from the failure table: a rate limit or an
+    /// overload passes by itself. The caller can use another login or provider
+    /// for the others. A wait `stated` in the headers wins over one in the body.
+    pub(crate) fn refused(status: u16, stated: Option<Duration>, body: String) -> Self {
+        let failure = failure::classify(status, &body);
+        let error = Error::ProviderError { status, body };
+        match failure.class {
+            FailureClass::RateLimited | FailureClass::Overloaded => Self::Retry {
+                error,
+                retry_after: stated.or(failure.resets_in),
+            },
+            _ => Self::Fatal(error),
+        }
+    }
+}
+
+/// The wait that a refused response states in its headers.
+fn stated_wait(headers: &HeaderMap) -> Option<Duration> {
+    let header = |name| headers.get(name)?.to_str().ok();
+    if header("x-should-retry") == Some("false") {
+        return Some(NEVER);
+    }
+    header("retry-after-ms")
+        .and_then(|wait| failure::duration(wait, Duration::from_millis(1)))
+        .or_else(|| {
+            let wait = header("retry-after")?;
+            failure::duration(wait, Duration::from_secs(1)).or_else(|| {
+                let until = chrono::DateTime::parse_from_rfc2822(wait).ok()?;
+                (until.to_utc() - chrono::Utc::now()).to_std().ok()
+            })
+        })
+}
+
+/// Send a request until it succeeds, fails for good or runs out of attempts.
+/// The optional [`RetryObserver`] is notified before each wait.
 pub async fn with_retry_observed<T, F, Fut>(
     cfg: &RetryConfig,
     cancel: Option<&CancellationToken>,
@@ -280,107 +330,58 @@ where
     Fut: std::future::Future<Output = Attempt<T>>,
 {
     let mut attempt: u32 = 0;
-    let mut last_err: Option<Error>;
+    let mut stated = Duration::ZERO;
     loop {
-        if let Some(c) = cancel {
-            if c.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
         }
         attempt += 1;
-        match f(attempt).await {
+        let (error, retry_after) = match f(attempt).await {
             Attempt::Ok(v) => return Ok(v),
             Attempt::Fatal(e) => return Err(e),
-            Attempt::Retry { error, retry_after } => {
-                let reason = RetryReason::classify(&error);
-                let class = error.failure().class.as_str();
-                let kind = error.failure_kind();
-                let status = error.http_status();
-                last_err = Some(error);
-                let _ = &last_err;
-                if attempt >= cfg.max_attempts {
-                    break;
-                }
-                let backoff = cfg
-                    .base_delay
-                    .saturating_mul(1u32 << attempt.min(6))
-                    .min(cfg.max_delay);
-                let delay = retry_after.map(|d| d.min(cfg.max_delay)).unwrap_or(backoff);
-                tracing::warn!(
-                    ?delay,
-                    attempt,
-                    reason = reason.as_str(),
-                    class,
-                    kind,
-                    status,
-                    "retrying after transient error"
-                );
-                // Before the sleep, not after: the whole point is to tell the
-                // operator *while* we are waiting, not once the wait is over.
-                if let Some(obs) = observer {
-                    obs.notify(RetryNotice {
-                        attempt,
-                        max_attempts: cfg.max_attempts,
-                        delay_ms: delay.as_millis() as u64,
-                        reason,
-                    });
-                }
-                tokio::select! {
-                    _ = sleep(delay) => {},
-                    _ = async {
-                        if let Some(c) = cancel { c.cancelled().await; }
-                        else { futures::future::pending::<()>().await; }
-                    } => return Err(Error::Cancelled),
-                }
-            }
+            Attempt::Retry { error, retry_after } => (error, retry_after),
+        };
+        stated = stated.saturating_add(retry_after.unwrap_or_default());
+        if attempt >= cfg.max_attempts || stated > MAX_STATED_WAIT {
+            return Err(Error::RetryExhausted {
+                attempts: attempt,
+                retry_after,
+                source: Box::new(error),
+            });
+        }
+        let delay = retry_after.unwrap_or_else(|| {
+            cfg.base_delay
+                .saturating_mul(1u32 << attempt.min(6))
+                .min(cfg.max_delay)
+        });
+        let reason = RetryReason::classify(&error);
+        tracing::warn!(
+            ?delay,
+            attempt,
+            reason = reason.as_str(),
+            class = error.failure().class.as_str(),
+            kind = error.failure_kind(),
+            status = error.http_status(),
+            "retrying after transient error"
+        );
+        // Before the sleep, not after: the whole point is to tell the
+        // operator *while* we are waiting, not once the wait is over.
+        if let Some(obs) = observer {
+            obs.notify(RetryNotice {
+                attempt,
+                max_attempts: cfg.max_attempts,
+                delay_ms: delay.as_millis() as u64,
+                reason,
+            });
+        }
+        tokio::select! {
+            _ = sleep(delay) => {},
+            _ = async {
+                if let Some(c) = cancel { c.cancelled().await; }
+                else { futures::future::pending::<()>().await; }
+            } => return Err(Error::Cancelled),
         }
     }
-    Err(Error::RetryExhausted {
-        attempts: attempt,
-        source: Box::new(last_err.unwrap_or_else(|| Error::Other("retry exhausted".into()))),
-    })
-}
-
-/// Classify a status code into retry-worthy categories.
-pub fn classify_status(status: u16) -> Option<ClassifiedStatus> {
-    match status {
-        429 => Some(ClassifiedStatus::RateLimited),
-        500..=599 => Some(ClassifiedStatus::ServerError),
-        _ => None,
-    }
-}
-
-/// [`classify_status`] for a response whose body is known, read from the
-/// failure table: a spent plan allowance or balance and a model outside the
-/// plan are final for this account, so they are never retried in place. The
-/// caller can switch to another account or provider instead.
-pub fn classify_response(status: u16, body: &str) -> Option<ClassifiedStatus> {
-    match failure::classify(status, body).class {
-        FailureClass::RateLimited => Some(ClassifiedStatus::RateLimited),
-        FailureClass::Overloaded => Some(ClassifiedStatus::ServerError),
-        _ => None,
-    }
-}
-
-/// The response body carried by a provider status error, or empty.
-pub fn provider_error_body(error: &crate::Error) -> &str {
-    match error {
-        crate::Error::ProviderError { body, .. } => body,
-        _ => "",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClassifiedStatus {
-    RateLimited,
-    ServerError,
-}
-
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    if let Ok(seconds) = value.trim().parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -533,59 +534,146 @@ mod tests {
         assert_eq!(a.max_attempts, b.max_attempts);
     }
 
+    /// The codes around 429 and 5xx, and a spent quota, are final.
     #[test]
-    fn classify_response_handles_quota_rate_limit_and_status_classes() {
-        let quota_body = r#"{"error":{"code":"1310","message":"Weekly limit"}}"#;
-        assert_eq!(classify_response(429, quota_body), None);
-        assert_eq!(
-            classify_response(429, "slow down"),
-            Some(ClassifiedStatus::RateLimited)
-        );
-        assert_eq!(
-            classify_response(503, "unavailable"),
-            Some(ClassifiedStatus::ServerError)
-        );
-        assert_eq!(classify_response(400, "bad request"), None);
+    fn a_refusal_is_retried_only_when_it_passes_by_itself() {
+        let refused = |status, body: &str| Attempt::<()>::refused(status, None, body.into());
+        for status in [429, 500, 503, 599] {
+            let attempt = refused(status, "slow down");
+            assert!(matches!(attempt, Attempt::Retry { .. }), "{status}");
+        }
+        for status in [400, 401, 404, 428, 430, 499, 600] {
+            let attempt = refused(status, "slow down");
+            assert!(matches!(attempt, Attempt::Fatal(_)), "{status}");
+        }
+        let quota = r#"{"error":{"code":"1310","message":"Weekly limit"}}"#;
+        assert!(matches!(refused(429, quota), Attempt::Fatal(_)));
     }
 
-    /// `classify_status` maps 429 to the rate-limit class on status alone — the
-    /// spent-quota carve-out that returns `None` lives in `classify_response`,
-    /// which inspects the body.
     #[test]
-    fn classify_status_marks_rate_limit_and_server_error_bounds() {
-        assert_eq!(classify_status(429), Some(ClassifiedStatus::RateLimited));
-        // 500..=599 inclusive on both ends: the boundary codes stay retry-worthy.
-        assert_eq!(classify_status(500), Some(ClassifiedStatus::ServerError));
-        assert_eq!(classify_status(503), Some(ClassifiedStatus::ServerError));
-        assert_eq!(classify_status(599), Some(ClassifiedStatus::ServerError));
-    }
-
-    /// Everything outside 429 and 500..=599 is not retried on status alone:
-    /// success, ordinary client errors, the 4xx codes bracketing 429, and 600+
-    /// (past the top of the 5xx range, so the upper bound must hold).
-    #[test]
-    fn classify_status_ignores_success_client_errors_and_out_of_range() {
-        for status in [200, 400, 401, 404, 428, 430, 499, 600] {
-            assert_eq!(classify_status(status), None, "status {status}");
+    fn a_wait_in_the_headers_wins_over_one_in_the_body() {
+        let body = r#"{"error":{"type":"rate_limit_error","resets_in_seconds":90}}"#;
+        for (stated, secs) in [(None, 90), (Some(Duration::from_secs(2)), 2)] {
+            let Attempt::Retry { retry_after, .. } =
+                Attempt::<()>::refused(429, stated, body.into())
+            else {
+                panic!("a rate limit passes");
+            };
+            assert_eq!(retry_after, Some(Duration::from_secs(secs)));
         }
     }
 
     #[test]
-    fn parse_retry_after_accepts_seconds_only() {
-        assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
-        assert_eq!(parse_retry_after("-1"), None);
-        assert_eq!(parse_retry_after(""), None);
+    fn the_headers_of_a_refusal_state_its_wait() {
+        let wait = |sent: &[(&'static str, &str)]| {
+            let headers = sent.iter().map(|(name, value)| {
+                let name = reqwest::header::HeaderName::from_static(name);
+                (name, value.parse().unwrap())
+            });
+            stated_wait(&headers.collect())
+        };
+        let millis = |millis| Some(Duration::from_millis(millis));
+        for (sent, stated) in [
+            (&[("retry-after", " 5 ")][..], millis(5_000)),
+            (&[("retry-after", "0.25")], millis(250)),
+            (
+                &[("retry-after", "2"), ("retry-after-ms", "1500")],
+                millis(1_500),
+            ),
+            (
+                &[("retry-after", "2"), ("retry-after-ms", "soon")],
+                millis(2_000),
+            ),
+            (
+                &[("retry-after", "2"), ("x-should-retry", "true")],
+                millis(2_000),
+            ),
+            (
+                &[("retry-after", "2"), ("x-should-retry", "false")],
+                Some(NEVER),
+            ),
+            (&[], None),
+            (&[("retry-after", "")], None),
+            (&[("retry-after", "0")], None),
+            (&[("retry-after", "-1")], None),
+            (&[("retry-after", "NaN")], None),
+            (&[("retry-after", "inf")], None),
+            (&[("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")], None),
+        ] {
+            assert_eq!(wait(sent), stated, "{sent:?}");
+        }
+
+        let date = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let date = date.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let until = wait(&[("retry-after", &date)]).expect("a date to wait for");
+        assert!((20..=30).contains(&until.as_secs()), "{date}: {until:?}");
     }
 
-    #[test]
-    fn provider_error_body_extracts_only_provider_errors() {
-        let provider = Error::ProviderError {
-            status: 503,
-            body: "temporarily unavailable".into(),
+    /// Refuse a request with each of the stated `waits`, then answer it. Returns
+    /// the requests sent and the seconds waited.
+    async fn refuse(waits: &[Duration]) -> (Result<u32>, u64) {
+        let cfg = RetryConfig {
+            max_attempts: 8,
+            base_delay: Duration::from_millis(400),
+            max_delay: Duration::from_secs(8),
         };
-        assert_eq!(provider_error_body(&provider), "temporarily unavailable");
-        assert_eq!(provider_error_body(&Error::Cancelled), "");
+        let started = tokio::time::Instant::now();
+        let outcome = with_retry_observed(&cfg, None, None, |attempt| {
+            std::future::ready(match waits.get(attempt as usize - 1) {
+                Some(wait) => Attempt::refused(429, Some(*wait), "slow down".into()),
+                None => Attempt::Ok(attempt),
+            })
+        })
+        .await;
+        (outcome, started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stated_wait_is_obeyed_beyond_the_back_off_ceiling() {
+        let (sent, waited) = refuse(&[Duration::from_secs(40)]).await;
+        assert_eq!((sent.unwrap(), waited), (2, 40));
+    }
+
+    /// The caller can use a longer time better, so it gets the stated wait.
+    #[tokio::test(start_paused = true)]
+    async fn stated_waits_past_a_minute_end_the_loop_at_once() {
+        let secs = Duration::from_secs;
+        for (waits, sent, waited) in [
+            (&[secs(40), secs(40)][..], 2, 40),
+            (&[secs(60), secs(1)], 2, 60),
+            (&[secs(600)], 1, 0),
+            (&[NEVER], 1, 0),
+        ] {
+            let (outcome, took) = refuse(waits).await;
+            let Err(Error::RetryExhausted {
+                attempts,
+                retry_after,
+                ..
+            }) = outcome
+            else {
+                panic!("{waits:?}: {outcome:?}");
+            };
+            assert_eq!((attempts, took), (sent, waited), "{waits:?}");
+            assert_eq!(retry_after, waits.last().copied(), "{waits:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_ends_a_stated_wait_at_once() {
+        let cancel = CancellationToken::new();
+        let cfg = RetryConfig::default();
+        let started = tokio::time::Instant::now();
+        let request = with_retry_observed::<(), _, _>(&cfg, Some(&cancel), None, |_| {
+            let wait = Some(Duration::from_secs(40));
+            std::future::ready(Attempt::refused(429, wait, "slow down".into()))
+        });
+        let stop = async {
+            sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::join!(request, stop);
+        assert!(matches!(outcome, Err(Error::Cancelled)));
+        assert_eq!(started.elapsed().as_secs(), 1);
     }
 
     #[test]
@@ -737,6 +825,7 @@ mod tests {
         assert_eq!(cut.http_status(), None);
         let exhausted = Error::RetryExhausted {
             attempts: 3,
+            retry_after: None,
             source: Box::new(overloaded),
         };
         assert_eq!(exhausted.failure_kind(), "status");
@@ -766,6 +855,7 @@ mod tests {
         assert_eq!(
             RetryReason::classify(&Error::RetryExhausted {
                 attempts: 3,
+                retry_after: None,
                 source: Box::new(Error::ProviderError {
                     status: 429,
                     body: String::new()
@@ -783,24 +873,5 @@ mod tests {
             !reason.as_str().contains(secret),
             "classified reason must never carry provider body text"
         );
-    }
-
-    /// `with_retry` keeps its historical signature and stays log-only, so call
-    /// sites with no surface to report to are unaffected.
-    #[tokio::test]
-    async fn plain_with_retry_still_works_without_an_observer() {
-        let cfg = RetryConfig {
-            max_attempts: 2,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-        };
-        let mut calls = 0;
-        let out: Result<u8> = with_retry(&cfg, None, |_| {
-            calls += 1;
-            async move { Attempt::Ok(1) }
-        })
-        .await;
-        assert_eq!(out.unwrap(), 1);
-        assert_eq!(calls, 1);
     }
 }

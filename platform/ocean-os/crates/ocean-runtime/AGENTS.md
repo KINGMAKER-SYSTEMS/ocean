@@ -36,13 +36,32 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   does not lower it. Other providers use the stall setting as it is (120
   seconds by default). `NativeUsage` carries cumulative
   snapshots internally, independent of completed transcript checkpoints.
-  An idle stall, total ceiling, or interrupted stream gets
-  one round replay from the same provider context. Keep completed Ocean tool
-  rounds and block replay after native tool activity. Native CLI interruptions
-  also block replay after any delta. For other retryable failures, whitespace
-  deltas alone do not block replay. Agent discards abandoned deltas from
-  aggregated output on a round retry, while the live retry event marks the
-  boundary for streaming consumers.
+- `round_retry.rs` is the one rule for sending a failed round again. It reads
+  `Error::failure()`, and a new attempt starts from the same provider context
+  with every completed Ocean tool round.
+  Behind a hub it reads the class that the hub reports, before or inside a
+  reply, and a reply that breaks off breaks off here too, so both sides agree.
+  Never: after native tool activity, after any delta on a `native-cli` route, or
+  for a spent quota or balance, a rejected login, a model outside the plan,
+  refused content or a busy local model, not even in the last round.
+  Once per round: after an idle stall, the total ceiling or a dropped stream, and
+  after a rate limit or overload in an attempt that had shown output. Whitespace
+  deltas are not visible output.
+  A rate limit, overload or failed connection before any output is sent again
+  after 500 ms and 1 second, unless a request loop has already given up on it. A
+  connection that closes before any answer is a failed connection
+  (`is_request()`), not a dropped stream.
+  When the turn has a finished round and `wait_helps`, three more attempts follow
+  after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
+  an earlier attempt of the round was cut off. Native routes do not wait this
+  long. A longer stated wait takes the place of any of these. One round waits at
+  most 300 seconds in all, or 60 when no round is finished, so that a first round
+  still reaches failover soon.
+  Any other failure is repeated only in the last round, twice.
+  Agent discards abandoned deltas from aggregated output on a round retry, while
+  the live retry event marks the boundary for streaming consumers. Verify with
+  `cargo test --locked -p ocean-runtime --lib round_retry` and
+  `cargo test --locked -p ocean-runtime --test round_retry`.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
@@ -89,18 +108,35 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
   missing_required component_render`.
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
-  (same calls, arguments and results). After 3 in a row the next round's system
-  prompt carries an advisory note; after 6 the turn switches (sticky) to the
-  existing tools-off final synthesis round and the reply ends with a
-  loop-specific sentence. After it trips the turn gets the step limit's budget
-  (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round whose tools ran at
-  least `WAITING_ROUND` (10 s) with at least one successful result is waiting
-  on real work and resets the count; a slow round where every call failed
-  still counts, and a fast poll (under 10 s) counts as a repeat by design.
-  The machine `stop_reason` is `repeat` (a real step limit stays `max_turns`);
-  every consumer handles the two alike. No call is skipped or
+  (same calls, arguments and results; the output of a timed-out bash command
+  does not count as a difference, nor do the process group and log of a
+  background process). After 3 in a row the model gets one
+  runtime note, and another only after the count has dropped below 3; after 6
+  the turn switches (sticky) to the final synthesis round and the reply ends
+  with a loop-specific sentence. After it trips the turn gets the
+  step limit's budget (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round
+  whose tools ran at least `WAITING_ROUND` (10 s) with at least one successful
+  result is waiting on real work and resets the count; a slow round where every
+  call failed still counts, and a fast poll (under 10 s) counts as a repeat by
+  design. The machine `stop_reason` is `repeat` (a real step limit stays
+  `max_turns`); every consumer handles the two alike. No call is skipped or
   rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
   repeated_identical slow_identical forced_synthesis`.
+- The system prompt and the tool list are the same in every round of a turn, the
+  last one included: a change to either costs the provider's cache of the whole
+  request. Only a tool search changes the list. Advice that comes up in the
+  middle of a turn goes to the model as a runtime note (`Message::runtime_note`).
+  The loop adds the notes that are due as one message at the top of a round,
+  after steering, only when the newest row is a tool result, checkpoints it at
+  once, and leaves `round_message_end` where it was. No code may take a note for
+  what the operator wrote, and the trim keeps the newest tool results before it.
+  `src/step_warnings.rs` tells the model twice how many rounds with tools are
+  left: at 10 (or a quarter of `max_turns` if that is less) and at 3. Turns of
+  fewer than 12 rounds get no warning. The final synthesis round opens with
+  `WRAP_UP_NOTE`, once per turn and in place of any other note. Regressions:
+  `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due
+  last_round synthesis`, `--test steering runtime_note` and
+  `--test trim_invariants`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -197,7 +233,45 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the artifact entry quota (or the legacy cap when unbound); login-PATH
   probes keep their own cap. Bounded results describe each stream's byte
   range, known total, continuation and recovery independently of exit status.
-  Only EOF-complete streams with successful store publication receive artifact
+  Of a long text stream they show the first 3,000 and last 7,000 bytes, or the
+  first 10,000 after a plain `[exit 0]`; binary and incomplete streams always
+  show their beginning. A timeout stays an error: the sentence
+  `command timed out after Nms`, then what was captured, bounded here because
+  nothing shortens an error later, and `[timed out after Nms]`, because the
+  terminal client shows only the end of a long result. At the limit every process
+  gets SIGKILL at once, parents before children, except pipe filters such as
+  `tail`, which print once their input ends and have up to 500 ms for it. A filter
+  is a program with a known name, no child, and no other input than a pipe:
+  `tail -f log` at the start of a pipeline would never end. It stays one until the call
+  ends, because GNU awk opens another input after the pipe. Never send a signal
+  that can be handled: a shell with a trap would go on with its next command. The
+  session leader is reaped last. Halt kills at once.
+  A command ends with its shell, not with its output: a background process keeps
+  the pipes open, and so does the subshell of `cd DIR && server > log &`. When
+  they are still open one second after the shell has ended, also if the limit
+  ends in that second, the call returns the output so far. Its trailer then names
+  the process groups to stop, and a private log in the temporary folder. The
+  daemon goes on reading the pipes into that log, which starts over after 8 MiB:
+  a process stops at a full pipe, and gets an error when it prints after the
+  daemon has ended. Without a log the process is stopped, and the trailer says so.
+  A paused shell has not ended, although `waitid` on macOS also answers for it.
+  Windows still waits for the pipes.
+  The exit code of a pipeline is that of its last stage. When an earlier stage
+  failed, the trailer has them all: `[exit 0; pipeline stages exited 101 0]`.
+  The result stays a success, and 141 is no failure: `head` causes that SIGPIPE
+  when it has read enough. On Unix, the shell of a command with a `|` starts with
+  an `EXIT` trap that writes `PIPESTATUS` to a temporary file. It must not change
+  what the command does, prints or returns: never turn on `pipefail`, which makes
+  `| head` fail and skips the rest of `a | b && c`, never replace a trap of the
+  login files, and set none before bash 5.2, where a trap can turn the exit code
+  of a shell that itself failed into 0, so that a `set -euo pipefail` script goes
+  on. macOS ships bash 3.2, so stages are only reported there with a newer bash
+  first in the daemon's `PATH`. A syntax error in the first line, `ps` and
+  `set -v` show the added text. The trap only sees a pipeline that is the last
+  command, and none in parentheses or in a function. A command with its own
+  `EXIT` trap or a final `exec` reports nothing, nor does one that calls `exit`
+  when there is a `~/.bash_logout`, which bash runs before the trap.
+  Only complete streams with successful store publication receive artifact
   links; never spill or minimize a bounded preview. Small complete UTF-8
   results retain the existing provider-only minimization envelope. Validate
   with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
@@ -234,7 +308,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     folder, the real home and mounted disks; never name them in a command.
   Validate with `cargo test --locked -p ocean-runtime --lib tools::` and
   `cargo test --locked -p ocean-daemon --test delete_guard`.
-- On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
+- On Unix, `BashTool` starts every command in a fresh Unix session (`setsid`), without a controlling terminal, and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Find the tree by its session: a process keeps that when it makes a process group, as `timeout` and `set -m` do, and when its parent has ended. Look again until nothing is left: a process can start another one until it has ended, and macOS does not kill a group in one step. On macOS ask for the short process record only: the system refuses the long one for a set-user-id program such as `top`, which would then go on. Disarm the cleanup only after the leader is reaped, because its id is the session's; what it left in the background may then go on. Reap it once the pipes have closed or, for a background process that keeps them open, when the call returns, without an await in between: a halt stops either everything or nothing. Deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in; daemon screencast follows that session's profile, and the local seed copy is still pending): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` kill Chrome and delete the profile. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.
 - Remote browser backend (`tools/browser/remote.rs`, plain HTTP, compiled in every build): with `BrowserProviderConfig.remote` set, a session's first browser tool call leases a browser computer from the pool (`POST /sessions`, always `headful: true` so the VNC view shows it), connects to its `cdp_ws_url` with `BrowserHandle::connect`, and closing the session, idle reap or `shutdown_all` gives the lease back (`DELETE /sessions/{id}`). A background pass every 20s reaps idle browsers, renews leases ending within 90s, releases a lease with no browser behind it, and closes a browser whose lease the pool took back (renew `404`) so the next call leases again. A held lease is renewed and reused; a pool `409` is adopted through renew. Every pool failure reaches the tool as `browser_host_unavailable: <reason>` (no token, unreachable, timed out, or the pool's status, code and message); the pool address and token never appear in it. There is no local fallback unless `fallback_local` is true. The bearer token comes from a `PoolTokenSource` closure on every call and is never stored. Default builds have no CDP client, so their tools never lease.
 - Operator takeover of a leased browser is a short lease held in `RemoteBrowserPool`: `BrowserProvider::take_over(session, refresh_only)` starts or refreshes it for `takeover_ttl` (default 120s) and `release_takeover` ends it; with `refresh_only` it only extends a takeover that is still running and returns `TakeoverRefused::Lapsed` otherwise, so a late heartbeat never pauses an agent that already resumed. The guarantee is exactly this: `LazyBrowser::get` returns `BROWSER_OPERATOR_CONTROL` (prefix `browser_operator_control:`) for a call that starts during a takeover, and it checks again after it has the browser, so a call that was waiting for a launch or a peer call does not act either. An action already running in the browser when the takeover begins finishes; nothing interrupts it, and a multi-step tool is not re-checked between its steps. Idle reap skips the session and lease renewal continues. A lapsed takeover is dropped lazily by the next tool call or `boxes()`; never add a state where a session stays paused without a deadline.
@@ -245,9 +319,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   calls consume the entire turn budget without a user-visible assistant reply.
   Deferred diagnostic notes remain in the transcript after the tool results.
   Use the preceding round boundary for synthesis and turn-limit reporting.
-  A clean failure in that read-only, tool-free final synthesis round may retry
-  within the existing bounded round-attempt budget; it must never replay tools,
-  retry cancellation, or broaden ordinary-round retry policy.
+  The final synthesis round lists its tools like any other, but the permission
+  phase refuses every call in it, and one more round follows for the summary.
+  Codex, OpenAI Responses and Kimi K3 also get `tool_choice: none` there. Add a
+  route only when its provider documents that this keeps the cache: on Claude a
+  changed value drops the cached messages, GLM knows only `auto`, and Gemini
+  reads it as a request without tools. On a Chat Completions route whose model
+  may write more than `MAX_SUMMARY_TOKENS` (32,768), that is the round's output
+  limit, unless the caller set a smaller one. A smaller number in the model
+  catalog is the room kept free for a reply, so it is never sent as a limit.
+  Behind a hub, the API that the hub calls decides both.
+  A clean failure in the final synthesis round may retry within the limits of
+  `round_retry.rs`; it must never replay tools, retry cancellation or a final
+  refusal, or broaden ordinary-round retry policy.
 - Assistant text present in a provider's terminal message must be emitted as
   `TextDelta` when the provider did not stream text chunks, so SSE clients always
   render the final reply.
@@ -298,7 +382,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   match of the same search; the result names them in `unloaded`. A match that
   scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
   transcript, where loaded tools stay declared.
-  A search requires one more tool-use round before final synthesis.
+  A search requires one more tool-use round before final synthesis; a later one
+  gets an error that says so. The search hint in the system prompt is there for
+  the whole turn, or not at all in a turn of one or two rounds.
   When `query` is missing or blank, search the newest user message instead,
   with the tools it names first; the result says so in `note` and never copies
   the message. Only already permitted tools can match.
@@ -315,9 +401,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   is reserved on this route and collisions fail closed.
   A real call must have been offered in that exact provider round before ordinary
   permission, cancellation, and execution handling may dispatch it; same-batch
-  search results never grant execution authority. Final synthesis retains all
-  historical declarations, sets `tool_choice` to `none`, and offers no executable
-  tool. Budget-rejected matches are never silently dropped from a `search_tools`
+  search results never grant execution authority. Final synthesis keeps
+  `search_tools` and all historical declarations, sets `tool_choice` to `none`,
+  and refuses every call.
+  Budget-rejected matches are never silently dropped from a `search_tools`
   result: each carries `loaded:false` plus a machine-readable `excluded_reason`
   (`tool_limit` at sixteen loaded tools, `schema_too_large` past the 128-KiB
   per-schema cap, `byte_budget` past the 512-KiB declaration total), and the
@@ -351,7 +438,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Prefer small, auditable tool-execution changes.
 - Include tests for permission-sensitive behavior.
 - Coordinate event shape changes with `ocean-daemon`, `ocean-core`, and `ocean-tui`.
-- When command-output minimization is enabled, `BashTool` accepts `argv` only for the six bare names `cargo`, `git`, `gh`, `npm`, `npx`, and `pytest`. Simple single-command `command` strings (strictly tokenized by `tools::bash::tokenize_simple_command`, failing closed on any shell metacharacter, control character, unclosed quote, empty command, or leading `VAR=val` env assignment) also feed `ocean-minimizer` classification for provider-only projection without altering `bash -lc` execution, live events, checkpoints, or saved transcript history. Resolve direct `argv` names through login-shell `PATH` starting at the turn cwd; fail closed on lookup errors. Startup output is not lookup evidence: two complete, independently dispatched NUL-framed probes must return the same absolute executable path and post-profile `PATH` before direct spawn. Use that verified `PATH` for the direct child so executable shebang helpers resolve under the same environment. Relative PATH entries resolve against the shell's post-startup cwd for executable selection and are made absolute for direct-child shebang lookup, since the child runs from the turn cwd; an empty PATH resolves to that profile cwd. If relative PATH semantics cannot be encoded faithfully (such as a colon in the profile cwd), resolution fails closed. Both probes share the caller's `timeout_ms` budget by subtracting elapsed time rather than constructing a fallible absolute deadline, so the full accepted `u64` millisecond range cannot panic. Probes run in the tool's owned process group and must be killed with their ordinary descendants on timeout or future cancellation.
+- When command-output minimization is enabled, `BashTool` accepts `argv` only for the six bare names `cargo`, `git`, `gh`, `npm`, `npx`, and `pytest`. Simple single-command `command` strings (strictly tokenized by `tools::bash::tokenize_simple_command`, failing closed on any shell metacharacter, control character, unclosed quote, empty command, or leading `VAR=val` env assignment) also feed `ocean-minimizer` classification for provider-only projection without altering `bash -lc` execution, live events, checkpoints, or saved transcript history. Resolve direct `argv` names through login-shell `PATH` starting at the turn cwd; fail closed on lookup errors. Startup output is not lookup evidence: two complete, independently dispatched NUL-framed probes must return the same absolute executable path and post-profile `PATH` before direct spawn. Use that verified `PATH` for the direct child so executable shebang helpers resolve under the same environment. Relative PATH entries resolve against the shell's post-startup cwd for executable selection and are made absolute for direct-child shebang lookup, since the child runs from the turn cwd; an empty PATH resolves to that profile cwd. If relative PATH semantics cannot be encoded faithfully (such as a colon in the profile cwd), resolution fails closed. Both probes share the caller's `timeout_ms` budget by subtracting elapsed time rather than constructing a fallible absolute deadline, so the full accepted `u64` millisecond range cannot panic. Probes run in a Unix session of their own, as commands do, and must be killed with their ordinary descendants on timeout or future cancellation.
 
 ## Verification
 
@@ -408,8 +495,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
-  streams, idle stalls, mid-body socket drops, and errors sent inside a stream,
-  with checkpointed tool results carried across a retry.
+  streams, idle stalls, mid-body socket drops, errors sent inside a stream, and
+  waits for a limit or an outage to pass, with checkpointed tool results carried
+  across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`

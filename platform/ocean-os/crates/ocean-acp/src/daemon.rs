@@ -361,7 +361,8 @@ impl DaemonClient {
     /// Resolve a pending permission by id. Mirrors
     /// `POST /v1/permissions/{id}/decision`. `allow == true` sends `Allow`,
     /// otherwise `Deny { reason }`. This releases the daemon-side waiter the
-    /// agent loop is blocked on.
+    /// agent loop is blocked on. The bridge allows nothing by itself: an `Allow`
+    /// is the answer given in the editor, so it says that a person gave it.
     pub async fn decide_permission(
         &self,
         permission_id: uuid::Uuid,
@@ -381,6 +382,7 @@ impl DaemonClient {
             permission_id,
             decision,
             decision_token,
+            by_person: allow,
         };
         let url = format!(
             "{}/v1/permissions/{}/decision",

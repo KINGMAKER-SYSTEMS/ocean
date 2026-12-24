@@ -30,7 +30,7 @@ pub use stream::AssistantMessageEventStream;
 pub use types::{
     now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
     DynamicToolDeclaration, Message, Model, StopReason, StreamOptions, ThinkingLevel, Tool,
-    ToolChoice, ToolResultMessage, Usage,
+    ToolChoice, ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
 
 /// Entry point that mirrors `streamSimple()` in ocean-protocol TS: pick the provider

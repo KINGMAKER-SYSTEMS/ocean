@@ -47,7 +47,7 @@ Status: active contract for runtime and first-party surfaces.
    is for debug, the Longhouse deck, and legacy clients only. Session-bearing
    events and council-wide extension events are delivered there only when
    `?all=1` is set.
-7. `client_type` describes render/communication medium. It is not a session id, workspace id, LiveKit participant id, or canvas id.
+7. `client_type` describes render/communication medium. It is not a session id, workspace id, LiveKit participant id, or canvas id. See [Naming the client](#naming-the-client).
 
 ## Runtime Flow
 
@@ -122,6 +122,23 @@ Every field except `prompt` and `cwd` is optional. `thinking_level` and
 is what lets two ACP/surface windows run different models or reasoning efforts
 against the same daemon concurrently. (`model_id` is OCEAN-36; source of truth
 `crates/ocean-agent-sdk/src/lib.rs`, `AgentTurnRequest::model_id`.)
+
+### Naming the client
+
+`client_type` names the program that sends the turn. `ocean_core::clients` lists
+every name Ocean knows and what it means. Any other name works too, but its
+chats count as background work.
+
+A chat belongs to the client that last named it. A client that a person types in
+takes a chat over; a program does not take over a person's chat. A wake runs as
+the chat it arrives in and changes neither its name nor its prompt.
+
+AgentsWorld has three names. Send them only when `GET /health` reports `clients`
+of `1` or more; an older daemon knows only `factory-console`.
+
+- `agentsworld-chat`: a person typed the message.
+- `agentsworld-thread`: a background chat. Nobody can answer a question there.
+- `agentsworld-wake`: a report or a reminder. It is a wake.
 
 ### Sending a turn again after a lost reply
 
@@ -342,7 +359,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `POST` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend` | Rewrite one artifact in place under `expected_version` compare-and-swap (409 `artifact_version_conflict`, never a silent merge). | Roster-asserted `author_id` (403 `forged_artifact_author`, 403 off-roster) |
 | `GET` | `/v1/rooms/persistent/{key}/snapshot` | Hydrate the room: entity, roster, one bounded transcript page, `last_seq`/`next_seq`/`has_more`, access projection, aliases and `closed`; a soft-closed room is served as an audit read. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/runs` | The room's recent agent work cards, oldest first, bounded. | Loopback trust only |
-| `POST` | `/v1/rooms/persistent/{key}/runs/{run_id}/permission` | The owner's in-room approve or deny for a run's pending tool permission (`{ permission_id, tool?, decision }`); anything but the run's current pending request is a 409. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf (`room_operator.rs` module doc) |
+| `POST` | `/v1/rooms/persistent/{key}/runs/{run_id}/permission` | The owner's in-room approve or deny for a run's pending tool permission (`{ permission_id, tool?, decision, by_person? }`); anything but the run's current pending request is a 409, and so is an allow without `by_person` for a call that needs a person. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf (`room_operator.rs` module doc) |
 | `GET` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Per-room agent overrides (instructions overlay, model); local only, never federated. | Loopback trust only |
 | `PUT` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Replace the per-room agent overrides; empty fields clear them. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Case-insensitive chat-message body search (`?q=&limit=`), newest first. | Loopback trust only |

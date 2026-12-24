@@ -127,6 +127,7 @@ async fn agent_turn(
         tool: "fs_write".into(),
         reason: "write /proj/out.txt".into(),
         args: serde_json::json!({ "path": "/proj/out.txt" }),
+        person_required: true,
     });
     env.session_id = Some(state.session_id);
     env.request_id = Some(state.turn_id);
@@ -193,10 +194,10 @@ async fn agent_turn(
 async fn decide(
     State(state): State<Arc<MockState>>,
     Path(_id): Path<String>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Json<Value> {
     if let Some(tx) = state.decision.lock().await.take() {
-        let _ = tx.send(true);
+        let _ = tx.send(body["decision"] == "allow" && body["by_person"] == true);
     }
     Json(serde_json::json!({ "ok": true }))
 }

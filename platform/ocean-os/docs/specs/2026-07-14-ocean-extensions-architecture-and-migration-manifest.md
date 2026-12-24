@@ -593,7 +593,7 @@ Candidate source boundaries that require fresh manifests at extraction time:
 | Herdr adapter | New work | `ocean-extensions/extensions/ocean-herdr` | Creation manifest and host-contract version |
 | Slack Socket Mode bridge | `risingtides-agents/assistants/bridge/` | `ocean-extensions/extensions/ocean-slack` | Exact-file parity extraction manifest |
 | Slack outbound transport | `risingtides-agents/couriers/transport/slack.py` | `ocean-slack` | Exact-file parity extraction manifest |
-| Slack base profile | `ocean-agents/assistants/_base/SLACK/` | To be decided by generic-vs-agent-specific audit | Profile ownership manifest |
+| Slack client text | `ocean-os/crates/ocean-core/src/clients/surface-slack.md` | Retain | None; the former base profile is gone |
 | Slack Canvas protocol | `ocean-os/crates/ocean-agent-sdk` plus runtime events | Retain initially | Separate protocol-generalization proposal only |
 | Plugin manifest/transport | `ocean-os/crates/ocean-plugin` | Retain | Harden in place; no cross-repo move |
 | Hook runner | `ocean-os/crates/ocean-hooks` | Retain | Lifecycle API design/change manifest |

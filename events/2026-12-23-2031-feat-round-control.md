@@ -1,0 +1,11 @@
+# Tell the model when its rounds run out, and keep advice out of the system prompt
+
+- worktree: feat/round-control
+- date: 2026-12-23
+- time: 20:31 UTC
+- agent: claude (Claude Code/claude-opus-5-6)
+- type: fix
+- area: ocean-os ocean-runtime agent loop; ocean-protocol; readers of saved sessions in ocean-agent, ocean-daemon, ocean-tui, grokbot and ocean-subagents
+- validation: from `platform/ocean-os`: `cargo test --locked -p ocean-core -p ocean-protocol -p ocean-runtime -p ocean-agent -p ocean-agent-sdk` (all pass); `cargo test --locked -p ocean-daemon -p ocean-tui` (2,719 pass; `agent_turn_max_turns` ran into its 30 second client limit on a very busy machine, does the same on main there, and passes on both with a longer limit); clippy with `-D warnings` on ocean-runtime; `cargo xtask docs-check`; `python3 -m unittest discover -s integrations/grokbot -p 'test_*.py'`; `python3 -B -m unittest plugins/ocean-subagents/test_ocean_subagents.py` (three migration tests also fail on main on this machine). Each part of the change was broken on purpose and a test caught it (20 of 20).
+
+The last round of a turn has no tools, and until now that round was the first place where the model could learn about the limit. The loop now says it twice while there is still time to finish: when 10 rounds with tools are left (or a quarter of the limit, if that is less) and when 3 are left. Turns of fewer than 12 rounds get no warning. The advice about repeated identical calls no longer changes the system prompt in the middle of a turn, which cost the provider's cache of the whole request. Both are runtime notes now: a user message with a fixed wrapper after the newest tool results, saved before its round starts, one message even when both are due. A note changes neither the system prompt nor a row that was already sent. It keeps its row and its index in the session, but titles, message counts, search, the sync snapshot, the turn list, the terminal client and the two Python clients do not show it or take it for a prompt. On local routes the note joins the tool result before it, because the chat templates of some local models refuse a user message there. The trim of a long history keeps the newest tool results when a note follows them.

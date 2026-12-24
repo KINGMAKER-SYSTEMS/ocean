@@ -22,7 +22,7 @@ LABEL = "dev.risingtides.ocean-daemon"
 UPDATE_LABEL = "dev.risingtides.ocean-daemon-update"
 
 MOCK = r"""
-import json, os, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ["OCEAN_INSTALL_FIXTURE_HOME"])
 state_path = root / "state.json"
 state = json.loads(state_path.read_text())
@@ -56,6 +56,11 @@ if name == "git":
         if command[-1] == "HEAD" and scenario == "changed_head" and state.get("built"):
             value = "3" * 40
         end(value=value)
+    if command[0] == "hash-object":
+        end(value=hashlib.sha1(pathlib.Path(command[-1]).read_bytes()).hexdigest())
+    if command[0] == "cat-file":
+        known = b"# older updater script\n", (pathlib.Path(args[1]) / "ops/update-ocean-daemon.sh").read_bytes()
+        end(command[-1] not in [hashlib.sha1(version).hexdigest() for version in known])
     end(98)
 elif name == "cargo":
     if scenario == "build_failure":
@@ -300,6 +305,16 @@ class InstallerFixture(unittest.TestCase):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(destination.stat().st_ino, inode)
+
+    def test_replaces_every_updater_version_the_repository_knows_but_no_local_change(self):
+        script = self.libexec / "update/update-ocean-daemon.sh"
+        script.parent.mkdir()
+        script.write_text("# changed by hand\n")
+        self.assert_restored(self.run_install(), 65)
+        self.assertEqual(script.read_text(), "# changed by hand\n")
+        script.write_text("# older updater script\n")
+        self.assertEqual(self.run_install().returncode, 0, self.last_output)
+        self.assertEqual(script.read_bytes(), (self.repo / "ops/update-ocean-daemon.sh").read_bytes())
 
     def test_failed_partial_publication_restores_files_and_prior_job(self):
         self.assert_restored(self.run_install("publication_failure"), 31)

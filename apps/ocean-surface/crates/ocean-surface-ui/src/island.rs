@@ -267,9 +267,9 @@ pub(crate) fn permission_action_state(
     pending
         .iter()
         .find(|item| item.permission_id == permission_id && item.session_id == session_id)
-        // The compact card only shows the tool and reason. Keep structural
-        // decisions on the full permission card with the replacement preview.
-        .filter(|item| item.tool != "ast_edit_apply")
+        // The compact card shows only the tool and the reason, so it leaves a
+        // call that needs a person to the full permission card.
+        .filter(|item| !item.person_required)
         .map(|item| item.deciding)
 }
 
@@ -649,7 +649,8 @@ mod tests {
             session_id: "session-a".into(),
             tool: "bash".into(),
             reason: "run check".into(),
-            args_summary: String::new(),
+            details: vec![],
+            person_required: false,
             deciding: false,
             request_id: Some("request-a".into()),
             actionable: true,
@@ -685,7 +686,7 @@ mod tests {
             ),
             None
         );
-        pending[0].tool = "ast_edit_apply".into();
+        pending[0].person_required = true;
         assert_eq!(
             permission_action_state(
                 Some("permission-a"),
@@ -695,7 +696,7 @@ mod tests {
                 &pending,
             ),
             None,
-            "structural edits require the full permission preview card"
+            "only the full permission card shows what the person allows"
         );
     }
 

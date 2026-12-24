@@ -26,6 +26,19 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   threaded replies.
 - Preserve serde compatibility unless the breaking change is intentional and documented.
 - Keep protocol types free of daemon/runtime implementation details.
+- `clients.rs` is the one table of client names. Every question about a
+  `client_type` (flag, harness profile, place in a list, whether a person types
+  or can answer, what the agent is told, which names may rename a chat) reads it;
+  add a field, never a second list. Flag and harness are part of saved chats' prompts, so changing
+  one costs their prompt cache. A name is self-declared and must never decide a
+  permission. Raise `VERSION` (`clients` in `/health`) when a sender has to know
+  that a new name is understood. Verify with
+  `cargo test --locked -p ocean-core clients::`.
+- `clients/*.md` are the texts of that table. Each states facts, in at most 150
+  words: who reads, on what screen, what it draws and which components can be
+  answered. Whether to ask, and which tool to use, is said by the base prompt and
+  the tools. Change a text together with the client it describes. The terminal's
+  list of components has a test in `ocean-tui`; the other lists are kept by hand.
 - Session synchronization uses a bounded `SessionSyncSnapshot` plus opaque
   boot-local `SessionEventFence`; it carries the persisted monotonic
   legacy-default-zero model `config_revision`, excludes raw messages, tool
@@ -38,6 +51,13 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.
+- `person_required` (`PermissionStatus`, `OceanEvent::PermissionRequest`,
+  `RoomRunPermission`) says that only a person who saw the call may allow it.
+  `PermissionDecisionRequest.by_person` is the client's word that one did; set it
+  only from a key press or a click. Both are additive and absent when false.
+- `permission.rs` decides what every screen shows of a waiting call: all fields,
+  nothing cut, hidden characters as codes, the agent's own reason last. The web
+  client includes the file by path, so it may use only serde and serde_json.
 - `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
   never has to read it. It has no number, code or secret.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks

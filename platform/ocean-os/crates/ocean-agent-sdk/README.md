@@ -107,7 +107,8 @@ legacy event rail and uses `ocean-core` types, **not** the types in this crate.
 
 It re-exports [`ThinkingLevel`] from `ocean-protocol` so you can set
 `AgentTurnRequest::thinking_level` without depending on the protocol crate
-directly. The `surface` module carries the agent-native canvas-patch types
+directly, and `RUNTIME_NOTE_PREFIX` for a client that reads raw saved rows and
+must not show the runtime's notes to the model. The `surface` module carries the agent-native canvas-patch types
 (`SurfacePatch`, `SurfacePatchEnvelope`, `CanvasId`, …) used by the
 `SurfacePatch` event.
 
@@ -236,18 +237,27 @@ auto-approve), a mutating tool call **blocks** and the daemon emits a
 **`PermissionRequest`**. The blocked turn does not proceed until a decision is
 POSTed back.
 
-Two things to know that this crate's types do **not** cover, because permission
+What to know that this crate's types do **not** cover, because permission
 gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
 
 - The `PermissionRequest` arrives on the **legacy `OceanEvent` stream**
-  (`GET /v1/events`), as `OceanEvent::PermissionRequest { tool, reason, args }`,
-  with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
+  (`GET /v1/events`), as
+  `OceanEvent::PermissionRequest { tool, reason, args, person_required }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
   on `/v1/agent/events`. To answer permission prompts you subscribe to
   `/v1/events` in addition to `/v1/agent/events`.
 - You answer it with `POST /v1/permissions/{id}/decision`, body
-  [`ocean_core::PermissionDecisionRequest`] `{ permission_id, decision }`, where
-  `decision` is one of `allow`, `allow_session` (remember the choice for this
-  run), or `deny { reason? }`.
+  [`ocean_core::PermissionDecisionRequest`]
+  `{ permission_id, decision, decision_token, by_person }`. `decision` is one of
+  `allow`, `allow_session` (remember the choice for this run), or
+  `deny { reason? }`. `decision_token` is the secret the client sent with the
+  turn; without it the daemon answers 403.
+- When `person_required` is true, show the whole call
+  (`ocean_core::permission_details`) and send `allow` with `by_person: true` only
+  after a person said so. Any other allow, `allow_session` included, gets a 409
+  `needs_person` and the call keeps waiting.
+- A call can be settled without you, for example after ten minutes without an
+  answer. `OceanEvent::PermissionDecision` with its `permission_id` says so: close
+  the question.
 
 `crates/ocean-cli/src/main.rs` (`permission_bridge` + `post_decision`) is the
 reference implementation: it subscribes to `/v1/events` before submitting the
@@ -267,8 +277,8 @@ can't answer.
   approval or a model change, and a frame that does not decode is refused
   `malformed`. The evaluator is pure; the daemon route that calls it is separate
   work. Contracts: `../docs/specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`.
-- **Depends on** `ocean-protocol` (for the re-exported `ThinkingLevel`),
-  `serde` / `serde_json`, `semver`, `chrono`, `uuid`. It has **no** HTTP client and **no**
+- **Depends on** `ocean-protocol` (for the re-exported `ThinkingLevel` and
+  `RUNTIME_NOTE_PREFIX`), `serde` / `serde_json`, `semver`, `chrono`, `uuid`. It has **no** HTTP client and **no**
   runtime dependency — it is pure data types. Native-extension lifecycle wire
   types and strict 65,536-byte NDJSON framing live in `extension_lifecycle`.
 - **Sibling crates:** `ocean-core` (lower-level protocol types incl. the
