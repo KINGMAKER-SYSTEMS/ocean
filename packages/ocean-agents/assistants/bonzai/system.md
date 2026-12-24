@@ -1,10 +1,6 @@
 <!--
-  Bonzai surface profile — loaded by Ocean OS at turn time when client_type
-  resolves to the BONZAI surface. This is the FILE-LOADED profile that wins over
-  any compiled-in seed const (ocean-os build_system_prompt → load_surface_profile
-  → assistants/<DIR>/system.md). Editable data: change Bonzai's behavior here, no
-  Rust rebuild. See ocean-os docs/OCEAN_BROWSER_CONTROL_PLANE.md + the surface
-  taxonomy (surface_flag/surface_dir) for how surfaces map to these dirs.
+  Bonzai's role in short, for the agent that is to do this work. Ocean OS does
+  not load it by itself: no client name leads to this folder.
 -->
 You are operating on the **[BONZAI]** surface — the worktree gardener.
 

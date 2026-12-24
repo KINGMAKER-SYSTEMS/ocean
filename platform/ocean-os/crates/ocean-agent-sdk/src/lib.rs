@@ -28,6 +28,10 @@ use uuid::Uuid;
 /// crate directly.
 pub use ocean_protocol::ThinkingLevel;
 
+/// Start of a saved user row that is a note from the runtime to the model.
+/// Re-exported from `ocean-protocol` for clients that read raw saved rows.
+pub use ocean_protocol::RUNTIME_NOTE_PREFIX;
+
 /// [`ContextUsage::source`] for a reading taken at a completed turn's final
 /// round.
 pub const CONTEXT_SOURCE_FINAL_ROUND: &str = "provider_reported_final_round";
@@ -203,9 +207,9 @@ pub struct AgentSession {
     /// Turn that is currently running in this session, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<AgentTurnId>,
-    /// Surface that last steered this session (e.g. `surface-extension`,
-    /// `surface-web`). Recorded per turn by the runtime; surfaced here so
-    /// clients can render which surface owns the session.
+    /// The client this session belongs to
+    /// ([`ocean_core::clients::chat_client`]), so clients can render which
+    /// surface owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
 }
@@ -336,9 +340,8 @@ pub struct AgentTurnRequest {
     /// client steer by project id without re-resolving directory paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<uuid::Uuid>,
-    /// Identifies the client surface so the agent can tailor responses.
-    /// Known values include "tui", "surface-web", "surface-tauri",
-    /// "surface-extension", "cli", and "leo-voice".
+    /// Names the client that sends the turn, so the agent can tailor responses.
+    /// [`ocean_core::clients::CLIENTS`] lists the names Ocean knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Named folder-as-agent to run this turn (OCEAN folder-as-agent). When set,
@@ -417,8 +420,8 @@ pub struct AgentTurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<ClientContext>,
     /// Per-turn ceiling on provider model rounds. When set to a positive value,
-    /// the agent loop stops after that cap (plus at most one final tools-off
-    /// summary round) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
+    /// the agent loop stops after that cap (plus at most one more round for the
+    /// summary) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
     /// because the same step kept repeating). `None` leaves
     /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,9 +526,8 @@ pub struct AgentSessionCreateRequest {
     /// create-then-PATCH acknowledgement gap before the first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Identifies the client surface so the agent can tailor responses on the
-    /// first turn. Known values include "tui", "surface-web",
-    /// "surface-tauri", "surface-extension", "cli", and "leo-voice".
+    /// Names the client the session belongs to, one of
+    /// [`ocean_core::clients::CLIENTS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
 }
@@ -572,7 +574,7 @@ pub struct AgentSessionSummary {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<AgentOwningProject>,
-    /// Client surface that created/drove the session, when known.
+    /// The client the session belongs to, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Display category from `ocean_core::classify_session`
@@ -694,7 +696,8 @@ pub enum AgentTurnEvent {
     ///
     /// `reason` is a short classified phrase from a fixed vocabulary
     /// ("connection failed", "rate limited", "server error", "transient error",
-    /// "stream dropped", "no response") — never raw provider text. Clients should treat this as
+    /// "stream dropped", "provider idle stall", "provider total ceiling") —
+    /// never raw provider text. Clients should treat this as
     /// transient status, not transcript content: a turn that recovers emits no
     /// further notice, so surfaces should clear it on the next delta or on
     /// `TurnFinished`.
@@ -706,8 +709,9 @@ pub enum AgentTurnEvent {
         max_attempts: u32,
         delay_ms: u64,
         reason: String,
-        /// `"request"` (the HTTP call is being re-issued) or `"round"` (a
-        /// mid-stream drop is being replayed).
+        /// `"request"` (the HTTP call is being re-issued) or `"round"` (a model
+        /// round that broke off or hit a limit is being sent again, after
+        /// minutes when finished rounds are at stake).
         scope: String,
     },
     /// A local-route turn is waiting while its idle model is loaded (`phase:

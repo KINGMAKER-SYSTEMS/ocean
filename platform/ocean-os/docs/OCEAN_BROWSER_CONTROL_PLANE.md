@@ -47,16 +47,15 @@ solved work.
 | Lazy single Chrome-for-Testing | ✓ | `crates/ocean-browser/src/launch.rs`; one handle = "one Chrome + its active page" — `lib.rs:19–20` |
 | Active page prefers the real tab | ✓ | `active_page()` skips `chrome-extension://` and devtools — `crates/ocean-browser/src/lib.rs:37–82` |
 | `CapabilityProvider` registry (ordered, first-claim-wins) | ✓ | `crates/ocean-runtime/src/capability.rs:65`; MCP rides the same path (`crates/ocean-mcp`) |
-| `client_type` plumbing end-to-end | ✓ | `AgentTurnRequest.client_type` (`crates/ocean-agent-sdk/src/lib.rs:200`) → daemon (`crates/ocean-daemon/src/main.rs:1757–1853`) → `build_system_prompt` (`crates/ocean-agent/src/lib.rs:452`) → `append_client_type` (`lib.rs:1981`) |
-| **Dedicated extension prompt** | ✓ | `append_client_type` (`crates/ocean-agent/src/lib.rs`) has a `Some("surface-extension") => extension_surface_prompt(prompt)` arm alongside current TUI, web, Tauri, CLI, voice, and generic-client handling (OCEAN-16). A `surface-extension` client type resolves to dedicated extension guidance, not the generic unknown-client message. |
+| `client_type` plumbing end-to-end | ✓ | `AgentTurnRequest.client_type` (`crates/ocean-agent-sdk/src/lib.rs:200`) → daemon (`crates/ocean-daemon/src/main.rs:1757–1853`) → the client's row in `ocean_core::clients` → the "Current client" section of the system prompt (`crates/ocean-agent/src/client_text.rs`) |
+| **Dedicated extension text** | ✓ | The `surface-extension` row has its own text, `crates/ocean-core/src/clients/surface-extension.md` (OCEAN-16). |
 
 **ocean-surface side (not verified from this doc's session — confirm against the `ocean-surface`
 repo before relying on these):** the surface reportedly computes `surface_client_type()` and
 emits `"surface-extension"` when running under `chrome-extension://`
 (`crates/ocean-surface-ui/src/daemon.rs`), and the MV3 `manifest.json` declares only
 `["sidePanel","storage"]` plus a host permission to `127.0.0.1:4780` — no `tabs`, `scripting`,
-or `debugger`. The daemon now specializes for that identity: the `surface-extension`
-arm in `append_client_type` is in place (Phase 1 done).
+or `debugger`. The daemon has a text of its own for that identity (Phase 1 done).
 
 ---
 
@@ -71,14 +70,11 @@ P1 identity ──> P2 active-tab ──> P3 ClientContext ──> P4 multi-tab 
 
 ### Phase 1 — Surface identity (DONE, OCEAN-16)
 
-The `client_type` string flows extension → daemon → system prompt, and the daemon now has a
-**dedicated `surface-extension` arm** in `append_client_type`
-(`crates/ocean-agent/src/lib.rs`, `Some("surface-extension") => extension_surface_prompt(prompt)`),
-alongside the existing `surface-web` and `surface-tauri` handling, with guidance that tells the agent:
+The `client_type` string flows extension → daemon → system prompt, and `surface-extension` has
+**a text of its own**, `crates/ocean-core/src/clients/surface-extension.md`, that tells the agent:
 
-- it is docked inside the user's Chrome (extension side panel), and
-- its `browser_*` tools drive a live browser tab (not a headless scratch instance the user
-  can't see).
+- the person reads it in a narrow side panel in Chrome, next to the page they are looking at, and
+- in which browser its `browser_*` tools work.
 
 This was the cheapest first move and the prerequisite for everything below making sense to the
 model. *(Shipped in OCEAN-16.)*

@@ -2,30 +2,26 @@
 
 ## Purpose
 
-Own provider-agnostic surface specialists and the composed house profiles loaded by Ocean OS.
+Own provider-agnostic named specialists.
 
 ## Ownership
 
-- `README.md` owns assistant and surface-profile orientation and composition workflow.
-- `_shared/` owns cross-surface identity shared by composed profiles.
-- `_base/` owns house profile sources.
-- Each named assistant directory owns its profile, protocol, harness, and local devlog.
+- `README.md` owns assistant orientation.
+- Each named assistant directory owns its instructions, protocol, harness, and local devlog.
 
 ## Local Contracts
 
-- Generated surface profiles are composed artifacts; follow `README.md` and do not hand-edit generated output.
-- Keep provider-specific transport and runtime authority outside assistant profiles.
+- What an agent is told about the client it runs in belongs to `ocean_core::clients` in Ocean OS, not here.
+- Keep provider-specific transport and runtime authority outside assistant packages.
 - Read the assistant's child `AGENTS.md` before editing its files.
 
 ## Work Guidance
 
-- Keep specialists narrow and surface-aware.
-- Validate composed profiles manually with `make -C packages/ocean-agents assistants-check`
-  from the monorepo root; routine CI and the historical nested configs do not run it.
+- Keep specialists narrow.
 
 ## Verification
 
-- Run the composition or narrow package check documented by the touched assistant.
+- Run the package check documented by the touched assistant.
 
 ## Child devlog Index
 

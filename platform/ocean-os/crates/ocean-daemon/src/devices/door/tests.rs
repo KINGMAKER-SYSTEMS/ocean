@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use async_trait::async_trait;
 use axum::{
     http::{HeaderValue, StatusCode},
@@ -94,6 +96,19 @@ impl Default for Door {
     }
 }
 
+/// A free port that no other test gets, also while its door is closed: the ports
+/// that the system hands out by itself are higher.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = std::process::id() as u16 % 100 * 100;
+    loop {
+        let port = 20_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// An Ocean whose door uses a free port and the fake `tailscale`.
 struct Ocean {
     state: AppState,
@@ -107,11 +122,10 @@ impl Ocean {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let (state, _) = daemon(&folder);
-        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut ocean = Self {
             state,
             tailnet: Arc::default(),
-            port: free.local_addr().unwrap().port(),
+            port: free_port(),
             folder,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
         };

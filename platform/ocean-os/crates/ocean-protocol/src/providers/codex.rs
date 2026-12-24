@@ -19,9 +19,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, refuses_request, states_nothing};
 use crate::providers::{effort_name, stable_session_id, thinking_level, Provider};
-use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
-};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
@@ -355,7 +353,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     let mut body = json!({
         "model": model.id,
         "input": input,
-        "tool_choice": "auto",
+        "tool_choice": context.tool_choice.as_str(),
         "store": false,
         "stream": true,
     });
@@ -908,40 +906,7 @@ impl Provider for CodexProvider {
                         account_id.as_deref(),
                         codex_oauth,
                     );
-                    let r = match req.json(&body).send().await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return if e.is_timeout() || e.is_connect() {
-                                Attempt::Retry {
-                                    error: Error::from(e),
-                                    retry_after: None,
-                                }
-                            } else {
-                                Attempt::Fatal(Error::from(e))
-                            }
-                        }
-                    };
-                    let status = r.status();
-                    if status.is_success() {
-                        return Attempt::Ok(r);
-                    }
-                    let retry_after = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_retry_after);
-                    let body = r.text().await.unwrap_or_default();
-                    let err = Error::ProviderError {
-                        status: status.as_u16(),
-                        body,
-                    };
-                    match classify_response(status.as_u16(), provider_error_body(&err)) {
-                        Some(_) => Attempt::Retry {
-                            error: err,
-                            retry_after,
-                        },
-                        None => Attempt::Fatal(err),
-                    }
+                    Attempt::from_send(req.json(&body).send().await).await
                 }
             },
         )
@@ -1370,7 +1335,7 @@ impl Provider for CodexProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{now_ms, ThinkingLevel, Tool, ToolResultMessage};
+    use crate::types::{now_ms, ThinkingLevel, Tool, ToolChoice, ToolResultMessage};
     #[test]
     fn codex_request_includes_client_version_header() {
         let built = apply_request_headers(
@@ -2015,6 +1980,28 @@ mod tests {
             body.get("max_output_tokens").is_none(),
             "Codex must omit max_output_tokens when no cap is set. Got: {body}"
         );
+    }
+
+    // The last round of a turn forbids tool calls but still sends the tools:
+    // they come first in what the provider caches.
+    #[test]
+    fn tool_choice_none_keeps_the_tools_in_the_body() {
+        let mut context = Context {
+            tools: vec![Tool {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            ..Context::default()
+        };
+        let mut allowed = build_body(&codex_model(), &context, &StreamOptions::default());
+        context.tool_choice = ToolChoice::None;
+        let forbidden = build_body(&codex_model(), &context, &StreamOptions::default());
+
+        assert_eq!(forbidden["tools"][0]["name"], "read");
+        assert_eq!(allowed["tool_choice"], "auto");
+        allowed["tool_choice"] = json!("none");
+        assert_eq!(forbidden, allowed, "nothing else may change");
     }
 
     // OCEAN-176 (Codex P2 on #111): `response.incomplete` with reason

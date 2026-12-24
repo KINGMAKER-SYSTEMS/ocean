@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{unterminated_stream_error, Provider};
 use crate::error::{Error, Result};
+use crate::failure::Failure;
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
-    AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model, StreamOptions,
-    ThinkingLevel, Tool, ToolChoice,
+    AssistantMessage, AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model,
+    StreamOptions, ThinkingLevel, Tool, ToolChoice,
 };
 
 pub const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
@@ -53,6 +54,8 @@ impl Default for HubProvider {
     }
 }
 
+/// One event of a reply. An `error` event that carries a [`HubRefusal`] is the
+/// error that the same refusal would be before the reply.
 fn parse_line(line: &[u8]) -> Result<Option<AssistantMessageEvent>> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() {
@@ -63,7 +66,17 @@ fn parse_line(line: &[u8]) -> Result<Option<AssistantMessageEvent>> {
             "hub event exceeded {MAX_EVENT_BYTES} bytes"
         )));
     }
-    serde_json::from_slice(line).map(Some).map_err(Error::from)
+    match serde_json::from_slice(line)? {
+        AssistantMessageEvent::Error {
+            error:
+                AssistantMessage {
+                    error_message: Some(body),
+                    ..
+                },
+            ..
+        } if HubRefusal::read(&body).is_some() => Err(Error::ProviderError { status: 502, body }),
+        event => Ok(Some(event)),
+    }
 }
 
 async fn error_body(
@@ -129,9 +142,18 @@ impl Provider for HubProvider {
         let status = response.status();
         if !status.is_success() {
             let body = error_body(response, options.cancel.as_ref()).await?;
-            return Err(Error::ProviderError {
+            let attempts = HubRefusal::read(&body).and_then(|refusal| refusal.attempts);
+            let error = Error::ProviderError {
                 status: status.as_u16(),
                 body,
+            };
+            return Err(match attempts {
+                Some(attempts) => Error::RetryExhausted {
+                    attempts,
+                    retry_after: None,
+                    source: Box::new(error),
+                },
+                None => error,
             });
         }
 
@@ -227,6 +249,44 @@ pub struct HubOptions {
     pub max_tokens: Option<u32>,
     pub reasoning: Option<ThinkingLevel>,
     pub session_id: Option<String>,
+    /// The most requests that the hub may send to the provider for this one.
+    pub max_attempts: Option<u32>,
+}
+
+const PROVIDER_ERROR: &str = "hub_provider_error";
+
+/// What the hub answers when the provider behind it refuses a request: what the
+/// refusal means, never the provider's own text or status. A bare 401 would look
+/// as if the hub had refused the operator key. Before the reply it is the body of
+/// a 502, inside a reply the `error_message` of the `error` event.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HubRefusal {
+    error: String,
+    provider: String,
+    pub(crate) failure: Failure,
+    /// How many requests the hub sent, when it gave up repeating them.
+    attempts: Option<u32>,
+}
+
+impl HubRefusal {
+    pub fn new(provider: &str, error: &Error) -> Self {
+        Self {
+            error: PROVIDER_ERROR.into(),
+            provider: provider.into(),
+            failure: error.failure(),
+            attempts: match error {
+                Error::RetryExhausted { attempts, .. } => Some(*attempts),
+                _ => None,
+            },
+        }
+    }
+
+    /// `None` for any other body, also that of a hub too old to say why.
+    pub(crate) fn read(body: &str) -> Option<Self> {
+        serde_json::from_str(body)
+            .ok()
+            .filter(|refusal: &Self| refusal.error == PROVIDER_ERROR)
+    }
 }
 
 impl HubStreamRequest {
@@ -259,6 +319,10 @@ impl HubStreamRequest {
                 max_tokens: options.max_tokens,
                 reasoning: options.reasoning,
                 session_id: options.session_id.clone(),
+                max_attempts: options
+                    .retry_config
+                    .as_ref()
+                    .map(|config| config.max_attempts),
             },
         }
     }
@@ -281,7 +345,7 @@ mod tests {
     use tokio::sync::{oneshot, Notify};
 
     use super::*;
-    use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason, Usage};
+    use crate::types::{StopReason, Usage};
 
     fn message() -> AssistantMessage {
         AssistantMessage {
@@ -418,6 +482,64 @@ mod tests {
         assert!(
             matches!(error, Error::ProviderError { status: 401, ref body } if body == "bad key")
         );
+    }
+
+    /// A refusal from the provider behind the hub means the same on this side,
+    /// and one that the hub has already repeated is not taken for a first try.
+    #[tokio::test]
+    async fn hub_refusal_keeps_the_meaning_of_the_providers() {
+        let refused = |status, body: &str| Error::ProviderError {
+            status,
+            body: body.into(),
+        };
+        let exhausted = |retry_after, status| Error::RetryExhausted {
+            attempts: 3,
+            retry_after,
+            source: Box::new(refused(status, "PROVIDER TEXT")),
+        };
+        for sent in [
+            refused(
+                429,
+                r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}"#,
+            ),
+            refused(402, "PROVIDER TEXT"),
+            refused(401, "PROVIDER TEXT"),
+            refused(400, "PROVIDER TEXT"),
+            exhausted(None, 503),
+            exhausted(Some(Duration::from_millis(41_500)), 429),
+            exhausted(Some(crate::retry::NEVER), 503),
+            Error::InvalidResponse("PROVIDER TEXT".into()),
+        ] {
+            let body = serde_json::to_vec(&HubRefusal::new("kimi", &sent)).unwrap();
+            let (base_url, _) = server(response("502 Bad Gateway", &body)).await;
+            let received = HubProvider::new()
+                .stream(&model(base_url), &Context::default(), &options())
+                .await
+                .err()
+                .expect("a refusal");
+            assert_eq!(received.failure(), sent.failure(), "{sent}");
+            assert_eq!(received.http_status(), Some(502), "{sent}");
+            assert_eq!(
+                matches!(received, Error::RetryExhausted { attempts: 3, .. }),
+                matches!(sent, Error::RetryExhausted { .. }),
+                "{sent}"
+            );
+            assert!(!received.to_string().contains("PROVIDER TEXT"), "{sent}");
+        }
+    }
+
+    /// Hosts and their hub are updated one after the other.
+    #[tokio::test]
+    async fn hub_refusal_without_a_reason_reads_by_its_status() {
+        let body = br#"{"error":"hub_provider_error","provider":"kimi"}"#;
+        let (base_url, _) = server(response("502 Bad Gateway", body)).await;
+        let error = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await
+            .err()
+            .expect("a refusal");
+        assert_eq!(error.failure().class, crate::FailureClass::Overloaded);
+        assert!(matches!(error, Error::ProviderError { status: 502, .. }));
     }
 
     #[tokio::test]

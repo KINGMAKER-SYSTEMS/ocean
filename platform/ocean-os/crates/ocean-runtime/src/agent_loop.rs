@@ -18,6 +18,7 @@ use tracing::{instrument, Instrument};
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
+use crate::round_retry::RoundRetry;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
     RetryScope, ToolSideEffect, WaitPhase,
@@ -528,6 +529,7 @@ fn latest_user_text(messages: &[Message]) -> String {
     messages
         .iter()
         .rev()
+        .filter(|message| !message.is_runtime_note())
         .find_map(|message| {
             let Message::User { content, .. } = message else {
                 return None;
@@ -771,6 +773,31 @@ pub async fn run_agent_with_history(
                 | "google-generative-ai"
         );
     let discovery = kimi_declarations || top_level_discovery;
+    // One system prompt for the whole turn: every message comes after it, so a
+    // change would cost the provider's cache of the conversation. A turn of one
+    // or two rounds has none left to use what a search finds, so it gets no hint.
+    let system_prompt = if discovery && config.max_turns >= 3 {
+        format!(
+            "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
+             find tools absent from this request. Use matches marked loaded starting in the \
+             next round.]",
+            config.system_prompt
+        )
+    } else {
+        config.system_prompt.clone()
+    };
+    // A hub passes the request on: what counts is the API behind it.
+    let wire_api = config
+        .stream_options
+        .hub_upstream_api
+        .as_deref()
+        .unwrap_or(&config.model.api);
+    // The routes that document that `tool_choice: "none"` keeps the cache. On the
+    // last round it stops a tool call before it is made. On Claude a changed value
+    // drops the cached messages, GLM knows only "auto", and Gemini reads it as a
+    // request without tools.
+    let can_forbid_calls =
+        kimi_declarations || matches!(wire_api, "codex-responses" | "openai-responses");
     let mut loaded_state = if kimi_declarations {
         let projected = context_history
             .has_projection()
@@ -811,11 +838,13 @@ pub async fn run_agent_with_history(
     let mut provider_overrides = ProviderOverrides::default();
 
     // The reserved synthesis round can be answered with yet another tool call
-    // (the transcript still shows tools being used). That call is refused, and
-    // the model gets exactly one more tools-off round to write its summary.
+    // (the tools are still listed). That call is refused, and the model gets
+    // exactly one more round to write its summary.
     let mut extra_synthesis_rounds: u32 = 0;
-    // Repeated identical tool rounds: note at NOTE_AFTER, then the tools-off
-    // synthesis round for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
+    let mut wrap_up_note = Some(WRAP_UP_NOTE);
+    let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
+    // Repeated identical tool rounds: a note, then the synthesis round for the
+    // rest of the turn (sticky) at SYNTHESIZE_AFTER.
     let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
     let mut forced_synthesis = false;
     // Once the guard trips, the turn gets the same budget as at the real step
@@ -867,50 +896,38 @@ pub async fn run_agent_with_history(
         // Reserve the final provider round after a tool result for synthesis, not
         // another tool call. Without this, a model that keeps choosing tools can
         // consume `max_turns` with `assistant(tool_use) -> tool_result` loops and
-        // return no user-visible reply. On the last round we hide tools and make
-        // the instruction explicit so the provider must answer from the results
-        // it already has.
-        let final_answer_round = (turn >= config.max_turns || forced_synthesis)
-            && matches!(
-                messages[..round_message_end].last(),
-                Some(Message::ToolResult(_))
-            );
-        let loop_note =
-            !final_answer_round && repeat_guard.count() >= crate::repeat_guard::NOTE_AFTER;
+        // return no user-visible reply. A note tells the model to answer from the
+        // results it already has, and a call it makes anyway is refused below.
+        let after_tools = matches!(
+            messages[..round_message_end].last(),
+            Some(Message::ToolResult(_))
+        );
+        let final_answer_round = after_tools && (turn >= config.max_turns || forced_synthesis);
+        // Advice for the model goes after the tool results as a row of its own,
+        // never into the system prompt or the tool list: those and every row
+        // already sent stay the same, so the provider's cache holds.
+        if after_tools {
+            let note = if final_answer_round {
+                wrap_up_note.take().unwrap_or_default().to_owned()
+            } else {
+                [
+                    repeat_guard.take_note().map(str::to_owned),
+                    step_warnings.take_note(config.max_turns - turn),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+            };
+            if !note.is_empty() {
+                messages.push(Message::runtime_note(&note));
+                emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
+            }
+        }
         // The synthesis round was reached by the repeat guard, not the step limit.
         let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
-        let system_prompt = if final_answer_round {
-            format!(
-                "{}\n\n[Ocean runtime: tool-call budget is exhausted. Do not call tools. \
-                 Reply to the user now in plain prose: summarize what you did and found, and \
-                 say what is left to do. Do not paste raw tool output.]",
-                config.system_prompt
-            )
-        } else if discovery && can_discover {
-            format!(
-                "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
-                 find tools absent from this request. Use matches marked loaded starting in the \
-                 next round.]",
-                config.system_prompt
-            )
-        } else if discovery {
-            format!(
-                "{}\n\n[Ocean runtime: use already offered tools. There is no round left to \
-                 activate additional tools through search_tools.]",
-                config.system_prompt
-            )
-        } else {
-            config.system_prompt.clone()
-        };
-        let system_prompt = if loop_note {
-            format!("{system_prompt}\n\n{}", crate::repeat_guard::LOOP_NOTE)
-        } else {
-            system_prompt
-        };
-        let mut round_tools = if final_answer_round {
-            Vec::new()
-        } else if kimi_declarations {
+        let mut round_tools = if kimi_declarations {
             vec![search_tool_def()]
         } else if top_level_discovery {
             std::iter::once(search_tool_def())
@@ -930,7 +947,7 @@ pub async fn run_agent_with_history(
         } else {
             tool_defs.clone()
         };
-        if checkpoint_tools && !final_answer_round {
+        if checkpoint_tools {
             round_tools.extend(context_checkpoint::definitions());
         }
         let projected = context_history.has_projection().then(|| {
@@ -963,9 +980,9 @@ pub async fn run_agent_with_history(
         // does not count, and a local server refuses a prompt past its window.
         let latest_operator_input = match &projected {
             Some(history) => history.latest_operator_input,
-            None => provider_history
-                .iter()
-                .rposition(|message| matches!(message, Message::User { .. })),
+            None => provider_history.iter().rposition(|message| {
+                matches!(message, Message::User { .. }) && !message.is_runtime_note()
+            }),
         };
         // A session goal inside the instruction does not count toward the
         // margin: it has a size limit of its own, and a long one must not cost
@@ -1001,9 +1018,8 @@ pub async fn run_agent_with_history(
         } else {
             Vec::new()
         };
-        // Final synthesis keeps historical declarations so Kimi can tokenize
-        // retained calls, but tool_choice none and an empty offered set make
-        // every new tool call non-executable.
+        // The last round sends the same tools and declarations as any other, but
+        // none of them can run.
         let offered_this_round: HashSet<String> =
             if final_answer_round {
                 HashSet::new()
@@ -1029,7 +1045,7 @@ pub async fn run_agent_with_history(
             messages: trimmed_messages,
             tools: round_tools,
             dynamic_tool_declarations,
-            tool_choice: if final_answer_round && kimi_declarations {
+            tool_choice: if final_answer_round && can_forbid_calls {
                 ocean_protocol::ToolChoice::None
             } else {
                 ocean_protocol::ToolChoice::Auto
@@ -1042,6 +1058,13 @@ pub async fn run_agent_with_history(
         }
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
+        }
+        if final_answer_round
+            && wire_api == "openai-completions"
+            && config.model.max_tokens > MAX_SUMMARY_TOKENS
+        {
+            let limit = options.max_tokens.unwrap_or(MAX_SUMMARY_TOKENS);
+            options.max_tokens = Some(limit.min(MAX_SUMMARY_TOKENS));
         }
         // Let the provider layer's request retries reach this turn's event
         // stream. Without this the only trace of a reconnect is a daemon log
@@ -1073,7 +1096,8 @@ pub async fn run_agent_with_history(
 
         let timeout_secs = config.turn_timeout_secs();
         let stall = ocean_protocol::http::StreamingTimeouts::from_env().stall;
-        let idle = if config.model.api == "native-cli" {
+        let native = config.model.api == "native-cli";
+        let idle = if native {
             stall.max(std::time::Duration::from_secs(NATIVE_QUIET_SECS))
         } else {
             stall
@@ -1084,7 +1108,7 @@ pub async fn run_agent_with_history(
             .provider
             .as_ref()
             .is_some_and(|provider| !provider.uses_http_transport())
-            || config.model.api == "native-cli";
+            || native;
         let local_base_url = options
             .base_url
             .clone()
@@ -1093,14 +1117,12 @@ pub async fn run_agent_with_history(
             &config.model.provider,
             &local_base_url,
         );
-        let mut interrupted_round_retried = false;
-        let mut attempt = 0;
+        let mut retry = RoundRetry::new(turn > 1 && !native, final_answer_round);
         loop {
-            attempt += 1;
             streamed_text.clear();
-            let mut attempt_emitted_delta = false;
-            let mut attempt_emitted_nonblank_delta = false;
-            let mut native_activity_observed = false;
+            let mut visible = false;
+            // Native tools can have effects while the reply is streaming.
+            let mut native_started = false;
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
@@ -1186,7 +1208,7 @@ pub async fn run_agent_with_history(
                             name,
                             arguments,
                         } => {
-                            native_activity_observed = true;
+                            native_started = true;
                             if native_activity.contains_key(&id) {
                                 continue;
                             }
@@ -1205,7 +1227,7 @@ pub async fn run_agent_with_history(
                             if native_activity.remove(&id).is_none() {
                                 continue;
                             }
-                            native_activity_observed = true;
+                            native_started = true;
                             emit(
                                 &events,
                                 AgentEvent::ToolExecutionEnd {
@@ -1248,8 +1270,8 @@ pub async fn run_agent_with_history(
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
-                            attempt_emitted_delta = true;
-                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
+                            native_started |= native;
+                            visible |= !delta.trim().is_empty();
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -1260,8 +1282,8 @@ pub async fn run_agent_with_history(
                             );
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                            attempt_emitted_delta = true;
-                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
+                            native_started |= native;
+                            visible |= !delta.trim().is_empty();
                             emit(
                                 &events,
                                 AgentEvent::ThinkingDelta {
@@ -1286,9 +1308,7 @@ pub async fn run_agent_with_history(
             .await
             {
                 Ok(result) => result,
-                Err(_elapsed) if config.model.api == "native-cli" => {
-                    Err(AgentError::NativeTimeout { secs: timeout_secs })
-                }
+                Err(_elapsed) if native => Err(AgentError::NativeTimeout { secs: timeout_secs }),
                 Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
             };
 
@@ -1309,38 +1329,9 @@ pub async fn run_agent_with_history(
             match result {
                 Ok(()) => break,
                 Err(e) => {
-                    let interruption = match &e {
-                        AgentError::IdleTimeout { .. } => Some("provider idle stall"),
-                        AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => {
-                            Some("provider total ceiling")
-                        }
-                        AgentError::Provider(
-                            ocean_protocol::Error::Http(_)
-                            | ocean_protocol::Error::StreamDropped(_),
-                        ) => Some("stream dropped"),
-                        _ => None,
-                    };
-                    // Ocean tools run only after Done. Native tools can have
-                    // effects while the reply is streaming, so never replay them.
-                    // A busy or silent local model goes to failover at once:
-                    // re-sending queues another copy behind the work already
-                    // on that server.
-                    let local_unavailable = matches!(
-                        &e,
-                        AgentError::Provider(error) if error.is_local_unavailable()
-                    );
-                    let retryable = attempt < MAX_ROUND_ATTEMPTS
-                        && !local_unavailable
-                        && !native_activity_observed
-                        && !interrupted_round_retried
-                        && if interruption.is_some() {
-                            config.model.api != "native-cli" || !attempt_emitted_delta
-                        } else {
-                            !attempt_emitted_nonblank_delta
-                                && (is_transient_stream_error(&e)
-                                    || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
-                        };
-                    if !retryable {
+                    let next = retry.after(&e, visible, native_started);
+                    let attempt = retry.attempt;
+                    let Some(next) = next else {
                         tracing::error!(
                             error = %log_text(&e),
                             kind = failure_kind(&e),
@@ -1350,43 +1341,38 @@ pub async fn run_agent_with_history(
                             "provider round failed"
                         );
                         return Err(e);
-                    }
-                    interrupted_round_retried |= interruption.is_some();
-                    // Exponential backoff (500ms, 1s, …), racing the cancel token
-                    // so a user halt during the wait still lands promptly.
-                    let delay =
-                        std::time::Duration::from_millis(ROUND_RETRY_BASE_MS << (attempt - 1));
+                    };
+                    let delay_ms = next.delay.as_millis() as u64;
                     tracing::warn!(
                         error = %log_text(&e),
                         kind = failure_kind(&e),
                         status = e.http_status(),
                         attempt,
                         final_answer_round,
-                        delay_ms = delay.as_millis() as u64,
+                        delay_ms,
                         "provider round failed; retrying"
                     );
-                    // Announce the replay so the operator knows why the
-                    // answer is delayed. Use a fixed reason to keep provider
-                    // error bodies out of client events.
+                    if next.single_request {
+                        options.send_once();
+                    }
+                    // Announce the wait so the operator knows why the answer
+                    // is delayed.
                     emit(
                         &events,
                         AgentEvent::ProviderRetrying {
                             session_id: sid.clone(),
                             attempt,
-                            max_attempts: if interruption.is_some() {
-                                attempt + 1
-                            } else {
-                                MAX_ROUND_ATTEMPTS
-                            },
-                            delay_ms: delay.as_millis() as u64,
-                            reason: interruption.unwrap_or("provider error").into(),
+                            max_attempts: next.max_attempts,
+                            delay_ms,
+                            reason: next.reason.into(),
                             scope: RetryScope::Round,
                         },
                     );
+                    // A user halt during the wait still lands promptly.
                     tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
-                        () = tokio::time::sleep(delay) => {}
+                        () = tokio::time::sleep(next.delay) => {}
                     }
                 }
             }
@@ -1541,7 +1527,7 @@ pub async fn run_agent_with_history(
             if final_answer_round {
                 // Never run a tool on the synthesis round, whatever the model
                 // asked for: answer the call so the transcript stays valid and
-                // grant one more tools-off round for the summary.
+                // grant one more round for the summary.
                 extra_synthesis_rounds = MAX_EXTRA_SYNTHESIS_ROUNDS;
                 gated.push(Gated::ReadyResult {
                     id,
@@ -2097,15 +2083,6 @@ pub async fn run_agent_with_history(
     })
 }
 
-/// Max attempts for one provider round (initial try + retries). Kept small:
-/// interrupted streams get at most one replay within this shared budget.
-/// The provider layer has its own request-level retry budget.
-const MAX_ROUND_ATTEMPTS: u32 = 3;
-/// First-step backoff between round retries, in milliseconds (doubles per
-/// attempt: 500ms, 1s).
-const ROUND_RETRY_BASE_MS: u64 = 500;
-
-/// Upstream availability statuses eligible for retry before a nonblank delta.
 /// Each round of a native CLI turn launches a fresh CLI process. The first
 /// launch is approved before dispatch (ocean-agent); every later one (a
 /// steering continuation) takes its own `native_cli` decision here, so one
@@ -2135,20 +2112,6 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
-    }
-}
-
-/// A rate limit or an overloaded provider. An exhausted request loop is final:
-/// it already sent the request as often as allowed.
-fn is_transient_stream_error(err: &AgentError) -> bool {
-    use ocean_protocol::{Error, FailureClass};
-    match err {
-        AgentError::Provider(Error::RetryExhausted { .. }) => false,
-        AgentError::Provider(error) => matches!(
-            error.failure().class,
-            FailureClass::RateLimited | FailureClass::Overloaded
-        ),
-        _ => false,
     }
 }
 
@@ -2493,9 +2456,23 @@ fn finalize_outcome(
     terminate
 }
 
-/// Extra tools-off rounds granted when the reserved synthesis round is answered
-/// with a tool call instead of text.
+/// The runtime note that opens the reserved synthesis round. It stays in the
+/// session, so it says that the next turn has its tools again.
+const WRAP_UP_NOTE: &str = "this turn's tool budget is used up. Do not call tools; calls will be \
+     refused. Reply to the user now in plain prose: what you did, what you found, what is left. \
+     Do not paste raw tool output. This applies to this turn only; tools work again after the \
+     user's next message.";
+
+/// Extra rounds granted when the reserved synthesis round is answered with a
+/// tool call instead of text.
 const MAX_EXTRA_SYNTHESIS_ROUNDS: u32 = 1;
+
+/// The most a chat-completions model may write on a synthesis round, reasoning
+/// included. Without a limit, one that repeats itself goes on to its own maximum.
+/// Only a model whose limit is known to be higher gets this one: the smaller
+/// numbers in the catalog are the room kept free for a reply (2,048 tokens on a
+/// local route), and reasoning alone can take more than that.
+const MAX_SUMMARY_TOKENS: u32 = 32_768;
 
 /// Result recorded for a tool call the model made on a synthesis round. The
 /// call is never executed.
@@ -3009,13 +2986,17 @@ fn trim_indices_to_context_window(
     // Walk newest → oldest, accumulating until we'd exceed the budget. Always
     // keep the last message even if it alone exceeds the budget (the provider
     // can reject an over-long single message, but dropping the live prompt is
-    // never correct).
+    // never correct). A runtime note is not that message: it comes with the
+    // tool results before it, which must not be dropped in its favor.
+    let last = messages
+        .iter()
+        .rposition(|message| !message.is_runtime_note())
+        .unwrap_or(messages.len() - 1);
     let mut used = 0usize;
     let mut keep_from = messages.len();
     for (idx, msg) in messages.iter().enumerate().rev() {
         let cost = cost(msg);
-        let is_last = idx == messages.len() - 1;
-        if !is_last && used + cost > budget {
+        if idx < last && used + cost > budget {
             break;
         }
         used += cost;
@@ -3023,7 +3004,7 @@ fn trim_indices_to_context_window(
     }
 
     // Drop leading orphan tool-results whose originating ToolCall was trimmed.
-    while keep_from < messages.len() && matches!(messages[keep_from], Message::ToolResult(_)) {
+    while keep_from <= last && matches!(messages[keep_from], Message::ToolResult(_)) {
         keep_from += 1;
     }
     // Never return empty: if dropping leading orphans ate everything, the last
@@ -3035,8 +3016,8 @@ fn trim_indices_to_context_window(
     // preferable to an invalid request. If no matching call exists anywhere
     // (never happens for histories the loop builds), the interior pairing pass
     // below will drop the orphan and we fall back to the last message.
-    if keep_from >= messages.len() {
-        keep_from = anchor_including_call_for_last(messages);
+    if keep_from > last {
+        keep_from = anchor_including_call_for_last(&messages[..=last]);
     }
 
     let suffix = &messages[keep_from..];
@@ -4737,6 +4718,15 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_note_is_not_the_latest_user_text() {
+        let messages = [
+            user("find the invoice tool"),
+            Message::runtime_note("3 more rounds."),
+        ];
+        assert_eq!(latest_user_text(&messages), "find the invoice tool");
+    }
+
+    #[test]
     fn trim_keeps_everything_when_it_fits() {
         let msgs = vec![user("a"), user("b"), user("c")];
         // Huge window: nothing trimmed.
@@ -5243,36 +5233,7 @@ mod tests {
             );
         }
         let (calls, _) = calls_until_failure("upstream overloaded").await;
-        assert_eq!(
-            calls, MAX_ROUND_ATTEMPTS as usize,
-            "a plain 503 still retries"
-        );
-    }
-
-    /// A stream retry is offered only for provider statuses that can clear
-    /// themselves — 429 and the 5xx server range — never for other client
-    /// errors, a status above 5xx, or a non-provider failure.
-    #[test]
-    fn transient_stream_errors_are_rate_limit_and_server_statuses() {
-        for status in [429, 500, 503, 599] {
-            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status,
-                body: "overloaded".into(),
-            });
-            assert!(is_transient_stream_error(&err), "status {status} retries");
-        }
-        for status in [400, 401, 404, 499, 600] {
-            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status,
-                body: "no retry".into(),
-            });
-            assert!(
-                !is_transient_stream_error(&err),
-                "status {status} does not retry"
-            );
-        }
-        let other = AgentError::Other("stream broke".into());
-        assert!(!is_transient_stream_error(&other));
+        assert_eq!(calls, 3, "a plain 503 still retries");
     }
 
     /// The footer lands where the model will read it: appended to the last

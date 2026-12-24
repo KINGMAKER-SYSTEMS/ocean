@@ -9,7 +9,6 @@
 //! server sends `data:` framed records.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -21,7 +20,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, stated_error};
 use crate::providers::{thinking_level, Provider};
-use crate::retry::{classify_response, parse_retry_after, with_retry_observed, Attempt};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
@@ -373,16 +372,6 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     body
 }
 
-fn failed_response<T>(status: u16, body: String, retry_after: Option<Duration>) -> Attempt<T> {
-    let retryable = classify_response(status, &body).is_some();
-    let error = Error::ProviderError { status, body };
-    if retryable {
-        Attempt::Retry { error, retry_after }
-    } else {
-        Attempt::Fatal(error)
-    }
-}
-
 pub struct GoogleProvider {
     client: reqwest::Client,
 }
@@ -449,33 +438,7 @@ impl Provider for GoogleProvider {
                     for (k, v) in extra_headers {
                         req = req.header(k, v);
                     }
-                    let r = match req.json(&body).send().await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return if e.is_timeout() || e.is_connect() {
-                                Attempt::Retry {
-                                    error: Error::from(e),
-                                    retry_after: None,
-                                }
-                            } else {
-                                Attempt::Fatal(Error::from(e))
-                            };
-                        }
-                    };
-                    let status = r.status();
-                    if status.is_success() {
-                        return Attempt::Ok(r);
-                    }
-                    let retry_after = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_retry_after);
-                    failed_response(
-                        status.as_u16(),
-                        r.text().await.unwrap_or_default(),
-                        retry_after,
-                    )
+                    Attempt::from_send(req.json(&body).send().await).await
                 }
             },
         )
@@ -738,6 +701,7 @@ mod tests {
     use crate::retry::{RetryConfig, RetryObserver};
     use crate::types::{now_ms, ThinkingLevel};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// Google's thinking guide lists the levels each model takes.
     #[test]
@@ -923,7 +887,7 @@ mod tests {
             let result = with_retry_observed::<(), _, _>(&cfg, None, Some(&observer), |_| {
                 attempts += 1;
                 let retry_after = Some(Duration::from_millis(5));
-                std::future::ready(failed_response(status, body.clone(), retry_after))
+                std::future::ready(Attempt::refused(status, retry_after, body.clone()))
             })
             .await;
 
@@ -939,6 +903,7 @@ mod tests {
                 let Error::RetryExhausted {
                     attempts: 2,
                     source,
+                    ..
                 } = error
                 else {
                     panic!("{label}: expected retry exhaustion");

@@ -18,9 +18,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_base_resp, in_stream_error, stated_error};
 use crate::providers::{effort_name, stable_session_id, Provider};
-use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
-};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model,
@@ -549,6 +547,10 @@ fn convert_messages(
     dynamic_declarations: &[crate::types::DynamicToolDeclaration],
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
+    let own_server = matches!(
+        model.provider.as_str(),
+        "mesh" | "ollama" | "llama-cpp" | "openai-compatible"
+    );
     let mut out: Vec<Value> = Vec::new();
     if let Some(sp) = system_prompt {
         out.push(json!({"role": "system", "content": sp}));
@@ -565,6 +567,19 @@ fn convert_messages(
         }
         match m {
             Message::User { content, .. } => {
+                // The chat templates of some open models (Gemma, Mistral Nemo)
+                // refuse a user message right after a tool result, and the
+                // server then fails the request. Any server that the operator
+                // chose can run one, so there a note joins the result.
+                let result = out
+                    .last_mut()
+                    .filter(|row| own_server && m.is_runtime_note() && row["role"] == "tool");
+                if let Some(result) = result {
+                    let output = result["content"].as_str().unwrap_or_default();
+                    let note: String = content.iter().filter_map(Content::as_text).collect();
+                    result["content"] = json!(format!("{output}\n\n{note}"));
+                    continue;
+                }
                 // If any image is present AND the model takes image parts, emit
                 // the content-array form so vision turns survive. Otherwise keep
                 // the text form: a text-only model rejects the image part with a
@@ -1763,53 +1778,23 @@ impl Provider for OpenAiProvider {
                     for (k, v) in extra_headers {
                         req = req.header(k, v);
                     }
-                    let r = match req.json(&body).send().await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // A local server that let the first-token window
-                            // pass without answering is busy or hung, not a
-                            // network blip: re-sending would queue a second copy
-                            // behind the first and wait the whole window again.
-                            // Fail once (an availability error, so the turn can
-                            // still fail over to another route).
-                            return if e.is_timeout() && local_route {
-                                Attempt::Fatal(Error::ProviderError {
-                                    status: 503,
-                                    body: format!(
-                                        "{}{model_id} sent nothing within the first-token window",
-                                        crate::error::LOCAL_UNAVAILABLE
-                                    ),
-                                })
-                            } else if e.is_timeout() || e.is_connect() {
-                                Attempt::Retry {
-                                    error: Error::from(e),
-                                    retry_after: None,
-                                }
-                            } else {
-                                Attempt::Fatal(Error::from(e))
-                            };
+                    match req.json(&body).send().await {
+                        // A local server that let the first-token window
+                        // pass without answering is busy or hung, not a
+                        // network blip: re-sending would queue a second copy
+                        // behind the first and wait the whole window again.
+                        // Fail once (an availability error, so the turn can
+                        // still fail over to another route).
+                        Err(e) if e.is_timeout() && local_route => {
+                            Attempt::Fatal(Error::ProviderError {
+                                status: 503,
+                                body: format!(
+                                    "{}{model_id} sent nothing within the first-token window",
+                                    crate::error::LOCAL_UNAVAILABLE
+                                ),
+                            })
                         }
-                    };
-                    let status = r.status();
-                    if status.is_success() {
-                        return Attempt::Ok(r);
-                    }
-                    let retry_after = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_retry_after);
-                    let body = r.text().await.unwrap_or_default();
-                    let err = Error::ProviderError {
-                        status: status.as_u16(),
-                        body,
-                    };
-                    match classify_response(status.as_u16(), provider_error_body(&err)) {
-                        Some(_) => Attempt::Retry {
-                            error: err,
-                            retry_after,
-                        },
-                        None => Attempt::Fatal(err),
+                        sent => Attempt::from_send(sent).await,
                     }
                 }
             },
@@ -4330,6 +4315,72 @@ mod tests {
                 assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
             }
         }
+    }
+
+    #[test]
+    fn a_runtime_note_joins_the_tool_result_unless_the_provider_is_known() {
+        let sent_after_a_tool_result = |provider: &str, base_url: &str, row: Message| {
+            let model = Model::openai_compat(provider, "m", base_url, 32_768, 2_048);
+            let call = Content::ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            };
+            let context = Context {
+                messages: vec![
+                    Message::user_text("go"),
+                    assistant_row(provider, "m", vec![call]),
+                    Message::ToolResult(crate::ToolResultMessage {
+                        tool_call_id: "call_1".into(),
+                        tool_name: "read".into(),
+                        content: vec![Content::text("output")],
+                        is_error: false,
+                        timestamp: 0,
+                    }),
+                    row,
+                ],
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            body["messages"].as_array().unwrap()[2..]
+                .iter()
+                .map(|row| (row["role"].clone(), row["content"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let note = || Message::runtime_note("3 more rounds.");
+        let local = "http://localhost/v1";
+        for (provider, base_url) in [
+            ("ollama", local),
+            ("llama-cpp", local),
+            ("mesh", local),
+            ("openai-compatible", local),
+            ("openai-compatible", "https://models.example/v1"),
+        ] {
+            assert_eq!(
+                sent_after_a_tool_result(provider, base_url, note()),
+                [(
+                    json!("tool"),
+                    json!("output\n\n[Ocean runtime: 3 more rounds.]")
+                )],
+                "{provider} at {base_url}"
+            );
+        }
+        assert_eq!(
+            sent_after_a_tool_result("deepseek", "https://api.deepseek.com/v1", note()),
+            [
+                (json!("tool"), json!("output")),
+                (json!("user"), json!("[Ocean runtime: 3 more rounds.]"))
+            ]
+        );
+        assert_eq!(
+            sent_after_a_tool_result("ollama", local, Message::user_text("stop")),
+            [
+                (json!("tool"), json!("output")),
+                (json!("user"), json!("stop"))
+            ],
+            "what a person sent stays a message of its own"
+        );
     }
 
     #[test]
