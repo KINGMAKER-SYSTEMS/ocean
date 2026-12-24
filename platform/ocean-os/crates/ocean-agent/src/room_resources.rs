@@ -356,24 +356,21 @@ pub fn confine(canonical_root: &Path, relative: &str) -> Result<PathBuf, Confine
     if resolved != canonical_root && !resolved.starts_with(canonical_root) {
         return Err(ConfineRefusal::Escapes);
     }
+    // Where `/handoff` writes for a folder on the way, which can be a link.
+    let handovers = joined
+        .ancestors()
+        .chain(resolved.ancestors())
+        .filter_map(|folder| {
+            ocean_context::store::default_dir(folder)
+                .canonicalize()
+                .ok()
+        })
+        .find(|handovers| resolved.starts_with(handovers));
     // An owner who contributes the handovers themselves means to share them.
-    if holds_handovers(&resolved) && !holds_handovers(canonical_root) {
+    if handovers.is_some_and(|handovers| !canonical_root.starts_with(handovers)) {
         return Err(ConfineRefusal::Handover);
     }
     Ok(resolved)
-}
-
-/// Whether `path` is a folder where `/handoff` writes, or lies in one. A file
-/// system can take names in another case for the same.
-fn holds_handovers(path: &Path) -> bool {
-    let folder = ocean_context::store::default_dir(Path::new(""));
-    let folder: Vec<_> = folder.iter().collect();
-    let parts: Vec<_> = path.iter().collect();
-    parts.windows(folder.len()).any(|part| {
-        part.iter()
-            .zip(&folder)
-            .all(|(part, name)| part.eq_ignore_ascii_case(name))
-    })
 }
 
 type IoFailure = (&'static str, Option<String>);
@@ -1099,15 +1096,30 @@ mod tests {
             assert_eq!(confine(&root, path), refused, "{path}");
         }
         assert_eq!(confine(&root.join("project/.ocean"), "handoffs"), refused);
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&handovers, root.join("notes")).unwrap();
-            assert_eq!(confine(&root, "notes/a.handoff.md"), refused);
-        }
-        assert!(holds_handovers(Path::new("/work/.Ocean/Handoffs/a.md")));
-
         assert!(confine(&root, "project/.ocean/AGENTS.md").is_ok());
         assert!(confine(&handovers, "a.handoff.md").is_ok());
+        #[cfg(target_os = "macos")]
+        assert_eq!(confine(&root, "project/.Ocean/HANDOFFS"), refused);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&handovers, root.join("notes")).unwrap();
+            assert_eq!(confine(&root, "notes/a.handoff.md"), refused);
+
+            // `.ocean` is a link itself, here to a folder of the project and
+            // there to one beside it.
+            for (project, real) in [("here", "here/config/ocean"), ("there", "shared")] {
+                std::fs::create_dir_all(root.join(project)).unwrap();
+                let real = root.join(real);
+                std::fs::create_dir_all(real.join("handoffs")).unwrap();
+                std::fs::write(real.join("handoffs/b.md"), "private words").unwrap();
+                symlink(&real, root.join(project).join(".ocean")).unwrap();
+                let path = format!("{project}/.ocean/handoffs/b.md");
+                assert_eq!(confine(&root, &path), refused, "{path}");
+            }
+            assert_eq!(confine(&root, "here/config/ocean/handoffs/b.md"), refused);
+        }
     }
 
     #[test]

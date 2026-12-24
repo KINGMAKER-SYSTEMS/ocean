@@ -1,4 +1,4 @@
-//! Alone in its file, because it kills every command of its process.
+//! Alone in its file, because no command starts in its process afterwards.
 #![cfg(unix)]
 
 use std::{path::Path, time::Duration};
@@ -25,31 +25,53 @@ fn runs(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-#[tokio::test]
-async fn only_what_a_turn_waits_for_is_killed() {
+/// Turns go on while the process ends, each with one command after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_ends_takes_its_commands_along_and_starts_no_more() {
     let folder = tempfile::tempdir().unwrap();
-    let run = |id: &'static str, command: &'static str| {
+    let run = |command: String| {
         let tool = BashTool::for_cwd(folder.path().to_owned());
-        async move { tool.execute(id, json!({ "command": command })).await }
+        async move { tool.execute("", json!({ "command": command })).await }
     };
-    run("server", "sleep 60 > /dev/null 2>&1 & echo $! > server")
+    run("sleep 60 > /dev/null 2>&1 & echo $! > server".into())
         .await
         .unwrap();
-    let waiting = tokio::spawn(run(
-        "waiting",
-        "(sleep 60; touch late) & echo $! > child; echo $$ > shell; wait; touch late",
-    ));
+    let mut turns = Vec::new();
+    for turn in 0..6 {
+        let first = run(format!(
+            "(sleep 60; touch late) & echo $! > child-{turn}; echo $$ > shell-{turn}; wait; touch late"
+        ));
+        let second = run("touch late; sleep 60".into());
+        turns.push(tokio::spawn(async move { (first.await, second.await) }));
+    }
+    // These start commands all the time, also at the moment of the kill.
+    for turn in 0..6 {
+        let quick = BashTool::for_cwd(folder.path().to_owned());
+        turns.push(tokio::spawn(async move {
+            loop {
+                let command = json!({ "command": format!("echo $$ > quick-{turn}; sleep 0.01") });
+                let _ = quick.execute("", command).await;
+            }
+        }));
+    }
+    let mut waited_for = Vec::new();
+    for turn in 0..6 {
+        for name in ["shell", "child"] {
+            waited_for.push(pid_in(&folder.path().join(format!("{name}-{turn}"))).await);
+        }
+        pid_in(&folder.path().join(format!("quick-{turn}"))).await;
+    }
     let server = pid_in(&folder.path().join("server")).await;
-    let shell = pid_in(&folder.path().join("shell")).await;
-    let child = pid_in(&folder.path().join("child")).await;
 
     kill_running_commands();
 
-    // The tool sees the end of its command, which also reaps the shell.
-    let ended = tokio::time::timeout(Duration::from_secs(20), waiting).await;
-    ended.expect("the command has ended").unwrap().unwrap();
-    assert!(!runs(shell) && !runs(child));
+    let quick = |turn| std::fs::read(folder.path().join(format!("quick-{turn}"))).unwrap();
+    let last: Vec<_> = (0..6).map(quick).collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(last, (0..6).map(quick).collect::<Vec<_>>());
     assert!(!folder.path().join("late").exists());
+    assert!(turns.iter().all(|turn| !turn.is_finished()));
+    assert!(waited_for.into_iter().all(|pid| !runs(pid)));
     assert!(runs(server), "what runs in the background goes on");
     // SAFETY: the test has started this process.
     unsafe { libc::kill(server, libc::SIGKILL) };

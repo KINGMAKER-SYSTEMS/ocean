@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::future::maybe_done;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
@@ -261,19 +261,23 @@ struct ProcessTreeGuard {
     leader: Option<i32>,
 }
 
-/// The leaders of the commands that turns wait for at this moment.
+/// The leaders of the commands that turns wait for at this moment. `None` once
+/// [`kill_running_commands`] was called.
 #[cfg(unix)]
-static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static RUNNING: Mutex<Option<Vec<i32>>> = Mutex::new(Some(Vec::new()));
 
 /// Kill every command that a turn waits for. This is for a daemon that is about
 /// to end without dropping its turns: the next one takes them for interrupted,
 /// and a command must not go on beside a second try. What a command has left in
 /// the background goes on.
+///
+/// The process has to end right after this. No command starts any more, and the
+/// call of a killed one never returns, or its turn would do the next thing.
 pub fn kill_running_commands() {
     #[cfg(unix)]
     {
-        let running = std::mem::take(&mut *lock(&RUNNING));
-        for leader in running {
+        let running = lock(&RUNNING).take();
+        for leader in running.into_iter().flatten() {
             drop(ProcessTreeGuard {
                 leader: Some(leader),
             });
@@ -281,24 +285,43 @@ pub fn kill_running_commands() {
     }
 }
 
+/// Never returns once [`kill_running_commands`] was called.
+async fn stay_if_the_process_ends() {
+    #[cfg(unix)]
+    if lock(&RUNNING).is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
 impl ProcessTreeGuard {
-    fn new(pid: Option<u32>) -> Self {
+    /// Start `command` in a session of its own. Dropping the child kills it, and
+    /// dropping the guard kills all of the command.
+    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        command.kill_on_drop(true);
         #[cfg(not(unix))]
-        let _ = pid;
+        return Ok((command.spawn()?, Self {}));
         #[cfg(unix)]
-        let leader = pid.and_then(|pid| i32::try_from(pid).ok());
-        #[cfg(unix)]
-        lock(&RUNNING).extend(leader);
-        Self {
-            #[cfg(unix)]
-            leader,
+        {
+            lead_session(command);
+            // Held until the command is on the list, or `kill_running_commands`
+            // would miss one that starts at the same moment.
+            let mut running = lock(&RUNNING);
+            let Some(running) = running.as_mut() else {
+                return Err(std::io::Error::other("the daemon is ending"));
+            };
+            let child = command.spawn()?;
+            let leader = child.id().and_then(|pid| i32::try_from(pid).ok());
+            running.extend(leader);
+            Ok((child, Self { leader }))
         }
     }
 
     fn disarm(&mut self) {
         #[cfg(unix)]
         if let Some(leader) = self.leader.take() {
-            lock(&RUNNING).retain(|running| *running != leader);
+            if let Some(running) = lock(&RUNNING).as_mut() {
+                running.retain(|running| *running != leader);
+            }
         }
     }
 
@@ -821,6 +844,7 @@ impl AgentTool for BashTool {
             None => None,
         };
         let result = self.run(launch.as_ref(), &args).await;
+        stay_if_the_process_ends().await;
         match launch {
             Some(launch) => launch.finish(result),
             None => result,
@@ -993,14 +1017,10 @@ async fn resolve_login_path_probe(
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
-    #[cfg(unix)]
-    lead_session(&mut command);
-    command.kill_on_drop(true);
 
-    let Ok(mut child) = command.spawn() else {
+    let Ok((mut child, mut process_tree)) = ProcessTreeGuard::start(&mut command) else {
         return Ok(None);
     };
-    let mut process_tree = ProcessTreeGuard::new(child.id());
     let Some(stdout) = child.stdout.take() else {
         return Ok(None);
     };
@@ -1118,16 +1138,12 @@ impl BashTool {
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
-        #[cfg(unix)]
-        lead_session(&mut command);
-        // The child dies with its handle. Without this, a timed-out command —
-        // or one whose turn is CANCELLED (the loop drops in-flight tool futures
-        // on cancel) — kept running as an orphan forever: `sleep 600` outliving
-        // the turn, a hung server surviving the session.
-        command.kill_on_drop(true);
-
-        let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
-        let mut process_tree = ProcessTreeGuard::new(child.id());
+        // The command dies with its handles. Without this, a timed-out one — or
+        // one whose turn is CANCELLED (the loop drops in-flight tool futures on
+        // cancel) — kept running as an orphan forever: `sleep 600` outliving the
+        // turn, a hung server surviving the session.
+        let (mut child, mut process_tree) =
+            ProcessTreeGuard::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
         if let Some(launch) = launch {
             launch.started(child.id());
         }
@@ -1469,8 +1485,7 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_a_shell_is_noticed_at_its_limit() {
         let mut command = Command::new("cat");
-        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
-        let mut tree = ProcessTreeGuard::new(child.id());
+        let (mut child, mut tree) = ProcessTreeGuard::start(command.stdin(Stdio::piped())).unwrap();
         let busy = async {
             drop(child.stdin.take());
             while !tree.leader_has_ended() {

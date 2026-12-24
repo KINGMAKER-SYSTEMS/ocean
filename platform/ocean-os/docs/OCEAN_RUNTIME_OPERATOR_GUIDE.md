@@ -693,10 +693,11 @@ daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 unwind, and then exits, so a stuck turn can't hang shutdown. `TurnEnd` hooks that
 still run then get up to 5s while the daemon closes its plugins and browsers.
 
-A second signal ends the daemon at once with code 75, and so does a shutdown that
-takes too long all the same. It first kills the shell commands that its turns wait
-for, so that none of them goes on beside a second try. What a command had left
-running in the background stays.
+A second signal while the daemon waits for its turns ends it at once with code 75,
+and so does a stage 2 that takes too long all the same. The daemon first kills the
+shell commands that its turns wait for, so that none of them goes on beside a
+second try. What a command had left running in the background stays, and so does the
+program of a hook that has not ended yet.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 

@@ -119,10 +119,8 @@ pub(crate) async fn run(
         ended
     };
     let Ok((status, _)) = ended else {
-        // The program first, or it goes on without what it had started. Once it
-        // is reaped, too, the group can become empty.
-        child.kill().await.context("stop timed-out hook")?;
         drop(group);
+        child.kill().await.context("stop timed-out hook")?;
         anyhow::bail!("timed out after {}s", limit.as_secs());
     };
     if !limited {
@@ -157,9 +155,15 @@ impl Drop for Group {
         let _ = self.0; // `kill_on_drop` ends the program alone.
         #[cfg(unix)]
         if let Some(group) = self.0.and_then(|id| i32::try_from(id).ok()) {
-            // Again until the group is gone, because macOS misses a process that
-            // starts at the same moment. This blocks for 0.1 seconds at most.
-            for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
+            // macOS misses a process that starts at the same moment, so this goes on
+            // there until the group is gone, for 0.1 seconds at most. It does not
+            // count what has ended already. Linux does, but misses nothing.
+            let pauses: &[u64] = if cfg!(target_os = "macos") {
+                &[0, 1, 2, 4, 8, 16, 32, 64]
+            } else {
+                &[0]
+            };
+            for &pause in pauses {
                 std::thread::sleep(Duration::from_millis(pause));
                 // SAFETY: kill only takes numbers. The group is the one that
                 // `process_group(0)` made for our child.
