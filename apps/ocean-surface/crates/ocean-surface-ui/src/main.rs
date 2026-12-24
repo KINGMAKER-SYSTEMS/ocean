@@ -30,6 +30,7 @@ mod markdown_stream;
 mod model;
 mod model_control;
 mod observatory;
+mod older;
 mod palette;
 /// The daemon's own list of what a call would do, so every screen shows the same.
 #[path = "../../../../../platform/ocean-os/crates/ocean-core/src/permission.rs"]

@@ -1,25 +1,32 @@
 //! Plugin-agnostic runtime hooks for Ocean.
 //!
 //! This crate owns the low-level hook primitive: run configured subprocesses at
-//! lifecycle events, pass a stable JSON payload on stdin, and interpret JSON stdout
-//! as a decision. It is deliberately independent from any one plugin or MCP server.
-//! Stitchpad, memory systems, audit loggers, notification bridges, and future Ocean
-//! plugins should all be able to adapt to this same contract.
+//! lifecycle events and pass a stable JSON payload on stdin. A `Stop` hook can
+//! answer with a decision; [`turn`] hooks are only told. It is deliberately
+//! independent from any one plugin or MCP server: Stitchpad, memory systems,
+//! audit loggers and notification bridges all adapt to this same contract.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
-
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    time,
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
 };
 
-/// Default timeout for one hook command, matching the common local-agent hook
-/// default used by adjacent runtimes.
-pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 15;
+use anyhow::{ensure, Context};
+use ocean_core::SessionKind;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+mod process;
+pub mod turn;
+
+use turn::{Outcome, Waiting};
+
+/// Default timeout for one hook command, the same as Claude Code's.
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+/// The most a hook of a newer event than `Stop` may ask for.
+const MAX_HOOK_TIMEOUT_SECS: u64 = 600;
+/// The `version` of every payload. New fields do not change it.
+pub const PAYLOAD_VERSION: u32 = 1;
 
 /// A lifecycle event that hooks can subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -28,12 +35,21 @@ pub enum HookEvent {
     /// released back to the operator. A blocking decision can hold the foreground
     /// flow until the runtime re-enters.
     Stop,
+    /// Fired after a turn is saved and released, however it ended.
+    TurnEnd,
+    /// Fired when a running turn needs a person.
+    Notification,
 }
 
 impl HookEvent {
+    /// The names `[[hooks.<event>]]` accepts.
+    pub const ALL: [Self; 3] = [HookEvent::Stop, HookEvent::TurnEnd, HookEvent::Notification];
+
     pub fn as_str(self) -> &'static str {
         match self {
             HookEvent::Stop => "Stop",
+            HookEvent::TurnEnd => "TurnEnd",
+            HookEvent::Notification => "Notification",
         }
     }
 }
@@ -43,20 +59,19 @@ impl HookEvent {
 pub struct HooksConfig {
     #[serde(default, rename = "Stop")]
     pub stop: Vec<HookCommand>,
+    #[serde(default, rename = "TurnEnd")]
+    pub turn_end: Vec<HookCommand>,
+    #[serde(default, rename = "Notification")]
+    pub notification: Vec<HookCommand>,
 }
 
 impl HooksConfig {
     pub fn commands_for(&self, event: HookEvent) -> &[HookCommand] {
         match event {
             HookEvent::Stop => &self.stop,
+            HookEvent::TurnEnd => &self.turn_end,
+            HookEvent::Notification => &self.notification,
         }
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        for hook in &self.stop {
-            hook.validate(HookEvent::Stop)?;
-        }
-        Ok(())
     }
 
     pub fn count_for(&self, event: HookEvent) -> usize {
@@ -67,28 +82,115 @@ impl HooksConfig {
 /// One subprocess hook command.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HookCommand {
-    /// Executable or script path to run.
+    /// What `ocean hooks` calls the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// An absolute or `~/` path, or the name of a program on the `PATH`.
     pub command: String,
     /// Arguments passed to `command`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Per-command timeout in seconds.
-    #[serde(default = "default_hook_timeout_secs")]
+    /// The outcomes or notification types to run for. Empty means all.
+    #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<String>,
+    /// The kinds of chat to run for. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<SessionKind>,
+    /// Run only when the turn has lasted at least this long. An interrupted turn
+    /// always counts as long enough, because its real length is unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_secs: u64,
+    /// Names of variables to pass on besides the basic environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// Per-command timeout in seconds, at most 600 except for `Stop`.
+    #[serde(
+        default = "default_hook_timeout_secs",
+        skip_serializing_if = "is_default_timeout"
+    )]
     pub timeout_secs: u64,
     /// Disabled entries stay in config but are skipped.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub enabled: bool,
 }
 
 impl HookCommand {
-    pub fn validate(&self, event: HookEvent) -> anyhow::Result<()> {
-        if self.command.trim().is_empty() {
-            anyhow::bail!(
-                "invalid [[hooks.{}]]: command cannot be empty",
-                event.as_str()
-            );
+    /// Every setting of an entry. `on_failure` is the reader's.
+    pub const SETTINGS: [&'static str; 10] = [
+        "name",
+        "command",
+        "args",
+        "match",
+        "kinds",
+        "min_secs",
+        "env",
+        "timeout_secs",
+        "enabled",
+        "on_failure",
+    ];
+
+    /// `command` for every event it is configured for, without arguments.
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            name: None,
+            command: command.into(),
+            args: Vec::new(),
+            matches: Vec::new(),
+            kinds: Vec::new(),
+            min_secs: 0,
+            env: Vec::new(),
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
         }
+    }
+
+    pub fn validate(&self, event: HookEvent) -> anyhow::Result<()> {
+        ensure!(
+            !self.command.trim().is_empty(),
+            "`command` must not be empty"
+        );
+        self.program()?;
+        let subjects: Vec<_> = match event {
+            HookEvent::Stop => {
+                ensure!(
+                    self.matches.is_empty()
+                        && self.kinds.is_empty()
+                        && self.min_secs == 0
+                        && self.env.is_empty(),
+                    "`match`, `kinds`, `min_secs` and `env` are not for `Stop`"
+                );
+                return Ok(());
+            }
+            HookEvent::TurnEnd => Outcome::ALL.map(Outcome::as_str).into(),
+            HookEvent::Notification => Waiting::ALL.map(Waiting::as_str).into(),
+        };
+        ensure!(
+            self.matches
+                .iter()
+                .all(|name| subjects.contains(&name.as_str())),
+            "unknown name in `match`, expected one of `{}`",
+            subjects.join("`, `")
+        );
+        ensure!(
+            (1..=MAX_HOOK_TIMEOUT_SECS).contains(&self.timeout_secs),
+            "`timeout_secs` must be from 1 to {MAX_HOOK_TIMEOUT_SECS}"
+        );
         Ok(())
+    }
+
+    /// The file to start. A path that depends on the working directory could
+    /// start a file of the project.
+    fn program(&self) -> anyhow::Result<PathBuf> {
+        if let Some(rest) = self.command.strip_prefix("~/") {
+            let home = ["HOME", "USERPROFILE"].iter().find_map(std::env::var_os);
+            return Ok(Path::new(&home.context("there is no home folder for `~/`")?).join(rest));
+        }
+        let path = Path::new(&self.command);
+        ensure!(
+            path.is_absolute() || path.file_name() == Some(path.as_os_str()),
+            "`command` must be an absolute path, a ~/ path or the name of a program"
+        );
+        Ok(path.to_owned())
     }
 }
 
@@ -98,6 +200,14 @@ fn default_hook_timeout_secs() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_default_timeout(secs: &u64) -> bool {
+    *secs == DEFAULT_HOOK_TIMEOUT_SECS
+}
+
+fn is_zero(secs: &u64) -> bool {
+    *secs == 0
 }
 
 /// Runtime context supplied to every hook.
@@ -121,9 +231,10 @@ impl HookContext {
     }
 }
 
-/// JSON payload written to hook stdin.
+/// JSON payload written to the stdin of a `Stop` hook.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HookPayload {
+    pub version: u32,
     pub hook_event_name: String,
     pub cwd: String,
     pub session_id: String,
@@ -137,6 +248,7 @@ pub struct HookPayload {
 impl HookPayload {
     pub fn new(event: HookEvent, context: &HookContext, stop_hook_active: bool) -> Self {
         Self {
+            version: PAYLOAD_VERSION,
             hook_event_name: event.as_str().to_string(),
             cwd: context.cwd.clone(),
             session_id: context.session_id.clone(),
@@ -205,68 +317,7 @@ async fn run_one_hook(
     stop_hook_active: bool,
 ) -> anyhow::Result<HookOutcome> {
     let payload = HookPayload::new(event, context, stop_hook_active);
-    let stdin = serde_json::to_vec(&payload).context("serialize hook payload")?;
-
-    let mut child = Command::new(&hook.command)
-        .args(&hook.args)
-        .current_dir(Path::new(&context.cwd))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("spawn hook `{}`", hook.command))?;
-
-    let timeout = Duration::from_secs(hook.timeout_secs.max(1));
-    let mut child_stdin = child.stdin.take();
-    let mut child_stdout = child.stdout.take().expect("hook stdout is piped");
-    let mut child_stderr = child.stderr.take().expect("hook stderr is piped");
-    // Borrow the child so timeout cancellation leaves it available for explicit
-    // kill and reap. Drain output while writing stdin to avoid pipe deadlocks.
-    let run = async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let write_stdin = async move {
-            if let Some(mut child_stdin) = child_stdin.take() {
-                child_stdin.write_all(&stdin).await?;
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        let ((), status, _, _) = tokio::try_join!(
-            write_stdin,
-            child.wait(),
-            child_stdout.read_to_end(&mut stdout),
-            child_stderr.read_to_end(&mut stderr),
-        )?;
-        Ok::<_, std::io::Error>(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    let output = match time::timeout(timeout, run).await {
-        Ok(out) => out.context("communicate with hook")?,
-        Err(_) => {
-            child.start_kill().context("kill timed-out hook")?;
-            child.wait().await.context("reap timed-out hook")?;
-            anyhow::bail!("timed out after {}s", timeout.as_secs());
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!(
-            "exited with status {}{}",
-            output.status,
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(": {stderr}")
-            }
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = process::run(hook, event, &context.cwd, &payload).await?;
     if stdout.is_empty() {
         return Ok(HookOutcome::Continue);
     }
@@ -290,6 +341,8 @@ async fn run_one_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::{process::Command, time};
 
     #[test]
     fn default_hook_timeout_secs_returns_the_shared_constant() {
@@ -309,11 +362,11 @@ mod tests {
             hooks: HooksConfig,
         }
 
-        const ALL_EVENTS: &[HookEvent] = &[HookEvent::Stop];
-
-        for &event in ALL_EVENTS {
+        for event in HookEvent::ALL {
             let expected_key = match event {
                 HookEvent::Stop => "Stop",
+                HookEvent::TurnEnd => "TurnEnd",
+                HookEvent::Notification => "Notification",
             };
             assert_eq!(event.as_str(), expected_key);
             assert_eq!(
@@ -349,19 +402,17 @@ mod tests {
         }
 
         let first = HookCommand {
-            command: "node".into(),
             args: vec!["first.mjs".into()],
-            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-            enabled: true,
+            ..HookCommand::new("node")
         };
         let disabled = HookCommand {
-            command: "python3".into(),
-            args: vec![],
             timeout_secs: 5,
             enabled: false,
+            ..HookCommand::new("python3")
         };
         let config = HooksConfig {
             stop: vec![first.clone(), disabled.clone()],
+            ..HooksConfig::default()
         };
         assert_eq!(config.count_for(HookEvent::Stop), 2);
         assert_eq!(config.commands_for(HookEvent::Stop), &[first, disabled]);
@@ -376,60 +427,83 @@ mod tests {
     }
 
     #[test]
-    fn validates_good_config_and_rejects_empty_command_with_event_name() {
-        assert!(HooksConfig::default().validate().is_ok());
-
-        let good_hook = HookCommand {
-            command: "node".into(),
-            args: vec![],
-            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-            enabled: true,
+    fn a_hook_names_a_program_and_never_a_file_of_the_project() {
+        let error = |command: &str| {
+            let hook = HookCommand::new(command);
+            hook.validate(HookEvent::Stop).unwrap_err().to_string()
         };
-        assert!(good_hook.validate(HookEvent::Stop).is_ok());
-
-        let valid = HooksConfig {
-            stop: vec![good_hook.clone()],
-        };
-        assert!(valid.validate().is_ok());
-
-        let invalid_whitespace = HooksConfig {
-            stop: vec![HookCommand {
-                command: "  \t\n ".into(),
-                args: vec![],
-                timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-                enabled: true,
-            }],
-        };
-        let error = invalid_whitespace.validate().unwrap_err().to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
-
-        let invalid_later_entry = HooksConfig {
-            stop: vec![
-                good_hook,
-                HookCommand {
-                    command: "   ".into(),
-                    args: vec!["--flag".into()],
-                    timeout_secs: 5,
-                    enabled: false,
-                },
-            ],
-        };
-        let error = invalid_later_entry.validate().unwrap_err().to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
-
-        let error = HookCommand {
-            command: "".into(),
-            args: vec![],
-            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
-            enabled: true,
+        for blank in ["", "  \t\n "] {
+            assert!(error(blank).contains("`command` must not be empty"));
         }
-        .validate(HookEvent::Stop)
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("[[hooks.Stop]]"), "{error}");
-        assert!(error.contains("command cannot be empty"), "{error}");
+        for relative in ["./tell", "bin/tell", "../tell", "..", "~other/tell"] {
+            assert!(error(relative).contains("absolute path"), "{relative}");
+        }
+        let absolute = std::env::temp_dir().join("tell");
+        for good in ["node", "~/bin/tell", absolute.to_str().unwrap()] {
+            for event in HookEvent::ALL {
+                HookCommand::new(good).validate(event).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_that_could_never_match_is_refused() {
+        let matching = |name: &str| HookCommand {
+            matches: vec![name.into()],
+            ..HookCommand::new("node")
+        };
+        for (event, good, bad) in [
+            (HookEvent::TurnEnd, "max_turns", "silent"),
+            (HookEvent::Notification, "silent", "max_turns"),
+        ] {
+            matching(good).validate(event).unwrap();
+            let error = matching(bad).validate(event).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{good}`")), "{error}");
+        }
+        for hook in [
+            matching("completed"),
+            HookCommand {
+                kinds: vec![SessionKind::Chat],
+                ..HookCommand::new("node")
+            },
+            HookCommand {
+                min_secs: 1,
+                ..HookCommand::new("node")
+            },
+            HookCommand {
+                env: vec!["TOKEN".into()],
+                ..HookCommand::new("node")
+            },
+        ] {
+            assert!(hook.validate(HookEvent::Stop).is_err(), "{hook:?}");
+        }
+    }
+
+    #[test]
+    fn every_setting_of_an_entry_is_known() {
+        let entry = serde_json::to_value(HookCommand {
+            name: Some("a".into()),
+            args: vec!["a".into()],
+            matches: vec!["completed".into()],
+            kinds: vec![SessionKind::Chat],
+            min_secs: 1,
+            env: vec!["A".into()],
+            timeout_secs: 5,
+            enabled: false,
+            ..HookCommand::new("a")
+        })
+        .unwrap();
+        let mut written: Vec<_> = entry.as_object().unwrap().keys().collect();
+        let mut known: Vec<_> = HookCommand::SETTINGS
+            .into_iter()
+            .filter(|name| *name != "on_failure")
+            .collect();
+        written.sort();
+        known.sort();
+        assert_eq!(written, known);
+
+        let plain = serde_json::to_value(HookCommand::new("a")).unwrap();
+        assert_eq!(plain, serde_json::json!({"command": "a"}));
     }
 
     #[test]
@@ -539,6 +613,7 @@ esac
                 .collect(),
             timeout_secs: 5,
             enabled,
+            ..HookCommand::new("")
         };
         let config = HooksConfig {
             stop: vec![
@@ -564,6 +639,7 @@ esac
                     true,
                 ),
             ],
+            ..HooksConfig::default()
         };
         let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_phase0");
         context
@@ -603,6 +679,7 @@ esac
         assert_eq!(
             observed_payload,
             HookPayload {
+                version: 1,
                 hook_event_name: "Stop".to_string(),
                 cwd: dir.path().to_string_lossy().into_owned(),
                 session_id: "ses_phase0".to_string(),
@@ -640,11 +717,11 @@ esac
         make_executable(&fixture);
         let config = HooksConfig {
             stop: vec![HookCommand {
-                command: fixture.to_string_lossy().into_owned(),
                 args: vec![pid_file.to_string_lossy().into_owned()],
                 timeout_secs: 1,
-                enabled: true,
+                ..HookCommand::new(fixture.to_string_lossy())
             }],
+            ..HooksConfig::default()
         };
         let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_timeout");
         if block_stdin {
@@ -677,16 +754,34 @@ esac
         );
     }
 
+    /// Such as a test suite that decides whether the turn may end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_hook_gets_all_the_time_it_asks_for() {
+        let hook = HookCommand {
+            args: vec!["60".into()],
+            timeout_secs: 1800,
+            ..HookCommand::new("sleep")
+        };
+        hook.validate(HookEvent::Stop).unwrap();
+        let config = HooksConfig {
+            stop: vec![hook],
+            ..HooksConfig::default()
+        };
+        let context = HookContext::new("/", "ses_long");
+        let result = run_hooks(&config, HookEvent::Stop, &context, false).await;
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("timed out after 1800s"));
+    }
+
     #[tokio::test]
     async fn hook_failures_are_warnings_not_errors() {
         let dir = tempfile::tempdir().unwrap();
         let config = HooksConfig {
-            stop: vec![HookCommand {
-                command: dir.path().join("missing").to_string_lossy().to_string(),
-                args: vec![],
-                timeout_secs: 1,
-                enabled: true,
-            }],
+            stop: vec![HookCommand::new(
+                dir.path().join("missing").to_string_lossy(),
+            )],
+            ..HooksConfig::default()
         };
 
         let result = run_hooks(

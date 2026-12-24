@@ -809,7 +809,7 @@ proxy or the Tauri native request; browser code never holds the key).
 | POST `/v1/rooms/persistent` | none | New room dialog |
 | PATCH `{key}` | none | name, trigger switches, default folder |
 | POST `{key}/close` | actor | Settings, Close room |
-| GET `{key}/snapshot?before_seq` / `?after_seq` (+ `aliases`, S0) | none | room open at the tail, load older via `prev_seq` |
+| GET `{key}?tail` (+ `aliases`, S0), then `{key}/transcript?before_seq` | none | room open at the tail, load older via `prev_seq` |
 | GET `{key}/events` (SSE `room_access` / `room_read_cursor` / `room_message`) | none | the one room tail |
 | GET / PATCH `{key}/read-cursor` | none | unread divider, mark as read |
 | POST `{key}/messages` | actor | composer, thread reply |

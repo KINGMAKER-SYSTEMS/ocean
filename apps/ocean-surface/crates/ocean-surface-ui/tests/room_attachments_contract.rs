@@ -229,11 +229,11 @@ fn the_attachments_state_and_file_input_live_at_workspace_scope() {
         .find("<AttachmentInput rooms=rooms state=attachments />")
         .expect("the hidden file input is mounted by RoomsWorkspace");
     let closure_at = workspace
-        .find("let open = rooms.open_room.get();")
-        .expect("the center-rail open_room closure");
+        .find("match center_head.get() {")
+        .expect("the center-rail header closure");
     assert!(
         input_at < closure_at,
-        "the file input must be mounted OUTSIDE the open_room closure: a roster write \
+        "the file input must be mounted OUTSIDE the header closure: a rename or a folder change \
          rebuilds that closure and would unmount the input a picker is about to report to"
     );
     // The admission Effect retires the list, its ticket and any upload in

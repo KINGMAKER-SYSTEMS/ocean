@@ -210,6 +210,10 @@ pub(super) enum TranscriptPassAction {
     Hold,
 }
 
+/// `newest` is the newest row that shows, and `prev_newest` the one the last
+/// measured pass left behind. Rows read back in front of the loaded ones move
+/// neither, so they never raise the jump affordance.
+///
 /// `measured` is whether the transcript element exists *and* reports a real
 /// viewport; an unmeasured pass holds so the fill state stays intact for the
 /// first pass that can actually measure.
@@ -219,21 +223,21 @@ pub(super) enum TranscriptPassAction {
 /// re-measured here: a tall or batched append can push the post-render bottom
 /// past the 120px threshold under a reader who was pinned a moment earlier.
 pub(super) fn transcript_pass_action(
-    len: usize,
-    prev_len: usize,
+    newest: Option<u64>,
+    prev_newest: Option<u64>,
     measured: bool,
     follow_pinned: bool,
 ) -> TranscriptPassAction {
-    if len == 0 {
+    if newest.is_none() {
         return TranscriptPassAction::Reset;
     }
     if !measured {
         return TranscriptPassAction::Hold;
     }
-    if prev_len == 0 || follow_pinned {
+    if prev_newest.is_none() || follow_pinned {
         return TranscriptPassAction::PinAndQueue;
     }
-    if len > prev_len {
+    if newest > prev_newest {
         return TranscriptPassAction::RaiseJump;
     }
     TranscriptPassAction::Hold
@@ -411,38 +415,38 @@ mod tests {
     fn transcript_pass_action_covers_append_reset_and_unchanged_reruns() {
         // Room switch / generation reset.
         assert_eq!(
-            transcript_pass_action(0, 5, true, true),
+            transcript_pass_action(None, Some(5), true, true),
             TranscriptPassAction::Reset
         );
         // First fill, regardless of the measured scroll position.
         assert_eq!(
-            transcript_pass_action(5, 0, true, false),
+            transcript_pass_action(Some(5), None, true, false),
             TranscriptPassAction::PinAndQueue
         );
         // Access arrives after the fill, reader still at the bottom: requeue.
         assert_eq!(
-            transcript_pass_action(5, 5, true, true),
+            transcript_pass_action(Some(5), Some(5), true, true),
             TranscriptPassAction::PinAndQueue
         );
         // Access arrives after the fill, reader scrolled up: hold.
         assert_eq!(
-            transcript_pass_action(5, 5, true, false),
+            transcript_pass_action(Some(5), Some(5), true, false),
             TranscriptPassAction::Hold
         );
         // Append below a scrolled-up reader keeps the jump affordance.
         assert_eq!(
-            transcript_pass_action(6, 5, true, false),
+            transcript_pass_action(Some(6), Some(5), true, false),
             TranscriptPassAction::RaiseJump
         );
         // Append while at the bottom pins and queues.
         assert_eq!(
-            transcript_pass_action(6, 5, true, true),
+            transcript_pass_action(Some(6), Some(5), true, true),
             TranscriptPassAction::PinAndQueue
         );
         // No transcript element yet: hold, so the first-fill state survives
         // for the pass that can actually measure.
         assert_eq!(
-            transcript_pass_action(5, 0, false, true),
+            transcript_pass_action(Some(5), None, false, true),
             TranscriptPassAction::Hold
         );
     }
@@ -457,12 +461,12 @@ mod tests {
         assert!(transcript_is_near_bottom(1_000, 500, 500, 120));
         assert!(!transcript_is_near_bottom(1_500, 500, 500, 120));
         assert_eq!(
-            transcript_pass_action(6, 5, true, true),
+            transcript_pass_action(Some(6), Some(5), true, true),
             TranscriptPassAction::PinAndQueue,
             "the reader was pinned before the 500px append changed scroll_height",
         );
         assert_eq!(
-            transcript_pass_action(6, 5, true, false),
+            transcript_pass_action(Some(6), Some(5), true, false),
             TranscriptPassAction::RaiseJump,
             "a reader already scrolled up must never be yanked",
         );
@@ -475,47 +479,47 @@ mod tests {
     fn a_scrolled_reader_is_never_yanked_and_return_to_latest_re_pins() {
         // Open: the first fill pins regardless of captured intent.
         assert_eq!(
-            transcript_pass_action(3, 0, true, false),
+            transcript_pass_action(Some(3), None, true, false),
             TranscriptPassAction::PinAndQueue
         );
         // Pinned reader: an append follows.
         assert_eq!(
-            transcript_pass_action(4, 3, true, true),
+            transcript_pass_action(Some(4), Some(3), true, true),
             TranscriptPassAction::PinAndQueue
         );
         // The reader scrolls up (scroll event captures `false`). Every
         // further append raises the jump; none pins.
-        for (len, prev) in [(5, 4), (6, 5), (9, 6)] {
+        for (newest, prev) in [(5, 4), (6, 5), (9, 6)] {
             assert_eq!(
-                transcript_pass_action(len, prev, true, false),
+                transcript_pass_action(Some(newest), Some(prev), true, false),
                 TranscriptPassAction::RaiseJump,
-                "append {prev} -> {len} below a scrolled reader must not pin",
+                "append {prev} -> {newest} below a scrolled reader must not pin",
             );
         }
         // A non-append re-run while scrolled up does nothing.
         assert_eq!(
-            transcript_pass_action(9, 9, true, false),
+            transcript_pass_action(Some(9), Some(9), true, false),
             TranscriptPassAction::Hold
         );
         // Return to latest (jump press or scroll to bottom captures `true`):
         // the next append follows again.
         assert_eq!(
-            transcript_pass_action(10, 9, true, true),
+            transcript_pass_action(Some(10), Some(9), true, true),
             TranscriptPassAction::PinAndQueue
         );
     }
 
     #[test]
     fn routine_audit_append_does_not_raise_jump_but_read_cursor_keeps_full_sequence() {
-        use crate::room_messages::conversation_len;
+        use crate::room_messages::newest_conversation_seq;
         use crate::rooms::RoomMessageKind;
         let mut transcript = vec![test_msg(4, "hello", None)];
-        let previous = conversation_len(&transcript);
+        let previous = newest_conversation_seq(&transcript);
         let mut audit = test_msg(5, "[room agent output audit] kobe", None);
         audit.kind = RoomMessageKind::System;
         transcript.push(audit);
         assert_eq!(
-            transcript_pass_action(conversation_len(&transcript), previous, true, false),
+            transcript_pass_action(newest_conversation_seq(&transcript), previous, true, false),
             TranscriptPassAction::Hold
         );
         assert_eq!(
@@ -524,8 +528,22 @@ mod tests {
         );
         transcript.push(test_msg(6, "[room agent output audit] kobe", None));
         assert_eq!(
-            transcript_pass_action(conversation_len(&transcript), previous, true, false),
+            transcript_pass_action(newest_conversation_seq(&transcript), previous, true, false),
             TranscriptPassAction::RaiseJump
+        );
+    }
+
+    /// Reading back puts rows in front of the loaded ones. That is no news to a
+    /// scrolled-up reader, however many rows it is.
+    #[test]
+    fn rows_read_back_in_front_never_raise_the_jump() {
+        use crate::room_messages::newest_conversation_seq;
+        let mut transcript = vec![test_msg(8, "newer", None), test_msg(9, "newest", None)];
+        let previous = newest_conversation_seq(&transcript);
+        transcript.splice(0..0, (0..8).map(|seq| test_msg(seq, "older", None)));
+        assert_eq!(
+            transcript_pass_action(newest_conversation_seq(&transcript), previous, true, false),
+            TranscriptPassAction::Hold
         );
     }
 
@@ -543,7 +561,7 @@ mod tests {
         // Fill: `Live` access with no confirmed sequence yet.
         let mut live = test_access(RoomAccessState::Live);
         assert_eq!(
-            transcript_pass_action(transcript.len(), 0, true, near_bottom),
+            transcript_pass_action(Some(7), None, true, near_bottom),
             TranscriptPassAction::PinAndQueue
         );
         assert_eq!(
@@ -562,7 +580,7 @@ mod tests {
         // The confirmed global sequence arrives; the transcript did not change.
         live.last_confirmed_global_sequence = Some(44);
         assert_eq!(
-            transcript_pass_action(transcript.len(), transcript.len(), true, near_bottom),
+            transcript_pass_action(Some(7), Some(7), true, near_bottom),
             TranscriptPassAction::PinAndQueue
         );
         assert_eq!(
@@ -585,7 +603,7 @@ mod tests {
 
         // Same arrival while the reader is scrolled up marks nothing.
         assert_eq!(
-            transcript_pass_action(transcript.len(), transcript.len(), true, false),
+            transcript_pass_action(Some(7), Some(7), true, false),
             TranscriptPassAction::Hold
         );
     }
@@ -1003,15 +1021,11 @@ mod tests {
 
     #[test]
     fn first_unread_ignores_thread_replies() {
-        let roots = super::super::threads::partition_thread_messages(
-            &[
-                test_msg(1, "root", None),
-                test_msg(2, "reply", Some(1)),
-                test_msg(3, "next root", None),
-            ],
-            1,
-        )
-        .roots;
+        let roots = super::super::threads::timeline_roots(&[
+            test_msg(1, "root", None),
+            test_msg(2, "reply", Some(1)),
+            test_msg(3, "next root", None),
+        ]);
         assert_eq!(
             first_unread_root_seq(&roots, Some(1), Some(&test_access(RoomAccessState::Local))),
             Some(3)

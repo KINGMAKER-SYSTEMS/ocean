@@ -7,7 +7,8 @@
 //!
 //!   GET    /v1/rooms/persistent                       → list rooms
 //!   POST   /v1/rooms/persistent                       → create a room
-//!   GET    /v1/rooms/persistent/{key}                 → room + transcript
+//!   GET    /v1/rooms/persistent/{key}                 → room + newest messages
+//!   GET    /v1/rooms/persistent/{key}/transcript      → older messages, or a thread
 //!   POST   /v1/rooms/persistent/{key}/participants    → join
 //!   DELETE /v1/rooms/persistent/{key}/participants/{id}→ leave
 //!   POST   /v1/rooms/persistent/{key}/messages        → post a message
@@ -21,9 +22,10 @@
 //!
 //! Live updates: the daemon's room-scoped SSE (TASK-10, `GET
 //! /v1/rooms/persistent/{key}/events`) streams every transcript row as a
-//! `room_message` frame with `id:=seq`. The surface hydrates once, then tails
-//! live with sequence resume (`?after_seq=` on each newly constructed browser
-//! connection) — no poll, no global-stream workaround (TASK-11).
+//! `room_message` frame with `id:=seq`. The surface opens a room at its newest
+//! messages, then tails live with sequence resume (`?after_seq=` on each newly
+//! constructed browser connection) — no poll, no global-stream workaround
+//! (TASK-11). Older messages are read back a page at a time on demand.
 //!
 //! The whole module is self-contained — it carries its own request layer rather
 //! than threading rooms state through the `Daemon` handle — so it never touches
@@ -39,6 +41,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
+use crate::older::{BeforeInsert, OlderRows};
 use crate::permission::PermissionDetail;
 
 /// SSE tail connection state for the live indicator.
@@ -453,27 +456,24 @@ struct RoomGetResponse {
     ok: bool,
     #[serde(default)]
     room: Option<Room>,
+    /// The newest rows of the room, ascending.
     #[serde(default)]
     transcript: Vec<RoomMessage>,
-    /// Whether rows exist beyond `transcript` (OCEAN-249): the open serves the
-    /// OLDEST rows capped at the daemon's `MAX_TRANSCRIPT_LIMIT`, and `true`
-    /// means the room is longer than that page. Defaults to `false` for a
-    /// daemon that predates the field, which then hydrated the whole room.
+    /// Where older rows end: the `before_seq` of the page before `transcript`.
+    /// `None` when it begins with the room's first row, and from an older
+    /// daemon, which answers with the oldest rows and leaves the rest to the tail.
     #[serde(default)]
-    has_more: bool,
-    /// The daemon's forward cursor (`after_seq` of the next page) when
-    /// `has_more`; by contract the last returned row's `seq`.
-    #[serde(default)]
-    next_seq: Option<u64>,
+    prev_seq: Option<u64>,
     /// Required on every successful room open, including local rooms.
     access: RoomAccessProjection,
     #[serde(default)]
     error: Option<String>,
 }
 
-/// One forward page of `GET /v1/rooms/persistent/{key}/transcript?after_seq=`:
-/// rows strictly after the cursor, ascending, bounded, with the same
-/// `has_more` / `next_seq` pair the open response carries.
+/// One page of `GET /v1/rooms/persistent/{key}/transcript`, ascending. With
+/// `before_seq` it holds the newest rows before that one and names the page
+/// before them in `prev_seq`; with `thread` it holds a thread and names the page
+/// after them in `next_seq`.
 #[derive(Debug, Clone, Deserialize)]
 struct RoomTranscriptPageResponse {
     #[serde(default)]
@@ -481,7 +481,7 @@ struct RoomTranscriptPageResponse {
     #[serde(default)]
     transcript: Vec<RoomMessage>,
     #[serde(default)]
-    has_more: bool,
+    prev_seq: Option<u64>,
     #[serde(default)]
     next_seq: Option<u64>,
     #[serde(default)]
@@ -728,6 +728,9 @@ impl CasAdmission {
     }
 }
 
+/// Rows a room opens with, and reads back at a time.
+const ROOM_PAGE: usize = 200;
+
 /// Reactive handle for the rooms panel. Holds the room list, the open room +
 /// its transcript, status text, and the SSE-tail generation counter. Cloned
 /// freely (all fields are `Copy` signal handles), like [`crate::daemon::Daemon`].
@@ -761,8 +764,11 @@ pub struct Rooms {
     pub open_room: RwSignal<Option<Room>>,
     /// Ownership from the current room GET; absent on older daemons.
     pub agent_owners: RwSignal<Vec<RoomAgentOwner>>,
-    /// The open room's transcript, ascending by `seq`.
+    /// The loaded rows of the open room, ascending by `seq` without a gap and
+    /// ending with its newest one.
     pub transcript: RwSignal<Vec<RoomMessage>>,
+    /// What lies before [`Self::transcript`].
+    pub(crate) older: RwSignal<OlderRows>,
     /// The open room's agent work cards (team-platform P3), start-ordered.
     pub runs: RwSignal<Vec<RoomAgentRun>>,
     /// Free-form status line (errors, in-flight notices).
@@ -828,6 +834,9 @@ pub struct Rooms {
     /// Thread root to open once the target room's transcript has loaded
     /// (team-platform P6: picking an inbox item).
     pub focus_thread: RwSignal<Option<(String, String, u64)>>,
+    /// A picked thread whose root is older than the loaded rows, by its root:
+    /// the root and its replies, or nothing while they are on their way.
+    picked_thread: RwSignal<Option<(u64, Vec<RoomMessage>)>>,
     pending_invite_revision: RwSignal<u64>,
     pending_invite_redemption: RwSignal<Option<PendingInviteRedemption>>,
     /// Daemon agent bindings for the open room.
@@ -954,6 +963,7 @@ impl Rooms {
             open_room: RwSignal::new(None),
             agent_owners: RwSignal::new(Vec::new()),
             transcript: RwSignal::new(Vec::new()),
+            older: RwSignal::new(OlderRows::None),
             runs: RwSignal::new(Vec::new()),
             status: RwSignal::new(String::new()),
             generation: RwSignal::new(0),
@@ -978,6 +988,7 @@ impl Rooms {
             invite_error: RwSignal::new(None),
             pending_invite: RwSignal::new(None),
             focus_thread: RwSignal::new(None),
+            picked_thread: RwSignal::new(None),
             pending_invite_revision: RwSignal::new(0),
             pending_invite_redemption: RwSignal::new(None),
             agent_bindings: RwSignal::new(Vec::new()),
@@ -1339,14 +1350,70 @@ impl Rooms {
         }
         if self.open_key.get().as_deref() != Some(key.as_str())
             || self.open_room.get().as_ref().map(|room| room.id.as_str()) != Some(key.as_str())
-            || !self
-                .transcript
-                .with(|rows| rows.iter().any(|row| row.seq == root))
+            || self.thread(root).is_empty()
         {
             return None;
         }
         self.focus_thread.set(None);
         Some(root)
+    }
+
+    /// The root of a picked thread that has to be read by itself, because it is
+    /// older than the loaded rows.
+    pub(crate) fn pending_focus_to_read(&self) -> Option<u64> {
+        let (_, key, root) = self.focus_thread.get()?;
+        let is_older = self
+            .transcript
+            .with(|rows| rows.first().is_some_and(|first| root < first.seq));
+        let asked = self
+            .picked_thread
+            .with(|picked| picked.as_ref().is_some_and(|(picked, _)| *picked == root));
+        (self.open_key.get()? == key && is_older && !asked).then_some(root)
+    }
+
+    /// The messages of one thread, its root first, or nothing when the root is
+    /// not here. The loaded rows hold every reply since the first of them; a
+    /// picked thread adds its rows from before that.
+    pub(crate) fn thread(&self, root: u64) -> Vec<RoomMessage> {
+        self.transcript.with(|loaded| {
+            self.picked_thread.with(|picked| {
+                let picked = picked
+                    .as_ref()
+                    .filter(|(picked, _)| *picked == root)
+                    .map_or(&[][..], |(_, rows)| rows);
+                thread_rows(picked, loaded, root)
+            })
+        })
+    }
+
+    /// Read a picked thread by itself, however far before the loaded rows it is.
+    pub(crate) fn read_picked_thread(&self, root: u64) {
+        let Some(key) = self.open_key.get_untracked() else {
+            return;
+        };
+        self.picked_thread.set(Some((root, Vec::new())));
+        let base = self.base();
+        let me = *self;
+        let generation_id = self.generation.get_untracked();
+        spawn_local(async move {
+            let rows = fetch_thread(&base, &key, root).await;
+            if !me.room_is_current(generation_id, &key)
+                || me
+                    .picked_thread
+                    .with_untracked(|picked| picked.as_ref().map(|(root, _)| *root))
+                    != Some(root)
+            {
+                return;
+            }
+            match rows {
+                Ok(rows) => me.picked_thread.set(Some((root, rows))),
+                Err(error) => {
+                    me.focus_thread.set(None);
+                    me.picked_thread.set(None);
+                    me.status.set(format!("thread did not load: {error}"));
+                }
+            }
+        });
     }
 
     /// Synchronously clear the open-room signals and pin `tail_state` to
@@ -1356,6 +1423,8 @@ impl Rooms {
         self.focus_thread.set(None);
         self.open_room.set(None);
         self.agent_owners.set(Vec::new());
+        self.older.set(OlderRows::None);
+        self.picked_thread.set(None);
         self.transcript.set(Vec::new());
         self.runs.set(Vec::new());
         self.access.set(None);
@@ -1878,16 +1947,12 @@ impl Rooms {
         });
     }
 
-    /// Open a room: load its record + full transcript, bump the generation, and
-    /// start the room-scoped SSE live tail (TASK-10/TASK-11).
+    /// Open a room: load its record and its newest rows, bump the generation,
+    /// and start the room-scoped SSE live tail (TASK-10/TASK-11).
     ///
-    /// The open response serves the OLDEST rows capped at the daemon's
-    /// transcript limit (OCEAN-249). When it reports `has_more`, the open
-    /// follows `/transcript?after_seq=` pages ([`OpenCatchUp`]) before it
-    /// publishes anything, so the room lands on its newest, contiguous rows
-    /// in one fill: one pin, one read advance, and an unread divider computed
-    /// over the whole history. A room switch mid-catch-up is cancelled by the
-    /// same generation check as every other open-time read.
+    /// One bounded read opens a room of any length on its newest rows, in one
+    /// fill: one pin and one read advance. [`Rooms::load_older`] reads the rows
+    /// before them when the reader goes there.
     pub fn open_room(&self, key: String) {
         self.sync_room_origin();
         let base = self.base();
@@ -1910,15 +1975,10 @@ impl Rooms {
         self.status.set("loading room…".into());
 
         spawn_local(async move {
-            let get_url = format!("{base}/v1/rooms/persistent/{}", encode(&key));
+            let get_url = room_url(&base, &key, ROOM_PAGE);
             let result = match Request::get(&get_url).send().await {
                 Ok(resp) if resp.ok() => match resp.json::<RoomGetResponse>().await {
-                    Ok(r) if r.ok => Ok((
-                        r.room,
-                        OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
-                        r.access,
-                        r.agent_owners,
-                    )),
+                    Ok(r) if r.ok => Ok(r),
                     Ok(r) => Err(format!(
                         "room load failed: {}",
                         r.error.unwrap_or_else(|| "unknown error".into())
@@ -1941,38 +2001,17 @@ impl Rooms {
                 return;
             }
             match result {
-                Ok((room, mut catch_up, access, agent_owners)) => {
-                    // Bounded one-time catch-up past the daemon's open page.
-                    // Not polling: it ends at the first exhausted page and the
-                    // SSE tail below stays the sole forward-ingest path.
-                    while let Some(after_seq) = catch_up.next_after_seq() {
-                        let page = fetch_open_catch_up_page(&base, &key, after_seq).await;
-                        if !me.room_is_current(generation_id, &key) {
-                            return;
-                        }
-                        match page {
-                            Ok(page) => {
-                                catch_up.absorb(page.transcript, page.has_more, page.next_seq)
-                            }
-                            Err(error) => {
-                                // Land on the rows held so far: the tail's
-                                // durable replay still delivers the rest in
-                                // order, just one frame at a time.
-                                log::warn!("room {key}: open catch-up stopped early: {error}");
-                                break;
-                            }
-                        }
-                    }
-                    let transcript = catch_up.finish();
-                    me.open_room.set(room);
-                    me.agent_owners.set(agent_owners);
-                    me.transcript.set(transcript.clone());
-                    me.access.set(Some(access.clone()));
+                Ok(opened) => {
+                    me.open_room.set(opened.room);
+                    me.agent_owners.set(opened.agent_owners);
+                    me.transcript.set(opened.transcript.clone());
+                    me.older.set(OlderRows::remain(opened.prev_seq.is_some()));
+                    me.access.set(Some(opened.access.clone()));
                     update_open_summary_from_open_room(
                         &me.read_summaries,
                         me.open_key.get_untracked().as_deref(),
-                        &transcript,
-                        Some(&access),
+                        &opened.transcript,
+                        Some(&opened.access),
                         me.open_read_cursor.get_untracked().as_ref(),
                     );
                     me.status.set(String::new());
@@ -1984,6 +2023,54 @@ impl Rooms {
             }
         });
     }
+
+    /// Put the page of rows before the loaded ones in front of them, one page at
+    /// a time. `before_insert` runs right before they appear. The SSE tail stays
+    /// the sole forward-ingest path.
+    pub(crate) fn load_older(&self, before_insert: BeforeInsert) {
+        let first = self
+            .transcript
+            .with_untracked(|rows| rows.first().map(|row| row.seq));
+        let (Some(key), Some(before_seq)) = (self.open_key.get_untracked(), first) else {
+            return;
+        };
+        if !OlderRows::claim(self.older) {
+            return;
+        }
+        let base = self.base();
+        let me = *self;
+        let generation_id = self.generation.get_untracked();
+        spawn_local(async move {
+            let query = format!("before_seq={before_seq}&limit={ROOM_PAGE}");
+            let page = fetch_transcript_page(&base, &key, &query).await;
+            if !me.room_is_current(generation_id, &key) {
+                return;
+            }
+            match page {
+                Ok(page) => {
+                    before_insert();
+                    me.land_older(before_seq, page);
+                }
+                Err(error) => {
+                    log::warn!("room {key}: older messages did not load: {error}");
+                    me.older.set(OlderRows::Failed);
+                }
+            }
+        });
+    }
+
+    /// Put the rows before `before_seq` in front. A cursor that does not lead
+    /// further back ends the reading.
+    fn land_older(&self, before_seq: u64, page: RoomTranscriptPageResponse) {
+        let older = page.transcript.into_iter();
+        let older = older.filter(|row| row.seq < before_seq);
+        self.transcript.update(|rows| {
+            rows.splice(0..0, older);
+        });
+        let remain = page.prev_seq.is_some_and(|prev| prev < before_seq);
+        self.older.set(OlderRows::remain(remain));
+    }
+
     /// Bind or unbind the open room's default folder through
     /// `PATCH /v1/rooms/persistent/{key}` (design §5.2 "Default folder";
     /// OCEAN-260 on the daemon). `Some(root)` binds, `None` unbinds; the body
@@ -2981,25 +3068,21 @@ impl Rooms {
                             );
                         }
                         RoomTailFrame::Message(entry) => {
-                            let refresh_bindings =
-                                crate::room_messages::refreshes_agent_bindings(&entry)
-                                    && !me.transcript.with_untracked(|messages| {
-                                        messages.iter().any(|message| message.seq == entry.seq)
-                                    });
-                            if entry.seq > last_seq.get_untracked() {
-                                last_seq.set(entry.seq);
+                            if !me
+                                .transcript
+                                .with_untracked(|rows| extends_transcript(rows, &entry))
+                            {
+                                continue;
                             }
+                            last_seq.set(entry.seq);
+                            let refresh_bindings =
+                                crate::room_messages::refreshes_agent_bindings(&entry);
                             let is_roster_change = matches!(
                                 entry.kind,
                                 RoomMessageKind::ParticipantJoined
                                     | RoomMessageKind::ParticipantLeft
                             );
-                            me.transcript.update(|t| {
-                                if t.iter().any(|m| m.seq == entry.seq) {
-                                    return;
-                                }
-                                t.push(entry);
-                            });
+                            me.transcript.update(|rows| rows.push(entry));
                             if refresh_bindings {
                                 me.fetch_agent_bindings();
                             }
@@ -3020,12 +3103,8 @@ impl Rooms {
                                     if !me.room_is_current(generation_id, &key) {
                                         return;
                                     }
-                                    if let Ok(resp) = Request::get(&format!(
-                                        "{base}/v1/rooms/persistent/{}",
-                                        encode(&key)
-                                    ))
-                                    .send()
-                                    .await
+                                    if let Ok(resp) =
+                                        Request::get(&room_url(&base, &key, 1)).send().await
                                     {
                                         if let Ok(r) = resp.json::<RoomMutateResponse>().await {
                                             if r.ok {
@@ -3787,11 +3866,7 @@ fn latest_summary_seq_for_open_room(
         Some(RoomAccessState::Live) => {
             access.and_then(|projection| projection.last_confirmed_global_sequence)
         }
-        _ => transcript
-            .iter()
-            .rev()
-            .find(|message| !crate::room_messages::is_convene_audit(message))
-            .map(|message| message.seq),
+        _ => crate::room_messages::newest_conversation_seq(transcript),
     }
 }
 
@@ -3904,117 +3979,73 @@ fn last_transcript_seq(transcript: &[RoomMessage]) -> u64 {
     transcript.last().map(|message| message.seq).unwrap_or(0)
 }
 
-/// Rows the open catch-up asks for per `/transcript` page. Mirrors the daemon's
-/// `MAX_TRANSCRIPT_LIMIT` (ocean-store, OCEAN-249); the daemon clamps anything
-/// larger, so asking for the ceiling only minimises round trips.
-const OPEN_CATCH_UP_PAGE_LIMIT: usize = 1_000;
-
-/// Upper bound on `/transcript` pages one open follows past the first. The
-/// catch-up is a bounded one-time read, never a loop that can outlive the open:
-/// past this many pages the room lands on the rows it holds and the SSE tail's
-/// durable replay delivers the remainder in order.
-const OPEN_CATCH_UP_MAX_PAGES: usize = 50;
-
-/// The one-time forward catch-up `open_room` folds over the daemon's bounded
-/// open page (OCEAN-249). `GET /v1/rooms/persistent/{key}` serves the OLDEST
-/// rows capped at the daemon's `MAX_TRANSCRIPT_LIMIT` plus `has_more`, so a
-/// longer room would otherwise open on its first page and the live tail would
-/// then replay every later history row one frame at a time, re-pinning and
-/// re-queuing the read advance per row. Folding `/transcript?after_seq=` pages
-/// onto the open page until the daemon reports no more rows lets the open land
-/// on the newest, contiguous transcript in one fill.
-///
-/// This is not transcript polling: it runs once per open, stops at the first
-/// exhausted page (or the page bound, or a page that advances nothing), and the
-/// room-scoped SSE tail remains the sole forward-ingest path afterwards.
-///
-/// Contiguity is a client invariant, not trust: no page is requested from past
-/// the frontier this fold already holds, and rows at or below it are dropped,
-/// so no page can skip or duplicate a row even if a cursor misbehaves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OpenCatchUp {
-    transcript: Vec<RoomMessage>,
-    /// `after_seq` of the next page to request; `None` once the open may land.
-    after_seq: Option<u64>,
-    pages: usize,
+/// Whether a tailed row comes after every loaded one. The tail sends rows in
+/// order, so any other row is a replay.
+fn extends_transcript(rows: &[RoomMessage], row: &RoomMessage) -> bool {
+    rows.last().is_none_or(|newest| row.seq > newest.seq)
 }
 
-impl OpenCatchUp {
-    /// Begin from the open response's page and its `has_more` / `next_seq`.
-    fn start(first_page: Vec<RoomMessage>, has_more: bool, next_seq: Option<u64>) -> Self {
-        let mut catch_up = Self {
-            transcript: first_page,
-            after_seq: None,
-            pages: 0,
-        };
-        catch_up.after_seq = catch_up.cursor(has_more, next_seq);
-        catch_up
-    }
+/// A room's record with its newest `limit` rows.
+fn room_url(base: &str, key: &str, limit: usize) -> String {
+    format!(
+        "{base}/v1/rooms/persistent/{}?tail=true&limit={limit}",
+        encode(key)
+    )
+}
 
-    /// The `after_seq` of the next `/transcript` page, or `None` when the open
-    /// should land on the rows it holds.
-    fn next_after_seq(&self) -> Option<u64> {
-        self.after_seq
+/// The rows of a thread in `loaded` and, from before those, in `picked`.
+fn thread_rows(picked: &[RoomMessage], loaded: &[RoomMessage], root: u64) -> Vec<RoomMessage> {
+    let first_loaded = loaded.first().map_or(u64::MAX, |row| row.seq);
+    let mut rows = picked
+        .iter()
+        .filter(|row| row.seq < first_loaded)
+        .chain(loaded)
+        .filter(|row| {
+            row.thread_parent_seq
+                .map_or(row.seq == root, |parent| parent == root)
+        })
+        .cloned()
+        .peekable();
+    if rows.peek().is_none_or(|first| first.seq != root) {
+        return Vec::new();
     }
+    rows.collect()
+}
 
-    /// Fold one forward page in. Rows at or below the held frontier are
-    /// dropped so the transcript stays strictly ascending; a page that
-    /// advances nothing ends the catch-up regardless of what it claims.
-    fn absorb(&mut self, page: Vec<RoomMessage>, has_more: bool, next_seq: Option<u64>) {
-        let frontier = self.transcript.last().map(|message| message.seq);
-        let before = self.transcript.len();
-        self.transcript.extend(
-            page.into_iter()
-                .filter(|message| frontier.is_none_or(|frontier| message.seq > frontier)),
-        );
-        let appended = self.transcript.len() - before;
-        self.pages += 1;
-        self.after_seq = if appended == 0 || self.pages >= OPEN_CATCH_UP_MAX_PAGES {
-            None
-        } else {
-            self.cursor(has_more, next_seq)
-        };
-    }
-
-    /// Where the next page starts: the daemon's `next_seq`, never past the
-    /// frontier already held, and nothing at all once the daemon is exhausted.
-    fn cursor(&self, has_more: bool, next_seq: Option<u64>) -> Option<u64> {
-        if !has_more {
-            return None;
+/// A whole thread, read a page at a time.
+async fn fetch_thread(base: &str, key: &str, root: u64) -> Result<Vec<RoomMessage>, String> {
+    let mut rows = Vec::new();
+    let mut query = format!("thread={root}&limit=1000");
+    loop {
+        let page = fetch_transcript_page(base, key, &query).await?;
+        rows.extend(page.transcript);
+        if rows.first().is_none_or(|first| first.seq != root) {
+            return Err("that message is no longer in this room".into());
         }
-        let frontier = self.transcript.last().map(|message| message.seq)?;
-        Some(next_seq.map_or(frontier, |next| next.min(frontier)))
-    }
-
-    fn finish(self) -> Vec<RoomMessage> {
-        self.transcript
+        let Some(after_seq) = page.next_seq else {
+            return Ok(rows);
+        };
+        query = format!("thread={root}&after_seq={after_seq}&limit=1000");
     }
 }
 
-/// One `/transcript?after_seq=` page for the open catch-up. This is the only
-/// production reader of the forward transcript route: it is reached from
-/// `open_room` alone, never from a mutation response or a timer, so the
-/// room-scoped SSE tail stays the sole forward-ingest path once a room is open.
-async fn fetch_open_catch_up_page(
+async fn fetch_transcript_page(
     base: &str,
     key: &str,
-    after_seq: u64,
+    query: &str,
 ) -> Result<RoomTranscriptPageResponse, String> {
     let url = format!(
-        "{base}/v1/rooms/persistent/{}/transcript?after_seq={after_seq}&limit={OPEN_CATCH_UP_PAGE_LIMIT}",
+        "{base}/v1/rooms/persistent/{}/transcript?{query}",
         encode(key)
     );
     match Request::get(&url).send().await {
         Ok(resp) if resp.ok() => match resp.json::<RoomTranscriptPageResponse>().await {
             Ok(page) if page.ok => Ok(page),
-            Ok(page) => Err(format!(
-                "transcript page failed: {}",
-                page.error.unwrap_or_else(|| "unknown error".into())
-            )),
-            Err(err) => Err(format!("transcript page decode error: {err}")),
+            Ok(page) => Err(page.error.unwrap_or_else(|| "unknown error".into())),
+            Err(err) => Err(format!("decode error: {err}")),
         },
-        Ok(resp) => Err(format!("transcript page failed: HTTP {}", resp.status())),
-        Err(err) => Err(format!("transcript page fetch error: {err}")),
+        Ok(resp) => Err(format!("HTTP {}", resp.status())),
+        Err(err) => Err(format!("fetch error: {err}")),
     }
 }
 
@@ -4058,7 +4089,6 @@ fn rooms_list_url(base: &str, query: Option<&str>) -> String {
 /// "Load more rooms" while the daemon reports more; every refetch (create,
 /// close, the silent refresh) then asks for the depth the rail has been
 /// extended to, so a refresh never shrinks an expanded rail back to one page.
-/// Forward only: there is no backward paging anywhere in Rooms.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RoomListPaging {
     /// Cursor the next "Load more rooms" replays; `None` once the daemon
@@ -5289,145 +5319,156 @@ mod tests {
         assert_eq!(advanced, Some(("room-a".to_string(), None)));
     }
 
-    /// The daemon's forward transcript read (`transcript_page`, OCEAN-249):
-    /// the oldest rows strictly after `after_seq`, at most `limit`, with the
-    /// `limit + 1` sentinel deciding `has_more` and `next_seq` the last
-    /// returned row. `GET /v1/rooms/persistent/{key}` serves the same page
-    /// with `after_seq = None`.
-    fn daemon_forward_page(
+    /// The daemon's backward transcript read: the newest `limit` rows before
+    /// `before_seq`, or the newest of all.
+    fn daemon_page(
         rows: &[RoomMessage],
-        after_seq: Option<u64>,
+        before_seq: Option<u64>,
         limit: usize,
-    ) -> (Vec<RoomMessage>, bool, Option<u64>) {
-        let mut page: Vec<RoomMessage> = rows
+    ) -> RoomTranscriptPageResponse {
+        let end = rows
             .iter()
-            .filter(|message| after_seq.is_none_or(|after| message.seq > after))
-            .cloned()
-            .collect();
-        let has_more = page.len() > limit;
-        page.truncate(limit);
-        let next_seq = has_more
-            .then(|| page.last().map(|message| message.seq))
-            .flatten();
-        (page, has_more, next_seq)
-    }
-
-    /// Drive one open against the fake daemon exactly as `open_room` does:
-    /// the open page, then `/transcript?after_seq=` pages while the fold asks.
-    /// Returns the landed transcript and the pages followed past the first.
-    fn open_against(rows: &[RoomMessage]) -> (Vec<RoomMessage>, usize) {
-        let (first, has_more, next_seq) = daemon_forward_page(rows, None, OPEN_CATCH_UP_PAGE_LIMIT);
-        let mut catch_up = OpenCatchUp::start(first, has_more, next_seq);
-        let mut pages = 0;
-        while let Some(after_seq) = catch_up.next_after_seq() {
-            pages += 1;
-            let (page, has_more, next_seq) =
-                daemon_forward_page(rows, Some(after_seq), OPEN_CATCH_UP_PAGE_LIMIT);
-            catch_up.absorb(page, has_more, next_seq);
+            .filter(|row| before_seq.is_none_or(|before| row.seq < before))
+            .count();
+        let start = end.saturating_sub(limit);
+        RoomTranscriptPageResponse {
+            ok: true,
+            transcript: rows[start..end].to_vec(),
+            prev_seq: (start > 0).then(|| rows[start].seq),
+            next_seq: None,
+            error: None,
         }
-        (catch_up.finish(), pages)
     }
 
-    /// Reproduction: a room longer than the daemon's transcript cap must open
-    /// on its newest row with every row in between, not on the oldest page.
     #[test]
-    fn open_lands_on_the_newest_contiguous_transcript_past_the_daemon_cap() {
-        let rows: Vec<RoomMessage> = (0..(OPEN_CATCH_UP_PAGE_LIMIT as u64 * 2 + 7))
-            .map(message)
-            .collect();
-        let newest = rows.last().map(|message| message.seq).unwrap();
-        let (first, has_more, _) = daemon_forward_page(&rows, None, OPEN_CATCH_UP_PAGE_LIMIT);
+    fn a_long_room_opens_at_its_newest_rows_and_reads_back_without_a_gap() {
+        let owner = Owner::new();
+        owner.set();
+        let rows: Vec<RoomMessage> = (0..451).map(message).collect();
+        let rooms = Rooms::for_test("https://first.example");
+        let opened = daemon_page(&rows, None, ROOM_PAGE);
+        assert_eq!(opened.transcript, rows[251..]);
+        rooms.transcript.set(opened.transcript);
+        rooms
+            .older
+            .set(OlderRows::remain(opened.prev_seq.is_some()));
+
+        let mut pages = 0;
+        while rooms.older.get_untracked() == OlderRows::Unread {
+            let before_seq = rooms.transcript.with_untracked(|rows| rows[0].seq);
+            rooms.land_older(before_seq, daemon_page(&rows, Some(before_seq), ROOM_PAGE));
+            pages += 1;
+        }
+        assert_eq!(pages, 2);
+        assert_eq!(rooms.older.get_untracked(), OlderRows::None);
+        assert_eq!(rooms.transcript.get_untracked(), rows);
+    }
+
+    #[test]
+    fn a_page_adds_only_older_rows_and_a_stuck_cursor_ends_the_reading() {
+        let owner = Owner::new();
+        owner.set();
+        let rooms = Rooms::for_test("https://first.example");
+        rooms.transcript.set((3..6).map(message).collect());
+        let page = RoomTranscriptPageResponse {
+            ok: true,
+            transcript: (1..5).map(message).collect(),
+            prev_seq: Some(3),
+            next_seq: None,
+            error: None,
+        };
+        rooms.land_older(3, page);
+        let held: Vec<RoomMessage> = (1..6).map(message).collect();
+        assert_eq!(rooms.transcript.get_untracked(), held);
+        assert_eq!(rooms.older.get_untracked(), OlderRows::None);
+    }
+
+    #[test]
+    fn the_tail_adds_only_rows_after_the_newest_one_held() {
+        let rows: Vec<RoomMessage> = (3..6).map(message).collect();
+        assert!(extends_transcript(&rows, &message(6)));
+        assert!(!extends_transcript(&rows, &message(5)), "a replay");
         assert!(
-            has_more && first.last().map(|message| message.seq) < Some(newest),
-            "fixture must exceed the daemon cap or it reproduces nothing"
+            !extends_transcript(&rows, &message(1)),
+            "an older row belongs in front, where reading back puts it"
         );
-
-        let (transcript, pages) = open_against(&rows);
-
-        assert_eq!(
-            transcript.last().map(|message| message.seq),
-            Some(newest),
-            "the open landed on the oldest page instead of the newest row"
-        );
-        let seqs: Vec<u64> = transcript.iter().map(|message| message.seq).collect();
-        assert_eq!(
-            seqs,
-            (0..=newest).collect::<Vec<u64>>(),
-            "the landed transcript must be contiguous and strictly ascending"
-        );
-        assert_eq!(
-            pages, 2,
-            "three pages of rows take exactly two catch-up reads"
-        );
+        assert!(extends_transcript(&[], &message(0)));
     }
 
+    /// An older daemon knows no backward reads: it answers the open with the
+    /// oldest rows and no `prev_seq`, and the tail replays the newer ones.
     #[test]
-    fn open_within_the_cap_follows_no_transcript_page() {
-        let rows: Vec<RoomMessage> = (0..(OPEN_CATCH_UP_PAGE_LIMIT as u64))
-            .map(message)
-            .collect();
-        let (transcript, pages) = open_against(&rows);
-        assert_eq!(
-            pages, 0,
-            "exactly the cap with nothing behind it is complete"
-        );
-        assert_eq!(transcript, rows);
-        assert_eq!(open_against(&[]), (Vec::new(), 0));
-    }
-
-    /// Older daemons omit `has_more`: the open decodes as complete and lands
-    /// on whatever the record carried, exactly as before.
-    #[test]
-    fn open_response_without_paging_fields_decodes_as_complete() {
+    fn an_open_response_without_a_backward_cursor_has_nothing_older() {
         let decoded: RoomGetResponse = serde_json::from_str(
-            r#"{"ok":true,"room":null,"transcript":[],"access":{"state":"local"}}"#,
+            r#"{"ok":true,"room":null,"transcript":[],"has_more":true,"next_seq":999,"access":{"state":"local"}}"#,
         )
         .expect("legacy open response decodes");
-        assert!(!decoded.has_more);
-        assert_eq!(decoded.next_seq, None);
-        assert_eq!(
-            OpenCatchUp::start(decoded.transcript, decoded.has_more, decoded.next_seq)
-                .next_after_seq(),
-            None
-        );
+        assert_eq!(decoded.prev_seq, None);
     }
 
-    /// The catch-up is bounded in every direction a daemon could push it:
-    /// a page that advances nothing ends it, a cursor can never skip past the
-    /// held frontier, and the page bound lands the open regardless.
     #[test]
-    fn open_catch_up_stops_on_a_stuck_page_a_bad_cursor_and_the_page_bound() {
-        let held: Vec<RoomMessage> = (0..3).map(message).collect();
+    fn a_picked_thread_older_than_the_loaded_rows_is_read_by_itself() {
+        let owner = Owner::new();
+        owner.set();
+        let rooms = Rooms::for_test("https://first.example");
+        let pick = |root| {
+            let origin = rooms.url.get_untracked();
+            rooms.focus_thread.set(Some((origin, "room".into(), root)));
+        };
+        rooms.open_key.set(Some("room".into()));
+        rooms.open_room.set(Some(
+            serde_json::from_str(r#"{"id":"room","name":"Room","participants":[]}"#).unwrap(),
+        ));
+        pick(40);
+        assert_eq!(rooms.pending_focus_to_read(), None, "nothing is loaded");
+        rooms.transcript.set((500..510).map(message).collect());
+        assert_eq!(rooms.pending_focus_to_read(), Some(40));
+        rooms.picked_thread.set(Some((40, Vec::new())));
+        assert_eq!(rooms.pending_focus_to_read(), None, "it is on its way");
+        assert_eq!(rooms.take_pending_thread_focus(), None);
+        let reply = |seq, root| RoomMessage {
+            thread_parent_seq: Some(root),
+            ..message(seq)
+        };
+        rooms
+            .picked_thread
+            .set(Some((40, vec![message(40), reply(41, 40)])));
+        assert_eq!(rooms.take_pending_thread_focus(), Some(40));
 
-        let mut stuck = OpenCatchUp::start(held.clone(), true, Some(2));
-        assert_eq!(stuck.next_after_seq(), Some(2));
-        stuck.absorb(vec![message(1), message(2)], true, Some(2));
-        assert_eq!(stuck.next_after_seq(), None, "no new row: stop asking");
-        assert_eq!(stuck.finish(), held);
+        pick(505);
+        assert_eq!(rooms.pending_focus_to_read(), None, "its root is loaded");
+        assert_eq!(rooms.take_pending_thread_focus(), Some(505));
+        pick(30);
+        rooms.open_key.set(Some("another".into()));
+        assert_eq!(rooms.pending_focus_to_read(), None);
+    }
 
-        let skipping = OpenCatchUp::start(held.clone(), true, Some(40));
-        assert_eq!(
-            skipping.next_after_seq(),
-            Some(2),
-            "a cursor past the frontier would skip rows; resume from the frontier"
+    #[test]
+    fn a_thread_is_its_root_and_replies_from_the_picked_and_the_loaded_rows() {
+        let reply = |seq, root| RoomMessage {
+            thread_parent_seq: Some(root),
+            ..message(seq)
+        };
+        let seqs = |rows: Vec<RoomMessage>| rows.iter().map(|row| row.seq).collect::<Vec<_>>();
+        let loaded = [message(50), reply(51, 50), reply(52, 7), reply(53, 50)];
+        assert_eq!(seqs(thread_rows(&[], &loaded, 50)), [50, 51, 53]);
+        assert!(
+            thread_rows(&[], &loaded, 7).is_empty(),
+            "a reply without its root is not a thread"
         );
-        let mut lagging = OpenCatchUp::start(held.clone(), true, Some(0));
-        assert_eq!(lagging.next_after_seq(), Some(0));
-        lagging.absorb(vec![message(1), message(2), message(3)], false, None);
-        assert_eq!(
-            lagging.finish(),
-            (0..4).map(message).collect::<Vec<_>>(),
-            "re-served rows are dropped, the new one lands"
-        );
+        assert!(thread_rows(&[], &loaded, 51).is_empty());
 
-        let mut bounded = OpenCatchUp::start(vec![message(0)], true, Some(0));
-        let mut pages = 0;
-        while let Some(after_seq) = bounded.next_after_seq() {
-            pages += 1;
-            bounded.absorb(vec![message(after_seq + 1)], true, Some(after_seq + 1));
-        }
-        assert_eq!(pages, OPEN_CATCH_UP_MAX_PAGES);
-        assert_eq!(bounded.finish().len(), OPEN_CATCH_UP_MAX_PAGES + 1);
+        let picked = [message(7), reply(9, 7), reply(52, 7)];
+        assert_eq!(
+            seqs(thread_rows(&picked, &loaded, 7)),
+            [7, 9, 52],
+            "a reply that both hold is shown once"
+        );
+        let read_back: Vec<_> = [message(7), reply(9, 7)]
+            .into_iter()
+            .chain(loaded)
+            .collect();
+        assert_eq!(seqs(thread_rows(&picked, &read_back, 7)), [7, 9, 52]);
     }
 
     /// Source guard: `open_room` captures the baseline from the room-list

@@ -204,6 +204,7 @@ struct Room {
 struct Read {
     room: String,
     limit: Option<u32>,
+    before_seq: Option<u64>,
     after_seq: Option<u64>,
 }
 #[derive(Deserialize)]
@@ -267,12 +268,20 @@ async fn call_tool(daemon: &Daemon, name: &str, args: Value) -> Result<Value> {
                 },
                 100,
             )?;
-            if let Some(seq) = read.after_seq {
-                query.push(("after_seq", seq.to_string()));
-            }
+            query.push(match (read.before_seq, read.after_seq) {
+                (None, None) => ("tail", "true".into()),
+                (Some(seq), None) => ("before_seq", seq.to_string()),
+                (None, Some(seq)) => ("after_seq", seq.to_string()),
+                (Some(_), Some(_)) => bail!("pass before_seq or after_seq, not both"),
+            });
             let reply = daemon
                 .get(&room_path(&read.room, "transcript")?, &query)
                 .await?;
+            // A daemon that does not know these reads answers with the oldest rows.
+            ensure!(
+                read.after_seq.is_some() || reply.get("prev_seq").is_some(),
+                "this Ocean daemon is too old to read a room from its newest message"
+            );
             let messages = array(&reply, "transcript")?
                 .iter()
                 .map(|row| {
@@ -293,7 +302,8 @@ async fn call_tool(daemon: &Daemon, name: &str, args: Value) -> Result<Value> {
                 .collect::<Vec<_>>();
             Ok(
                 json!({"room": read.room, "closed": reply.get("closed"), "transcript": messages,
-                "has_more": reply.get("has_more"), "next_seq": reply.get("next_seq")}),
+                "has_more": reply.get("has_more"), "prev_seq": reply.get("prev_seq"),
+                "next_seq": reply.get("next_seq")}),
             )
         }
         "ocean_room_post" => {
@@ -421,13 +431,13 @@ fn definitions() -> Value {
     let tools = [
         ("ocean_health", "Read local daemon health and revision.", json!({}), vec![]),
         ("ocean_rooms", "List rooms with current access and the authoritative local or shared roster. Follow next_cursor for more.", json!({"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":cursor}), vec![]),
-        ("ocean_room_read", "Read a bounded chronological transcript page. Start at the beginning; pass next_seq as after_seq for later messages. This is not a newest-message query.", json!({"room":room,"limit":limit,"after_seq":{"type":"integer","minimum":0}}), vec!["room"]),
+        ("ocean_room_read", "Read one page of a room, oldest message first. Without a cursor it holds the newest messages; pass prev_seq as before_seq for the page before it. To read on from a known message, pass its seq as after_seq, then next_seq.", json!({"room":room,"limit":limit,"before_seq":{"type":"integer","minimum":0},"after_seq":{"type":"integer","minimum":0}}), vec!["room"]),
         ("ocean_room_post", "Post as this daemon's human. Mention an agent to wake it. No caller-supplied identity or automatic retry.", json!({"room":room,"body":{"type":"string"},"thread_parent_seq":{"type":"integer","minimum":1}}), vec!["room","body"]),
         ("ocean_room_join", "Join a local room as this daemon's human. This does not redeem an invitation to a shared room.", json!({"room":room}), vec!["room"]),
         ("ocean_room_inspect", "Read room access, roster, agent bindings, folder metadata and credential slot status. Unavailable sections stay explicit.", json!({"room":room}), vec!["room"]),
         ("ocean_room_resources", "Read contributed folder metadata, never local paths or credential values.", json!({"room":room}), vec!["room"]),
         ("ocean_agents", "List the daemon's available agent package metadata.", json!({}), vec![]),
-        ("ocean_sessions", "List recent daemon sessions. Follow next_cursor for more.", json!({"limit":limit,"cursor":cursor}), vec![]),
+        ("ocean_sessions", "List this daemon's sessions, those of one workspace together and newest first. Follow next_cursor for more.", json!({"limit":limit,"cursor":cursor}), vec![]),
     ];
     json!(tools.into_iter().map(|(name, description, properties, required)| json!({
         "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}

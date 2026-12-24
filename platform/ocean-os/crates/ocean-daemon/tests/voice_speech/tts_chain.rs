@@ -126,6 +126,15 @@ async fn voice_tts_local_only_never_reaches_xai() {
 }
 
 #[tokio::test]
+async fn voice_tts_with_a_broken_table_sends_the_reply_to_nobody() {
+    let xai = xai().await;
+    let cfg = ocean_agent::VoiceTtsConfig::nobody();
+    let (status, _, _, body) = say(&cfg, &xai, Some("xk"), "hi").await;
+    assert_eq!((status, xai.hits()), (StatusCode::SERVICE_UNAVAILABLE, 0));
+    assert!(body.contains("[voice.tts]"), "{body}");
+}
+
+#[tokio::test]
 async fn voice_tts_without_a_table_behaves_as_before() {
     let cfg = ocean_agent::VoiceTtsConfig::default();
     let up = xai().await;
