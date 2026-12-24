@@ -114,7 +114,8 @@ has the full contract of what is `built`.
 There will be no `POST /v1/messages`, because a second way to start work is what
 this design removes. The queue will not be offered over HTTP either: a busy
 session goes on answering 409 and a full daemon 429, which tells a program to
-slow down. The Surface proxy does not forward `/v1/messages`.
+slow down. The Surface proxy does not forward `/v1/messages`, and it is closed to
+[connected devices](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices).
 
 Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain, and the open
 question in the `question` field of `GET /v1/messages/{id}`, which is always null
@@ -184,6 +185,7 @@ Still open: 1
 | --- | --- |
 | A turn that Ocean resumes has nobody to ask, so whatever needs an approval is denied at once | `built` |
 | The same holds for a wake | `planned` |
+| A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device cancels its turn, and a restart does not resume it | `built` |
 | Tasks go down only, to a new helper or to one of the sender's own. Questions go up only. So two sessions can never wait for each other | `planned` |
 | Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
 | The tools exist only where a person is present: for `tui`, `surface-web`, `surface-tauri`, `surface-extension` and `acp-zed`. A named agent gets only those that it lists | `planned` |

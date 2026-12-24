@@ -1364,8 +1364,9 @@ impl ocean_agent::RoomMemoryAuthority for RoomOperationAuthority {
     }
 }
 
-/// Per-call generation gate above the ordinary permission policy. Never return
-/// AllowSession: the runtime cache would otherwise skip later authority checks.
+/// Per-call generation gate above the ordinary permission policy. "Always allow"
+/// is remembered below it, by that policy, so it skips the question and never the
+/// authority checks. Never return AllowSession: the runtime would then skip both.
 struct RoomPermissionPolicy {
     authority: RoomOperationAuthority,
     inner: std::sync::Arc<dyn ocean_runtime::PermissionPolicy>,

@@ -44,7 +44,7 @@ use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Result as Acp
 use anyhow::Context;
 use clap::Parser;
 use ocean_agent_sdk::ThinkingLevel;
-use ocean_core::{permission_details, PermissionDetail};
+use ocean_core::{permission_answer, permission_details, PermissionDetail};
 use serde_json::Value;
 
 use convert::{event_to_update, stop_reason_for, text_block, verbatim_block};
@@ -1189,12 +1189,20 @@ fn spawn_permission_bridge(
                         ))?;
                     }
                     // Our own answer comes back here too; nobody waits for that.
-                    OceanEvent::PermissionDecision { allowed, reason } => {
+                    OceanEvent::PermissionDecision {
+                        allowed,
+                        reason,
+                        device,
+                    } => {
                         let question = envelope.permission_id.and_then(|id| open.remove(&id));
                         if let Some(close) = question {
+                            let from_device = device.as_deref().map(|name| {
+                                permission_answer(*allowed, reason.as_deref(), Some(name))
+                            });
+                            let why = from_device.as_deref().or(reason.as_deref());
                             let _ = close.send(settled(
                                 *allowed,
-                                reason.as_deref().unwrap_or("Answered somewhere else."),
+                                why.unwrap_or("Answered somewhere else."),
                             ));
                         }
                     }

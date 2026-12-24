@@ -35,6 +35,10 @@ use self::{
 };
 use crate::{bus::EventBus, room_agent_authority::ApiError};
 
+/// The `client_type` of all that a device sends, whatever it says itself. So none
+/// can pass as the terminal or as one of Ocean's own programs.
+pub(crate) const DEVICE_CLIENT: &str = "surface-web";
+
 /// How often a device with something open is looked up in the list again.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
@@ -61,6 +65,18 @@ pub(crate) struct DeviceCaller {
     pub(crate) send: bool,
     /// Cancelled when the device is removed, to end what it still has open.
     pub(crate) connection: CancellationToken,
+}
+
+impl DeviceCaller {
+    fn new(device: Device, connections: &mut HashMap<String, CancellationToken>) -> Self {
+        let connection = connections.entry(device.id.clone()).or_default();
+        Self {
+            id: device.id,
+            name: device.name,
+            send: device.send,
+            connection: connection.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -141,31 +157,37 @@ impl Devices {
         secret: &str,
         sign_in: &str,
     ) -> Result<DeviceCaller, NotConnected> {
-        let device = self
-            .list
-            .check(secret, sign_in, Utc::now())
-            .ok_or(NotConnected)?;
-        let connection = connections.entry(device.id.clone()).or_default();
-        Ok(DeviceCaller {
-            id: device.id,
-            name: device.name,
-            send: device.send,
-            connection: connection.clone(),
-        })
+        let device = self.list.check(secret, sign_in, Utc::now());
+        Ok(DeviceCaller::new(device.ok_or(NotConnected)?, connections))
+    }
+
+    /// The device with this id, for work of its own that goes on by itself.
+    pub(crate) fn connected(&self, id: &str) -> Option<DeviceCaller> {
+        let mut live = self.live();
+        let device = self.listed(id)?;
+        Some(DeviceCaller::new(device, &mut live.connections))
+    }
+
+    pub(crate) fn is_connected(&self, id: &str) -> bool {
+        self.listed(id).is_some()
+    }
+
+    fn listed(&self, id: &str) -> Option<Device> {
+        let devices = self.list.connected(Utc::now()).ok()?;
+        devices.into_iter().find(|device| device.id == id)
     }
 
     /// Waits until the device is removed or its time is over. The token tells at
     /// once what happens here; the list also tells what another Ocean did.
-    async fn gone(&self, caller: &DeviceCaller) {
-        let listed = || {
-            self.list
-                .connected(Utc::now())
-                .is_ok_and(|devices| devices.iter().any(|device| device.id == caller.id))
-        };
+    pub(crate) async fn gone(&self, caller: &DeviceCaller) {
         loop {
             tokio::select! {
                 () = caller.connection.cancelled() => return,
-                () = tokio::time::sleep(LOOK_AGAIN) => if !listed() { return },
+                () = tokio::time::sleep(LOOK_AGAIN) => {
+                    if !self.is_connected(&caller.id) {
+                        return;
+                    }
+                }
             }
         }
     }

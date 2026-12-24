@@ -12,6 +12,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::always_allowed::AlwaysAllowed;
+
 pub(super) type RequestRegistry = Arc<RwLock<HashMap<RequestId, RequestControl>>>;
 pub(super) type PermissionRegistry = Arc<RwLock<HashMap<PermissionId, PermissionWaiter>>>;
 
@@ -55,6 +57,8 @@ pub(super) struct PermissionWaiter {
     /// token is rejected 403. `None` = the gated turn was submitted unbound
     /// (legacy client). NEVER placed in `status` or any SSE payload.
     pub(super) decision_token: Option<String>,
+    /// Where the run keeps an "always allow". `None` if it counts once here.
+    pub(super) always_allowed: Option<Arc<AlwaysAllowed>>,
 }
 
 impl RequestControl {
