@@ -1266,8 +1266,7 @@ class OceanSubagentTests(unittest.TestCase):
                     {"config": {"tools": ["read", "plugin__ocean-subagents__spawn"]}, "tools": []},
                     "allows subagent tools",
                 ),
-                # Names are exact. An allowlist that matches no tool that
-                # exists is no allowlist: the daemon keeps every tool.
+                # Names are exact.
                 ({"config": {"tools": ["Read", "Bash"]}, "tools": []}, "names no built-in tool"),
                 ({"config": {"tools": ["lsp"]}, "tools": ["README"]}, "names no built-in tool"),
                 # Subprocess capability tools are added after narrowing.

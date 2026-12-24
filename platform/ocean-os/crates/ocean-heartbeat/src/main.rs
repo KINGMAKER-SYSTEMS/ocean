@@ -383,7 +383,10 @@ async fn wake_once(daemon_url: &str, args: WakeArgs) -> Result<i32> {
     let ok = ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if !status.is_success() || !ok {
         let error = ack.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        if error.contains("busy") || error.contains("capacity") {
+        // A 400 may quote an agent's name, and the same turn is refused again.
+        if status != reqwest::StatusCode::BAD_REQUEST
+            && (error.contains("busy") || error.contains("capacity"))
+        {
             eprintln!("wake: daemon busy: {error}; deferring");
             return Ok(WAKE_DEFERRED);
         }
@@ -659,14 +662,14 @@ async fn run_once(daemon_url: &str, path: &Path) -> Result<()> {
         chrono::Utc::now().to_rfc3339(),
         cfg.id
     );
-    let response: serde_json::Value = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let response = client.post(&url).json(&body).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let refusal: serde_json::Value = response.json().await.unwrap_or_default();
+        let error = refusal["error"].as_str().unwrap_or("");
+        anyhow::bail!("turn rejected ({status}): {error}");
+    }
+    let response: serde_json::Value = response.json().await?;
 
     if let (Some(session_file), Some(session_id)) = (
         cfg.session_file.map(expand_home),
@@ -874,6 +877,10 @@ fn xml_escape(value: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1199,11 +1206,85 @@ mod tests {
         );
     }
 
+    /// Answer these requests in order: request line, status, content type, body.
+    async fn serve_script(listener: TcpListener, script: &[(&str, &str, &str, &str)]) {
+        for (request_line, status_line, content_type, body) in script {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            // Read the headers without assuming a TCP packet boundary.
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(request).unwrap();
+            assert_eq!(headers.lines().next().unwrap(), *request_line);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = vec![0; content_length];
+            socket.read_exact(&mut body_bytes).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    fn wake_args(agent: Option<&str>) -> WakeArgs {
+        WakeArgs {
+            session_id: Some("wake-session".into()),
+            session_file: None,
+            prompt: "wake".into(),
+            cwd: PathBuf::from("."),
+            client_type: "wake".into(),
+            project_id: None,
+            timeout_seconds: 2,
+            no_wait: false,
+            allow_new_session: false,
+            model: None,
+            agent: agent.map(Into::into),
+            max_turns: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_agent_name_fails_with_the_daemons_reason() {
+        const REFUSED: &str = r#"{"ok":false,"error":"named_agent_unavailable: no agent \"desk\" under agents root; installed agents: busy-desk"}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let health = ("GET /health HTTP/1.1", "200 OK", "application/json", "{}");
+            let refused = (
+                "POST /v1/agent/turns HTTP/1.1",
+                "400 Bad Request",
+                "application/json",
+                REFUSED,
+            );
+            serve_script(listener, &[health, refused, health, refused]).await;
+        });
+
+        let config = temporary_path("refused-agent");
+        fs::write(
+            &config,
+            "id = 'desk'\ncwd = '/'\nprompt = 'hi'\nagent = 'desk'",
+        )
+        .unwrap();
+        let error = run_once(&base, &config).await.unwrap_err().to_string();
+        fs::remove_file(&config).unwrap();
+        assert!(error.ends_with("installed agents: busy-desk"), "{error}");
+        // The name in that list must not read as a busy daemon.
+        let woken = wake_once(&base, wake_args(Some("desk"))).await.unwrap();
+        assert_eq!(woken, WAKE_FAILED);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn wake_replays_turns_finished_before_subscription() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
         for (status, expected) in [("completed", WAKE_DELIVERED), ("failed", WAKE_FAILED)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1215,7 +1296,7 @@ mod tests {
                  data: {{\"type\":\"turn_finished\",\"turn_id\":\"wake-turn\",\"status\":\"{status}\"}}\n\n"
             );
             let server = tokio::spawn(async move {
-                for (request_line, status_line, content_type, body) in [
+                let script = [
                     ("GET /health HTTP/1.1", "200 OK", "application/json", "{}"),
                     (
                         "POST /v1/agent/turns HTTP/1.1",
@@ -1229,55 +1310,14 @@ mod tests {
                         "text/event-stream",
                         events.as_str(),
                     ),
-                ] {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    // Read the headers without assuming a TCP packet boundary.
-                    while !request.ends_with(b"\r\n\r\n") {
-                        request.push(socket.read_u8().await.unwrap());
-                    }
-                    let headers = String::from_utf8(request).unwrap();
-                    assert_eq!(headers.lines().next().unwrap(), request_line);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    let mut body_bytes = vec![0; content_length];
-                    socket.read_exact(&mut body_bytes).await.unwrap();
-                    let response = format!(
-                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                }
+                ];
+                serve_script(listener, &script).await;
             });
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                wake_once(
-                    &base,
-                    WakeArgs {
-                        session_id: Some("wake-session".into()),
-                        session_file: None,
-                        prompt: "wake".into(),
-                        cwd: PathBuf::from("."),
-                        client_type: "wake".into(),
-                        project_id: None,
-                        timeout_seconds: 2,
-                        no_wait: false,
-                        allow_new_session: false,
-                        model: None,
-                        agent: None,
-                        max_turns: None,
-                    },
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), wake_once(&base, wake_args(None)))
+                    .await
+                    .unwrap()
+                    .unwrap();
             server.await.unwrap();
             assert_eq!(result, expected, "terminal status {status}");
         }

@@ -158,9 +158,9 @@ overrides the default profile root. Profile content is owned by the sibling
 Ocean Agents repository.
 
 Named folder-as-agent turns use the agent folder selected by
-`AgentTurnRequest.agent`; discovery is exposed through `/v1/agents`. Runtime
-tool and permission enforcement remains in Ocean OS regardless of profile
-source.
+`AgentTurnRequest.agent`; discovery is exposed through `/v1/agents`. A name that
+does not resolve refuses the turn. Runtime tool and permission enforcement
+remains in Ocean OS regardless of profile source.
 
 Ocean Surface's Tauri host emits `surface-tauri`. `ocean-agent::surface_flag`
 maps that identity to `TAURI` and supplies the native-shell component guidance,

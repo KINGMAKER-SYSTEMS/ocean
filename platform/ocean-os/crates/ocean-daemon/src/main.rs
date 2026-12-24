@@ -219,6 +219,7 @@ mod room_tools;
 mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
@@ -286,10 +287,10 @@ use model_roles::{
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
-    me_get, me_put, resolve_named_agent, room_create, room_create_invite, room_db_path,
-    room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
-    room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
-    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
+    me_get, me_put, room_create, room_create_invite, room_db_path, room_events, room_get,
+    room_get_read_cursor, room_inspect, room_join, room_leave, room_patch_read_cursor,
+    room_post_message_route, room_redeem_invite, room_register_agents, room_retry_outbox,
+    room_snapshot, room_transcript, room_update, rooms_list_persistent,
     run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
     RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
@@ -311,10 +312,12 @@ use room_federation::FederationSupervisor;
 use slack_canvas_fulfillment::{
     canvas_fulfillment_get, canvas_fulfillment_post, gc_canvas_fulfillments, CanvasFulfillmentStore,
 };
+use turn_agent::{named_agent, resolve_turn_agent, PlainTurn};
 use workspace_policy::{resolve_bound_cwd, session_detail_scope_check};
 use yolo_settings::{
     effective_permission_mode, effective_yolo, permission_env_override, permission_settings_get,
-    permission_settings_set, resolve_request_permission_mode, yolo_setting_get, yolo_setting_set,
+    permission_settings_set, resolve_request_permission_mode, turn_permission_mode,
+    yolo_setting_get, yolo_setting_set,
 };
 
 #[cfg(test)]
@@ -2742,7 +2745,7 @@ fn prompt_timeout_from_env() -> Option<std::time::Duration> {
 
 async fn prompt(
     State(state): State<AppState>,
-    Json(mut req): Json<PromptRequest>,
+    PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> (StatusCode, Json<ocean_core::PromptResponse>) {
     // OCEAN-304: backpressure. The legacy synchronous path runs its turn inline
     // (it `.await`s `runtime.prompt` directly), so without this gate it would
@@ -2955,7 +2958,7 @@ async fn prompt(
 
 async fn create_request(
     State(state): State<AppState>,
-    Json(mut req): Json<PromptRequest>,
+    PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> Json<RequestCreateResponse> {
     // OCEAN-304: backpressure. Take a turn permit BEFORE registering the request
     // or spawning anything, so a rejected request never pollutes the registry or
@@ -6378,6 +6381,8 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        agent_name,
+                        agent_strict,
                         exact_model,
                         origin,
                     )
@@ -6716,7 +6721,7 @@ fn voice_turn_is_unanswerable(decision_token: Option<&str>, yolo_effective: bool
 ///    going silent mid-utterance.
 async fn agent_voice(
     State(state): State<AppState>,
-    Json(req): Json<AgentVoiceRequest>,
+    PlainTurn(req): PlainTurn<AgentVoiceRequest>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     // OCEAN-224: refuse the un-answerable case before any work. A voice turn with
     // no `decision_token` can only be safely run when yolo is effective (no gate
@@ -6805,45 +6810,6 @@ fn session_workspace_binding(
         (Some(cwd), None) => Some((cwd.clone(), cwd)),
         (None, Some(root)) => Some((root.clone(), root)),
         (None, None) => None,
-    }
-}
-
-/// Capture the named profile once at admission. Strict callers never substitute
-/// the surface profile after a missing, invalid, or unusable definition.
-pub(crate) fn resolve_turn_agent(
-    name: Option<&str>,
-    required: bool,
-) -> Result<Option<persistent_rooms::ResolvedAgent>, &'static str> {
-    if required && name.is_none_or(|name| name.trim().is_empty()) {
-        return Err("required_named_agent_missing");
-    }
-    match resolve_named_agent(name.unwrap_or("")) {
-        Ok(resolved) => {
-            // An explicit `tools = []` runs with no tools, so nothing below
-            // (including the subprocess rule) applies to it.
-            if required && !resolved.tool_allowlist.as_ref().is_some_and(Vec::is_empty) {
-                if resolved.tool_allowlist.is_none() {
-                    return Err("required_named_agent_tools_unavailable");
-                }
-                // The legacy subprocess builder launches before tool filtering.
-                // Strict process admission needs a separate authority contract.
-                if resolved
-                    .subprocess_caps
-                    .as_ref()
-                    .is_some_and(|(_, caps)| !caps.is_empty())
-                {
-                    return Err("required_named_agent_subprocess_unsupported");
-                }
-            }
-            Ok(Some(resolved))
-        }
-        Err(_) if required => Err("required_named_agent_unavailable"),
-        Err(error) => {
-            if let Some(name) = name {
-                tracing::warn!(agent = name, error = %error, "named agent did not resolve; using surface profile");
-            }
-            Ok(None)
-        }
     }
 }
 
@@ -7137,32 +7103,16 @@ pub(crate) async fn agent_turn_admission(
         .flatten()
     };
 
-    // Approval policy is daemon-owned and captured at turn start. The default
-    // is automatic (safe tools run; permission-requiring tools pause), while
-    // manual broadens prompts to every known tool and skip-all is explicit.
-    let permission_mode = effective_permission_mode();
-
     let guided_prompt = apply_turn_guidance(guidance.as_deref(), &prompt);
 
     // Resolve once before session lease/lifecycle/registration. The owned
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
     let is_continuation = continuation_lease.is_some();
-    // Without an explicit model an exact-model turn runs on its agent's.
-    let agent_names_model = exact_model
-        && model_id.is_none()
-        && role.is_none()
-        && agent.as_deref().is_some_and(|name| !name.trim().is_empty());
-    let agent_resolution =
-        resolve_turn_agent(agent.as_deref(), require_named_agent).and_then(|resolved| {
-            if (agent_names_model || is_continuation && agent.is_some()) && resolved.is_none() {
-                return Err("named_agent_unavailable");
-            }
-            Ok(resolved)
-        });
-    let resolved_agent = match agent_resolution {
+    let agent = named_agent(agent);
+    let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
-        Err(code) => {
+        Err(reason) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(AgentTurnResponse {
@@ -7171,7 +7121,7 @@ pub(crate) async fn agent_turn_admission(
                     session_id,
                     status: AgentTurnStatus::Failed,
                     event_id_prefix: String::new(),
-                    error: Some(code.to_string()),
+                    error: Some(reason),
                     output_tokens: None,
                     input_tokens: None,
                     cache_read_tokens: None,
@@ -7190,17 +7140,20 @@ pub(crate) async fn agent_turn_admission(
     // the first turn of every session, after a rollover and after compaction,
     // and an edited file lands on the next turn — without one ~9 KB copy per
     // user message piling up in the persisted transcript.
-    let (agent_instructions, agent_tool_allowlist, agent_model, agent_fallback, agent_capabilities) =
-        match resolved_agent {
-            Some(resolved) => (
-                resolved.instructions_layer,
-                resolved.tool_allowlist,
-                resolved.model,
-                resolved.fallback,
-                resolved.subprocess_caps,
-            ),
-            None => (None, None, None, None, None),
-        };
+    let persistent_rooms::ResolvedAgent {
+        instructions_layer: agent_instructions,
+        tool_allowlist: agent_tool_allowlist,
+        model: agent_model,
+        fallback: agent_fallback,
+        subprocess_caps: agent_capabilities,
+        capability_limit: agent_capability_limit,
+        yolo: agent_yolo,
+    } = resolved_agent;
+
+    // Approval policy is daemon-owned and captured at turn start. The default
+    // is automatic (safe tools run; permission-requiring tools pause), while
+    // manual broadens prompts to every known tool and skip-all is explicit.
+    let permission_mode = turn_permission_mode(agent_yolo);
 
     // Resolve the complete model precedence only after folder-as-agent lookup,
     // then announce the same requested model the runtime will receive. A named
@@ -8040,7 +7993,7 @@ pub(crate) async fn agent_turn_admission(
         None => control,
     };
     let control = match &agent {
-        Some(name) => control.with_agent_name(name.trim()),
+        Some(name) => control.with_agent_name(name),
         None => control,
     };
     let control = control
@@ -8054,6 +8007,10 @@ pub(crate) async fn agent_turn_admission(
     // (no-op for every non-agent turn and every data-only agent).
     let control = match agent_capabilities {
         Some((root, caps)) => control.with_agent_capabilities(root, caps),
+        None => control,
+    };
+    let control = match agent_capability_limit {
+        Some(limit) => control.with_authorized_capabilities(limit),
         None => control,
     };
     // Mid-turn steering: this turn's inbox, reachable through
@@ -15410,7 +15367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_turn_keeps_strict_named_agent_or_stays_interrupted() {
+    async fn interrupted_turn_keeps_its_named_agent_or_fails_with_the_reason() {
         let _guard = process_env_guard_async().await;
         let _env = TestEnvRestore::capture(RESTART_ENV);
         let tmp = tempfile::tempdir().unwrap();
@@ -15433,27 +15390,42 @@ mod tests {
             outcome(kept),
             turn_continuation::ContinuationOutcome::Continued(_)
         ));
-        assert_eq!(
-            outcome(gone),
-            turn_continuation::ContinuationOutcome::Refused(
-                "required_named_agent_unavailable".into()
-            )
-        );
-        assert_eq!(
-            outcome(loose),
-            turn_continuation::ContinuationOutcome::Refused("named_agent_unavailable".into())
-        );
         let detail = settled_detail(&state, kept).await;
         let marker = detail.durable_turn.unwrap();
         assert_eq!(marker.agent.as_deref(), Some("reader"));
         assert!(marker.agent_strict);
+
+        let reason = "named_agent_unavailable: no agent \"vanished\" under agents root; \
+                      installed agents: reader";
+        let shown = format!("not continued after the daemon restart: {reason}");
+        let events = state.agent_events.subscribe_with_full_replay().0;
         for (sid, request) in [(gone, gone_request), (loose, loose_request)] {
-            let detail = state.runtime.session_detail(sid).unwrap();
-            assert_eq!(detail.last_turn_status.as_deref(), Some("interrupted"));
+            assert_eq!(
+                outcome(sid),
+                turn_continuation::ContinuationOutcome::Refused(reason.into())
+            );
+            let mut detail = state.runtime.session_detail(sid).unwrap();
+            enrich_session_detail(&state, &mut detail).await;
+            assert_eq!(detail.last_turn_status.as_deref(), Some("failed"));
+            assert_eq!(detail.last_turn_error.as_deref(), Some(&*shown));
+            assert!(detail.transcript.is_empty(), "nothing ran");
             assert_eq!(detail.durable_turn.unwrap().request_id, request);
+            assert!(events.iter().any(|event| matches!(
+                &event.event,
+                AgentTurnEvent::TurnFinished {
+                    session_id,
+                    turn_id,
+                    status: AgentTurnStatus::Failed,
+                    error: Some(error),
+                    ..
+                } if core_sid(*session_id) == sid && turn_id.0 == request && *error == shown
+            )));
         }
         drop(state);
-        assert!(restart(&tmp).1.is_empty(), "refusals are never retried");
+        let (state, owed) = restart(&tmp);
+        assert!(owed.is_empty(), "refusals are never retried");
+        let detail = state.runtime.session_detail(gone).unwrap();
+        assert_eq!(detail.last_turn_error.as_deref(), Some(&*shown));
     }
 
     /// An exact-model turn is continued on the model it asked for or not at
@@ -15547,10 +15519,10 @@ mod tests {
         }
         {
             let lease = state.runtime.session_operation(cleared).await;
-            state
+            assert!(state
                 .runtime
-                .clear_pending_continuation_with_lease(&lease, cleared_request)
-                .unwrap();
+                .clear_pending_continuation_with_lease(&lease, cleared_request, None)
+                .unwrap());
         }
         let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
         let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
@@ -15559,6 +15531,20 @@ mod tests {
         assert_eq!(outcome(completed), refused("session_not_interrupted"));
         assert_eq!(outcome(unroutable), refused("model_unavailable"));
         assert_eq!(outcome(cleared), refused("continuation_no_longer_owed"));
+        for (sid, status, error) in [
+            (cancelled, "cancelled", "daemon_restarted"),
+            (completed, "completed", "daemon_restarted"),
+            (cleared, "interrupted", "daemon_restarted"),
+            (
+                unroutable,
+                "failed",
+                "not continued after the daemon restart: model_unavailable",
+            ),
+        ] {
+            let detail = state.runtime.session_detail(sid).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some(status));
+            assert_eq!(detail.last_turn_error.as_deref(), Some(error));
+        }
         assert!(state.requests.read().await.is_empty(), "nothing admitted");
         drop(state);
         assert!(restart(&tmp).1.is_empty());
@@ -19671,7 +19657,7 @@ esac
 
         let req: PromptRequest =
             serde_json::from_value(json!({"cwd": cwd, "prompt": "legacy"})).unwrap();
-        let Json(legacy) = create_request(State(state.clone()), Json(req.clone())).await;
+        let Json(legacy) = create_request(State(state.clone()), PlainTurn(req.clone())).await;
         assert!(legacy.ok);
         let session = legacy.session_id.unwrap();
         let marker = state
@@ -19718,7 +19704,7 @@ esac
             .await;
         assert_eq!(state.runtime.session_detail(session).unwrap(), expected);
 
-        let (_, Json(result)) = prompt(State(state.clone()), Json(req.clone())).await;
+        let (_, Json(result)) = prompt(State(state.clone()), PlainTurn(req.clone())).await;
         assert!(result.ok, "{}", result.stderr);
         let marker = state
             .runtime
@@ -19733,7 +19719,7 @@ esac
         std::fs::rename(&sessions, sessions.with_extension("saved")).unwrap();
         std::fs::write(sessions, b"not a directory").unwrap();
         let count = state.requests.read().await.len();
-        let Json(refused) = create_request(State(state.clone()), Json(req)).await;
+        let Json(refused) = create_request(State(state.clone()), PlainTurn(req)).await;
         assert!(!refused.ok);
         assert_eq!(refused.message, TURN_ADMISSION_FAILED);
         assert_eq!(state.requests.read().await.len(), count);
@@ -19807,7 +19793,13 @@ esac
         // Each of these would otherwise run on the global model.
         for (role, agent, model_id, refusal) in [
             (Some("unlisted"), None, None, "unknown_model_role"),
-            (None, Some("vanished"), None, "named_agent_unavailable"),
+            (
+                None,
+                Some("vanished"),
+                None,
+                "named_agent_unavailable: no agent \"vanished\" under agents root; \
+                 installed agents: none",
+            ),
             (None, None, Some("  "), "model_unavailable"),
         ] {
             let mut turn = turn.clone();
@@ -19868,11 +19860,11 @@ esac
         let cases = [
             (None, None, "required_named_agent_missing"),
             (Some(""), None, "required_named_agent_missing"),
-            (Some("missing"), None, "required_named_agent_unavailable"),
+            (Some("missing"), None, "named_agent_unavailable: no agent"),
             (
                 Some("invalid"),
                 Some("tools = ["),
-                "required_named_agent_unavailable",
+                "named_agent_unavailable: agent \"invalid\" agent.toml",
             ),
             (
                 Some("unlisted"),
@@ -19894,7 +19886,8 @@ esac
             req.agent = name.map(str::to_owned);
             let (status, body) = agent_turn(State(state.clone()), req.into()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}");
-            assert_eq!(body.error.as_deref(), Some(code));
+            let error = body.error.as_deref().unwrap();
+            assert!(error.starts_with(code), "{error}");
             assert!(!body.ok);
             assert!(state.requests.read().await.is_empty());
             assert!(state.extension_lifecycle.attach().retained.is_empty());
@@ -19912,7 +19905,7 @@ esac
         for replacement in [None, Some("tools = ["), Some("")] {
             write_agent_fixture(root.path(), "reader", "tools = ['read']", Some("read only"));
             // Simulate a client preview; admission must not trust that result.
-            assert!(resolve_named_agent("reader").is_ok());
+            assert!(persistent_rooms::resolve_named_agent("reader").is_ok());
             match replacement {
                 Some(config) => {
                     std::fs::write(root.path().join("reader/agent.toml"), config).unwrap()
@@ -19927,7 +19920,7 @@ esac
             "tools = ['read']\nfallback = ['ollama/fixture']",
             Some("read only"),
         );
-        let admitted = resolve_turn_agent(Some("reader"), true).unwrap().unwrap();
+        let admitted = resolve_turn_agent(Some("reader"), true).unwrap();
         std::fs::remove_dir_all(root.path().join("reader")).unwrap();
         assert_eq!(admitted.tool_allowlist, Some(vec!["read".to_string()]));
         assert_eq!(admitted.instructions_layer.as_deref(), Some("read only"));
@@ -19937,18 +19930,19 @@ esac
                 "ollama/fixture".into()
             ]))
         );
-        assert!(resolve_turn_agent(Some("reader"), true).is_err());
-        assert!(resolve_turn_agent(Some("reader"), false).unwrap().is_none());
-        assert!(resolve_turn_agent(None, false).unwrap().is_none());
+        for required in [true, false] {
+            assert!(resolve_turn_agent(Some("reader"), required).is_err());
+        }
+        assert!(resolve_turn_agent(None, false).is_ok());
         write_agent_fixture(root.path(), "empty", "", None);
-        assert!(resolve_turn_agent(Some("empty"), false).unwrap().is_some());
+        assert!(resolve_turn_agent(Some("empty"), false).is_ok());
         write_agent_fixture(
             root.path(),
             "none",
             "tools = []\n[[subprocess_capability]]\ncommand = 'unused'",
             None,
         );
-        let none = resolve_turn_agent(Some("none"), true).unwrap().unwrap();
+        let none = resolve_turn_agent(Some("none"), true).unwrap();
         assert_eq!(none.tool_allowlist, Some(Vec::new()));
     }
 
@@ -20477,7 +20471,7 @@ esac
     }
 
     /// A model that asks once to write this file and then says it is done.
-    struct WritesOnce(std::path::PathBuf);
+    pub(super) struct WritesOnce(pub(super) std::path::PathBuf);
 
     #[async_trait::async_trait]
     impl ocean_protocol::Provider for WritesOnce {
@@ -20741,7 +20735,7 @@ esac
             client_type: Some("test".to_string()),
             decision_token: None,
         };
-        let body = create_request(State(state.clone()), Json(req)).await;
+        let body = create_request(State(state.clone()), PlainTurn(req)).await;
         assert!(!body.ok, "over-cap create_request must report ok:false");
         assert_eq!(body.0.state, RequestState::Errored);
         assert!(body.0.message.contains("capacity"));
@@ -20786,7 +20780,7 @@ esac
             client_type: Some("test".to_string()),
             decision_token: None,
         };
-        let (status, body) = prompt(State(state.clone()), Json(req)).await;
+        let (status, body) = prompt(State(state.clone()), PlainTurn(req)).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap prompt must report ok:false");
         assert!(body.stderr.contains("capacity"));
@@ -21797,7 +21791,7 @@ esac
             model_id: None,
         };
 
-        let (status, resp) = agent_voice(State(state), Json(req)).await;
+        let (status, resp) = agent_voice(State(state), PlainTurn(req)).await;
 
         assert_eq!(
             status,
@@ -23462,7 +23456,7 @@ esac
         );
 
         // No `[roles] voice`: exactly the global model, as before.
-        let turn = agent_voice(State(state.clone()), Json(speak(None, None))).await;
+        let turn = agent_voice(State(state.clone()), PlainTurn(speak(None, None))).await;
         assert_eq!(announced_and_used_model(&state, turn).await, global);
 
         state.roles = voice_role("fake-surface");
@@ -23472,7 +23466,7 @@ esac
             (None, Some("fake-ok"), &global),
             (Some(pinned), None, &global),
         ] {
-            let turn = agent_voice(State(state.clone()), Json(speak(session, model_id))).await;
+            let turn = agent_voice(State(state.clone()), PlainTurn(speak(session, model_id))).await;
             assert_eq!(
                 &announced_and_used_model(&state, turn).await,
                 expected,
@@ -23495,7 +23489,7 @@ esac
 
         // A voice model that doesn't exist still gets the speaker an answer.
         state.roles = voice_role("missing-provider/unknown-model");
-        let turn = agent_voice(State(state.clone()), Json(speak(None, None))).await;
+        let turn = agent_voice(State(state.clone()), PlainTurn(speak(None, None))).await;
         assert_eq!(announced_and_used_model(&state, turn).await.1, "fake-ok");
     }
 
@@ -32475,9 +32469,7 @@ esac
             .unwrap();
         let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
-        let named_agent_end = agent
-            .find("            None => (None, None, None, None, None),\n        };")
-            .unwrap();
+        let named_agent_end = agent.find("    } = resolved_agent;").unwrap();
         let agent_lease = agent
             .find("let session_lease = match continuation_lease")
             .unwrap();
