@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -15,8 +16,8 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
 use ocean_core::{
-    DeviceChangeKind, OceanEvent, PermissionId, RequestId, SessionGoal, SessionGoalStatus,
-    SessionGoalUpdate,
+    permission_details, DeviceChangeKind, OceanEvent, PermissionDetail, PermissionId, RequestId,
+    SessionGoal, SessionGoalStatus, SessionGoalUpdate,
 };
 use ratatui::{
     buffer::Buffer,
@@ -28,6 +29,7 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
     client::SteerError,
@@ -35,6 +37,7 @@ use crate::shell::{
     diff::{self, DiffKind, DiffRow},
     errfmt,
     history::PromptHistory,
+    inspect::Topic,
     kitty::{self, LogicalImage, Placement},
     markdown::Markdown,
     panel, slash,
@@ -193,6 +196,10 @@ enum Turn {
         request_id: Option<RequestId>,
         tool: String,
         reason: String,
+        /// Every field of the call, one entry per line of text.
+        details: Vec<String>,
+        /// ⌃Y allows it only after the whole card has been on screen.
+        person_required: bool,
         resolved: Option<bool>,
     },
     /// A surface-neutral `component_render` artifact projected into terminal
@@ -478,7 +485,6 @@ struct PaletteCommand {
     name: String,
     desc: String,
     group: &'static str,
-    soon: bool,
 }
 
 #[derive(Default)]
@@ -574,6 +580,8 @@ pub struct ChatComponent {
     /// Per-frame map of visible drawer-header screen rows → tool id, rebuilt
     /// on every draw for mouse hit-testing. Consumed by `handle_mouse`.
     drawer_hits: Vec<DrawerHit>,
+    /// The waiting approval cards the last frame showed, for ⌃Y/⌃N.
+    approvals: ApprovalCards,
     /// Exact visible cells for safe repo-local Markdown links.
     link_hits: Vec<LinkHit>,
     /// Out-of-band kitty graphics requested by the last transcript draw. App
@@ -781,6 +789,16 @@ pub(crate) fn sanitize_line(s: &str) -> String {
         }
     }
     out
+}
+
+/// A message somebody typed: its first line after `mark`, the others beneath.
+fn typed_lines(mark: Span<'static>, text: &str, style: Style) -> Vec<Line<'static>> {
+    let mut mark = Some(mark);
+    let lines = text.split('\n').map(|line| {
+        let start = mark.take().unwrap_or_else(|| Span::raw("  "));
+        Line::from(vec![start, Span::styled(sanitize_line(line), style)])
+    });
+    lines.collect()
 }
 
 /// Row cursor for a pending `choice` card. `row` is the highlighted option
@@ -1356,7 +1374,7 @@ fn component_projection(
 /// Render one diff-card row: a coloured gutter sigil + the (possibly word-diffed)
 /// body on the dark bed. Changed word runs carry `Modifier::REVERSED` (SGR
 /// inverse), matching OMP's intra-line diff highlight.
-fn diff_line(row: &DiffRow, body_width: usize) -> Line<'static> {
+pub(crate) fn diff_line(row: &DiffRow, body_width: usize) -> Line<'static> {
     let (gutter, gutter_fg, body_fg, dim) = match row.kind {
         DiffKind::Del => (g("-", "-"), theme::RED, theme::RED, false),
         DiffKind::Add => (g("+", "+"), theme::GREEN, theme::GREEN, false),
@@ -2866,16 +2884,46 @@ impl ChatComponent {
         });
     }
 
-    /// The newest unresolved permission card, if any — the ⌃Y/⌃N target.
-    fn pending_permission(&self) -> Option<PermissionId> {
-        self.turns.iter().rev().find_map(|t| match t {
-            Turn::Permission {
+    /// The approval cards that still wait, oldest first.
+    fn waiting_permissions(&self) -> Vec<PermissionId> {
+        self.turns
+            .iter()
+            .filter_map(|t| match t {
+                Turn::Permission {
+                    permission_id,
+                    resolved: None,
+                    ..
+                } => Some(*permission_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// ⌃Y/⌃N while approvals wait. This is the only place that says a person
+    /// decided.
+    fn press_approval(&mut self, waiting: &[PermissionId], allow: bool) -> Option<Action> {
+        match self.approvals.press(waiting, allow) {
+            Press::Answer(permission_id) => Some(Action::PermissionDecided {
                 permission_id,
-                resolved: None,
-                ..
-            } => Some(*permission_id),
-            _ => None,
-        })
+                allow,
+                by_person: true,
+            }),
+            Press::Show(row) => {
+                let wrapped = self.last_wrapped_rows.unwrap_or_default();
+                let viewport = self.last_viewport_rows.unwrap_or_default();
+                self.scroll_back =
+                    usize::from(wrapped.saturating_sub(viewport)).saturating_sub(row);
+                None
+            }
+            Press::Wait => Some(Action::Status(
+                "read the call first, then press Ctrl-Y again".into(),
+            )),
+        }
+    }
+
+    /// The last frame did not show the transcript, or something covered it.
+    pub(crate) fn forget_shown_approvals(&mut self) {
+        self.approvals = ApprovalCards::default();
     }
 
     fn show_permission(
@@ -2884,6 +2932,8 @@ impl ChatComponent {
         request_id: Option<RequestId>,
         tool: &str,
         reason: &str,
+        args: &serde_json::Value,
+        person_required: bool,
     ) {
         if self.turns.iter().any(|turn| {
             matches!(turn, Turn::Permission { permission_id: id, .. } if *id == permission_id)
@@ -2895,6 +2945,11 @@ impl ChatComponent {
             request_id,
             tool: tool.to_owned(),
             reason: reason.to_owned(),
+            details: permission_details(args)
+                .iter()
+                .flat_map(PermissionDetail::lines)
+                .collect(),
+            person_required,
             resolved: None,
         });
     }
@@ -2934,7 +2989,6 @@ impl ChatComponent {
                         name: c.name.into(),
                         desc: c.desc.into(),
                         group: c.group,
-                        soon: c.soon,
                     },
                     score,
                 )
@@ -2952,7 +3006,6 @@ impl ChatComponent {
                                 name: c.name.clone(),
                                 desc: sanitize_line(&format!("{} · {}", c.description, c.source)),
                                 group: "project",
-                                soon: false,
                             },
                             score,
                         )
@@ -2962,7 +3015,6 @@ impl ChatComponent {
         if !q.is_empty() {
             matches.sort_by(|a, b| {
                 b.1.cmp(&a.1)
-                    .then_with(|| a.0.soon.cmp(&b.0.soon))
                     .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
                     .then_with(|| a.0.name.cmp(&b.0.name))
             });
@@ -3303,9 +3355,8 @@ impl ChatComponent {
     /// Execute a slash command by name, with any trailing `args` (empty for a
     /// palette pick; the tail of a typed `/name args` line otherwise). Clears
     /// the composer, then either mutates the transcript locally (`/clear`,
-    /// `/help`), emits an [`Action`], or — for a `soon` roadmap command —
-    /// surfaces an honest "not wired on this branch" hint. Pane focus rides
-    /// [`Action::Navigate`]; chat never reaches into the app's Focus/Center.
+    /// `/help`) or emits an [`Action`]. Pane focus rides [`Action::Navigate`];
+    /// chat never reaches into the app's Focus/Center.
     fn run_slash(&mut self, name: &str, args: &str) -> Option<Action> {
         if !slash::is_command(name)
             && self
@@ -3458,7 +3509,10 @@ impl ChatComponent {
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
             "/memory" => Some(Action::OpenMemory),
-            "/lsp" => Some(Action::OpenLsp),
+            "/context" => Some(Action::Inspect(Topic::Context)),
+            "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/rules" => Some(Action::Inspect(Topic::Rules)),
+            "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -3497,12 +3551,16 @@ impl ChatComponent {
                 "done" => Some(SessionGoalUpdate::Complete),
                 "clear" => Some(SessionGoalUpdate::Clear),
                 _ => {
-                    // The daemon may refuse it, so ↑ has to bring it back.
-                    self.history.push(&format!("{name} {args}"));
-                    self.reset_history_nav();
+                    self.keep_in_history(name, args);
                     Some(SessionGoalUpdate::Set { text: args.into() })
                 }
             })),
+            "/handoff" => {
+                if !args.is_empty() {
+                    self.keep_in_history(name, args);
+                }
+                Some(Action::Handoff(args.into()))
+            }
             "/copy" => match self.last_reply() {
                 Some(text) => Some(Action::CopyToClipboard(text)),
                 None => Some(Action::Status("nothing to copy yet".into())),
@@ -3530,18 +3588,14 @@ impl ChatComponent {
             "/terminal" => Some(Action::Navigate(Nav::Terminal)),
             "/settings" => Some(Action::OpenSettings),
             "/permissions" => Some(Action::OpenPermissions),
-            // Roadmap commands: present in the palette as a discoverability map,
-            // but honest that the backend isn't on this branch yet.
-            _ => {
-                let hint = slash::COMMANDS
-                    .iter()
-                    .find(|c| c.name == name)
-                    .filter(|c| c.soon)
-                    .map(|c| format!("{} — {} · not wired on this branch yet", c.name, c.desc))
-                    .unwrap_or_else(|| format!("unknown command: {name}"));
-                Some(Action::Status(hint))
-            }
+            _ => Some(Action::Status(format!("unknown command: {name}"))),
         }
+    }
+
+    /// The daemon may refuse a command, so ↑ has to bring its text back.
+    fn keep_in_history(&mut self, name: &str, args: &str) {
+        self.history.push(&format!("{name} {args}"));
+        self.reset_history_nav();
     }
 
     pub(crate) fn prepare_new_session(&mut self) {
@@ -3920,6 +3974,15 @@ impl ChatComponent {
         self.scroll_back = 0;
     }
 
+    /// Say where `/handoff` wrote to, where the path can be opened and copied.
+    pub(crate) fn push_handoff(&mut self, path: &str) {
+        self.turns.push(Turn::Notice(format!(
+            "# handover written\n\n[open it]({})\n\nIn a new chat, `/handoff` continues from it.",
+            sanitize_line(path)
+        )));
+        self.scroll_back = 0;
+    }
+
     /// Push the `/beam` handoff into the transcript: a scannable QR (inside a
     /// code fence so the markdown reflow can't mangle it) plus the URL in
     /// line, which the app has already copied to the clipboard. The QR is
@@ -3975,12 +4038,11 @@ impl ChatComponent {
     }
 
     /// Render the floating command palette just above the composer. On the bare
-    /// `/` the registry renders as breadcrumbed group SECTIONS (session /
-    /// workspace / chat / roadmap groups) with muted headers, like the file
-    /// tree's grouping; while filtering, rows are flat ranked matches carrying a
-    /// muted `group ›` breadcrumb so you still see where a command lives. The
-    /// selection rides on a `BG_HL` bed. Overlaid last so it sits on top of the
-    /// transcript.
+    /// `/` the registry renders as breadcrumbed group SECTIONS with muted
+    /// headers, like the file tree's grouping; while filtering, rows are flat
+    /// ranked matches carrying a muted `group ›` breadcrumb so you still see
+    /// where a command lives. The selection rides on a `BG_HL` bed. Overlaid
+    /// last so it sits on top of the transcript.
     fn draw_menu(&self, frame: &mut Frame, composer: Rect, matches: &[PaletteCommand]) {
         if matches.is_empty() {
             return;
@@ -4010,9 +4072,8 @@ impl ChatComponent {
 
         // Width fits the widest ACTUAL row, capped to the composer width. A
         // command row renders as ` {marker} ` (3) + breadcrumb (filtered mode)
-        // + `{:<11}` name + ` — ` (3) + desc + the soon badge; mirror that
-        // exactly or long descriptions clip mid-word.
-        const BADGE_W: usize = 7; // " · soon"
+        // + `{:<11}` name + ` — ` (3) + desc; mirror that exactly or long
+        // descriptions clip mid-word.
         let crumb_w = |c: &PaletteCommand| {
             if grouped {
                 0
@@ -4026,11 +4087,7 @@ impl ChatComponent {
             .map(|r| match r {
                 Row::Header(gname) => 2 + gname.chars().count(),
                 Row::Cmd(_, c) => {
-                    3 + crumb_w(c)
-                        + c.name.chars().count().max(11)
-                        + 3
-                        + c.desc.chars().count()
-                        + if c.soon { BADGE_W } else { 0 }
+                    3 + crumb_w(c) + c.name.chars().count().max(11) + 3 + c.desc.chars().count()
                 }
             })
             .max()
@@ -4096,14 +4153,7 @@ impl ChatComponent {
                 Row::Cmd(i, c) => {
                     let selected = *i == sel;
                     let bed = if selected { theme::BG_HL } else { theme::SLATE };
-                    // Live rows read bold in FG/CYAN; roadmap (soon) rows are
-                    // muted so the working commands stay visually dominant.
-                    let (name_fg, name_mod) = match (selected, c.soon) {
-                        (true, false) => (theme::CYAN, Modifier::BOLD),
-                        (true, true) => (theme::YELLOW, Modifier::empty()),
-                        (false, false) => (theme::FG, Modifier::BOLD),
-                        (false, true) => (theme::COMMENT, Modifier::empty()),
-                    };
+                    let name_fg = if selected { theme::CYAN } else { theme::FG };
                     let marker = if selected { g("❯", ">") } else { " " };
                     let mut spans = vec![Span::styled(
                         format!(" {marker} "),
@@ -4118,27 +4168,12 @@ impl ChatComponent {
                     }
                     spans.push(Span::styled(
                         format!("{:<11}", c.name),
-                        Style::default().fg(name_fg).add_modifier(name_mod),
+                        Style::default().fg(name_fg).add_modifier(Modifier::BOLD),
                     ));
                     spans.push(Span::styled(
                         format!(" {} {}", g("—", "-"), c.desc),
                         Style::default().fg(theme::COMMENT),
                     ));
-                    if c.soon {
-                        let left_w = 3
-                            + crumb_w(c)
-                            + c.name.chars().count().max(11)
-                            + 3
-                            + c.desc.chars().count();
-                        let target = inner.width as usize;
-                        if target > left_w + BADGE_W {
-                            spans.push(Span::raw(" ".repeat(target - left_w - BADGE_W)));
-                        }
-                        spans.push(Span::styled(
-                            format!(" {} soon", g("·", "-")),
-                            Style::default().fg(theme::YELLOW),
-                        ));
-                    }
                     frame.render_widget(
                         Paragraph::new(Line::from(spans)).style(Style::default().bg(bed)),
                         Rect::new(inner.x, inner.y + row_y, inner.width, 1),
@@ -4461,24 +4496,15 @@ impl Component for ChatComponent {
         // Permission decisions work even mid-stream (legacy ⌃Y/⌃N bindings).
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('y') => {
-                    if let Some(id) = self.pending_permission() {
-                        return Some(Action::PermissionDecided {
-                            permission_id: id,
-                            allow: true,
-                        });
+                KeyCode::Char(letter @ ('y' | 'n')) => {
+                    let waiting = self.waiting_permissions();
+                    if waiting.is_empty() {
+                        if letter == 'y' {
+                            self.yank();
+                        }
+                        return None;
                     }
-                    self.yank();
-                    return None;
-                }
-                KeyCode::Char('n') => {
-                    if let Some(id) = self.pending_permission() {
-                        return Some(Action::PermissionDecided {
-                            permission_id: id,
-                            allow: false,
-                        });
-                    }
-                    return None;
+                    return self.press_approval(&waiting, letter == 'y');
                 }
                 // ⌃J: newline in the composer at the cursor.
                 KeyCode::Char('j') => {
@@ -5198,6 +5224,8 @@ impl Component for ChatComponent {
                     Some(permission.request_id),
                     &permission.tool,
                     &permission.reason,
+                    &permission.args,
+                    permission.person_required,
                 );
             }
             return None;
@@ -5205,9 +5233,21 @@ impl Component for ChatComponent {
         // Permission traffic rides the GLOBAL event stream, not the agent one.
         if let Action::OceanEvent(env) = action {
             match &env.event {
-                OceanEvent::PermissionRequest { tool, reason, .. } => {
+                OceanEvent::PermissionRequest {
+                    tool,
+                    reason,
+                    args,
+                    person_required,
+                } => {
                     if let Some(pid) = env.permission_id {
-                        self.show_permission(pid, env.request_id, tool, reason);
+                        self.show_permission(
+                            pid,
+                            env.request_id,
+                            tool,
+                            reason,
+                            args,
+                            *person_required,
+                        );
                     }
                 }
                 OceanEvent::PermissionDecision { allowed, .. } => {
@@ -5586,6 +5626,7 @@ impl Component for ChatComponent {
         if !menu.is_empty() {
             self.menu_sel = self.menu_sel.min(menu.len() - 1);
         }
+        let mentions = self.mention_matches();
 
         // ── transcript panel in the CTRL skin ────────────────────────────────
         // Title-less, pill-less chrome: the app title bar + breadcrumb already
@@ -5664,6 +5705,8 @@ impl Component for ChatComponent {
         // Per-frame record of each group/tool header's logical-line index, used
         // after wrapping + scroll to build the mouse hit map (`self.drawer_hits`).
         let mut drawer_header_lines: Vec<(DrawerTarget, usize)> = Vec::new();
+        // The logical lines of each approval card that still waits.
+        let mut approval_lines: Vec<(PermissionId, bool, Range<usize>)> = Vec::new();
         // Safe documentation links are recorded by logical line/span while the
         // transcript is assembled, then projected through Ratatui's exact wrap.
         let mut logical_links: Vec<LogicalLink> = Vec::new();
@@ -5758,37 +5801,25 @@ impl Component for ChatComponent {
             }
             match turn {
                 Turn::User(s) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(g("❯ ", "> "), Style::default().fg(theme::CYAN)),
-                        Span::styled(
-                            sanitize_line(s),
-                            Style::default()
-                                .fg(theme::CYAN)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+                    let style = Style::default().fg(theme::CYAN);
+                    let mark = Span::styled(g("❯ ", "> "), style);
+                    lines.extend(typed_lines(mark, s, style.add_modifier(Modifier::BOLD)));
                 }
                 Turn::Queued(s) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(g("◌ ", "~ "), Style::default().fg(theme::COMMENT)),
-                        Span::styled(
-                            format!("{}  · queued", sanitize_line(s)),
-                            Style::default()
-                                .fg(theme::COMMENT)
-                                .add_modifier(Modifier::DIM),
-                        ),
-                    ]));
+                    let style = Style::default().fg(theme::COMMENT);
+                    let mark = Span::styled(g("◌ ", "~ "), style);
+                    let text = format!("{s}  · queued");
+                    lines.extend(typed_lines(mark, &text, style.add_modifier(Modifier::DIM)));
                 }
                 Turn::Steer { text, pending, .. } => {
-                    let mut label = format!("{}steering: {}", g("↳ ", "-> "), sanitize_line(text));
-                    if *pending {
-                        label.push_str("  · pending");
-                    }
                     let mut style = Style::default().fg(theme::COMMENT);
+                    let mut text = text.clone();
                     if *pending {
                         style = style.add_modifier(Modifier::DIM);
+                        text.push_str("  · pending");
                     }
-                    lines.push(Line::from(vec![Span::styled(label, style)]));
+                    let mark = format!("{}steering: ", g("↳ ", "-> "));
+                    lines.extend(typed_lines(Span::styled(mark, style), &text, style));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
@@ -5904,33 +5935,24 @@ impl Component for ChatComponent {
                     }
                 }
                 Turn::Permission {
+                    permission_id,
                     tool,
                     reason,
+                    details,
+                    person_required,
                     resolved,
                     ..
                 } => {
                     // Approval card: loud while pending, quiet once decided.
                     match resolved {
                         None => {
-                            lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("  {} approval needed: ", g("⚠", "!")),
-                                    Style::default()
-                                        .fg(theme::YELLOW)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    sanitize_line(tool),
-                                    Style::default().fg(theme::FG).add_modifier(Modifier::BOLD),
-                                ),
-                            ]));
-                            lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("  {} ", g("▎", "|")),
-                                    Style::default().fg(theme::YELLOW),
-                                ),
-                                Span::styled(sanitize_line(reason), Style::default().fg(theme::FG)),
-                            ]));
+                            let first = lines.len();
+                            lines.extend(approval::card_lines(tool, reason, details, body.width));
+                            approval_lines.push((
+                                *permission_id,
+                                *person_required,
+                                first..lines.len(),
+                            ));
                         }
                         Some(true) => {
                             let st = sanitize_line(tool);
@@ -6245,49 +6267,22 @@ impl Component for ChatComponent {
             }
         }
         md.retain_documents(markdown_slot);
-        // Bottom-anchor on the WRAPPED row count, not the raw line count — long
-        // streamed lines reflow into multiple rows, and Paragraph's scroll
-        // offset is in wrapped rows. Counting unwrapped lines made the live
-        // tail jitter/scroll off as text arrived. `line_count` uses the exact
-        // same wrap algorithm the render will.
-        // Per-line wrapped-row counts (ratatui's exact algorithm) and the
-        // cumulative wrapped-row offset where each drawer header first paints.
-        // Computed before `lines` moves into the Paragraph; the scroll window
-        // is applied once it is known. A header at logical line i lands on
-        // wrapped row Σ(rows[0..i)), so a long assistant turn that wraps above
-        // shifts the header down on screen — the hit map MUST follow that shift
-        // or a click toggles the wrong drawer (the logical-index-as-row bug).
-        let drawer_wrapped: Vec<(DrawerTarget, u16, u16)> = if drawer_header_lines.is_empty() {
-            Vec::new()
-        } else {
-            let per_line: Vec<u16> = lines
-                .iter()
-                .map(|l| {
-                    Paragraph::new(vec![l.clone()])
-                        .wrap(Wrap { trim: false })
-                        .line_count(body.width) as u16
-                })
-                .collect();
-            let mut mapped: Vec<(DrawerTarget, u16, u16)> = Vec::new();
-            let mut cum: u16 = 0;
-            // `drawer_header_lines` is in ascending logical-index order (headers
-            // are pushed while walking turns top-to-bottom), so one advancing
-            // cursor matches every header in O(lines + drawers) instead of the
-            // O(lines × drawers) a per-line rescan would cost.
-            let mut headers = drawer_header_lines.iter().peekable();
-            for (i, &rows) in per_line.iter().enumerate() {
-                if headers.peek().is_some_and(|(_, li)| *li == i) {
-                    let (target, _) = headers.next().unwrap();
-                    mapped.push((target.clone(), cum, cum.saturating_add(rows)));
-                }
-                cum = cum.saturating_add(rows);
-            }
-            mapped
-        };
+        // The wrapped row each logical line starts on, by the exact wrap the
+        // render uses; the last entry is the row count. The live tail, a
+        // drawer's click target and an approval card's place all follow from it:
+        // a long line above shifts them down on screen.
+        let mut first_rows = vec![0usize];
+        for line in &lines {
+            let rows = Paragraph::new(vec![line.clone()])
+                .wrap(Wrap { trim: false })
+                .line_count(body.width);
+            first_rows.push(first_rows[first_rows.len() - 1] + rows);
+        }
         let para = Paragraph::new(lines.clone())
             .style(Style::default().bg(theme::SLATE))
             .wrap(Wrap { trim: false });
-        let wrapped = para.line_count(body.width) as u16;
+        // Paragraph scrolls by u16, so rows past that cannot be shown.
+        let wrapped = u16::try_from(first_rows[lines.len()]).unwrap_or(u16::MAX);
         if self.scroll_back > 0 {
             if let (Some(previous_wrapped), Some(previous_viewport)) =
                 (self.last_wrapped_rows, self.last_viewport_rows)
@@ -6310,22 +6305,35 @@ impl Component for ChatComponent {
         // yielding absolute screen rows for the mouse hit map. Only headers
         // inside the visible wrapped-row window are clickable; the vec is
         // always reassigned so stale entries from a prior frame never linger.
-        let vis_lo = scroll;
-        let vis_hi = scroll.saturating_add(body.height);
+        let top = usize::from(scroll);
+        let on_screen = top..top + usize::from(body.height);
         self.transcript_rect = body;
-        self.transcript_top = usize::from(vis_lo);
-        self.drawer_hits = drawer_wrapped
-            .iter()
-            .filter_map(|(target, start, end)| {
-                let row = (*start..*end).find(|r| *r >= vis_lo && *r < vis_hi)?;
+        self.transcript_top = top;
+        self.drawer_hits = drawer_header_lines
+            .into_iter()
+            .filter_map(|(target, line)| {
+                let row =
+                    (first_rows[line]..first_rows[line + 1]).find(|row| on_screen.contains(row))?;
                 Some(DrawerHit {
-                    target: target.clone(),
-                    row: body.y + (row - vis_lo),
+                    target,
+                    row: body.y + (row - top) as u16,
                     col_start: body.x,
                     col_end: body.x + body.width,
                 })
             })
             .collect();
+        if self.search.is_some() || !menu.is_empty() || !mentions.is_empty() {
+            // The overlay covers the rows above the composer.
+            self.forget_shown_approvals();
+        } else {
+            self.approvals.drawn(
+                approval_lines.into_iter().map(|(id, person_required, l)| {
+                    (id, person_required, first_rows[l.start]..first_rows[l.end])
+                }),
+                on_screen,
+                body.width,
+            );
+        }
         self.link_hits = project_link_hits(&lines, &logical_links, body, scroll);
         self.image_placements = kitty::project_visible(
             &lines,
@@ -6337,13 +6345,23 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
+        if let Some(row) = self.approvals.marked_row() {
+            frame.render_widget(
+                Span::styled(g("❯", ">"), Style::default().fg(theme::YELLOW)),
+                Rect::new(body.x, body.y + row as u16, 1, 1),
+            );
+        }
         // Idle and idle-scrolled footers stay blank; while dictation is
         // transcribing the footer carries the cancel hint, and while a turn is
         // running it carries the plain steer/queue/interrupt-and-send key hint
         // (no counters or activity copy; that is the status row's job). The
         // busy hint is withheld while an overlay or dictation owns the keys,
-        // since `Ctrl+Enter` / `Esc` then act on that control instead.
-        let footer = if self.dictation_transcribing() {
+        // since `Ctrl+Enter` / `Esc` then act on that control instead. An
+        // approval that is not wholly on screen says so before all of them.
+        let approval_out_of_view = self.approvals.out_of_view();
+        let footer = if let Some(sign) = &approval_out_of_view {
+            sign.as_str()
+        } else if self.dictation_transcribing() {
             g(
                 "transcribing… · esc cancels",
                 "transcribing... - esc cancels",
@@ -6466,7 +6484,6 @@ impl Component for ChatComponent {
             self.draw_menu(frame, comp, &menu);
         }
         // ── `@` file-mention picker, floated just above the composer ─────────
-        let mentions = self.mention_matches();
         if !mentions.is_empty() {
             self.draw_mentions(frame, comp, &mentions);
         }
@@ -6949,6 +6966,44 @@ mod tests {
         }));
     }
 
+    /// `clients/tui.md` in ocean-core tells the agent which kinds are drawn.
+    #[test]
+    fn the_agent_is_told_which_components_the_terminal_draws() {
+        let text = ocean_core::clients::client(Some("tui")).text;
+        let (_, components) = text.rsplit_once("\n\n").unwrap();
+        for kind in [
+            "kanban",
+            "form",
+            "table",
+            "progress",
+            "markdown",
+            "dashboard",
+            "chart",
+            "interactive_plot",
+            "timeline",
+            "stat",
+            "file_tree",
+            "diff",
+            "code",
+            "callout",
+            "gallery",
+            "confirm",
+            "map",
+            "video",
+            "deck",
+            "choice",
+        ] {
+            let sentence = components.split(". ").find(|told| told.contains(kind));
+            let card = component_lines(kind, &json!({}), 60, None);
+            assert_eq!(
+                sentence.unwrap().contains("shows only its name"),
+                card.iter()
+                    .any(|line| line.to_string().contains("web-only")),
+                "{kind}"
+            );
+        }
+    }
+
     #[test]
     fn advisor_extension_appends_advisor_turn() {
         let mut chat = ChatComponent::default();
@@ -7010,29 +7065,51 @@ mod tests {
         }))
     }
 
+    fn asks(id: PermissionId, args: serde_json::Value, person_required: bool) -> Action {
+        perm_envelope(
+            id,
+            OceanEvent::PermissionRequest {
+                tool: "land_pr".into(),
+                reason: "permission required for land_pr".into(),
+                args,
+                person_required,
+            },
+        )
+    }
+
+    /// Press ⌃Y or ⌃N and return the card it answered, if it answered one.
+    fn press(chat: &mut ChatComponent, letter: char) -> Option<PermissionId> {
+        match chat.handle_key(ctrl(letter)) {
+            Some(Action::PermissionDecided {
+                permission_id,
+                allow,
+                by_person: true,
+            }) => {
+                assert_eq!(allow, letter == 'y');
+                Some(permission_id)
+            }
+            None | Some(Action::Status(_)) => None,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The text beside the bar of every approval card on screen, one per row.
+    fn card_text(screen: &str) -> Vec<String> {
+        screen
+            .lines()
+            .filter_map(|row| Some(row.split_once("  ▎ ")?.1.trim_end().to_owned()))
+            .collect()
+    }
+
     #[test]
     fn permission_request_then_decision_resolves_card() {
         let mut chat = ChatComponent::default();
         let pid = PermissionId::new_v4();
-        chat.update(&perm_envelope(
-            pid,
-            OceanEvent::PermissionRequest {
-                tool: "bash".into(),
-                reason: "rm -rf build".into(),
-                args: json!({}),
-            },
-        ));
-        assert_eq!(
-            chat.pending_permission(),
-            Some(pid),
-            "card should be pending"
-        );
+        chat.update(&asks(pid, json!({}), false));
+        assert_eq!(chat.waiting_permissions(), [pid], "card should be pending");
         // ⌃Y targets the pending card.
-        let act = chat.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
-        assert!(matches!(
-            act,
-            Some(Action::PermissionDecided { permission_id, allow: true }) if permission_id == pid
-        ));
+        render_chat_to_string(&mut chat, 80, 24);
+        assert_eq!(press(&mut chat, 'y'), Some(pid));
         // The daemon's decision event resolves it.
         chat.update(&perm_envelope(
             pid,
@@ -7041,7 +7118,164 @@ mod tests {
                 reason: None,
             },
         ));
-        assert_eq!(chat.pending_permission(), None, "card should be resolved");
+        assert!(
+            chat.waiting_permissions().is_empty(),
+            "card should be resolved"
+        );
+    }
+
+    #[test]
+    fn an_approval_card_shows_every_field_live_and_after_a_reconnect() {
+        let long = "0123456789".repeat(12);
+        let args = json!({"number": 7, "reason": "all\ngreen", "zeal": long});
+        let status = ocean_core::PermissionStatus {
+            permission_id: PermissionId::new_v4(),
+            request_id: RequestId::new_v4(),
+            session_id: None,
+            tool: "land_pr".into(),
+            reason: "permission required for land_pr".into(),
+            args: args.clone(),
+            created_at: chrono::Utc::now(),
+            person_required: true,
+        };
+        for action in [
+            asks(PermissionId::new_v4(), args, true),
+            Action::PendingPermissions(vec![status]),
+        ] {
+            let mut chat = ChatComponent::default();
+            chat.update(&action);
+            let text = card_text(&render_chat_to_string(&mut chat, 60, 24));
+            assert_eq!(text[..2], ["permission required for land_pr", "number: 7"]);
+            assert_eq!(text[text.len() - 2..], ["The agent says: all", "  green"]);
+            let value: String = text[2..text.len() - 2].iter().map(|t| t.trim()).collect();
+            assert_eq!(value, format!("zeal: {long}"));
+        }
+    }
+
+    #[test]
+    fn ctrl_y_and_ctrl_n_scroll_to_a_card_that_is_off_screen() {
+        for letter in ['y', 'n'] {
+            let mut chat = ChatComponent::default();
+            for index in 0..40 {
+                chat.turns.push(Turn::User(format!("row {index}")));
+            }
+            let pid = PermissionId::new_v4();
+            render_chat_to_string(&mut chat, 60, 16);
+            chat.update(&asks(pid, json!({"number": 7}), false));
+            assert_eq!(press(&mut chat, letter), None, "no frame has shown it yet");
+
+            chat.scroll_back = 30;
+            let screen = render_chat_to_string(&mut chat, 60, 16);
+            assert!(card_text(&screen).is_empty(), "premise: it is off screen");
+            assert!(screen.contains("approval: 3 more lines below"), "{screen}");
+            assert_eq!(press(&mut chat, letter), None);
+
+            let screen = render_chat_to_string(&mut chat, 60, 16);
+            assert!(screen.contains("number: 7"), "{screen}");
+            assert!(!screen.contains("approval: "), "{screen}");
+            assert_eq!(press(&mut chat, letter), Some(pid));
+        }
+    }
+
+    #[test]
+    fn a_long_card_that_needs_a_person_is_allowed_only_after_all_of_it_was_shown() {
+        let steps: Vec<String> = (0..50).map(|step| format!("step {step}.")).collect();
+        let args = json!({"steps": steps.join("\n"), "reason": "quick"});
+        let long_card = |person_required| {
+            let mut chat = ChatComponent::default();
+            let pid = PermissionId::new_v4();
+            chat.update(&asks(pid, args.clone(), person_required));
+            let screen = render_chat_to_string(&mut chat, 60, 16);
+            assert!(screen.contains("The agent says: quick"), "{screen}");
+            assert!(!screen.contains("approval needed"), "{screen}");
+            assert!(screen.contains("more lines above"), "{screen}");
+            (chat, pid, screen)
+        };
+
+        let (mut chat, pid, mut shown) = long_card(true);
+        let mut presses = 0;
+        while press(&mut chat, 'y').is_none() {
+            shown.push_str(&render_chat_to_string(&mut chat, 60, 16));
+            chat.approvals.reading_time_passes();
+            presses += 1;
+            assert!(presses < 20, "the card can be read to its end");
+        }
+        assert!(presses > 1, "premise: it does not fit on one screen");
+        assert!(shown.contains("approval needed: land_pr"));
+        for step in &steps {
+            assert!(shown.contains(step), "{step} was never on screen");
+        }
+
+        // A new width cuts the rows anew, so they have to be read again.
+        render_chat_to_string(&mut chat, 50, 16);
+        assert_eq!(press(&mut chat, 'y'), None);
+        // No is always taken, and an ordinary question needs no reading.
+        assert_eq!(press(&mut chat, 'n'), Some(pid));
+        let (mut chat, pid, _) = long_card(false);
+        assert_eq!(press(&mut chat, 'y'), Some(pid));
+    }
+
+    /// Most terminals send a key that is held down as a run of presses.
+    #[test]
+    fn a_held_key_does_not_allow_a_call_that_needs_a_person() {
+        let mut chat = ChatComponent::default();
+        let pid = PermissionId::new_v4();
+        chat.update(&asks(pid, json!({"number": 7}), true));
+        for _ in 0..3 {
+            render_chat_to_string(&mut chat, 60, 24);
+            assert_eq!(press(&mut chat, 'y'), None);
+        }
+        chat.approvals.reading_time_passes();
+        render_chat_to_string(&mut chat, 60, 24);
+        assert_eq!(press(&mut chat, 'y'), Some(pid));
+    }
+
+    #[test]
+    fn with_two_approvals_the_keys_answer_the_marked_one() {
+        let mut chat = ChatComponent::default();
+        let (first, second) = (PermissionId::new_v4(), PermissionId::new_v4());
+        let marked = |screen: &str| {
+            let mut rows = screen.lines();
+            rows.find(|row| row.contains("❯ ⚠ approval needed: land_pr"))?;
+            Some(rows.nth(1)?.trim().to_owned())
+        };
+        chat.update(&asks(first, json!({"number": 1}), false));
+        let screen = render_chat_to_string(&mut chat, 60, 24);
+        assert_eq!(marked(&screen), None, "one card needs no mark: {screen}");
+        chat.update(&asks(second, json!({"number": 2}), false));
+
+        let screen = render_chat_to_string(&mut chat, 60, 24);
+        assert_eq!(marked(&screen).as_deref(), Some("▎ number: 1"), "{screen}");
+        assert_eq!(press(&mut chat, 'y'), Some(first));
+
+        // Only the second one is on screen now.
+        for index in 0..5 {
+            chat.turns.insert(1, Turn::User(format!("row {index}")));
+        }
+        let screen = render_chat_to_string(&mut chat, 60, 14);
+        assert!(!screen.contains("number: 1"), "{screen}");
+        assert_eq!(marked(&screen).as_deref(), Some("▎ number: 2"), "{screen}");
+        assert_eq!(press(&mut chat, 'y'), Some(second));
+
+        // A press meant for a card that has just settled answers nothing.
+        render_chat_to_string(&mut chat, 60, 40);
+        chat.resolve_permission(first, false);
+        assert_eq!(press(&mut chat, 'y'), None);
+        render_chat_to_string(&mut chat, 60, 40);
+        assert_eq!(press(&mut chat, 'y'), Some(second));
+    }
+
+    #[test]
+    fn ctrl_y_does_not_answer_a_card_behind_a_list() {
+        let mut chat = chat_with("/");
+        let pid = PermissionId::new_v4();
+        chat.update(&asks(pid, json!({"number": 7}), false));
+        render_chat_to_string(&mut chat, 80, 24);
+        assert_eq!(press(&mut chat, 'y'), None);
+
+        chat.input.clear();
+        render_chat_to_string(&mut chat, 80, 24);
+        assert_eq!(press(&mut chat, 'y'), Some(pid));
     }
 
     #[test]
@@ -7149,6 +7383,28 @@ mod tests {
         }
         for level in [1.0, 2.0] {
             assert_eq!(dictation_level_glyph(level), g("█", "@"));
+        }
+    }
+
+    #[test]
+    fn a_typed_message_keeps_its_lines() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("fix this:\n\n\tpanic".into()));
+        chat.turns.push(Turn::Steer {
+            steer_id: "1".into(),
+            text: "first the test\nthen the code".into(),
+            pending: true,
+        });
+        chat.turns.push(Turn::Queued("commit it\npush it".into()));
+        let screen = render_chat_to_string(&mut chat, 60, 20);
+        let rows: Vec<&str> = screen.lines().map(str::trim).collect();
+        for shown in [
+            &["❯ fix this:", "", "panic"][..],
+            &["↳ steering: first the test", "then the code  · pending"],
+            &["◌ commit it", "push it  · queued"],
+        ] {
+            let found = rows.windows(shown.len()).any(|rows| rows == shown);
+            assert!(found, "{shown:?}\n{screen}");
         }
     }
 
@@ -7855,6 +8111,8 @@ mod tests {
             request_id: None,
             tool: "bash".into(),
             reason: "already answered".into(),
+            details: Vec::new(),
+            person_required: false,
             resolved: Some(true),
         });
         chat.turns.push(Turn::Permission {
@@ -7862,11 +8120,13 @@ mod tests {
             request_id: None,
             tool: "bash".into(),
             reason: "rm -rf build".into(),
+            details: Vec::new(),
+            person_required: false,
             resolved: None,
         });
 
         assert!(chat.run_slash("/clear", "").is_none());
-        assert_eq!(chat.pending_permission(), Some(pending));
+        assert_eq!(chat.waiting_permissions(), [pending]);
         assert_eq!(chat.turns.len(), 1, "only the undecided card remains");
     }
 
@@ -7920,6 +8180,52 @@ mod tests {
                 "{args:?}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_listed_command_does_something() {
+        for command in slash::COMMANDS {
+            let action = ChatComponent::default().run_slash(command.name, "");
+            if let Some(Action::Status(status)) = action {
+                assert!(!status.contains("unknown"), "{status}");
+                assert!(!status.contains("not wired"), "{status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handover_note_reaches_the_daemon_and_the_history() {
+        let mut chat = chat_with_hist(&["earlier prompt"]);
+        let typed = "/handoff Ship the parser\nthen its docs";
+        chat.input = typed.into();
+        let action = chat.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(&action, Some(Action::Handoff(note)) if note == "Ship the parser\nthen its docs"),
+            "{action:?}"
+        );
+        chat.handle_key(key(KeyCode::Up));
+        assert_eq!(chat.input, typed);
+
+        let entries = chat.history.len();
+        let action = chat.run_slash("/handoff", " ");
+        assert!(matches!(&action, Some(Action::Handoff(note)) if note.is_empty()));
+        assert_eq!(chat.history.len(), entries);
+    }
+
+    #[test]
+    fn a_written_handover_opens_on_a_click() {
+        let root = temp_workspace("handover").canonicalize().unwrap();
+        let path = root.join("docs/next.handoff.md");
+        std::fs::write(&path, "next").unwrap();
+        let mut chat = ChatComponent::default();
+        chat.set_mention_root(root.clone());
+        chat.push_handoff(path.to_str().unwrap());
+        let shown = render_chat_to_string(&mut chat, 200, 12);
+        assert!(shown.contains(path.to_str().unwrap()), "{shown}");
+        let hit = chat.link_hits.first().cloned().expect("visible link");
+        let action = click_at(&mut chat, hit.col_start, hit.row);
+        assert!(matches!(action, Some(Action::OpenFile(opened)) if opened == path));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The daemon refuses a goal while a turn runs and one that is too long.
@@ -8500,20 +8806,10 @@ mod tests {
         let mut chat = chat_with("yankable");
         chat.handle_key(ctrl('u')); // ring = ["yankable"], composer empty
         let pid = PermissionId::new_v4();
-        chat.update(&perm_envelope(
-            pid,
-            OceanEvent::PermissionRequest {
-                tool: "bash".into(),
-                reason: "rm -rf x".into(),
-                args: json!({}),
-            },
-        ));
+        chat.update(&asks(pid, json!({}), false));
+        render_chat_to_string(&mut chat, 80, 24);
         // Permission pending → ⌃Y allows, does NOT yank.
-        let act = chat.handle_key(ctrl('y'));
-        assert!(matches!(
-            act,
-            Some(Action::PermissionDecided { permission_id, allow: true }) if permission_id == pid
-        ));
+        assert_eq!(press(&mut chat, 'y'), Some(pid));
         assert_eq!(
             chat.input, "",
             "yank must not fire while a permission is pending"
@@ -8689,6 +8985,8 @@ mod tests {
             request_id: None,
             tool: "bash".into(),
             reason: "wants to run a command".into(),
+            details: Vec::new(),
+            person_required: false,
             resolved: None,
         });
         let screen = render_chat_to_string(&mut chat, 80, 24);

@@ -158,23 +158,10 @@ pub struct RoomRecord {
     /// a second thing able to contradict them. This flag is the only part of the
     /// page that is not recomputable from what the record already holds.
     ///
-    /// `room_get` in `crates/ocean-daemon/src/persistent_rooms.rs` is the reader.
-    /// It serves the record's own rows and derives `has_more` and `next_seq` from
-    /// this flag, where it used to discard the record and re-page the identical
-    /// rows for the one reason its comment gave — that only a page could tell
-    /// "exactly the cap" from "the cap, with more behind it". That is this
-    /// field's job now, so the route decodes up to [`MAX_TRANSCRIPT_LIMIT`] rows
-    /// once rather than twice.
-    ///
-    /// What this flag deliberately did NOT fix is `read_transcript_page`'s
-    /// soft-closed arm, and the distinction is the useful part: that arm windowed
-    /// a record it could not see past, so OR-ing this flag into its `has_more`
-    /// would have promised a next page the same record can never produce — a
-    /// client replaying the cursor gets an empty page still claiming more, which
-    /// trades a silent stop for a loop that never advances. A marker says rows are
-    /// missing; only a query returns them, which is why that arm now goes to the
-    /// store's rows through
-    /// [`transcript_page_including_closed`](SqliteRoomStore::transcript_page_including_closed).
+    /// A marker says rows are missing; only a query returns them. A reader that
+    /// serves or pages a transcript therefore loads the room alone
+    /// ([`load_room`](SqliteRoomStore::load_room)) and asks the store for the page
+    /// it needs.
     pub transcript_has_more: bool,
 }
 
@@ -1654,6 +1641,14 @@ const MESSAGE_ROW_COLUMNS: &str =
     "seq, author_id, author_kind, kind, body, created_at, federated, thread_parent_seq, \
      session_id, attachment_id";
 
+/// The newest `?3` rows of room `?1` at or before row `?2`, newest first.
+fn transcript_tail_sql() -> String {
+    format!(
+        "SELECT {MESSAGE_ROW_COLUMNS}
+         FROM messages WHERE room_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+    )
+}
+
 /// One raw `messages` row, still in stored form.
 ///
 /// Reading (a `rusqlite::Error` domain) is deliberately separated from decoding
@@ -2163,7 +2158,7 @@ impl SqliteRoomStore {
             r#"
             CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
             -- G1 thread reads: bounded per-root reply lookups
-            -- (`thread_reply_count`, `thread_replies`) and the in-transaction
+            -- (`thread_reply_count`, `thread_page`) and the in-transaction
             -- parent check all filter on (room_id, thread_parent_seq) and order
             -- by seq. Created AFTER the additive ALTERs above so a pre-G1
             -- database has the columns by the time the index is built.
@@ -2876,10 +2871,11 @@ impl SqliteRoomStore {
     /// The transcript-free half of [`load_record`](Self::load_record). `get`
     /// exists to serve a transcript, so it always pays for the oldest
     /// [`MAX_TRANSCRIPT_LIMIT`] rows; a caller that only wants the `Room`
-    /// (the room list, the bootstrap read-back) must come here instead, because
-    /// hydrating a thousand messages to keep six roster fields is the cost
+    /// (the room list, the bootstrap read-back, a daemon read that pages the
+    /// transcript itself) must come here instead, because hydrating a thousand
+    /// messages to keep six roster fields is the cost
     /// [`list_page`](Self::list_page) used to pay once per listed room.
-    fn load_room(&self, key: &RoomKey, include_closed: bool) -> Result<Option<Room>> {
+    pub fn load_room(&self, key: &RoomKey, include_closed: bool) -> Result<Option<Room>> {
         let sql = if include_closed {
             "SELECT id, name, trigger_policy, workspace_root, created_at, updated_at FROM rooms WHERE id = ?1"
         } else {
@@ -4655,6 +4651,28 @@ impl SqliteRoomStore {
         after_seq: Option<u64>,
         effective_limit: usize,
     ) -> Result<TranscriptPage> {
+        self.forward_page(
+            &format!(
+                "SELECT {MESSAGE_ROW_COLUMNS}
+                 FROM messages WHERE room_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
+            ),
+            key,
+            after_seq,
+            effective_limit,
+            &[],
+        )
+    }
+
+    /// Run a forward page query, which binds the room, the cursor and the row
+    /// count as `?1` to `?3` and `rest` after them.
+    fn forward_page(
+        &self,
+        sql: &str,
+        key: &RoomKey,
+        after_seq: Option<u64>,
+        effective_limit: usize,
+        rest: &[&dyn rusqlite::ToSql],
+    ) -> Result<TranscriptPage> {
         // Cursor conversion is checked, never `as`. A `u64` cursor above
         // `i64::MAX` has no stored representation; the old cast wrapped it to a
         // negative value, which read as "before the beginning" and replayed the
@@ -4678,13 +4696,11 @@ impl SqliteRoomStore {
         // `+ 1` against overflow on a pathological usize::MAX (clamp prevents it,
         // but stay total) and bind as i64 for SQLite.
         let fetch = effective_limit.saturating_add(1) as i64;
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_ROW_COLUMNS}
-             FROM messages WHERE room_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![key.as_str(), after, fetch], |row| {
-            RawMessageRow::read(row)
-        })?;
+        let mut stmt = self.conn.prepare(sql)?;
+        let key = key.as_str();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&key, &after, &fetch];
+        bound.extend(rest);
+        let rows = stmt.query_map(bound.as_slice(), RawMessageRow::read)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?.decode()?);
@@ -4712,7 +4728,7 @@ impl SqliteRoomStore {
     /// whether OLDER rows exist.
     ///
     /// The mirror of [`SqliteRoomStore::load_transcript_page`]: same `LIMIT` and
-    /// same `limit + 1` sentinel trick, but `seq <` with `ORDER BY seq DESC` so
+    /// same `limit + 1` sentinel trick, but `seq <=` with `ORDER BY seq DESC` so
     /// SQLite hands back the LAST qualifying rows instead of the first. The rows
     /// are reversed back to ascending before they leave, because every renderer
     /// downstream reads a transcript oldest-first and the direction of the read
@@ -4730,21 +4746,17 @@ impl SqliteRoomStore {
         // after the end. Here such a cursor is above every storable seq, so every
         // row genuinely IS before it: saturating to `i64::MAX` answers the newest
         // page, which is what "before a number past the end" means. `None` is the
-        // same unbounded ceiling — no cursor yet, start at the tail. Keep the
-        // unbounded case as NULL: binding i64::MAX under a strict `<` would hide
-        // the valid row whose sequence is exactly i64::MAX.
-        let before = match before_seq {
-            None => None,
-            Some(s) => i64::try_from(s).ok(),
-        };
+        // same unbounded ceiling — no cursor yet, start at the tail. The bound is
+        // inclusive so that ceiling keeps the valid row at exactly i64::MAX, and it
+        // is always one plain comparison, which SQLite seeks to: with an optional
+        // bound it read every newer row first, so a page cost more the further back
+        // it was.
+        let newest = before_seq.map_or(i64::MAX, |seq| {
+            i64::try_from(seq).map_or(i64::MAX, |seq| seq - 1)
+        });
         let fetch = effective_limit.saturating_add(1) as i64;
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_ROW_COLUMNS}
-             FROM messages
-             WHERE room_id = ?1 AND (?2 IS NULL OR seq < ?2)
-             ORDER BY seq DESC LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![key.as_str(), before, fetch], |row| {
+        let mut stmt = self.conn.prepare(&transcript_tail_sql())?;
+        let rows = stmt.query_map(params![key.as_str(), newest, fetch], |row| {
             RawMessageRow::read(row)
         })?;
         let mut out = Vec::new();
@@ -5656,29 +5668,39 @@ impl SqliteRoomStore {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    /// Read every reply to a root message (`thread_parent_seq = root_seq`),
-    /// in ascending `seq` order (G1). Independently addressable, mirroring
-    /// Buzz's thread-panel read path rather than deriving replies from
-    /// in-memory transcript scanning on every render.
+    /// Read one bounded page of a thread, of an open room or a soft-closed one:
+    /// the root message, then its replies, paged like
+    /// [`RoomStore::transcript_page`]. However long the room is, only the
+    /// thread's own rows are read.
     ///
-    /// Same total-read contract as [`Self::thread_reply_count`]: an
-    /// unstorable `root_seq` yields an empty list, not a wrapped lookup.
-    pub fn thread_replies(&self, key: &RoomKey, root_seq: u64) -> Result<Vec<RoomMessage>> {
-        let Ok(stored_root) = i64::try_from(root_seq) else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_ROW_COLUMNS}
-             FROM messages WHERE room_id = ?1 AND thread_parent_seq = ?2 ORDER BY seq"
-        ))?;
-        let rows = stmt.query_map(params![key.as_str(), stored_root], |row| {
-            RawMessageRow::read(row)
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?.decode()?);
+    /// Same total-read contract as [`Self::thread_reply_count`]: a `root_seq`
+    /// that is unstorable, absent or itself a reply yields an empty page.
+    pub fn thread_page(
+        &self,
+        key: &RoomKey,
+        root_seq: u64,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<TranscriptPage> {
+        if !self.room_exists(key)? {
+            return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        Ok(out)
+        // -1 is no row's seq and no row's parent.
+        let stored_root = i64::try_from(root_seq).unwrap_or(-1);
+        self.forward_page(
+            &format!(
+                "SELECT {MESSAGE_ROW_COLUMNS} FROM messages
+                 WHERE room_id = ?1 AND seq = ?4 AND seq > ?2 AND thread_parent_seq IS NULL
+                 UNION ALL
+                 SELECT {MESSAGE_ROW_COLUMNS} FROM messages
+                 WHERE room_id = ?1 AND thread_parent_seq = ?4 AND seq > ?2
+                 ORDER BY seq LIMIT ?3"
+            ),
+            key,
+            after_seq,
+            clamp_transcript_limit(limit),
+            &[&stored_root],
+        )
     }
 }
 
@@ -14387,6 +14409,21 @@ mod tests {
     }
 
     #[test]
+    fn transcript_tail_page_seeks_to_its_cursor() {
+        // Scrolling back through a long room asks for page after page further from
+        // its end. Reading the rows in between would make each one slower.
+        let sql = format!("EXPLAIN QUERY PLAN {}", transcript_tail_sql());
+        let plan: String = store()
+            .conn
+            .query_row(&sql, params!["r1", 7, 4], |row| row.get("detail"))
+            .unwrap();
+        assert!(
+            plan.contains("(room_id=? AND seq<?)"),
+            "the cursor does not bound the read: {plan}"
+        );
+    }
+
+    #[test]
     fn transcript_tail_page_before_seq_combines_with_limit() {
         // before_seq and limit compose: the 3 newest rows strictly older than 7.
         let (s, key) = store_with_messages(10); // seq 0..=9
@@ -21060,16 +21097,21 @@ mod tests {
 
         // Count and the reply list agree with the transcript.
         assert_eq!(s.thread_reply_count(&key, root).unwrap(), 1);
-        let replies = s.thread_replies(&key, root).unwrap();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].seq, reply.seq);
-        assert_eq!(replies[0].body, "an answer");
-        assert_eq!(replies[0].session_id.as_deref(), Some("sess-abc"));
+        assert_eq!(thread_of(&s, &key, root), transcript);
+        assert_eq!(transcript[1].seq, reply.seq);
+        assert_eq!(transcript[1].body, "an answer");
+    }
+
+    /// A whole thread in one page: its root, then its replies.
+    fn thread_of(store: &SqliteRoomStore, key: &RoomKey, root: u64) -> Vec<RoomMessage> {
+        let page = store.thread_page(key, root, None, None).unwrap();
+        assert!(!page.has_more);
+        page.messages
     }
 
     #[test]
-    fn thread_replies_are_seq_ordered_and_root_scoped() {
-        // Two roots in one room: each reply list holds only its own replies, in
+    fn a_thread_reads_as_its_root_and_its_own_replies_in_pages() {
+        // Two roots in one room: each thread holds only its own replies, in
         // ascending seq order, and the counts match.
         let (mut s, key) = thread_store("t-order");
         let root_a = post_root(&mut s, &key, "root A");
@@ -21101,24 +21143,39 @@ mod tests {
 
         assert_eq!(s.thread_reply_count(&key, root_a).unwrap(), 3);
         assert_eq!(s.thread_reply_count(&key, root_b).unwrap(), 1);
-        let a_bodies: Vec<String> = s
-            .thread_replies(&key, root_a)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.body)
-            .collect();
-        assert_eq!(a_bodies, vec!["a1", "a2", "a3"], "ascending seq order");
-        let a_seqs: Vec<u64> = s
-            .thread_replies(&key, root_a)
-            .unwrap()
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert!(a_seqs.windows(2).all(|w| w[0] < w[1]));
-        // A root with no replies is an empty list, not an error.
+        let bodies = |rows: &[RoomMessage]| -> Vec<String> {
+            rows.iter().map(|row| row.body.clone()).collect()
+        };
+        let thread_a = thread_of(&s, &key, root_a);
+        assert_eq!(bodies(&thread_a), ["root A", "a1", "a2", "a3"]);
+        assert!(thread_a.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert_eq!(bodies(&thread_of(&s, &key, root_b)), ["root B", "b1"]);
+
+        // The cursor walks the thread, not the room.
+        let first = s.thread_page(&key, root_a, None, Some(2)).unwrap();
+        assert_eq!(bodies(&first.messages), ["root A", "a1"]);
+        assert!(first.has_more);
+        let rest = s
+            .thread_page(&key, root_a, first.next_seq, Some(2))
+            .unwrap();
+        assert_eq!(bodies(&rest.messages), ["a2", "a3"]);
+        assert_eq!((rest.has_more, rest.next_seq), (false, None));
+
+        // A root with no replies is a thread of one. A reply is not a root, and
+        // neither is a seq the room does not have.
         let leaf = post_root(&mut s, &key, "lonely");
         assert_eq!(s.thread_reply_count(&key, leaf).unwrap(), 0);
-        assert!(s.thread_replies(&key, leaf).unwrap().is_empty());
+        assert_eq!(bodies(&thread_of(&s, &key, leaf)), ["lonely"]);
+        assert!(thread_of(&s, &key, thread_a[1].seq).is_empty());
+        assert!(thread_of(&s, &key, leaf + 1).is_empty());
+
+        s.close(&key).unwrap();
+        assert_eq!(thread_of(&s, &key, root_a), thread_a, "the audit view");
+        let nowhere = RoomKey::new("t-nowhere");
+        assert!(matches!(
+            s.thread_page(&nowhere, root_a, None, None),
+            Err(RoomStoreError::UnknownRoom(_))
+        ));
     }
 
     #[test]
@@ -21147,11 +21204,11 @@ mod tests {
             (root, reply.seq)
         };
         let s = SqliteRoomStore::open(&path).unwrap();
-        let replies = s.thread_replies(&key, root).unwrap();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].seq, reply_seq);
-        assert_eq!(replies[0].thread_parent_seq, Some(root));
-        assert_eq!(replies[0].session_id.as_deref(), Some("sess-durable"));
+        let thread = thread_of(&s, &key, root);
+        assert_eq!(thread.len(), 2);
+        assert_eq!(thread[1].seq, reply_seq);
+        assert_eq!(thread[1].thread_parent_seq, Some(root));
+        assert_eq!(thread[1].session_id.as_deref(), Some("sess-durable"));
         assert_eq!(s.thread_reply_count(&key, root).unwrap(), 1);
     }
 
@@ -21370,7 +21427,7 @@ mod tests {
         assert_eq!(negative, 0);
         // The reads stay total for the same value: nothing can be its child.
         assert_eq!(s.thread_reply_count(&key, u64::MAX).unwrap(), 0);
-        assert!(s.thread_replies(&key, u64::MAX).unwrap().is_empty());
+        assert!(thread_of(&s, &key, u64::MAX).is_empty());
     }
 
     #[test]
@@ -21568,7 +21625,7 @@ mod tests {
         assert_eq!(s.transcript(&key, None).unwrap().len(), 3);
         assert_eq!(s.thread_reply_count(&key, 0).unwrap(), 1);
         assert_eq!(
-            s.thread_replies(&key, 0).unwrap()[0].session_id.as_deref(),
+            thread_of(&s, &key, 0)[1].session_id.as_deref(),
             Some("sess-legacy")
         );
     }

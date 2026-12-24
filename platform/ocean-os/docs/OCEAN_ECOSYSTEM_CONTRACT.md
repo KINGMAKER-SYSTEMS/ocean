@@ -47,7 +47,7 @@ Status: active contract for runtime and first-party surfaces.
    is for debug, the Longhouse deck, and legacy clients only. Session-bearing
    events and council-wide extension events are delivered there only when
    `?all=1` is set.
-7. `client_type` describes render/communication medium. It is not a session id, workspace id, LiveKit participant id, or canvas id.
+7. `client_type` describes render/communication medium. It is not a session id, workspace id, LiveKit participant id, or canvas id. See [Naming the client](#naming-the-client).
 
 ## Runtime Flow
 
@@ -118,6 +118,23 @@ is what lets two ACP/surface windows run different models or reasoning efforts
 against the same daemon concurrently. (`model_id` is OCEAN-36; source of truth
 `crates/ocean-agent-sdk/src/lib.rs`, `AgentTurnRequest::model_id`.)
 
+### Naming the client
+
+`client_type` names the program that sends the turn. `ocean_core::clients` lists
+every name Ocean knows and what it means. Any other name works too, but its
+chats count as background work.
+
+A chat belongs to the client that last named it. A client that a person types in
+takes a chat over; a program does not take over a person's chat. A wake runs as
+the chat it arrives in and changes neither its name nor its prompt.
+
+AgentsWorld has three names. Send them only when `GET /health` reports `clients`
+of `1` or more; an older daemon knows only `factory-console`.
+
+- `agentsworld-chat`: a person typed the message.
+- `agentsworld-thread`: a background chat. Nobody can answer a question there.
+- `agentsworld-wake`: a report or a reminder. It is a wake.
+
 ### Sending a turn again after a lost reply
 
 A caller that gets no reply cannot tell whether the turn started. With its own
@@ -187,7 +204,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `PUT` | `/v1/rooms/connection` | Set the first team-service origin `{ origin }` exactly once, guarded: refuses an already-configured connection, an existing federation, an invalid origin, and an unavailable service; activation happens at daemon restart, not here. | `X-Ocean-Operator` |
 | `GET` | `/v1/rooms/persistent` | List open rooms as one bounded page (`?limit=&cursor=`, with `next_cursor` and `has_more`), most recently updated first, plus per-room `read_states` and the additive owner-local `muted`. | Loopback trust only; the read-cursor principal is daemon-derived, never caller-supplied |
 | `POST` | `/v1/rooms/persistent` | Create a room from `{ key, name, trigger_policy?, workspace_root? }`; a policy enabling `on_ci_failure` is refused (400 `trigger_policy_unwired`) and a `workspace_root` that does not resolve to an existing absolute directory is 400 `invalid_workspace_root`. | Loopback trust only |
-| `GET` | `/v1/rooms/persistent/{key}` | Fetch one OPEN room: its bounded first transcript page with `has_more`/`next_seq`, access projection, retirement aliases and `agent_owners`; a soft-closed room is 404. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}` | Fetch one OPEN room: one bounded transcript page (from the first row on, or as the query of `/transcript` says) with `has_more`/`next_seq`/`prev_seq`, access projection, retirement aliases and `agent_owners`; a soft-closed room is 404. | Loopback trust only |
 | `PATCH` | `/v1/rooms/persistent/{key}` | Update `{ name?, trigger_policy?, workspace_root? }` on the absent-vs-`null` contract (absent is unchanged, `null` clears the policy or unbinds the workspace); an unknown field is 400 `invalid_request`; open rooms only; create's CI refusal applies. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/inspect` | Bounded identity read: room id and name, `closed`, the local owner member id and the capped alias projection; no transcript, workspace or credential data. | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/close` | Soft-close the room: append its durable close marker, cancel its active turns and stop its federation task; the frozen room stays readable through `/snapshot` and `/transcript`. | `X-Ocean-Operator` when the header is present (a presented credential is never downgraded to the member lane; refusal is 403, an unconfigured key 503), otherwise roster-asserted `?actor_id=` (400 when absent, 403 `forged_closer` for an Agent or System identity) |
@@ -225,14 +242,14 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `POST` | `/v1/rooms/persistent/invites/redeem` | Redeem `{ code }` restart-safely and self-join the room its scope resolves to; raw access projection plus `room_key`. | The invite `code` IS the grant; the minted room bearer stays in the daemon |
 | `POST` | `/v1/rooms/persistent/{key}/members/agents` | Register this daemon's safe local agent descriptors `{ agent_names }` with the room's federation peer. An agent folder that does not load answers 400 `agent_unresolved` with the reason. | Daemon-held room bearer (409 `federation_conflict` for a room without a credential, 403 `federation_forbidden` when revoked) |
 | `GET` | `/v1/rooms/persistent/{key}/board` | Project the room transcript into a card board. | Loopback trust only |
-| `GET` | `/v1/rooms/persistent/{key}/transcript` | Read one bounded transcript page (`?after_seq=N&limit=M`) with `next_seq`/`has_more`; a soft-closed room is served as an audit read. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}/transcript` | Read one bounded transcript page, ascending: the rows after `?after_seq=N`, the newest ones before `?before_seq=N`, the newest of all with `?tail=true`, or one thread with `?thread=N`; `limit` bounds it, `next_seq` and `prev_seq` lead on and back, and queries that contradict each other are 400. A soft-closed room is served as an audit read. | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/artifacts` | Record what the room produced as a task, decision or note, with a System transcript line in the same transaction. | Roster-asserted `author_id` (403 `forged_artifact_author` for an Agent or System identity, 403 off-roster) |
 | `GET` | `/v1/rooms/persistent/{key}/artifacts` | List the room's artifacts, most recently changed first. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}` | Read one artifact: the cheap half of the compare-and-swap loop (404 `unknown_artifact`). | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend` | Rewrite one artifact in place under `expected_version` compare-and-swap (409 `artifact_version_conflict`, never a silent merge). | Roster-asserted `author_id` (403 `forged_artifact_author`, 403 off-roster) |
-| `GET` | `/v1/rooms/persistent/{key}/snapshot` | Hydrate the room: entity, roster, one bounded transcript page, `last_seq`/`next_seq`/`has_more`, access projection, aliases and `closed`; a soft-closed room is served as an audit read. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}/snapshot` | Hydrate the room: entity, roster, one bounded transcript page (query as for `/transcript`), `last_seq`/`next_seq`/`prev_seq`/`has_more`, access projection, aliases and `closed`; a soft-closed room is served as an audit read. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/runs` | The room's recent agent work cards, oldest first, bounded. | Loopback trust only |
-| `POST` | `/v1/rooms/persistent/{key}/runs/{run_id}/permission` | The owner's in-room approve or deny for a run's pending tool permission (`{ permission_id, tool?, decision }`); anything but the run's current pending request is a 409. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf (`room_operator.rs` module doc) |
+| `POST` | `/v1/rooms/persistent/{key}/runs/{run_id}/permission` | The owner's in-room approve or deny for a run's pending tool permission (`{ permission_id, tool?, decision, by_person? }`); anything but the run's current pending request is a 409, and so is an allow without `by_person` for a call that needs a person. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf (`room_operator.rs` module doc) |
 | `GET` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Per-room agent overrides (instructions overlay, model); local only, never federated. | Loopback trust only |
 | `PUT` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Replace the per-room agent overrides; empty fields clear them. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Case-insensitive chat-message body search (`?q=&limit=`), newest first. | Loopback trust only |

@@ -1,0 +1,1 @@
+Your text becomes a canvas: a page that people come back to and share, not a conversation. Headings, short sections and tables suit it, with the current state at the top, so that it makes sense without this chat. Others may be reading or changing the canvas, and what you replace is gone for them. A password, key or token does not belong on it.

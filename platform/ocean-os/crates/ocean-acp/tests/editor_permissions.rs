@@ -1,0 +1,271 @@
+//! What the editor sees of a permission question and what the daemon hears back,
+//! with the real `ocean-acp` between them over stdio.
+
+use std::{convert::Infallible, process::Stdio, time::Duration};
+
+use axum::{
+    response::sse::{Event, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnStatus};
+use ocean_core::{EventEnvelope, OceanEvent};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{broadcast, mpsc},
+    time::timeout,
+};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
+use uuid::Uuid;
+
+const SESSION: Uuid = Uuid::from_u128(1);
+const TURN: Uuid = Uuid::from_u128(2);
+const FIRST: Uuid = Uuid::from_u128(3);
+const SECOND: Uuid = Uuid::from_u128(4);
+
+async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(20), what)
+        .await
+        .expect("nothing came")
+}
+
+struct Daemon {
+    url: String,
+    agent: broadcast::Sender<String>,
+    control: broadcast::Sender<String>,
+    turns: mpsc::UnboundedReceiver<Value>,
+    decisions: mpsc::UnboundedReceiver<Value>,
+}
+
+impl Daemon {
+    async fn start() -> Self {
+        let (agent, _) = broadcast::channel(16);
+        let (control, _) = broadcast::channel(16);
+        let (turn_tx, turns) = mpsc::unbounded_channel();
+        let (decision_tx, decisions) = mpsc::unbounded_channel();
+        let feed = |events: &broadcast::Sender<String>| {
+            let events = events.clone();
+            get(move || async move {
+                Sse::new(BroadcastStream::new(events.subscribe()).map(|event| {
+                    Ok::<_, Infallible>(Event::default().data(event.expect("no lag")))
+                }))
+            })
+        };
+        let app = Router::new()
+            .route("/v1/agent/events", feed(&agent))
+            .route("/v1/events", feed(&control))
+            .route(
+                "/v1/agent/sessions",
+                post(|| async { Json(json!({ "session_id": SESSION, "cwd": "/proj" })) }),
+            )
+            .route(
+                "/v1/agent/turns",
+                // Like the daemon, which answers only when the turn is over.
+                post(move |Json(turn): Json<Value>| async move {
+                    turn_tx.send(turn).unwrap();
+                    std::future::pending::<()>().await
+                }),
+            )
+            .route(
+                "/v1/permissions/{id}/decision",
+                post(move |Json(decision): Json<Value>| async move {
+                    decision_tx.send(decision).unwrap();
+                    Json(json!({ "ok": true }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            url,
+            agent,
+            control,
+            turns,
+            decisions,
+        }
+    }
+
+    fn tell(&self, permission_id: Uuid, event: OceanEvent) {
+        let mut envelope = EventEnvelope::new(event);
+        envelope.request_id = Some(TURN);
+        envelope.permission_id = Some(permission_id);
+        self.control
+            .send(serde_json::to_string(&envelope).unwrap())
+            .unwrap();
+    }
+
+    fn ask(&self, permission_id: Uuid) {
+        self.tell(
+            permission_id,
+            OceanEvent::PermissionRequest {
+                tool: "land_pr".into(),
+                reason: "permission required for land_pr".into(),
+                args: json!({ "number": 7 }),
+                person_required: true,
+            },
+        );
+    }
+}
+
+struct Editor {
+    _bridge: Child,
+    to_bridge: ChildStdin,
+    from_bridge: Lines<BufReader<ChildStdout>>,
+}
+
+impl Editor {
+    fn start(url: &str) -> Self {
+        let mut bridge = Command::new(env!("CARGO_BIN_EXE_ocean-acp"))
+            .args(["--daemon-url", url])
+            .env("NO_PROXY", "*")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Self {
+            to_bridge: bridge.stdin.take().unwrap(),
+            from_bridge: BufReader::new(bridge.stdout.take().unwrap()).lines(),
+            _bridge: bridge,
+        }
+    }
+
+    async fn send(&mut self, mut message: Value) {
+        message["jsonrpc"] = "2.0".into();
+        self.to_bridge
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn receive(&mut self) -> Value {
+        let line = soon(self.from_bridge.next_line()).await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({ "id": id, "method": method, "params": params }))
+            .await;
+        let answer = self.receive().await;
+        assert_eq!(answer["id"], id, "{answer}");
+        answer["result"].clone()
+    }
+
+    async fn allow(&mut self, question: &Value) {
+        let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+        self.send(json!({ "id": question["id"], "result": { "outcome": outcome } }))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
+    let mut daemon = Daemon::start().await;
+    let mut editor = Editor::start(&daemon.url);
+    editor
+        .call(
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+    let session = editor
+        .call(
+            2,
+            "session/new",
+            json!({ "cwd": "/proj", "mcpServers": [] }),
+        )
+        .await["sessionId"]
+        .clone();
+    editor
+        .send(json!({ "id": 3, "method": "session/prompt", "params": {
+            "sessionId": session,
+            "prompt": [{ "type": "text", "text": "land it" }],
+        }}))
+        .await;
+    let turn = soon(daemon.turns.recv()).await.unwrap();
+    let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
+    let started = AgentTurnEvent::TurnStarted {
+        turn_id,
+        session_id,
+        model: None,
+    };
+    daemon
+        .agent
+        .send(serde_json::to_string(&started).unwrap())
+        .unwrap();
+
+    daemon.ask(FIRST);
+    let first = editor.receive().await;
+    assert_eq!(first["method"], "session/request_permission", "{first}");
+    assert_eq!(
+        first["params"]["toolCall"]["toolCallId"],
+        FIRST.to_string(),
+        "{first}"
+    );
+
+    daemon.tell(
+        FIRST,
+        OceanEvent::PermissionDecision {
+            allowed: false,
+            reason: Some("nobody answered in ten minutes".into()),
+        },
+    );
+    let closed = editor.receive().await;
+    let update = &closed["params"]["update"];
+    assert_eq!(update["sessionUpdate"], "tool_call_update", "{closed}");
+    assert_eq!(update["toolCallId"], FIRST.to_string(), "{closed}");
+    assert_eq!(update["status"], "failed", "{closed}");
+    assert_eq!(
+        update["title"], "land_pr: permission required for land_pr",
+        "{closed}"
+    );
+    assert_eq!(
+        update["content"][0]["content"]["text"], "nobody answered in ten minutes",
+        "{closed}"
+    );
+
+    daemon.ask(SECOND);
+    let second = editor.receive().await;
+    assert_eq!(
+        second["params"]["toolCall"]["toolCallId"],
+        SECOND.to_string(),
+        "{second}"
+    );
+
+    // The late answer goes nowhere. The one that counts reaches the daemon.
+    editor.allow(&first).await;
+    editor.allow(&second).await;
+    let decision = soon(daemon.decisions.recv()).await.unwrap();
+    assert_eq!(decision["permission_id"], SECOND.to_string(), "{decision}");
+    assert_eq!(decision["decision"], "allow", "{decision}");
+    assert_eq!(decision["by_person"], true, "{decision}");
+    assert_eq!(decision["decision_token"], turn["decision_token"]);
+
+    let finished = AgentTurnEvent::TurnFinished {
+        session_id,
+        turn_id,
+        status: AgentTurnStatus::Completed,
+        error: None,
+        stop_reason: None,
+        model_rounds: None,
+        wall_ms: None,
+        output_tokens: None,
+        input_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        total_tokens: None,
+        tokens_per_second: None,
+        context_usage: None,
+    };
+    daemon
+        .agent
+        .send(serde_json::to_string(&finished).unwrap())
+        .unwrap();
+    let answer = editor.receive().await;
+    assert_eq!(answer["id"], 3, "{answer}");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(daemon.decisions.try_recv().is_err());
+}

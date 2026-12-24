@@ -1,6 +1,6 @@
 //! One-level thread helpers and the right-rail thread panel.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 
@@ -8,63 +8,37 @@ use super::access::access_allows_thread_writes;
 use super::author_name;
 use super::format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time};
 use super::mentions::MentionState;
+use crate::older::OlderRows;
 use crate::room_messages;
 use crate::rooms::{RoomAccessState, RoomMessage, RoomMessageKind, Rooms};
 
 /// Whether to show the "No messages yet" empty state in the transcript.
-#[allow(dead_code)]
-pub(super) fn show_transcript_empty(tail_is_live: bool, roots_empty: bool) -> bool {
-    roots_empty && tail_is_live
+pub(super) fn show_transcript_empty(
+    tail_is_live: bool,
+    roots_empty: bool,
+    older: OlderRows,
+) -> bool {
+    roots_empty && tail_is_live && older == OlderRows::None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ThreadPartition {
-    pub(super) roots: Vec<RoomMessage>,
-    pub(super) replies: Vec<RoomMessage>,
-}
-
-pub(super) fn partition_thread_messages(
-    transcript: &[RoomMessage],
-    root_seq: u64,
-) -> ThreadPartition {
-    let mut roots = Vec::new();
-    let mut replies = Vec::new();
-    for message in transcript {
-        match message.thread_parent_seq {
-            None => roots.push(message.clone()),
-            Some(parent) if parent == root_seq => replies.push(message.clone()),
-            Some(_) => {}
-        }
-    }
-    ThreadPartition { roots, replies }
-}
-
-pub(super) fn reply_count_for(transcript: &[RoomMessage], root_seq: u64) -> usize {
+/// The rows of the timeline: top-level messages, without routine audits.
+pub(super) fn timeline_roots(transcript: &[RoomMessage]) -> Vec<RoomMessage> {
     transcript
         .iter()
-        .filter(|message| message.thread_parent_seq == Some(root_seq))
-        .count()
-}
-
-pub(super) fn thread_root_for(
-    transcript: &[RoomMessage],
-    root_seq: Option<u64>,
-) -> Option<RoomMessage> {
-    let root_seq = root_seq?;
-    transcript
-        .iter()
-        .find(|message| message.seq == root_seq && message.thread_parent_seq.is_none())
+        .filter(|message| {
+            message.thread_parent_seq.is_none() && !room_messages::is_convene_audit(message)
+        })
         .cloned()
+        .collect()
 }
 
-pub(super) fn sync_thread_selection(
-    current_root_seq: Option<u64>,
-    open_room_key: Option<&str>,
-    transcript: &[RoomMessage],
-) -> Option<u64> {
-    let root_seq = current_root_seq?;
-    open_room_key?;
-    thread_root_for(transcript, Some(root_seq)).map(|_| root_seq)
+/// Direct replies per root, counted in one pass for every timeline row.
+pub(super) fn reply_counts(transcript: &[RoomMessage]) -> HashMap<u64, usize> {
+    let mut counts = HashMap::new();
+    for root in transcript.iter().filter_map(|row| row.thread_parent_seq) {
+        *counts.entry(root).or_default() += 1;
+    }
+    counts
 }
 
 pub(super) fn should_show_thread_button(message: &RoomMessage) -> bool {
@@ -76,19 +50,19 @@ pub(super) fn is_thread_open(selected_thread_root_seq: Option<u64>, root_seq: u6
 }
 
 /// Right-rail thread view: the root message, its direct replies, and the
-/// thread reply composer. Draft, in-flight latch, and mention state are owned
-/// by `RoomsWorkspace`.
+/// thread reply composer. `thread` holds the root and then the replies. Draft,
+/// in-flight latch, and mention state are owned by `RoomsWorkspace`.
 #[component]
 pub(super) fn ThreadPanel(
     rooms: Rooms,
     root: RoomMessage,
+    thread: Memo<Vec<RoomMessage>>,
     member_ids: Memo<HashSet<String>>,
     thread_composer: RwSignal<String>,
     thread_send_in_flight: RwSignal<bool>,
     mention: MentionState,
     on_send: Callback<()>,
 ) -> impl IntoView {
-    let root_seq = root.seq;
     let full_ts = root.created_at.clone();
     let root_is_system = matches!(
         root.kind,
@@ -142,7 +116,7 @@ pub(super) fn ThreadPanel(
                     </div>
                 </div>
                 <For
-                    each=move || partition_thread_messages(&rooms.transcript.get(), root_seq).replies
+                    each=move || thread.with(|rows| rows.iter().skip(1).cloned().collect::<Vec<_>>())
                     key=|m: &RoomMessage| m.seq
                     children=move |reply: RoomMessage| {
                         let full_ts = reply.created_at.clone();
@@ -255,19 +229,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transcript_with_root_is_not_empty_when_live() {
-        let msgs = vec![test_msg(1, "hello", None)];
-        assert!(!show_transcript_empty(
-            true,
-            partition_thread_messages(&msgs, 0).roots.is_empty()
-        ));
-    }
-
-    #[test]
-    fn transcript_empty_is_hidden_until_tail_is_live() {
-        assert!(!show_transcript_empty(false, true));
-        assert!(show_transcript_empty(true, true));
-        assert!(!show_transcript_empty(true, false));
+    fn transcript_empty_waits_for_the_tail_and_for_older_rows() {
+        let none = OlderRows::None;
+        assert!(!show_transcript_empty(false, true, none));
+        assert!(show_transcript_empty(true, true, none));
+        assert!(!show_transcript_empty(true, false, none));
+        assert!(!show_transcript_empty(true, true, OlderRows::Unread));
     }
 
     #[test]
@@ -278,71 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn partition_thread_messages_separates_roots_and_direct_replies() {
-        let transcript = vec![
+    fn the_timeline_holds_top_level_rows_and_counts_their_replies() {
+        let mut audit = test_msg(5, "auto-convene: helper (on_mention)", None);
+        audit.kind = RoomMessageKind::System;
+        let mut transcript = vec![
             test_msg(1, "root 1", None),
             test_msg(2, "reply to 1", Some(1)),
             test_msg(3, "root 3", None),
             test_msg(4, "reply to 3", Some(3)),
-            test_msg(5, "orphan nested", Some(2)),
+            audit,
         ];
+        let roots = timeline_roots(&transcript);
+        assert_eq!(roots.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(reply_counts(&transcript), HashMap::from([(1, 1), (3, 1)]));
 
-        let partition = partition_thread_messages(&transcript, 1);
-        assert_eq!(
-            partition.roots.iter().map(|m| m.seq).collect::<Vec<_>>(),
-            vec![1, 3]
-        );
-        assert_eq!(
-            partition.replies.iter().map(|m| m.seq).collect::<Vec<_>>(),
-            vec![2]
-        );
-        assert_eq!(reply_count_for(&transcript, 3), 1);
-        assert_eq!(reply_count_for(&transcript, 2), 1);
-    }
-
-    #[test]
-    fn reply_only_append_keeps_root_keys_and_bumps_count() {
-        // The timeline For is keyed by root seq: a reply-only append must
-        // not churn root keys (children stay cached), which is exactly why
-        // the thread-toggle label must read the count reactively at the
-        // leaf — this locks both halves of that contract.
-        let mut transcript = vec![test_msg(0, "root", None), test_msg(1, "other root", None)];
-        let roots_before: Vec<u64> = partition_thread_messages(&transcript, 0)
-            .roots
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(reply_count_for(&transcript, 0), 0);
-
-        transcript.push(test_msg(2, "reply", Some(0)));
-
-        let roots_after: Vec<u64> = partition_thread_messages(&transcript, 0)
-            .roots
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(
-            roots_before, roots_after,
-            "reply-only appends must preserve root For keys"
-        );
-        assert_eq!(reply_count_for(&transcript, 0), 1);
-        assert_eq!(reply_count_for(&transcript, 1), 0);
-    }
-
-    #[test]
-    fn thread_root_for_returns_only_the_selected_top_level_message() {
-        let root = test_msg(2, "selected root", None);
-        let msgs = [
-            test_msg(1, "other root", None),
-            root.clone(),
-            test_msg(3, "reply", Some(2)),
-        ];
-
-        assert_eq!(thread_root_for(&msgs, None), None);
-        assert_eq!(thread_root_for(&msgs, Some(2)), Some(root));
-        assert_eq!(thread_root_for(&msgs, Some(3)), None);
-        assert_eq!(thread_root_for(&msgs, Some(4)), None);
-        assert_eq!(thread_root_for(&[], Some(2)), None);
+        // A reply changes a count and no timeline row, so no row is rebuilt.
+        transcript.push(test_msg(6, "another reply to 1", Some(1)));
+        assert_eq!(timeline_roots(&transcript), roots);
+        assert_eq!(reply_counts(&transcript), HashMap::from([(1, 2), (3, 1)]));
     }
 
     #[test]
@@ -361,19 +281,5 @@ mod tests {
             entry.kind = kind;
             assert!(!should_show_thread_button(&entry), "kind: {:?}", entry.kind);
         }
-    }
-
-    #[test]
-    fn sync_thread_selection_clears_on_room_close_or_missing_root() {
-        let transcript = vec![test_msg(1, "root 1", None), test_msg(2, "reply", Some(1))];
-        assert_eq!(
-            sync_thread_selection(Some(1), Some("room-1"), &transcript),
-            Some(1)
-        );
-        assert_eq!(sync_thread_selection(Some(1), None, &transcript), None);
-        assert_eq!(
-            sync_thread_selection(Some(9), Some("room-1"), &transcript),
-            None
-        );
     }
 }

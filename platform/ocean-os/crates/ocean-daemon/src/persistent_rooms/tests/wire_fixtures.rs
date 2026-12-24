@@ -338,6 +338,8 @@ fn seeded_runs(root_seq: u64, reply_seq: u64) -> Vec<RoomAgentRun> {
                 permission_id: "perm-1".into(),
                 tool: "bash".into(),
                 tool_label: "Run the test suite".into(),
+                person_required: false,
+                details: Vec::new(),
             }),
             ..base(
                 "run-4-awaiting-permission",
@@ -1033,6 +1035,36 @@ argv = ["private-restart-command", "--requester", "{{requester}}"]
     );
     assert_eq!(last_page["has_more"], json!(false));
     fixtures.insert("room_transcript_last_page", last_page);
+
+    // The same room opened at its newest rows, and the older page behind them.
+    let tail = expect_status(
+        get(&state, &format!("{room_uri}?tail=true&limit=2")).await,
+        StatusCode::OK,
+        "GET room at its newest rows",
+    );
+    let prev_seq = tail["prev_seq"]
+        .as_u64()
+        .expect("a room with older rows carries prev_seq");
+    fixtures.insert("room_get_tail", tail);
+    let older = expect_status(
+        get(
+            &state,
+            &format!("{room_uri}/transcript?before_seq={prev_seq}"),
+        )
+        .await,
+        StatusCode::OK,
+        "GET transcript older page",
+    );
+    assert_eq!(older["prev_seq"], json!(null));
+    fixtures.insert("room_transcript_older_page", older);
+    fixtures.insert(
+        "room_transcript_thread",
+        expect_status(
+            get(&state, &format!("{room_uri}/transcript?thread=2")).await,
+            StatusCode::OK,
+            "GET one thread",
+        ),
+    );
 
     // The rooms list, one room per page: the first page names its cursor, the
     // last page carries the explicit `null` pollers rely on.

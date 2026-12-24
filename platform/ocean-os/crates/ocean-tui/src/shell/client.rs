@@ -11,7 +11,10 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures::StreamExt;
 use ocean_agent_sdk::{
@@ -19,9 +22,10 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_core::{
-    CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
-    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
-    PermissionsResponse, RequestId, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
+    CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
+    PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
+    PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse,
+    RequestId, RulesFile, SessionDiff, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -30,6 +34,7 @@ use ocean_observatory::{
 use tokio::sync::mpsc;
 
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
+use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
 pub(super) struct DaemonHealth {
@@ -366,7 +371,8 @@ impl DaemonClient {
     ) -> tokio::task::JoinHandle<()> {
         let http = self.http.clone();
         let base = self.base.clone();
-        let config_dir = ocean_config_dir();
+        let config_dir =
+            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         tokio::spawn(async move {
             // An environment token is a boot-bound launch credential. If it
             // receives 401 after daemon restart, permanently fall back to the
@@ -500,21 +506,6 @@ impl DaemonClient {
     }
 }
 
-/// Match daemon config resolution without depending on the session-owning
-/// `ocean-agent` crate: explicit override, XDG, HOME, then cwd fallback.
-fn ocean_config_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("OCEAN_CONFIG_DIR") {
-        return PathBuf::from(path);
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("ocean-rs");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".config").join("ocean-rs");
-    }
-    PathBuf::from(".ocean-rs")
-}
-
 impl DaemonClient {
     /// Subscribe to the GLOBAL `/v1/events` stream (permission requests and
     /// decisions ride here, not on the agent stream), forwarding each decoded
@@ -642,96 +633,83 @@ impl DaemonClient {
         }
     }
 
+    /// The sessions to offer for `root`: those that ran in it or beneath it,
+    /// else those of every other workspace.
     pub async fn resume_sessions(
         &self,
-        workspace: &str,
+        root: &Path,
         include_all: bool,
-    ) -> Result<Vec<crate::shell::sessions::Session>, String> {
-        let interactive = !include_all;
+    ) -> Result<ResumeDiscovery, String> {
+        let mut found = self.list_sessions(Some(root), include_all).await?;
+        // A daemon that does not know `under` lists every session.
+        found
+            .sessions
+            .retain(|session| session.cwd.starts_with(root));
+        if found.sessions.is_empty() {
+            found = self.list_sessions(None, include_all).await?;
+            found.fell_back_global = true;
+        }
+        found.sessions = resume_order(root, found.sessions);
+        Ok(found)
+    }
+
+    async fn list_sessions(
+        &self,
+        under: Option<&Path>,
+        include_all: bool,
+    ) -> Result<ResumeDiscovery, String> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            sessions: Vec<ocean_core::SessionSummary>,
+            next_cursor: Option<String>,
+            #[serde(default)]
+            hidden: HiddenCounts,
+        }
+        let mut found = ResumeDiscovery::default();
+        let mut seen = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
-        let mut seen_cursors = std::collections::HashSet::new();
-        let mut sessions = Vec::new();
         loop {
             let mut request = self
                 .http
                 .get(format!("{}/v1/sessions", self.base))
                 .timeout(Duration::from_secs(5))
-                .query(&[("all", "true")]);
-            if interactive {
+                .query(&[("limit", "1000")]);
+            if !include_all {
                 request = request.query(&[("interactive", "true")]);
             }
-            if let Some(ref after) = cursor {
+            if let Some(folder) = under {
+                request = request.query(&[("under", folder.to_string_lossy())]);
+            }
+            if let Some(after) = &cursor {
                 request = request.query(&[("cursor", after)]);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|_| "daemon session list unavailable".to_string())?;
-            let value = response
-                .error_for_status()
-                .map_err(|_| "daemon session list unavailable".to_string())?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|_| "invalid daemon session list".to_string())?;
-            let summaries = value
-                .get("sessions")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| "invalid daemon session list".to_string())?;
-            for item in summaries {
-                let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let cwd = item
-                    .get("workspace_root")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| item.get("cwd").and_then(serde_json::Value::as_str))
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                let title = item
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Ocean session")
-                    .to_string();
-                let mtime = item
-                    .get("updated_ms")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or_default()
-                    .max(0) as u64
-                    / 1000;
-                sessions.push(crate::shell::sessions::Session {
-                    worktree: cwd
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "main".into()),
-                    cwd,
-                    id: id.to_string(),
-                    title,
-                    mtime,
-                    branch: None,
-                    client_type: item
-                        .get("client_type")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    user_messages: 0,
-                    path: crate::shell::sessions::find_session_path(id),
-                });
+            let page = async {
+                request
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Page>()
+                    .await
             }
-            cursor = value
-                .get("next_cursor")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            if cursor
-                .as_ref()
-                .is_none_or(|next| !seen_cursors.insert(next.clone()))
-            {
-                break;
+            .await
+            .map_err(|error| format!("daemon session list unavailable: {error}"))?;
+            let known = seen.len();
+            for summary in page.sessions {
+                if seen.insert(summary.id) {
+                    found.sessions.extend(Session::from_summary(summary));
+                }
+            }
+            if !include_all {
+                found.hidden = page.hidden;
+            }
+            // A cursor whose session is gone starts the list again.
+            cursor = page.next_cursor.filter(|_| seen.len() > known);
+            if cursor.is_none() {
+                return Ok(found);
             }
         }
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.mtime));
-        Ok(sessions)
     }
 
-    /// Reload a synchronized
     /// Reload a synchronized, identity-checked session baseline. This is the
     /// only recovery path after a compact outcome or replay anchor is uncertain.
     pub async fn refresh_compacted_session(
@@ -982,6 +960,7 @@ impl DaemonClient {
         &self,
         permission_id: PermissionId,
         allow: bool,
+        by_person: bool,
         decision_token: Option<String>,
     ) -> Result<(), String> {
         let decision = if allow {
@@ -993,8 +972,10 @@ impl DaemonClient {
             permission_id,
             decision,
             decision_token,
+            by_person,
         };
-        self.http
+        let response = self
+            .http
             .post(format!(
                 "{}/v1/permissions/{permission_id}/decision",
                 self.base
@@ -1002,9 +983,15 @@ impl DaemonClient {
             .json(&body)
             .send()
             .await
-            .and_then(|r| r.error_for_status())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(response
+            .json::<PermissionControlResponse>()
+            .await
+            .map_or_else(|_| status.to_string(), |refusal| refusal.message))
     }
 
     /// Fetch the daemon-owned global approval policy for `/permissions`.
@@ -1529,6 +1516,10 @@ fn rejection_reason(body: &str) -> Option<String> {
     Some(out)
 }
 
+fn too_old(command: &str) -> String {
+    format!("this daemon does not support {command} yet; update and restart it")
+}
+
 /// Preserve explicit daemon provider authority; bare input uses catalog aliases.
 /// Custom ids (including multi-slash routes like `mesh/hf.co/org/repo:Q4@host`
 /// or `openrouter/anthropic/claude-...`) and legacy responses remain compatible.
@@ -1855,6 +1846,42 @@ impl DaemonClient {
             .map_err(|error| error.to_string())
     }
 
+    /// Send what `command` asks of the daemon and take the value at `pointer`
+    /// out of the answer. An older daemon lacks the route or the value.
+    async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        request: reqwest::RequestBuilder,
+        pointer: &str,
+    ) -> Result<T, String> {
+        const UNREADABLE: &str = "could not read the daemon's answer";
+        let response = request
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "the daemon took too long to answer"
+                } else {
+                    "could not reach daemon"
+                }
+            })?;
+        let status = response.status();
+        let body = response.text().await.map_err(|_| UNREADABLE)?;
+        if !status.is_success() {
+            return Err(match rejection_reason(&body) {
+                Some(reason) => reason,
+                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
+                None => format!("the daemon answered {status}"),
+            });
+        }
+        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
+        let value = answer
+            .pointer_mut(pointer)
+            .ok_or_else(|| too_old(command))?;
+        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+    }
+
     /// Read the session goal, or change it, and return it as the daemon now has
     /// it. A change while a turn runs is refused by the daemon, not retried.
     pub async fn session_goal(
@@ -1862,7 +1889,6 @@ impl DaemonClient {
         session_id: AgentSessionId,
         update: Option<&SessionGoalUpdate>,
     ) -> Result<Option<SessionGoal>, String> {
-        const TOO_OLD: &str = "this daemon does not support /goal yet; update and restart it";
         let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base);
         let request = match update {
             Some(update) => self
@@ -1871,31 +1897,66 @@ impl DaemonClient {
                 .json(&serde_json::json!({ "goal": update })),
             None => self.http.get(url),
         };
-        let response = request
-            .timeout(Duration::from_secs(20))
-            .send()
+        self.ask("/goal", request, "/goal")
             .await
-            .map_err(|_| "could not reach daemon".to_string())?;
-        let accepted = response.status().is_success();
-        let body = response
-            .text()
-            .await
-            .map_err(|_| "could not read the daemon's answer".to_string())?;
-        if !accepted {
-            return Err(match rejection_reason(&body) {
-                Some(reason) if reason == "invalid_request" => TOO_OLD.into(),
-                Some(reason) if reason == SESSION_ACTIVE_OPERATION => {
+            .map_err(|error| match error.as_str() {
+                // What an older daemon says of a key it does not know.
+                "invalid_request" => too_old("/goal"),
+                SESSION_ACTIVE_OPERATION => {
                     "the session is busy; try again when the turn ends".into()
                 }
-                Some(reason) => reason,
-                None => "daemon rejected the goal".into(),
-            });
-        }
-        // A daemon without goals answers the read without a `goal` key.
-        let config: serde_json::Value =
-            serde_json::from_str(&body).map_err(|_| "invalid session goal response".to_string())?;
-        let goal = config.get("goal").ok_or(TOO_OLD)?;
-        serde_json::from_value(goal.clone()).map_err(|_| "invalid session goal response".into())
+                _ => error,
+            })
+    }
+
+    /// `GET /v1/sessions/{id}`: what filled the model's window at the session's
+    /// latest answer, if that was measured.
+    pub async fn session_context(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<Option<ContextBreakdown>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/sessions/{session_id}", self.base))
+            .query(&[("limit", 1)]);
+        self.ask("/context", request, "/session/context").await
+    }
+
+    /// `GET /v1/sessions/{id}/diff`: what the session changed in its folder.
+    pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
+        let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
+        self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
+    pub async fn rules(&self, cwd: &str) -> Result<Vec<RulesFile>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/agent/rules", self.base))
+            .query(&[("cwd", cwd), ("client_type", "tui")]);
+        self.ask("/rules", request, "/files").await
+    }
+
+    /// `POST /v1/sessions/{id}/handoff`: write a handover of the session.
+    pub async fn write_handoff(
+        &self,
+        session_id: AgentSessionId,
+        note: Option<String>,
+    ) -> Result<HandoffFile, String> {
+        let request = self
+            .http
+            .post(format!("{}/v1/sessions/{session_id}/handoff", self.base))
+            .json(&HandoffRequest { note });
+        self.ask("/handoff", request, "/handoff").await
+    }
+
+    /// `GET /v1/agent/handoff`: the newest handover in the workspace of `cwd`.
+    pub async fn latest_handoff(&self, cwd: &str) -> Result<Option<HandoffFile>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/agent/handoff", self.base))
+            .query(&[("cwd", cwd)]);
+        self.ask("/handoff", request, "/handoff").await
     }
 
     /// Persist a title on the daemon-owned session and return the authoritative
@@ -2069,17 +2130,12 @@ impl DaemonClient {
 
     /// `GET /v1/lsp?cwd=<workspace>` — language servers relevant to the
     /// workspace + their install/ready state, for the `/lsp` panel.
-    pub async fn lsp(&self, cwd: &str) -> Result<LspResponse, String> {
-        self.http
+    pub async fn lsp(&self, cwd: &str) -> Result<Vec<LspServer>, String> {
+        let request = self
+            .http
             .get(format!("{}/v1/lsp", self.base))
-            .query(&[("cwd", cwd)])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.to_string())?
-            .json::<LspResponse>()
-            .await
-            .map_err(|e| e.to_string())
+            .query(&[("cwd", cwd)]);
+        self.ask("/lsp", request, "/servers").await
     }
 
     // ── persistent rooms (board projection surface) ──────────────────────
@@ -2354,13 +2410,6 @@ pub struct LspServer {
     pub extensions: Vec<String>,
     #[serde(default)]
     pub ready: bool,
-}
-
-/// Response shape of `GET /v1/lsp`.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct LspResponse {
-    #[serde(default)]
-    pub servers: Vec<LspServer>,
 }
 
 /// Pull the `id:` line out of one SSE frame (for Last-Event-ID replay).
@@ -3664,6 +3713,92 @@ pub(crate) mod tests {
         (request_line, body)
     }
 
+    /// A daemon that gives one prepared answer, a status and a body, to each
+    /// request. The task ends with the requests.
+    pub(crate) async fn prepared_daemon(
+        answers: Vec<(&'static str, String)>,
+    ) -> (
+        DaemonClient,
+        tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_http_request(&mut socket).await);
+                let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length:");
+                let reply = format!("{head} {}\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        (client, server)
+    }
+
+    /// The daemon's list alone fills the picker: a page of rows for one project,
+    /// else for every other one, with what it left out.
+    #[tokio::test]
+    async fn resume_sessions_lists_one_project_or_else_every_other() {
+        let id = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let row = |n: u128, root: &str, updated_ms: u64| {
+            serde_json::json!({
+                "id": id(n), "model": "fake-ok", "turns": 4, "title": format!("chat {n}"),
+                "workspace_root": root, "git_branch": "main", "updated_ms": updated_ms,
+                "client_type": "tui", "user_messages": 2,
+            })
+        };
+        let page = |rows: &[serde_json::Value], next_cursor: Option<&str>| {
+            serde_json::json!({
+                "ok": true, "sessions": rows, "next_cursor": next_cursor,
+                "hidden": {"foreman": 1, "factory": 20, "headless": 0},
+            })
+            .to_string()
+        };
+        let replies = [
+            page(&[row(1, "/w/app", 10)], Some("first")),
+            page(&[row(2, "/w/app/trees/x", 30)], None),
+            page(&[], None),
+            page(&[row(3, "/elsewhere", 5)], None),
+        ];
+        let replies = replies.map(|body| ("200 OK", body));
+        let (client, server) = prepared_daemon(replies.to_vec()).await;
+        let found = client.resume_sessions(Path::new("/w/app"), false).await;
+        let found = found.unwrap();
+        assert!(!found.fell_back_global);
+        assert_eq!((found.hidden.foreman, found.hidden.factory), (1, 20));
+        let rows = found.sessions.iter();
+        let rows: Vec<_> = rows.map(|s| (s.id.clone(), s.worktree.as_str())).collect();
+        assert_eq!(rows, [(id(2), "trees/x"), (id(1), "main")]);
+        assert_eq!(found.sessions[0].branch.as_deref(), Some("main"));
+        assert_eq!(found.sessions[0].user_messages, 2);
+
+        let found = client.resume_sessions(Path::new("/w/empty"), true).await;
+        let found = found.unwrap();
+        assert!(found.fell_back_global);
+        assert_eq!(found.hidden.summary(), None, "show-all hides nothing");
+        assert_eq!(found.sessions[0].id, id(3));
+
+        let sent = server.await.unwrap();
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|(line, _)| line.split(' ').nth(1))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                Some("/v1/sessions?limit=1000&interactive=true&under=%2Fw%2Fapp"),
+                Some("/v1/sessions?limit=1000&interactive=true&under=%2Fw%2Fapp&cursor=first"),
+                Some("/v1/sessions?limit=1000&under=%2Fw%2Fempty"),
+                Some("/v1/sessions?limit=1000"),
+            ]
+        );
+    }
+
     #[test]
     fn component_answer_event_body_matches_daemon_contract() {
         let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730));
@@ -3713,6 +3848,87 @@ pub(crate) mod tests {
         assert_eq!(
             other_only["event"]["payload"],
             serde_json::json!({ "selected": [], "other": "somewhere else" })
+        );
+    }
+
+    /// An older daemon renamed the first chat when it continued a turn after a
+    /// restart, so only its typed messages say that it is a person's.
+    #[tokio::test]
+    async fn resume_sessions_tags_a_chat_by_the_daemons_message_count() {
+        let row = |n: u128, title: &str| {
+            serde_json::json!({
+                "id": uuid::Uuid::from_u128(n), "model": "fake-ok", "turns": 5, "title": title,
+                "workspace_root": "/w/app", "updated_ms": 1, "client_type": "ocean-daemon-restart",
+            })
+        };
+        let mut typed = row(2, "typed");
+        typed["user_messages"] = 5.into();
+        let page = serde_json::json!({"ok": true, "sessions": [typed, row(1, "uncounted")]});
+        let (client, server) = prepared_daemon(vec![("200 OK", page.to_string())]).await;
+        let found = client.resume_sessions(Path::new("/w/app"), true).await;
+        server.await.unwrap();
+        let tags: Vec<_> = found
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|session| {
+                let tag = crate::shell::sessions::session_row_tag(session);
+                (session.title.clone(), session.user_messages, tag)
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                ("typed".into(), 5, "chat".into()),
+                ("uncounted".into(), 0, "headless".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_says_who_made_it_and_a_refusal_keeps_the_daemons_words() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let permission_id = PermissionId::new_v4();
+        let refusal = PermissionControlResponse {
+            ok: false,
+            permission_id,
+            message: "A person has to answer this.".into(),
+            error: Some("needs_person".into()),
+        };
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let captured = read_http_request(&mut socket).await;
+            let body = serde_json::to_string(&refusal).unwrap();
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            captured
+        });
+
+        let refused = DaemonClient::new(&format!("http://{address}"))
+            .unwrap()
+            .permission_decision(permission_id, true, true, Some("token".into()))
+            .await;
+
+        assert_eq!(refused.unwrap_err(), "A person has to answer this.");
+        let (request_line, body) = server.await.unwrap();
+        assert_eq!(
+            request_line,
+            format!("POST /v1/permissions/{permission_id}/decision HTTP/1.1")
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "permission_id": permission_id,
+                "decision": "allow",
+                "decision_token": "token",
+                "by_person": true,
+            })
         );
     }
 

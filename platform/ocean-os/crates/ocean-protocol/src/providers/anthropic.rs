@@ -17,9 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::failure::in_stream_error;
 use crate::providers::Provider;
-use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
-};
+use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
@@ -201,9 +199,8 @@ fn note_input_transformations(model: &str, transformations: &[Value]) {
 /// Anthropic accounts created on or after 2026-08-31, reject the request when
 /// that history has changed. Ocean changes it between requests: the system
 /// prompt carries the git branch and commit and is rebuilt every turn, the
-/// final round of a turn appends a budget notice to it and withdraws the
-/// tools, the oldest messages are dropped when the window fills, and recent
-/// memories and re-read instructions move it too.
+/// oldest messages are dropped when the window fills, and recent memories and
+/// re-read instructions move it too.
 ///
 /// Accounts the check is not enforced on let the block through, and the model
 /// keeps that reasoning. On the subscription route the binding beta alone
@@ -846,40 +843,7 @@ impl Provider for AnthropicProvider {
                         for (k, v) in extra_headers {
                             req = req.header(k, v);
                         }
-                        let r = match req.json(&body).send().await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                return if e.is_timeout() || e.is_connect() {
-                                    Attempt::Retry {
-                                        error: Error::from(e),
-                                        retry_after: None,
-                                    }
-                                } else {
-                                    Attempt::Fatal(Error::from(e))
-                                }
-                            }
-                        };
-                        let status = r.status();
-                        if status.is_success() {
-                            return Attempt::Ok(r);
-                        }
-                        let retry_after = r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(parse_retry_after);
-                        let body = r.text().await.unwrap_or_default();
-                        let err = Error::ProviderError {
-                            status: status.as_u16(),
-                            body,
-                        };
-                        match classify_response(status.as_u16(), provider_error_body(&err)) {
-                            Some(_) => Attempt::Retry {
-                                error: err,
-                                retry_after,
-                            },
-                            None => Attempt::Fatal(err),
-                        }
+                        Attempt::from_send(req.json(&body).send().await).await
                     }
                 },
             )
@@ -2063,6 +2027,22 @@ mod tests {
                     assert_eq!(marked_message_blocks(&body).len(), turns.min(1), "{body}");
                 }
             }
+        }
+    }
+
+    // Claude drops the cached messages when `tool_choice` changes.
+    #[test]
+    fn anthropic_body_never_carries_a_tool_choice() {
+        for tool_choice in [
+            crate::types::ToolChoice::Auto,
+            crate::types::ToolChoice::None,
+        ] {
+            let ctx = Context {
+                tool_choice,
+                ..ctx_with_history()
+            };
+            let body = build_body(&anthropic_model(), &ctx, &session_options());
+            assert!(body.get("tool_choice").is_none(), "{body}");
         }
     }
 

@@ -2,10 +2,12 @@
 //! `App::update` and each component's `update` consume them. Nothing mutates
 //! state outside of an action.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, ThinkingLevel};
-use ocean_core::{RequestId, SessionGoal, SessionGoalUpdate};
+use ocean_core::{HandoffFile, RequestId, SessionGoal, SessionGoalUpdate};
+
+use super::inspect;
 
 /// An operator answer to an interactive component card, posted to the daemon
 /// as a component event.
@@ -197,6 +199,15 @@ pub enum Action {
         session_id: AgentSessionId,
         update: Option<SessionGoalUpdate>,
         result: Result<Option<SessionGoal>, String>,
+    },
+    /// `/handoff [note]` — write a handover of the bound session. In a new
+    /// chat, start it from the newest one in the workspace instead.
+    Handoff(String),
+    /// The daemon's answer to a [`Action::Handoff`] run in `session_id`.
+    HandoffFinished {
+        session_id: Option<AgentSessionId>,
+        note: String,
+        result: Result<Option<HandoffFile>, String>,
     },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
@@ -410,12 +421,13 @@ pub enum Action {
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/lsp` — open the language-server panel for the active workspace
-    /// (detected servers + install/ready state).
-    OpenLsp,
-    /// The async `GET /v1/lsp` fetch came back.
-    LspLoaded {
-        servers: Vec<crate::shell::client::LspServer>,
+    /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
+    /// ask the daemon what it shows.
+    Inspect(inspect::Topic),
+    /// The daemon's answer for the panel opened as number `request`.
+    InspectLoaded {
+        request: u64,
+        answer: Result<Arc<inspect::Answer>, String>,
     },
     /// `/image [path]` — open the full-screen image viewer on `path` (bare =
     /// the newest image referenced in the chat). The raw path is resolved
@@ -495,7 +507,7 @@ pub enum Action {
         generation: u64,
         status: crate::shell::git::Status,
     },
-    /// Blocking session discovery for the startup resume picker completed.
+    /// Session discovery for the startup resume picker completed.
     /// `workspace_root` and `include_all` discard a late result from an
     /// earlier root or show-all toggle; `title_epoch` reconciles titles
     /// confirmed after the scan started. `fell_back_global` is set when the
@@ -505,34 +517,37 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
-        /// Non-interactive sessions the default view omits; empty when the
-        /// source cannot count them (daemon list) or show-all is on.
+        /// Non-interactive sessions the default view omits; empty when
+        /// show-all is on.
         hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
-    /// Blocking session discovery for the left session rail completed.
+    /// List the sessions of the left rail again.
+    RefreshRailSessions,
+    /// Session discovery for the left session rail completed.
     RailSessionsLoaded {
         generation: u64,
         title_epoch: u64,
         sessions: Vec<crate::shell::sessions::Session>,
     },
-    /// Resume a session natively in the chat: load its transcript from `path`,
-    /// bind future turns to `id`, and re-root the workbench to `cwd` (the dir
-    /// the session ran in) so files/graph/turns follow the session.
+    /// Resume a session natively in the chat: load its transcript, bind future
+    /// turns to `id`, and re-root the workbench to `cwd` (the dir the session
+    /// ran in) so files/graph/turns follow the session.
     ResumeSession {
         id: AgentSessionId,
-        path: PathBuf,
         cwd: PathBuf,
     },
     /// A global `/v1/events` envelope (permission requests/decisions ride here).
     OceanEvent(Box<ocean_core::EventEnvelope>),
     /// Successful `GET /v1/permissions` snapshot, scoped by App before rendering.
     PendingPermissions(Vec<ocean_core::PermissionStatus>),
-    /// Operator decided a pending permission (⌃Y allow / ⌃N deny). The app
-    /// replays the turn's decision token on the POST (OCEAN-185).
+    /// A pending permission was decided. The app replays the turn's decision
+    /// token on the POST (OCEAN-185).
     PermissionDecided {
         permission_id: ocean_core::PermissionId,
         allow: bool,
+        /// The operator pressed ⌃Y/⌃N on the card. False when skip-all decided.
+        by_person: bool,
     },
     /// The operator answered a component card. App posts
     /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].

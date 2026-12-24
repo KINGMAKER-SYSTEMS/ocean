@@ -218,12 +218,12 @@ operator approval (see the trust boundary in
 A supervised hub is not supported yet. The shipped LaunchAgent leaves
 `OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
 hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` and
-`ops/update-ocean-daemon.sh` need for their `/health` and `/ready` checks. Until
-the daemon can listen on both, run the hub as an operator-started daemon outside
-launchd, in place of the supervised daemon on that host, with the approved
-`OCEAN_BIND` on its tailnet address and the caller-facing hostname in
-`OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay supervised.
+loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
+and `/ready` checks. Until the daemon can listen on both, run the hub as an
+operator-started daemon outside launchd, in place of the supervised daemon on
+that host, with the approved `OCEAN_BIND` on its tailnet address and the
+caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
+supervised.
 
 On every other host set:
 
@@ -261,7 +261,9 @@ one on Gemini through the mini's daemon.
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
 The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
-to make an automation stop prompting.
+to make an automation stop prompting. No mode approves a
+[call that needs a person](OCEAN_RUNTIME_OPERATOR_GUIDE.md#calls-that-need-a-person);
+a scripted run is denied such a call at once.
 
 ### Delete guard
 
@@ -364,7 +366,8 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it.
+record, `/health` and the daemon log show it. The same is true for a background
+process once its call has returned.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -383,8 +386,9 @@ keep_children = ["~/projects"] # every item directly in it is kept
 ```
 
 Use absolute paths or paths that start with `~/`. An entry that is neither is
-ignored and mentioned in the health reason. When the file cannot be read, the
-built-in protection applies and the reason says so.
+left out and mentioned in the health reason. When the file is not TOML, the
+lists of the last good copy apply and the reason says so. See
+[Mistakes in `ocean.toml`](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml).
 
 To turn the guard off, start the daemon with `OCEAN_DELETE_GUARD=off`. The
 daemon logs a warning, and `/health` reports `off`. Setting it inside a command
@@ -598,12 +602,19 @@ curl -fsS http://127.0.0.1:4780/health
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
 
+A process that an agent left in the background survives a restart. But if it
+prints to the log that Ocean keeps for it, and not to a file of its own, nobody
+reads its output any more: it gets an error when it prints, which ends most
+programs.
+
 Inspect service state and logs:
 
 ```bash
 launchctl print "gui/$(id -u)/dev.risingtides.ocean-daemon"
-tail -n 200 /private/tmp/ocean-daemon.log
+tail -n 200 ~/.local/state/ocean/logs/daemon.log
 ```
+
+If the daemon does not start, its reason is in `/private/tmp/ocean-daemon.log`.
 
 Use the actual plist/script paths if local configuration differs; the tracked
 installer and `ops/README.md` are authoritative.
@@ -708,7 +719,7 @@ There are no room or federation counters on `/metrics` yet. Until there are:
 - `outbox` on the snapshot: pending rows that age while the state is `live`
   mean the sender is not being confirmed. The ordered SSE stream is the only
   confirmation rail; a ledger 201 never is.
-- The daemon log (`/private/tmp/ocean-daemon.log`) carries the bridge's
+- The daemon log (`~/.local/state/ocean/logs/daemon.log`) carries the bridge's
   reconnects and refusals under the `room_federation` module; jittered
   reconnects cap at 60 s.
 - Presence follows the SSE lease: a disconnect downgrades every projected
@@ -903,8 +914,8 @@ hosted lanes.
 
 ## Recovery rules
 
-- If `/health` fails, inspect launchd state and the daemon error log before
-  restarting repeatedly.
+- If `/health` fails, inspect launchd state and the daemon log before restarting
+  repeatedly. The reason for a failed start is in `/private/tmp/ocean-daemon.log`.
 - If the daemon reports a repository cwd, fix the service working directory;
   do not bypass the startup guard with `OCEAN_ALLOW_REPO_CWD=1`.
 - If a surface appears stale, compare the daemon revision and client revision;

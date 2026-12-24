@@ -632,6 +632,8 @@ pub enum StubMode {
 struct StubState {
     mode: AtomicU8,
     hits: AtomicUsize,
+    /// The latest request received.
+    request: Mutex<Value>,
     /// Soak tokens of every user message in the latest request served.
     history: Mutex<Vec<String>>,
 }
@@ -675,6 +677,11 @@ impl StubControl {
         }
     }
 
+    /// The last request the stub received, answered or not.
+    pub fn last_request(&self) -> Value {
+        self.0.request.lock().unwrap().clone()
+    }
+
     /// Soak tokens of the user messages in the last request the stub answered:
     /// the session transcript as the model saw it.
     pub fn last_history(&self) -> Vec<String> {
@@ -716,6 +723,7 @@ fn sse_chunk(content: &str) -> Bytes {
 }
 
 async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Response {
+    control.0.request.lock().unwrap().clone_from(&request);
     control.0.hits.fetch_add(1, Ordering::SeqCst);
     let mut mode = control.mode();
     while mode == StubMode::Paused {
@@ -737,7 +745,7 @@ async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Respo
         StubMode::Freeze => std::future::pending().await,
         StubMode::Error => (
             StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", "0")],
+            [("Retry-After-Ms", "1")],
             Json(json!({"error": {"code": "1302", "message": "fixture rate limit"}})),
         )
             .into_response(),
@@ -1189,6 +1197,18 @@ impl Harness {
             .expect("turn submission");
         let status = response.status().as_u16();
         (status, response.json().await.expect("turn answer JSON"))
+    }
+
+    /// Read one JSON route of the daemon.
+    pub async fn get(&self, path: &str) -> Value {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .expect("daemon answer");
+        response.json().await.expect("daemon answer JSON")
     }
 
     /// Submit a turn; returns its id and the text a healthy stub answers with.

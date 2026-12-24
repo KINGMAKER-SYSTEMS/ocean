@@ -67,7 +67,7 @@ pub(crate) struct ProjectedHistory {
 impl ProjectedHistory {
     fn extend_original(&mut self, messages: impl Iterator<Item = Message>) {
         for message in messages {
-            if matches!(message, Message::User { .. }) {
+            if matches!(message, Message::User { .. }) && !message.is_runtime_note() {
                 self.latest_operator_input = Some(self.messages.len());
             }
             self.messages.push(message);
@@ -95,6 +95,11 @@ impl ContextHistory {
             None => visible_prefix,
         };
         self.compaction = Some(Compaction { elided, summary });
+    }
+
+    /// Whether a summary stands for the first rows of the projected history.
+    pub fn is_compacted(&self) -> bool {
+        self.compaction.is_some()
     }
 
     pub fn project(&self, messages: &[Message]) -> Vec<Message> {
@@ -255,8 +260,9 @@ fn complete_batches(messages: &[Message]) -> bool {
     true
 }
 
-/// Retain everything outside completed rewinds and every operator input inside
-/// them, including delivered steers. Invalid or overlapping records hide nothing.
+/// Retain everything outside completed rewinds and every user row inside them:
+/// operator input, delivered steers and runtime notes. Invalid or overlapping
+/// records hide nothing.
 fn project_rewinds(
     messages: &[Message],
     rewinds: &[ContextRewind],
@@ -399,6 +405,19 @@ mod tests {
         ];
         history.compact(2, Message::user_text("summary"));
         assert_eq!(json!(history.project(&rows)), json!(rows));
+    }
+
+    #[test]
+    fn a_runtime_note_is_sent_but_is_not_operator_input() {
+        let rows = [
+            Message::user_text("read the file"),
+            request("read", json!({})),
+            result("read", "contents"),
+            Message::runtime_note("3 more rounds."),
+        ];
+        let projected = ContextHistory::default().project_with(&rows, |index| rows[index].clone());
+        assert_eq!(json!(projected.messages), json!(rows));
+        assert_eq!(projected.latest_operator_input, Some(0));
     }
 
     #[test]

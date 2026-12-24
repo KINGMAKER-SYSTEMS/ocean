@@ -89,9 +89,9 @@ fn the_confirmation_button_fires_through_the_member_lane() {
 }
 
 /// The state and the dialog live at `RoomsWorkspace` scope, outside the
-/// header closure that is rebuilt on every `open_room` write. Constructed
-/// inside it, an in-flight close would be re-enabled by a roster SSE frame
-/// landing mid-request; mounted inside it, the dialog would unmount.
+/// header closure that is rebuilt when the room's name, folder or membership
+/// changes. Constructed inside it, an in-flight close would be re-enabled by a
+/// change landing mid-request; mounted inside it, the dialog would unmount.
 #[test]
 fn the_close_state_and_dialog_outlive_the_header_closure() {
     let workspace = production("rooms_workspace/mod.rs");
@@ -102,7 +102,7 @@ fn the_close_state_and_dialog_outlive_the_header_closure() {
         .find("<crate::room_close::RoomCloseDialogrooms=roomsstate=close_control/>")
         .expect("the dialog is mounted once");
     let header_closure_at = workspace
-        .find("letopen=rooms.open_room.get();matchopen{")
+        .find("matchcenter_head.get(){")
         .expect("the center rail's header closure");
     assert!(
         state_at < header_closure_at && dialog_at < header_closure_at,

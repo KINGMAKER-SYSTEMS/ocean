@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub mod clients;
+mod inspect;
+mod permission;
 pub mod speech;
+
+pub use inspect::*;
+pub use permission::{permission_details, PermissionDetail};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -127,9 +133,8 @@ pub struct PromptRequest {
     /// paths. See [`Project`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
-    /// Identifies the client surface so the agent can tailor responses.
-    /// Known values include "tui", "surface-web", "surface-tauri",
-    /// "surface-extension", "cli", and "leo-voice".
+    /// Names the client that sent the turn, so the agent can tailor responses.
+    /// [`clients::CLIENTS`] lists the names Ocean knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Per-turn secret binding the permission gate to THIS submitter (OCEAN-185,
@@ -395,7 +400,7 @@ pub struct SessionSummary {
     /// Updated-at epoch ms — used by clients to render relative time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_ms: Option<i64>,
-    /// Client surface that created/drove the session, when known.
+    /// The client the session belongs to, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
     /// Working directory the session ran in, when known.
@@ -406,39 +411,22 @@ pub struct SessionSummary {
     pub user_messages: Option<usize>,
 }
 
-/// Client surfaces that count as human-facing (`ocean_agent::system_prompt`'s
-/// `surface_flag` taxonomy): the TUI, every `surface-*` client, the CLI,
-/// leo-voice, and ACP/Zed.
-const INTERACTIVE_CLIENT_TYPES: [&str; 10] = [
-    "tui",
-    "surface-web",
-    "surface-tauri",
-    "surface-extension",
-    "surface-mobile",
-    "surface-canvas",
-    "surface-slack",
-    "cli",
-    "leo-voice",
-    "acp-zed",
-];
-
 /// Shared interactive-session rule for persisted session records (TUI resume
 /// picker, session rail, `--continue`, and the daemon):
 ///
 /// - any cwd under a `*/factory/worktrees/*` root is headless regardless of
 ///   client type or transcript (agent worktree farms flood pickers);
-/// - an explicit `client_type` is interactive only on the human-surface
-///   allow-list above;
-/// - a missing `client_type` (legacy records) is interactive only when the
-///   transcript carries at least 2 real user messages;
-/// - every other string (`factory`, `factory-console`, workers, subagents,
-///   unknown names, empty) is headless.
+/// - otherwise the client's row in [`clients::CLIENTS`] says whether its chats
+///   are interactive; a name without a row is headless;
+/// - a missing `client_type` (legacy records) and a name that does not say
+///   whose chat it is are interactive only when the transcript carries at
+///   least 2 real user messages.
 pub fn is_interactive_session(client_type: Option<&str>, user_messages: usize, cwd: &str) -> bool {
     if path_under_factory_worktrees(cwd) {
         return false;
     }
-    match client_type {
-        Some(client) => INTERACTIVE_CLIENT_TYPES.contains(&client),
+    match clients::client(client_type).kind {
+        Some(kind) => kind == SessionKind::Chat,
         None => user_messages >= 2,
     }
 }
@@ -449,7 +437,8 @@ pub fn is_interactive_session(client_type: Option<&str>, user_messages: usize, c
 pub enum SessionKind {
     /// Human-facing sessions: exactly `is_interactive_session`.
     Chat,
-    /// The operator's chat with the factory console.
+    /// AgentsWorld's background chats, and all of its chats from before it
+    /// told them apart by name.
     Foreman,
     /// Factory agent worker sessions.
     Factory,
@@ -497,9 +486,9 @@ pub struct SessionGrouping {
 /// Classify a session for grouped display. Never moves or rewrites sessions.
 ///
 /// - `Chat` iff `is_interactive_session` (same arguments);
-/// - otherwise `factory-console` clients are `Foreman`;
-/// - otherwise `factory` clients or cwds under `factory/worktrees` are
-///   `Factory`, sub-grouped by `owner/repo` when the cwd names them;
+/// - otherwise `Foreman` when the client's row says so;
+/// - otherwise `Factory` when the row says so or the cwd is under
+///   `factory/worktrees`, sub-grouped by `owner/repo` when the cwd names them;
 /// - everything else is `Headless`.
 pub fn classify_session(
     client_type: Option<&str>,
@@ -513,11 +502,12 @@ pub fn classify_session(
     if is_interactive_session(client_type, user_messages, cwd) {
         return plain(SessionKind::Chat);
     }
-    if client_type == Some("factory-console") {
+    let kind = clients::client(client_type).kind;
+    if kind == Some(SessionKind::Foreman) {
         return plain(SessionKind::Foreman);
     }
     let sub_group = factory_owner_repo(cwd);
-    if client_type == Some("factory") || path_under_factory_worktrees(cwd) {
+    if kind == Some(SessionKind::Factory) || path_under_factory_worktrees(cwd) {
         return SessionGrouping {
             kind: SessionKind::Factory,
             sub_group,
@@ -584,6 +574,12 @@ pub struct ImageMeta {
 }
 
 /// One display-ready transcript entry derived from a persisted session message.
+///
+/// A `user` entry with neither `text` nor `images` is a note the runtime gave
+/// the model inside a running turn. It keeps its place in
+/// [`SessionDetail::transcript`], where an entry's index is its message's index
+/// unless the read was bounded, but it is not a prompt: clients show nothing for
+/// it and begin no turn at it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTranscriptEntry {
     pub role: String,
@@ -694,6 +690,10 @@ pub enum SessionGoalUpdate {
 pub const TURN_ORIGIN_ROOM: &str = "room";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
 pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
+/// First line of every restart continuation prompt, so the transcript shows
+/// plainly that the daemon (not the operator) submitted the turn. Nobody typed
+/// such a message, so it does not count as one.
+pub const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
 
 /// The restart continuation (#635) the startup sweep owes a session whose
 /// ordinary turn it settled as interrupted. Written in the same save that
@@ -764,6 +764,10 @@ pub struct SessionDetail {
     /// Provider model rounds executed during the most recent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_model_rounds: Option<u32>,
+    /// Null until a model Ocean calls itself has answered. An older daemon
+    /// leaves it out.
+    #[serde(default)]
+    pub context: Option<ContextBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.
@@ -791,11 +795,23 @@ pub struct SessionDetail {
     /// turn id clients saw in `turn_started`/`turn_finished`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finished_requests: Vec<RequestId>,
+    /// For a bounded read (`?limit=`): the message `transcript` begins with.
+    /// What comes before it is read with `?before=` this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_start: Option<TranscriptCursor>,
+    /// Whether the session holds messages before `transcript_start`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_older: bool,
     #[serde(default)]
     pub transcript: Vec<SessionTranscriptEntry>,
     #[serde(default)]
     pub tool_context: Vec<SessionToolContext>,
+    /// For a bounded read: the calls that rendered the components still on
+    /// screen from before `transcript_start`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<SessionToolContext>,
     /// Raw persisted messages for clients that need provider-specific detail.
+    /// A bounded read leaves them out.
     #[serde(default)]
     pub messages: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -806,11 +822,14 @@ pub struct SessionDetail {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
-    /// Surface that last steered this session (e.g. `surface-extension`,
-    /// `surface-web`). Recorded per turn by the runtime; surfaced here so
-    /// clients can render which surface owns the session.
+    /// The client this session belongs to ([`clients::chat_client`]), so
+    /// clients can render which surface owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
+    /// Which text about its client the most recent turn gave the agent. `None`
+    /// when it gave none, and from daemons that do not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<clients::ClientProfile>,
     /// The project that owns this session, derived by mapping the session's
     /// `workspace_root` back to the project that claims that directory
     /// (`projects.json`). `None` when no project is bound to the session's
@@ -820,6 +839,39 @@ pub struct SessionDetail {
     /// rebound is always reflected without rewriting session files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<ProjectRef>,
+}
+
+/// Names one message of a session's transcript.
+///
+/// An ordinary session keeps only its newest messages, so a row number alone
+/// comes to mean another message once a turn was saved. The message's own time
+/// finds it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TranscriptCursor {
+    pub row: usize,
+    pub timestamp: i64,
+}
+
+impl From<TranscriptCursor> for String {
+    fn from(cursor: TranscriptCursor) -> Self {
+        format!("{}-{}", cursor.row, cursor.timestamp)
+    }
+}
+
+impl TryFrom<String> for TranscriptCursor {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.split_once('-')
+            .and_then(|(row, timestamp)| {
+                Some(Self {
+                    row: row.parse().ok()?,
+                    timestamp: timestamp.parse().ok()?,
+                })
+            })
+            .ok_or("not a transcript cursor")
+    }
 }
 
 /// A lightweight reference to the [`Project`] a session belongs to: just the
@@ -1516,7 +1568,8 @@ pub struct RoomAgentRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_seq: Option<u64>,
     /// The permission request this run is blocked on (`AwaitingPermission`).
-    /// Owner-local: a short tool label only, never raw tool arguments.
+    /// Owner-local: a short tool label, and details only when the call needs
+    /// a person who saw them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<RoomRunPermission>,
     /// The thread answer that has claimed this parked (`AwaitingReply`) run
@@ -1544,6 +1597,13 @@ pub struct RoomRunPermission {
     pub tool: String,
     /// Short, path-relative description of the tool call awaiting approval.
     pub tool_label: String,
+    /// See [`PermissionStatus::person_required`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_required: bool,
+    /// What that person has to see before answering. Empty for every other
+    /// call: a run is stored and broadcast, and raw tool arguments are not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<PermissionDetail>,
 }
 
 /// A mail approval card projected onto a run (issue #503/#554).
@@ -1777,8 +1837,13 @@ pub struct PermissionStatus {
     pub session_id: Option<SessionId>,
     pub tool: String,
     pub reason: String,
+    /// What the call would do. Screens show it through [`permission_details`].
     pub args: Value,
     pub created_at: DateTime<Utc>,
+    /// Only a person who saw the details may allow this call: the daemon
+    /// refuses an Allow that does not say [`PermissionDecisionRequest::by_person`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_required: bool,
 }
 
 /// Response payload for `GET /v1/permissions`.
@@ -1869,6 +1934,11 @@ pub struct PermissionDecisionRequest {
     /// See [`PromptRequest::decision_token`] and [`mint_decision_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_token: Option<String>,
+    /// A person pressed a key or clicked after this client showed them the
+    /// details. Never set it for a decision software made. It is the client's
+    /// word: a program running as the same user can claim it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
 }
 
 /// Mint a fresh high-entropy per-turn permission `decision_token` (OCEAN-185).
@@ -2028,6 +2098,10 @@ pub struct PermissionControlResponse {
     pub ok: bool,
     pub permission_id: PermissionId,
     pub message: String,
+    /// `needs_person` when the request still waits because only a person who
+    /// saw its details may allow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Event stream payloads.
@@ -2058,6 +2132,9 @@ pub enum OceanEvent {
         tool: String,
         reason: String,
         args: Value,
+        /// See [`PermissionStatus::person_required`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        person_required: bool,
     },
     PermissionDecision {
         allowed: bool,
@@ -2465,6 +2542,7 @@ mod tests {
                 reason: Some("not now".into()),
             },
             decision_token: None,
+            by_person: false,
         };
 
         let json = serde_json::to_value(&decision).unwrap();
@@ -2473,6 +2551,62 @@ mod tests {
 
         let roundtrip: PermissionDecisionRequest = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, decision);
+    }
+
+    /// Older clients and daemons send and read every permission body without
+    /// the person fields, so an ordinary question looks as it always did.
+    #[test]
+    fn person_fields_are_left_out_of_ordinary_permission_bodies() {
+        fn check<T>(ordinary: Value, set: &[(&str, Value)])
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let parsed: T = serde_json::from_value(ordinary.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), ordinary);
+
+            let mut marked = ordinary;
+            for (field, value) in set {
+                marked[field] = value.clone();
+            }
+            let parsed: T = serde_json::from_value(marked.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), marked);
+        }
+        let id = Uuid::nil();
+
+        check::<PermissionStatus>(
+            serde_json::json!({
+                "permission_id": id, "request_id": id, "tool": "land_pr", "reason": "land_pr",
+                "args": {"number": 7}, "created_at": "2026-12-23T12:00:00Z",
+            }),
+            &[("person_required", true.into())],
+        );
+        check::<OceanEvent>(
+            serde_json::json!({
+                "type": "permission_request", "tool": "land_pr", "reason": "land_pr",
+                "args": {"number": 7},
+            }),
+            &[("person_required", true.into())],
+        );
+        check::<RoomRunPermission>(
+            serde_json::json!({
+                "permission_id": "p1", "tool": "land_pr", "tool_label": "land_pr",
+            }),
+            &[
+                ("person_required", true.into()),
+                (
+                    "details",
+                    serde_json::json!([{"label": "number", "value": "7"}]),
+                ),
+            ],
+        );
+        check::<PermissionDecisionRequest>(
+            serde_json::json!({"permission_id": id, "decision": "allow"}),
+            &[("by_person", true.into())],
+        );
+        check::<PermissionControlResponse>(
+            serde_json::json!({"ok": false, "permission_id": id, "message": "no"}),
+            &[("error", "needs_person".into())],
+        );
     }
 
     #[test]
@@ -3956,8 +4090,8 @@ mod tests {
         assert!(!is_interactive_session(None, 1, "/tmp/project"));
         assert!(is_interactive_session(None, 2, "/tmp/project"));
 
-        // Explicit client types must be on the allow-list, any count.
-        for client in INTERACTIVE_CLIENT_TYPES {
+        // An explicit client decides by itself, any count.
+        for client in ["tui", "surface-web", "cli", "agentsworld-chat"] {
             assert!(
                 is_interactive_session(Some(client), 0, "/tmp/project"),
                 "{client} should be interactive"
@@ -3966,6 +4100,8 @@ mod tests {
         for client in [
             "factory",
             "factory-console",
+            "agentsworld-thread",
+            "agentsworld-wake",
             "agentsworld/worker",
             "ocean-subagent",
             "unknown-client",
@@ -4000,6 +4136,16 @@ mod tests {
             2,
             "/Users/ada/factoryx/worktrees/ocean"
         ));
+    }
+
+    /// Older daemons renamed a chat when they continued its turn after a
+    /// restart. The name no longer says whose chat it is; its messages do.
+    #[test]
+    fn a_chat_renamed_by_a_restart_is_grouped_by_its_typed_messages() {
+        let kind = |typed, cwd| classify_session(Some("ocean-daemon-restart"), typed, cwd).kind;
+        assert_eq!(kind(1, "/tmp/project"), SessionKind::Headless);
+        assert_eq!(kind(2, "/tmp/project"), SessionKind::Chat);
+        assert_eq!(kind(2, "factory/worktrees/acme/app"), SessionKind::Factory);
     }
 
     #[test]
@@ -4046,18 +4192,8 @@ mod tests {
     #[test]
     fn classify_session_chat_matches_is_interactive_session_over_fixture() {
         let clients: Vec<Option<&str>> = std::iter::once(None)
-            .chain(INTERACTIVE_CLIENT_TYPES.iter().map(|c| Some(*c)))
-            .chain(
-                [
-                    "factory",
-                    "factory-console",
-                    "agentsworld/worker",
-                    "unknown",
-                    "",
-                ]
-                .into_iter()
-                .map(Some),
-            )
+            .chain(clients::CLIENTS.iter().map(|client| Some(client.name)))
+            .chain(["agentsworld/worker", "unknown", ""].map(Some))
             .collect();
         let cwds = [
             "/tmp/project",

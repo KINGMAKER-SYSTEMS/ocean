@@ -455,6 +455,7 @@ mod tests {
                     tool: "bash".into(),
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
+                    person_required: false,
                 },
             ),
             Some(sid),
@@ -502,6 +503,7 @@ mod tests {
                     tool: "bash".into(),
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
+                    person_required: false,
                 },
             ),
             Some(sid),
@@ -540,6 +542,7 @@ mod tests {
             reason: "approval required".into(),
             args: serde_json::json!({}),
             created_at: Utc::now(),
+            person_required: false,
         };
         reporter.observe(&Action::PendingPermissions(vec![snapshot]), Some(sid));
         assert_eq!(reporter.state, Some(State::Blocked));
@@ -550,6 +553,7 @@ mod tests {
                     tool: "bash".into(),
                     reason: "approval required".into(),
                     args: serde_json::json!({}),
+                    person_required: false,
                 },
             ),
             Some(sid),
@@ -573,6 +577,7 @@ mod tests {
                     tool: "bash".into(),
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
+                    person_required: false,
                 },
             ),
             Some(sid),
@@ -782,7 +787,6 @@ mod tests {
         reporter.observe(
             &Action::ResumeSession {
                 id: sid,
-                path: std::path::PathBuf::from("/tmp/fake"),
                 cwd: std::path::PathBuf::from("/tmp/fake"),
             },
             Some(sid),

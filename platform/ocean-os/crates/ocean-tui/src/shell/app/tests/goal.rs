@@ -1,5 +1,5 @@
 use super::*;
-use crate::shell::client::tests::read_http_request;
+use crate::shell::client::tests::prepared_daemon;
 use ocean_core::SessionGoalStatus;
 use serde_json::json;
 
@@ -14,9 +14,6 @@ fn goal(text: &str, status: SessionGoalStatus) -> SessionGoal {
 
 #[tokio::test]
 async fn session_goal_reads_and_changes_the_daemon_config() {
-    use tokio::io::AsyncWriteExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let id = AgentSessionId(uuid::Uuid::from_u128(33));
     let stored = goal("ship it", SessionGoalStatus::Active);
     let answers = [
@@ -37,21 +34,9 @@ async fn session_goal_reads_and_changes_the_daemon_config() {
             json!({"ok": false, "error": "invalid_request"}),
         ),
         ("200 OK", json!({ "model": "m" })),
-    ];
-    let server = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for (status, body) in answers {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            requests.push(read_http_request(&mut socket).await);
-            let body = body.to_string();
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await.unwrap();
-        }
-        requests
-    });
+    ]
+    .map(|(status, body)| (status, body.to_string()));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
 
     let set = SessionGoalUpdate::Set {
         text: "ship it".into(),
