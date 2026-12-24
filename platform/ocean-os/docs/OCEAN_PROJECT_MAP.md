@@ -61,9 +61,10 @@ daemon API. It does not own organization-specific agents or product UI chrome.
 Owns presentation and client interaction. Surfaces select sessions, send turns,
 subscribe to daemon events, and render state. They do not call providers
 directly or become session/tool authority. The client is one shared Leptos/WASM
-Surface UI hosted by the browser/PWA (through `ocean-surface-proxy`), the Chrome
-extension, and the Tauri desktop/mobile shell; retired desktop implementations
-are not design or prompt inputs.
+Surface UI hosted by the browser/PWA (through `ocean-surface-proxy`, or the
+daemon's door for connected devices), the Chrome extension, and the Tauri
+desktop/mobile shell; retired desktop implementations are not design or prompt
+inputs.
 
 ### Public `ocean-agents`
 
