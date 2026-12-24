@@ -33,13 +33,16 @@ transcripts by session id.
   read again for each turn and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
-  `policy_hook_broken`, before anything is saved.
+  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
 - `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
   task of their own. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
   `interrupt_unfinished_turns` tells the turns that a restart cut off. These
-  hooks come from the file as it is at that moment. The daemon gives each turn
+  hooks come from the file as it is at that moment, or as it was last readable,
+  and a new mistake in them is logged. The daemon calls `finish_turn_hooks`
+  before it exits, because the end of the process kills them. The daemon gives each turn
   one `TurnNotices`, which its permission policy and the turn's event loop share.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in

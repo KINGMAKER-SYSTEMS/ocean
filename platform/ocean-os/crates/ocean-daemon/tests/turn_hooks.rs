@@ -2,7 +2,7 @@
 #![cfg(unix)]
 use real_daemon::Daemon;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{path::Path, process::Command, time::Duration};
 
 mod real_daemon;
 
@@ -51,18 +51,57 @@ async fn turn_that_waits(daemon: &Daemon, root: &Path, title: &str) -> Value {
     asked
 }
 
+/// Entries that write what they are told into a file, `after` some shell code.
+fn settings(root: &Path, after: &str) -> String {
+    let log = root.join("told");
+    ["TurnEnd", "Notification"]
+        .map(|event| {
+            format!(
+                "[[hooks.{event}]]\ncommand = \"/bin/sh\"\n\
+                 args = ['-c', '{after}(cat; echo) >> \"$0\"', {log:?}]\n"
+            )
+        })
+        .concat()
+}
+
+fn endings(root: &Path, turn: &Value) -> Vec<Value> {
+    let mut told = told(root);
+    told.retain(|told| told["hook_event_name"] == "TurnEnd" && &told["turn_id"] == turn);
+    told
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_while_the_daemon_stops_is_told_before_it_exits() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    // The hook is still at work when the last turn has ended.
+    let mut daemon = Daemon::start(root, &settings(root, "sleep 1; ")).await;
+    let stopped = turn_that_waits(&daemon, root, "Stop with me").await;
+
+    let id = daemon.child.id().to_string();
+    let signal = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+    assert!(signal.success());
+    let exit = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(exit) = daemon.child.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let exit = exit.await.expect("the daemon stops");
+    assert!(exit.success(), "{exit}");
+
+    let endings = endings(root, &stopped["turn_id"]);
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    assert_eq!(endings[0]["outcome"], "cancelled");
+}
+
 #[tokio::test]
 async fn a_finished_a_waiting_a_stopped_and_a_killed_turn_are_told() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
-    let log = root.join("told");
-    let hook = |event: &str| {
-        format!(
-            "[[hooks.{event}]]\ncommand = \"/bin/sh\"\n\
-             args = ['-c', '(cat; echo) >> \"$0\"', {log:?}]\n"
-        )
-    };
-    let settings = format!("{}{}", hook("TurnEnd"), hook("Notification"));
+    let settings = settings(root, "");
     let daemon = Daemon::start(root, &settings).await;
 
     let done = daemon.prompt(root).await;
@@ -85,9 +124,6 @@ async fn a_finished_a_waiting_a_stopped_and_a_killed_turn_are_told() {
     wait_for(root, interrupted).await;
 
     for turn in [&done["request_id"], &stopped["turn_id"], &killed["turn_id"]] {
-        let ends = told(root)
-            .into_iter()
-            .filter(|told| told["hook_event_name"] == "TurnEnd" && &told["turn_id"] == turn);
-        assert_eq!(ends.count(), 1);
+        assert_eq!(endings(root, turn).len(), 1);
     }
 }

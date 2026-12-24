@@ -49,13 +49,16 @@ kinds = ["chat", "foreman"]
 `outcome` is one of
 
 - `completed`, `failed`;
-- `cancelled`: somebody stopped it;
+- `cancelled`: somebody stopped it, or the daemon was told to stop and the turn
+  did not end in time;
 - `max_turns`: it used up its model rounds;
 - `repeat`: it kept repeating the same step;
-- `interrupted`: the daemon itself stopped. This is told after the restart.
+- `interrupted`: the daemon died. This is told after the restart, and
+  `duration_ms` counts to the last time the turn was saved.
 
-Each turn ends once. If the daemon dies between saving a turn and running its
-hooks, that one is lost.
+Each turn ends once. A daemon that is told to stop gives the hooks of its last
+turns five seconds. If it dies between saving a turn and running its hooks, that
+one is lost.
 
 `notification_type` is one of
 
@@ -76,13 +79,16 @@ hooks, that one is lost.
 | `kinds` | Run only for `chat`, `foreman`, `factory` or `headless` sessions. Without it, for all. |
 | `min_secs` | Run only when the turn has lasted this long. |
 | `env` | Names of variables to pass on from the daemon. |
-| `timeout_secs` | 60 by default, at most 600. |
+| `timeout_secs` | 60 by default, at most 600. A `Stop` hook may ask for more. |
 | `enabled` | `false` keeps the entry and does not run it. |
 
 `match`, `kinds`, `min_secs` and `env` are for `TurnEnd` and `Notification`.
 
 A mistake is listed in `/health` under `settings_problems` after the next start;
 see [the operator guide](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml).
+One that you make while the daemon runs is logged when the next turn ends or
+waits. While the whole file is not TOML, the hooks that were last read from it
+stay in effect.
 
 ## What the program gets
 

@@ -126,10 +126,16 @@ async fn each_ending_is_told_once_and_only_after_the_session_is_free() {
 }
 
 #[tokio::test]
-async fn a_turn_that_a_restart_cut_off_is_told_once() {
+async fn a_turn_that_a_restart_cut_off_is_told_once_without_the_downtime() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
     let (lease, id) = admitted(&runtime).await;
+    // It ran for three seconds, eight hours ago.
+    let mut session = runtime.session_write_for_test(lease.session_id());
+    let turn = session.durable_turn.as_mut().unwrap();
+    turn.started_ms -= 8 * 60 * 60 * 1000;
+    session.updated_ms = turn.started_ms + 3000;
+    runtime.save_session_for_test(session);
     drop(lease);
     fixture.wait(0).await;
     for _ in 0..2 {
@@ -137,6 +143,7 @@ async fn a_turn_that_a_restart_cut_off_is_told_once() {
     }
     let told = fixture.wait(1).await;
     assert_eq!(told[0]["outcome"], "interrupted");
+    assert_eq!(told[0]["duration_ms"], 3000);
     assert_eq!(told[0]["turn_id"], json!(id));
 }
 
@@ -176,16 +183,62 @@ async fn the_hooks_are_those_of_the_file_as_it_is_now() {
     end_a_turn().await;
     fixture.wait(1).await;
 
-    // A slip of the pen does not silence the hooks that were there.
-    let runtime = fixture.runtime();
+    // A slip of the pen does not silence the hooks that were there, and brings
+    // back none that were taken out.
     fixture.settings("not = [toml");
-    let (lease, id) = admitted(&runtime).await;
-    let result = response(&lease, id, true, "stop");
-    runtime
-        .record_turn_completed_with_lease(&lease, &result)
-        .unwrap();
-    drop(lease);
+    end_a_turn().await;
     fixture.wait(2).await;
+    fixture.settings("");
+    end_a_turn().await;
+    fixture.wait(2).await;
+    fixture.settings("not = [toml");
+    end_a_turn().await;
+    fixture.wait(2).await;
+}
+
+#[test]
+fn a_new_mistake_in_a_hook_is_logged_once() {
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(text);
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Log(Arc::clone(&writer)))
+        .finish();
+
+    let fixture = Fixture::new();
+    let wrong = |name: &str| format!("{}match = ['{name}']\n", fixture.hook("TurnEnd"));
+    fixture.settings(&wrong("start"));
+    let hooks = fixture.runtime().turn_hooks;
+    let logged = |text: &str| {
+        fixture.settings(text);
+        for _ in 0..2 {
+            hooks.config();
+        }
+        String::from_utf8(std::mem::take(&mut *log.lock().unwrap())).unwrap()
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        // The start has logged this one.
+        assert_eq!(logged(&wrong("start")), "");
+        assert_eq!(logged(&fixture.hook("TurnEnd")), "");
+        let line = logged(&wrong("fail"));
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("hooks.TurnEnd, line 1: "), "{line}");
+        let line = logged("not = [toml");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("the last hooks stay in effect"), "{line}");
+        // Hooks do not depend on this section.
+        assert_eq!(logged("[browser]\nmax_sessions = 0\n"), "");
+    });
 }
 
 #[tokio::test]
@@ -194,7 +247,7 @@ async fn a_turn_that_needs_somebody_says_why() {
     let runtime = fixture.runtime();
     let (lease, _) = admitted(&runtime).await;
     let silence = Duration::from_millis(50);
-    let notices = runtime.turn_hooks().notices(lease.session_id(), silence);
+    let notices = runtime.turn_hooks.notices(lease.session_id(), silence);
     let (events, mut received) = mpsc::unbounded_channel();
     let kinds = |told: Vec<Value>| -> Vec<String> {
         let kind = |told: &Value| told["notification_type"].as_str().unwrap().to_owned();
@@ -252,7 +305,7 @@ async fn a_silent_turn_is_noticed_while_it_runs() {
     let mut runtime = runtime(fixture.0.path().to_owned(), provider);
     runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(Slow)));
     let id = SessionId::new_v4();
-    let notices = runtime.turn_hooks().notices(id, Duration::from_millis(300));
+    let notices = runtime.turn_hooks.notices(id, Duration::from_millis(300));
     let control = PromptControl::yolo(false).with_notices(Some(notices));
     let turn = runtime.prompt(prompt_req("hello", Some(id)), control);
     let told = tokio::select! {

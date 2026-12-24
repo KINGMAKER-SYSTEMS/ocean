@@ -25,7 +25,7 @@ ocean-runtime  (capability.rs)  ── defines the seam: CapabilityProvider, Cap
 ocean-mcp      ── implements CapabilityProvider for MCP servers (transport, jsonrpc, client, config, provider)
       ▲
       │
-ocean-agent    (config.rs)      ── loads ocean.toml, assembles the registry, holds it on AgentRuntime
+ocean-agent    (settings.rs)    ── loads ocean.toml, assembles the registry, holds it on AgentRuntime
       ▲
       │
 ocean-daemon                    ── AgentRuntime::from_env()?.with_extensions().await
@@ -164,7 +164,7 @@ agree with the dispatch map. Don't re-add dedup inside `run_agent`.
 | `ocean-runtime/src/capability.rs` | **new** — trait, registry, `BuiltinProvider`, `SessionContext`, tests |
 | `ocean-runtime/src/lib.rs` | `pub mod capability;` + re-exports |
 | `ocean-mcp/` | **new crate** — `jsonrpc`, `transport`, `client`, `config`, `provider` + e2e test w/ a live fake server |
-| `ocean-agent/src/config.rs` | **new** — `DaemonConfig` from `ocean.toml`, `[[mcp.server]]` |
+| `ocean-agent/src/settings.rs` | the only reader of `ocean.toml`, incl. `[[mcp.server]]`; `config.rs` has the types of its sections |
 | `ocean-agent/src/lib.rs` | `AgentRuntime` holds `Arc<CapabilityRegistry>`; `from_env` = built-ins, `with_extensions().await` connects MCP; `run_prompt` calls `tools_for_session` |
 | `ocean-daemon/src/main.rs` | `from_env()?.with_extensions().await` (also collapsed a latent double-construction) |
 | `Cargo.toml` (workspace) | add `ocean-mcp` member + `toml` dep |

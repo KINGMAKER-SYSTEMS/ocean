@@ -325,7 +325,8 @@ everything is in effect.
   of the settings are in effect.
 - `on_failure = "block"` on a hook says that no turn may run without it. This
   version has no hook that can enforce that, so such an entry refuses every turn
-  with `policy_hook_broken` and the reason. The same holds for one with a
+  with `policy_hook_broken` and the reason, before any model or tool runs. The
+  turn is saved as failed. The same holds for one with a
   misspelled event, and for a file that is not TOML and has an `on_failure` that
   the last good copy does not have. Correct the file and restart the daemon.
 
@@ -621,7 +622,8 @@ The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
-unwind, and then exits, so a stuck turn can't hang shutdown.
+unwind, and then exits, so a stuck turn can't hang shutdown. `TurnEnd` hooks that
+still run then get up to 5s while the daemon closes its plugins and browsers.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 

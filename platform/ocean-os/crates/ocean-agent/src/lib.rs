@@ -66,6 +66,7 @@ pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
 pub use ocean_memory::RoomMemoryAdmission;
+use turn_hooks::TurnHooks;
 pub use turn_hooks::TurnNotices;
 mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
@@ -707,6 +708,7 @@ pub struct AgentRuntime {
     /// loggers); those live entirely in operator config. Empty config → zero
     /// cost, zero behavior change.
     settings: Arc<Settings>,
+    turn_hooks: TurnHooks,
     /// Observed credential refusals affect fallback selection only, shared by
     /// this runtime's clones but isolated from independently constructed runtimes.
     provider_quarantine: Arc<ProviderRefusalQuarantine>,
@@ -800,6 +802,7 @@ impl AgentRuntime {
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
+            turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             #[cfg(test)]
@@ -2904,7 +2907,8 @@ impl AgentRuntime {
             let turn = session.durable_turn.as_mut().expect("unfinished candidate");
             let now = ocean_protocol::now_ms();
             turn.finished_ms = Some(now);
-            session.updated_ms = now;
+            // The daemon may have been down for hours since.
+            let last_saved_ms = std::mem::replace(&mut session.updated_ms, now);
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
             // #635: an interrupted ordinary turn is owed one continuation,
@@ -2913,7 +2917,7 @@ impl AgentRuntime {
             // work cards and already-spent continuations are not owed one.
             session.pending_continuation = Self::pending_continuation_for(&session);
             match session::save(&self.config_dir, &session) {
-                Ok(_) => drop(self.turn_hooks().ended(&session)),
+                Ok(_) => drop(self.turn_hooks.ended(&session, last_saved_ms)),
                 Err(error) => {
                     errors.push(error.context(format!("recovering session {}", session.id)))
                 }
@@ -3071,7 +3075,7 @@ impl AgentRuntime {
         });
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
-        *lease.ended.lock().unwrap() = self.turn_hooks().ended(&session);
+        *lease.ended.lock().unwrap() = self.turn_hooks.ended(&session, now);
         Ok(())
     }
 
@@ -12525,6 +12529,7 @@ done
         let state = state_from_provider_config(provider_config).unwrap();
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
+            turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),

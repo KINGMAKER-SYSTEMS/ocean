@@ -1760,9 +1760,14 @@ async fn main() -> anyhow::Result<()> {
     // Plugin children are reaped first so that step always fits the service
     // manager's exit window. Then close every per-session browser and give
     // leased browser computers back to the pool (bounded; see
-    // `shutdown_browsers`), so nothing outlives the daemon.
-    let plugins = plugin_shutdown.shutdown_plugins().await;
-    plugin_shutdown.shutdown_browsers().await;
+    // `shutdown_browsers`), so nothing outlives the daemon. The hooks of the
+    // turns that have just ended run beside that.
+    let release = async {
+        let plugins = plugin_shutdown.shutdown_plugins().await;
+        plugin_shutdown.shutdown_browsers().await;
+        plugins
+    };
+    let (plugins, ()) = tokio::join!(release, plugin_shutdown.finish_turn_hooks());
     plugins?;
     Ok(())
 }

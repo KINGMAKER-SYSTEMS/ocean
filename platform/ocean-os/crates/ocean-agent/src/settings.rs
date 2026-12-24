@@ -155,6 +155,16 @@ impl Settings {
         })
     }
 
+    /// What keeps an entry of `[hooks]`, or all of them under a misspelled name,
+    /// from doing what the owner wrote.
+    pub(crate) fn hook_problems(&self) -> Vec<SettingsProblem> {
+        let about_hooks = |problem: &&SettingsProblem| {
+            let section = problem.section.as_str();
+            [FILE, TOP_LEVEL, "hooks"].contains(&section) || section.starts_with("hooks.")
+        };
+        self.problems.iter().filter(about_hooks).cloned().collect()
+    }
+
     /// What can keep a project's own instructions, commands, skills and tool
     /// servers out of a turn.
     pub(crate) fn project_problems(&self) -> impl Iterator<Item = &SettingsProblem> {
@@ -716,6 +726,10 @@ match = ["silent"]
             (
                 "[[hooks.Notification]]\ncommand = \"x\"\nmatch = [\"failed\"]",
                 "hooks.Notification",
+            ),
+            (
+                "[[hooks.TurnEnd]]\ncommand = \"x\"\ntimeout_secs = 601",
+                "hooks.TurnEnd",
             ),
             ("[[mcp.server]]\nname = \"a__b\"", "mcp.server"),
             ("[[project_mcp]]\nroot = 1", "project_mcp"),

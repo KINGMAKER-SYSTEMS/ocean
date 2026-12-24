@@ -7,7 +7,7 @@ use std::{
 
 /// The built daemon in a home of its own, without credentials.
 pub struct Daemon {
-    child: Child,
+    pub child: Child,
     pub base: String,
     pub client: reqwest::Client,
 }
@@ -48,6 +48,7 @@ impl Daemon {
             .env("OCEAN_MEMBER_ID", &member)
             .env("OCEAN_BIND", address.to_string())
             .env("OCEAN_UNSUPERVISED", "1")
+            .env("OCEAN_SHUTDOWN_GRACE_SECS", "1")
             .env("OCEAN_LONGHOUSE_MODE", "disabled")
             .env("OCEAN_MODEL", "fake-ok")
             .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
