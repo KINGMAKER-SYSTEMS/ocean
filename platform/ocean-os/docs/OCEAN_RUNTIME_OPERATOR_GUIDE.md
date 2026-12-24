@@ -1349,6 +1349,11 @@ turn somebody else started, or its messages in rooms: agents that already answer
 those go on. So do helpers that one of its turns started, and programs that a turn
 left running in the background.
 
+What a turn started in the browser goes on too: a running download, the folder
+chosen for downloads, and a network capture. In the shared browser a capture keeps
+what every tab loads, for every chat to read, until that Chrome or Ocean ends. Close
+that Chrome to stop it.
+
 A request that is still on its way in then gets `401` with
 `"error": "device_not_connected"`. When the door closes or Ocean stops, it gets
 `503` with `"error": "door_closed"`: the device is still in the list.

@@ -76,8 +76,9 @@ The shared browser (the default) is also yours, so your own tabs stay behind a
 prompt. A read-only tool only reaches a tab that Ocean opened, switched to, acted
 on or had as its active one; for any other it answers that `browser_switch_tab`,
 which prompts, goes there. Starting a network capture prompts, because it keeps
-what every tab loads. In a private or a leased browser every tab is Ocean's, and
-neither rule applies.
+what every tab loads; it goes on until that Chrome or Ocean ends. An "always allow"
+for a tool that acts on a page covers every tab, yours too, until the run ends. In a
+private or a leased browser every tab is Ocean's, and none of this applies.
 
 Perception is **hybrid**: prefer `browser_read_page` (cheap, precise); when it
 reports `visual_hint: true` (canvas/video) or isn't enough, use
