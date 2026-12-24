@@ -97,7 +97,6 @@
   // address, where a bookmark or a shared link would keep it.
   const linked = location.hash.slice(1);
   history.replaceState(null, '', location.pathname + location.search);
-  input.value = linked;
   // A new link in the same tab changes only the part after `#`.
   addEventListener('hashchange', () => location.reload());
 
@@ -109,17 +108,20 @@
   }
   const number = localStorage.getItem('ocean-connect-number');
   if (standing.state === 'waiting' && number) return wait(number);
+  // Either answer is about the code that this device has used last. A new code
+  // ends both, so one in the link is that old code and of no more use.
+  const last = { waiting: TEXTS.number_lost, refused: TEXTS.refused }[standing.state];
+  const code = last ? '' : linked;
+  input.value = code;
   if (navigator.standalone === false) {
     // On an iPhone or iPad only the Home Screen app gets alerts. It does not
     // share Safari's cookies, so joining here first would be in vain.
     at('steps').textContent =
       'Tap Share, then Add to Home Screen. Open Ocean from there and type ' +
-      (linked ? `${linked}.` : 'the code from your computer.');
+      (code ? `${code}.` : 'the code from your computer.');
     show('install');
   } else {
     show('join');
   }
-  // What became of the last try, unless a new code is already here.
-  const last = { waiting: TEXTS.number_lost, refused: !linked && TEXTS.refused };
-  tell(last[standing.state] || problemOf(standing));
+  tell(last || problemOf(standing));
 })();

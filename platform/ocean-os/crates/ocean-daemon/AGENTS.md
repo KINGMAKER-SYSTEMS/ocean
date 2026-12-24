@@ -454,14 +454,14 @@ target.
   the session and opens it again only from the new folder or another worktree of
   the same repository. The title is the user's last name for the session, else
   the program's, else the first typed words. Names and moves are appended as a
-  session goes on, so both ends of a file are searched for them. A file is read
-  again only when its size or time changed. AgentsWorld's folders, helper
-  sessions and `claude -p` runs are skipped, and so is a session whose id would
-  need quoting in a shell.
-  Codex compresses sessions after about a week (`.jsonl.zst`); those are not
-  listed. Titles are private: keep them out of logs, errors and the
-  Observatory, and do not derive `Debug` on a type that holds one. Only a
-  request made on this computer gets an answer; others get 403
+  session goes on, so both ends of a file are searched for them. A session with
+  files in two folders is listed once, from the file that changed last. A file
+  is read again only when its size or time changed. AgentsWorld's folders,
+  helper sessions and `claude -p` runs are skipped, and so is a session whose id
+  would need quoting in a shell. Codex compresses sessions after about a week
+  (`.jsonl.zst`); those are not listed. Titles are private: keep them out of
+  logs, errors and the Observatory, and do not derive `Debug` on a type that
+  holds one. Only a request made on this computer gets an answer; others get 403
   `not_this_computer`. `host_guard::asked_on_this_computer` decides that, for
   the extension changes too, and names the front that it cannot tell apart.
   `cargo test --locked -p ocean-daemon host_sessions` runs the unit tests and
