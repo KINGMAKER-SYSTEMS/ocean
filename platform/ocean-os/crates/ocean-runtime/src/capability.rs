@@ -25,6 +25,7 @@ use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
 use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::tool_files::StoredFiles;
 use crate::tools::default_tools;
+use crate::tools::grep::{GrepTool, SearchEngine};
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 /// Shared, reference-counted tool handle. The loop and registry pass these
@@ -371,6 +372,7 @@ pub trait CapabilityProvider: Send + Sync {
 /// scope so separate sessions cannot observe one another's memory.
 pub struct BuiltinProvider {
     tools: Vec<SharedTool>,
+    search_engine: SearchEngine,
     /// Snapshot, artifact and no-op state share one eviction lifetime. Active
     /// tool handles pin the whole bundle to avoid splitting session identity.
     session_stores: std::sync::Mutex<SessionStores>,
@@ -382,11 +384,7 @@ pub struct BuiltinProvider {
 
 impl BuiltinProvider {
     pub fn new() -> Self {
-        Self {
-            tools: default_tools(),
-            session_stores: std::sync::Mutex::new(SessionStores::default()),
-            todos: std::sync::Mutex::new(SessionTodos::default()),
-        }
+        Self::with_stores(SessionStores::default())
     }
 
     /// Built-ins whose artifact-enabled bound sessions recover their exact
@@ -394,15 +392,30 @@ impl BuiltinProvider {
     /// runtime restarts. Direct callers of [`new`](Self::new) keep ephemeral
     /// stores; an artifact-disabled profile never touches the root.
     pub fn with_artifact_state(artifact_state: impl Into<PathBuf>) -> Self {
-        let stores = SessionStores {
+        Self::with_stores(SessionStores {
             artifact_state: Some(artifact_state.into()),
             ..SessionStores::default()
-        };
+        })
+    }
+
+    fn with_stores(stores: SessionStores) -> Self {
         Self {
             tools: default_tools(),
+            search_engine: SearchEngine::default(),
             session_stores: std::sync::Mutex::new(stores),
             todos: std::sync::Mutex::new(SessionTodos::default()),
         }
+    }
+
+    /// Choose what does the searching for the `grep` tool.
+    pub fn with_search_engine(mut self, engine: SearchEngine) -> Self {
+        self.search_engine = engine;
+        for tool in &mut self.tools {
+            if tool.name() == "grep" {
+                *tool = Arc::new(GrepTool::new().with_engine(engine));
+            }
+        }
+        self
     }
 
     /// Get-or-create the snapshot store for a session (W1 hashline).
@@ -590,7 +603,8 @@ impl CapabilityProvider for BuiltinProvider {
                         }
                     }
                     "grep" => {
-                        let mut bound = crate::tools::grep::GrepTool::for_cwd(ctx.cwd.clone());
+                        let mut bound =
+                            GrepTool::for_cwd(ctx.cwd.clone()).with_engine(self.search_engine);
                         if ctx.artifacts {
                             bound = bound.with_artifacts(self.artifacts_for(session_id));
                         }
@@ -1481,6 +1495,55 @@ mod tests {
         // Behaviour preservation: the exact vec (names + order) that used to
         // reach run_agent still does.
         assert_eq!(names(&got), names(&expected));
+    }
+
+    /// The tool definitions open every prompt: one other byte in them, and no
+    /// provider finds the prompt in its cache.
+    #[tokio::test]
+    async fn native_search_changes_the_definition_of_grep_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = SessionContext {
+            cwd: dir.path().into(),
+            ..ctx()
+        };
+        let unbound = SessionContext {
+            session_id: None,
+            ..bound.clone()
+        };
+        for ctx in [bound, unbound] {
+            let mut definitions = Vec::new();
+            for (provider, engine) in [
+                (BuiltinProvider::new(), "classic"),
+                (
+                    BuiltinProvider::new().with_search_engine(SearchEngine::Native),
+                    "native",
+                ),
+            ] {
+                let tools = CapabilityRegistry::new(vec![Arc::new(provider)])
+                    .tools_for_session(&ctx)
+                    .await;
+                let grep = tools.iter().find(|tool| tool.name() == "grep").unwrap();
+                let args = json!({"pattern": "x", "path": dir.path()});
+                let result = grep.execute("test", args).await.unwrap();
+                assert_eq!(result.details["search"]["engine"], engine);
+                definitions.push(
+                    tools
+                        .iter()
+                        .map(|tool| {
+                            let definition = crate::types::tool_def(tool.as_ref());
+                            let bytes = serde_json::to_string(&definition).unwrap();
+                            (definition.name, bytes)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert_eq!(definitions[0].len(), definitions[1].len());
+            let changed: Vec<_> = std::iter::zip(&definitions[0], &definitions[1])
+                .filter(|(classic, native)| classic != native)
+                .map(|(classic, native)| (classic.0.as_str(), native.0.as_str()))
+                .collect();
+            assert_eq!(changed, [("grep", "grep")]);
+        }
     }
 
     #[tokio::test]

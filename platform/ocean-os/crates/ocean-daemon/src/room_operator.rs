@@ -364,7 +364,7 @@ fn fingerprint(secret: &str) -> String {
 
 /// Length-independent comparison. Compares lengths first because that is not
 /// the secret, then diffs every byte without early exit.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

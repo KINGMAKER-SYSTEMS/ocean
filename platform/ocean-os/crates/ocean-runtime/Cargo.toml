@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 ocean-minimizer.workspace = true
 ocean-ast = { path = "../ocean-ast" }
+ocean-search = { path = "../ocean-search" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
@@ -60,9 +61,6 @@ legacy-chromium = ["dep:ocean-browser", "ocean-browser/legacy-chromium"]
 test-support = []
 
 [dev-dependencies]
-# Compared with the live `grep` tool in tests/search_parity.rs. Test-only: the
-# runtime itself must not depend on it.
-ocean-search = { path = "../ocean-search" }
 tokio = { workspace = true, features = ["test-util"] }
 proptest = "1"
 tracing = { workspace = true }

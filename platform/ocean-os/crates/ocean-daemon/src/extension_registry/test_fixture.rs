@@ -3,11 +3,16 @@
 //! `transaction::TEST_GATE_LOCK`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::read_locked_state;
 
 pub(super) const ID: &str = "example.noop";
+
+/// A service that speaks the whole protocol with shell builtins only. It logs
+/// its starts and stops in its data folder.
+pub(crate) const SERVICE: &str =
+    include_str!("../../tests/fixtures/extension-registry/lifecycle-service.sh");
 
 pub(super) struct Fixture {
     pub(super) config: tempfile::TempDir,
@@ -54,6 +59,18 @@ impl Fixture {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir.to_str().unwrap().to_string()
+    }
+
+    /// The same package, but its service runs. It is restarted when a busy
+    /// machine makes its first start fail.
+    pub(super) fn running_package(&self, name: &str, id: &str) -> String {
+        let path = self.package(name, id, "1.0.0");
+        let dir = Path::new(&path);
+        fs::write(dir.join("services/lifecycle"), SERVICE).unwrap();
+        let manifest = dir.join("ocean-extension.toml");
+        let text = fs::read_to_string(&manifest).unwrap() + "restart = \"on-failure\"\n";
+        fs::write(manifest, text).unwrap();
+        path
     }
 
     pub(super) fn revision(&self) -> u64 {

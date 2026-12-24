@@ -14,6 +14,7 @@ use std::{
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -90,15 +91,13 @@ const MAX_SKILL_CHARS: usize = 8_000;
 /// Total skill text (characters) one turn may carry.
 const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
 
-/// The registry as it stands when a route reads it. An absent, unreadable or
-/// invalid `devices.toml` is an empty registry: no device grant is then
-/// grantable and no device action is available, which is the closed state.
+/// The registry as it stands when a route reads it. A `devices.toml` with a
+/// mistake counts as an empty one, and the log names the mistake: no device
+/// grant is then grantable and no device action is available, which is the
+/// closed state.
 fn live_device_registry(state: &AppState) -> DeviceRegistry {
     DeviceRegistry::load(state.runtime.config_dir()).unwrap_or_else(|error| {
-        tracing::warn!(
-            ?error,
-            "device registry refused; no device authority is grantable"
-        );
+        tracing::warn!(%error, "devices.toml refused; no device authority is grantable");
         DeviceRegistry::default()
     })
 }
@@ -239,7 +238,7 @@ pub(super) struct RoomAgentAdmission {
     pub(super) trigger: AdmissionTrigger,
     // Shared turn lifetime; capabilities never retain its execution permit.
     pub(super) operation_cancel: tokio_util::sync::CancellationToken,
-    /// The device registry as it stood at admission (#526). Aliases, keys and
+    /// The device registry as it stood at admission (#526). Machines, keys and
     /// argv stay fixed for the turn, so an operator edit mid-turn cannot change
     /// what a running turn sends; the next turn reads the edit.
     pub(super) device_registry: Arc<DeviceRegistry>,
@@ -420,10 +419,7 @@ fn capture_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit,
         .turn_limiter
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "room_turn_capacity",
-        })
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "room_turn_capacity"))
 }
 
 pub(super) fn resolve_package(package_id: &str) -> Result<ResolvedPackage, ApiError> {
@@ -2654,48 +2650,51 @@ fn into_response(result: Result<(StatusCode, Value), ApiError>) -> (StatusCode, 
 pub(super) struct ApiError {
     status: StatusCode,
     code: &'static str,
+    message: Option<&'static str>,
 }
 
 impl ApiError {
-    pub(super) fn bad_request(code: &'static str) -> Self {
+    fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             code,
+            message: None,
         }
+    }
+
+    pub(super) fn bad_request(code: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code)
+    }
+
+    pub(super) fn unauthorized(code: &'static str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code)
     }
 
     pub(super) fn forbidden(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code,
-        }
+        Self::new(StatusCode::FORBIDDEN, code)
     }
 
     pub(super) fn not_found(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code,
-        }
+        Self::new(StatusCode::NOT_FOUND, code)
     }
 
     pub(super) fn conflict(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            code,
-        }
+        Self::new(StatusCode::CONFLICT, code)
     }
 
     pub(super) fn service_unavailable(code: &'static str) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code,
-        }
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code)
     }
 
     pub(super) fn internal(code: &'static str) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
+    }
+
+    /// Tell the person who reads the answer what to do.
+    pub(super) fn saying(self, message: &'static str) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code,
+            message: Some(message),
+            ..self
         }
     }
 
@@ -2704,7 +2703,17 @@ impl ApiError {
     }
 
     pub(super) fn response(self) -> (StatusCode, Json<Value>) {
-        (self.status, Json(json!({"ok": false, "error": self.code})))
+        let mut body = json!({"ok": false, "error": self.code});
+        if let Some(message) = self.message {
+            body["message"] = message.into();
+        }
+        (self.status, Json(body))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.response().into_response()
     }
 }
 
@@ -2721,10 +2730,7 @@ impl From<OperatorAuthError> for ApiError {
             | OperatorAuthError::AmbientCredential
             | OperatorAuthError::ForeignOrigin => StatusCode::FORBIDDEN,
         };
-        Self {
-            status,
-            code: error.code(),
-        }
+        Self::new(status, error.code())
     }
 }
 
@@ -3175,13 +3181,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
             config.path().join("devices.toml"),
-            r#"[devices.studio]
-ssh_alias = "studio"
-identity_file = "/keys/studio"
-[[devices.studio.actions]]
-name = "status"
-argv = ["status", "--requester", "{requester}"]
-"#,
+            crate::device_actions::test_devices(),
         )
         .unwrap();
         let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
@@ -3190,7 +3190,7 @@ argv = ["status", "--requester", "{requester}"]
             display_name: "Builder".into(),
             definition_digest: "sha256:test".into(),
             definition_revision: None,
-            requested_capabilities: vec!["device:studio:status".into()],
+            requested_capabilities: vec!["device:workbench:status".into()],
             instructions_layer: None,
             skills_layer: Vec::new(),
             tool_allowlist: None,
@@ -3200,7 +3200,7 @@ argv = ["status", "--requester", "{requester}"]
             subprocess_capabilities: Vec::new(),
             yolo: None,
         };
-        let device_grant = "device:studio:status";
+        let device_grant = "device:workbench:status";
         package
             .requested_capabilities
             .extend(GRANTABLE_ROOM_TOOLS.iter().map(|tool| tool.to_string()));
@@ -3240,10 +3240,10 @@ argv = ["status", "--requester", "{requester}"]
             "capability_not_requested"
         );
         for denied in [
-            "device:studio:missing",
+            "device:workbench:missing",
             "device:other:status",
-            "device:studio:status:extra",
-            "device:studio:*",
+            "device:workbench:status:extra",
+            "device:workbench:*",
             "payments",
             "account_creation",
             "publishing",
