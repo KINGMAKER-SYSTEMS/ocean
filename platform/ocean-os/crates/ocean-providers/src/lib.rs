@@ -971,9 +971,9 @@ pub enum BareLocalModel {
 }
 
 /// Resolve a bare model id that [`catalog_model`] does not know, or a qualified
-/// one that has no [`named_model_facts`], to the pair a session pin stores. `GET /v1/models` lists a discovered model with a bare
-/// `id` (`<name>`, or `<name>@<peer>` on a mesh peer), so a client may send
-/// that id back.
+/// one that is no [`model_routes`] id, to the pair a session pin stores.
+/// `GET /v1/models` lists a discovered model with a bare `id` (`<name>`, or
+/// `<name>@<peer>` on a mesh peer), so a client may send that id back.
 ///
 /// The bare id is pinned only as the local route [`resolve_model_selection`]
 /// already gives it in `env`, which is also where a turn carrying the same
