@@ -1385,6 +1385,39 @@ impl ocean_runtime::PermissionPolicy for RoomPermissionPolicy {
         true
     }
     async fn check(&self, name: &str, args: &Value) -> ocean_runtime::PermissionDecision {
+        self.while_authorized(async {
+            let needed = self
+                .checked
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(name)
+                .copied()
+                .unwrap_or(true);
+            if needed {
+                self.inner.check(name, args).await
+            } else {
+                ocean_runtime::PermissionDecision::Allow
+            }
+        })
+        .await
+    }
+    async fn check_explicit(
+        &self,
+        name: &str,
+        preview: &Value,
+    ) -> ocean_runtime::PermissionDecision {
+        self.while_authorized(self.inner.check_explicit(name, preview))
+            .await
+    }
+}
+
+impl RoomPermissionPolicy {
+    /// `decision`, but only when the room turn holds its authority both before
+    /// it is asked for and after it is given.
+    async fn while_authorized(
+        &self,
+        decision: impl std::future::Future<Output = ocean_runtime::PermissionDecision> + Send,
+    ) -> ocean_runtime::PermissionDecision {
         use ocean_runtime::PermissionDecision as D;
         let refused = || D::Deny {
             reason: "room_request_authority_changed".into(),
@@ -1393,18 +1426,7 @@ impl ocean_runtime::PermissionPolicy for RoomPermissionPolicy {
             self.authority.cancel.cancel();
             return refused();
         }
-        let needed = self
-            .checked
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(name)
-            .copied()
-            .unwrap_or(true);
-        let decision = if needed {
-            self.inner.check(name, args).await
-        } else {
-            D::Allow
-        };
+        let decision = decision.await;
         if self.authority.is_current().ok() != Some(true) {
             self.authority.cancel.cancel();
             return refused();
@@ -3493,6 +3515,33 @@ argv = ["status", "--requester", "{requester}"]
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ocean_runtime::PermissionDecision::AllowSession
         }
+        async fn check_explicit(&self, _: &str, _: &Value) -> ocean_runtime::PermissionDecision {
+            self.check("", &Value::Null).await
+        }
+    }
+
+    /// An always-ask call in a room reaches the policy that asks the owner, and
+    /// only while the turn holds its authority.
+    #[tokio::test]
+    async fn room_policy_passes_an_always_ask_question_on() {
+        use ocean_runtime::{PermissionDecision, PermissionPolicy as _};
+        let authority = operation_fixture();
+        let inner = std::sync::Arc::new(SessionAllowPolicy(std::sync::atomic::AtomicUsize::new(0)));
+        let policy = RoomPermissionPolicy {
+            authority: authority.clone(),
+            inner: inner.clone(),
+            checked: Default::default(),
+        };
+        assert_eq!(
+            policy.check_explicit("land_pr", &json!({})).await,
+            PermissionDecision::Allow
+        );
+        authority.cancel.cancel();
+        assert!(matches!(
+            policy.check_explicit("land_pr", &json!({})).await,
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

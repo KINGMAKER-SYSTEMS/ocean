@@ -261,7 +261,9 @@ one on Gemini through the mini's daemon.
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
 The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
-to make an automation stop prompting.
+to make an automation stop prompting. No mode approves a
+[call that needs a person](OCEAN_RUNTIME_OPERATOR_GUIDE.md#calls-that-need-a-person);
+a scripted run is denied such a call at once.
 
 ### Delete guard
 

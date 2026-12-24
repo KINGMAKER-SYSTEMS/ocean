@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+mod permission;
 pub mod speech;
+
+pub use permission::{permission_details, PermissionDetail};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -1516,7 +1519,8 @@ pub struct RoomAgentRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_seq: Option<u64>,
     /// The permission request this run is blocked on (`AwaitingPermission`).
-    /// Owner-local: a short tool label only, never raw tool arguments.
+    /// Owner-local: a short tool label, and details only when the call needs
+    /// a person who saw them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<RoomRunPermission>,
     /// The thread answer that has claimed this parked (`AwaitingReply`) run
@@ -1544,6 +1548,13 @@ pub struct RoomRunPermission {
     pub tool: String,
     /// Short, path-relative description of the tool call awaiting approval.
     pub tool_label: String,
+    /// See [`PermissionStatus::person_required`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_required: bool,
+    /// What that person has to see before answering. Empty for every other
+    /// call: a run is stored and broadcast, and raw tool arguments are not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<PermissionDetail>,
 }
 
 /// A mail approval card projected onto a run (issue #503/#554).
@@ -1777,8 +1788,13 @@ pub struct PermissionStatus {
     pub session_id: Option<SessionId>,
     pub tool: String,
     pub reason: String,
+    /// What the call would do. Screens show it through [`permission_details`].
     pub args: Value,
     pub created_at: DateTime<Utc>,
+    /// Only a person who saw the details may allow this call: the daemon
+    /// refuses an Allow that does not say [`PermissionDecisionRequest::by_person`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_required: bool,
 }
 
 /// Response payload for `GET /v1/permissions`.
@@ -1869,6 +1885,11 @@ pub struct PermissionDecisionRequest {
     /// See [`PromptRequest::decision_token`] and [`mint_decision_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_token: Option<String>,
+    /// A person pressed a key or clicked after this client showed them the
+    /// details. Never set it for a decision software made. It is the client's
+    /// word: a program running as the same user can claim it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
 }
 
 /// Mint a fresh high-entropy per-turn permission `decision_token` (OCEAN-185).
@@ -2028,6 +2049,10 @@ pub struct PermissionControlResponse {
     pub ok: bool,
     pub permission_id: PermissionId,
     pub message: String,
+    /// `needs_person` when the request still waits because only a person who
+    /// saw its details may allow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Event stream payloads.
@@ -2058,6 +2083,9 @@ pub enum OceanEvent {
         tool: String,
         reason: String,
         args: Value,
+        /// See [`PermissionStatus::person_required`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        person_required: bool,
     },
     PermissionDecision {
         allowed: bool,
@@ -2445,6 +2473,7 @@ mod tests {
                 reason: Some("not now".into()),
             },
             decision_token: None,
+            by_person: false,
         };
 
         let json = serde_json::to_value(&decision).unwrap();
@@ -2453,6 +2482,62 @@ mod tests {
 
         let roundtrip: PermissionDecisionRequest = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, decision);
+    }
+
+    /// Older clients and daemons send and read every permission body without
+    /// the person fields, so an ordinary question looks as it always did.
+    #[test]
+    fn person_fields_are_left_out_of_ordinary_permission_bodies() {
+        fn check<T>(ordinary: Value, set: &[(&str, Value)])
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let parsed: T = serde_json::from_value(ordinary.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), ordinary);
+
+            let mut marked = ordinary;
+            for (field, value) in set {
+                marked[field] = value.clone();
+            }
+            let parsed: T = serde_json::from_value(marked.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), marked);
+        }
+        let id = Uuid::nil();
+
+        check::<PermissionStatus>(
+            serde_json::json!({
+                "permission_id": id, "request_id": id, "tool": "land_pr", "reason": "land_pr",
+                "args": {"number": 7}, "created_at": "2026-12-23T12:00:00Z",
+            }),
+            &[("person_required", true.into())],
+        );
+        check::<OceanEvent>(
+            serde_json::json!({
+                "type": "permission_request", "tool": "land_pr", "reason": "land_pr",
+                "args": {"number": 7},
+            }),
+            &[("person_required", true.into())],
+        );
+        check::<RoomRunPermission>(
+            serde_json::json!({
+                "permission_id": "p1", "tool": "land_pr", "tool_label": "land_pr",
+            }),
+            &[
+                ("person_required", true.into()),
+                (
+                    "details",
+                    serde_json::json!([{"label": "number", "value": "7"}]),
+                ),
+            ],
+        );
+        check::<PermissionDecisionRequest>(
+            serde_json::json!({"permission_id": id, "decision": "allow"}),
+            &[("by_person", true.into())],
+        );
+        check::<PermissionControlResponse>(
+            serde_json::json!({"ok": false, "permission_id": id, "message": "no"}),
+            &[("error", "needs_person".into())],
+        );
     }
 
     #[test]

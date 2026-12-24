@@ -337,6 +337,8 @@ fn seeded_runs(root_seq: u64, reply_seq: u64) -> Vec<RoomAgentRun> {
                 permission_id: "perm-1".into(),
                 tool: "bash".into(),
                 tool_label: "Run the test suite".into(),
+                person_required: false,
+                details: Vec::new(),
             }),
             ..base(
                 "run-4-awaiting-permission",

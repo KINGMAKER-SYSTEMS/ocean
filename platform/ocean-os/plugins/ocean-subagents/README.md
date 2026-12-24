@@ -9,7 +9,7 @@ A real Ocean tool plugin that lets an Ocean agent start and manage other Ocean a
 - `plugin__ocean-subagents__wait` — wait up to 20 seconds for progress.
 - `plugin__ocean-subagents__send` — continue a finished worker session.
 - `plugin__ocean-subagents__permissions` — inspect a child's pending permission requests.
-- `plugin__ocean-subagents__decide` — resolve a reviewed child permission through its bound secret.
+- `plugin__ocean-subagents__decide` — resolve a reviewed child permission through its bound secret. It cannot allow a call that needs a person.
 - `plugin__ocean-subagents__cancel` — cancel its active turn.
 - `plugin__ocean-subagents__list` — list durable runs.
 
@@ -46,6 +46,8 @@ Use the ocean-subagents plugin to start a reviewer for this repository. Wait for
 ```
 
 Approve the subagent plugin calls when Ocean asks. Child mutating tools remain separately permission-gated: Ocean first calls `permissions`, then calls `decide` with the reviewed permission id and matching tool name. The plugin binds each child turn to a private decision token and refuses cross-run or tool-name-mismatched decisions.
+
+A permission with `person_required: true` needs a person who saw the details, and a parent agent is not one. `decide` can deny it; an allow comes back as HTTP 409 `needs_person` and the call keeps waiting. Deny it and do that step in a session of your own. Ocean denies it after ten minutes.
 
 ## Runtime behavior
 

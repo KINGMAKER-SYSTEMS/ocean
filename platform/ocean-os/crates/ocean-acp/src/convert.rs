@@ -22,6 +22,14 @@ pub fn text_block(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
+/// Text that the editor's Markdown shows as it is. The fence is longer than any
+/// run of backticks in the text, so nothing inside can close it.
+pub fn verbatim_block(text: &str) -> ContentBlock {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    text_block(format!("{fence}\n{text}\n{fence}"))
+}
+
 fn text_chunk(text: impl Into<String>) -> ContentChunk {
     ContentChunk::new(text_block(text))
 }

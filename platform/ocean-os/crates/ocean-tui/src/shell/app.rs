@@ -595,7 +595,16 @@ struct PendingInterruptSend {
 
 struct PendingPermissionSubmit {
     token: String,
-    decisions: HashMap<PermissionId, bool>,
+    /// Each one is an [`Action::PermissionDecided`].
+    decisions: HashMap<PermissionId, Action>,
+}
+
+/// A permission request still awaiting a daemon decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPermission {
+    request_id: RequestId,
+    /// Skip-all never answers these: a person has to see the card.
+    person_required: bool,
 }
 
 pub struct App {
@@ -749,9 +758,7 @@ pub struct App {
     /// OCEAN-185: the token and early decisions awaiting request correlation.
     pending_permission_submit: Option<PendingPermissionSubmit>,
     decision_tokens: HashMap<RequestId, String>,
-    perm_request: HashMap<PermissionId, RequestId>,
-    /// Permission requests still awaiting a daemon decision.
-    pending_permission_ids: HashSet<PermissionId>,
+    pending_permissions: HashMap<PermissionId, PendingPermission>,
     /// Requests that were already active when this TUI received a daemon-
     /// confirmed effective skip-all save. Only these request ids may bridge
     /// later same-turn prompts; never use a stale global cache to approve a new
@@ -1055,8 +1062,7 @@ impl App {
             dictation_task: None,
             pending_permission_submit: None,
             decision_tokens: HashMap::new(),
-            perm_request: HashMap::new(),
-            pending_permission_ids: HashSet::new(),
+            pending_permissions: HashMap::new(),
             skip_all_requests: HashSet::new(),
             r_body: Rect::default(),
             r_sessions: Rect::default(),
@@ -1388,15 +1394,7 @@ impl App {
             }
             // Any modal overlay open clears inline images so they don't bleed
             // through. Same for the image viewer itself (it owns the layer).
-            let overlay_open = self.launch_open
-                || self.resume_open
-                || self.settings_open
-                || self.permissions_open
-                || self.models_open
-                || self.advisor_open
-                || self.memory_open
-                || self.lsp_open
-                || self.providers_open;
+            let overlay_open = self.modal_open();
             if (overlay_open || self.image_view.is_some()) && !self.previous_placements.is_empty() {
                 kitty::clear_all();
                 self.previous_placements.clear();
@@ -2863,7 +2861,7 @@ impl App {
                     // closes the window where an immediate Esc had nothing it
                     // could cancel.
                     self.active_request_id = Some(turn_id.0);
-                    if self.perm_request.values().any(|rid| *rid == turn_id.0) {
+                    if self.request_awaits_permission(turn_id.0) {
                         self.claim_permission_token(turn_id.0);
                     }
                     if self.pending_new_session.as_ref().is_some_and(|pending| {
@@ -3498,7 +3496,7 @@ impl App {
                     AgentTurnEvent::TurnStarted { turn_id, .. } => {
                         self.in_flight_images.clear();
                         self.active_request_id = Some(turn_id.0);
-                        if self.perm_request.values().any(|rid| *rid == turn_id.0) {
+                        if self.request_awaits_permission(turn_id.0) {
                             self.claim_permission_token(turn_id.0);
                         }
                         if self.pending_new_session.as_ref().is_some_and(|pending| {
@@ -4722,23 +4720,9 @@ impl App {
                         // their normal decision tokens instead of leaving the
                         // TUI wedged until an extra Ctrl-Y.
                         if settings.effective == PermissionMode::SkipAll {
-                            let pending: Vec<(PermissionId, RequestId)> = self
-                                .pending_permission_ids
-                                .iter()
-                                .filter_map(|permission_id| {
-                                    self.perm_request
-                                        .get(permission_id)
-                                        .copied()
-                                        .map(|request_id| (*permission_id, request_id))
-                                })
-                                .collect();
-                            self.skip_all_requests
-                                .extend(pending.iter().map(|(_, request_id)| *request_id));
-                            for (permission_id, _) in pending {
-                                let _ = self.actions_tx.send(Action::PermissionDecided {
-                                    permission_id,
-                                    allow: true,
-                                });
+                            for (permission_id, pending) in &self.pending_permissions {
+                                self.skip_all_requests.insert(pending.request_id);
+                                self.skip_permission(*permission_id, *pending);
                             }
                         } else {
                             self.skip_all_requests.clear();
@@ -4772,28 +4756,32 @@ impl App {
             }
             Action::PendingPermissions(permissions) => {
                 let pending: HashSet<_> = permissions.iter().map(|p| p.permission_id).collect();
-                self.pending_permission_ids
-                    .retain(|id| pending.contains(id));
-                self.perm_request.retain(|id, _| pending.contains(id));
+                self.pending_permissions
+                    .retain(|id, _| pending.contains(id));
                 self.prune_deferred_permission_decisions();
                 for permission in permissions {
-                    self.track_permission(permission.permission_id, permission.request_id);
+                    self.track_permission(
+                        permission.permission_id,
+                        permission.request_id,
+                        permission.person_required,
+                    );
                 }
             }
             Action::OceanEvent(env) => match &env.event {
-                ocean_core::OceanEvent::PermissionRequest { .. } => {
+                ocean_core::OceanEvent::PermissionRequest {
+                    person_required, ..
+                } => {
                     // Gate both App tracking and the downstream chat update.
                     if !envelope_matches_session(env, self.session_id) {
                         return;
                     }
                     if let (Some(rid), Some(pid)) = (env.request_id, env.permission_id) {
-                        self.track_permission(pid, rid);
+                        self.track_permission(pid, rid, *person_required);
                     }
                 }
                 ocean_core::OceanEvent::PermissionDecision { .. } => {
                     if let Some(pid) = env.permission_id {
-                        self.pending_permission_ids.remove(&pid);
-                        self.perm_request.remove(&pid);
+                        self.pending_permissions.remove(&pid);
                         self.prune_deferred_permission_decisions();
                     }
                 }
@@ -4803,11 +4791,8 @@ impl App {
                     if let Some(request_id) = env.request_id {
                         self.skip_all_requests.remove(&request_id);
                         self.decision_tokens.remove(&request_id);
-                        self.pending_permission_ids.retain(|permission_id| {
-                            self.perm_request.get(permission_id) != Some(&request_id)
-                        });
-                        self.perm_request
-                            .retain(|_, mapped_request| *mapped_request != request_id);
+                        self.pending_permissions
+                            .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
                     }
                 }
@@ -4816,22 +4801,30 @@ impl App {
             Action::PermissionDecided {
                 permission_id,
                 allow,
+                by_person,
             } => {
-                let Some(request_id) = self.perm_request.get(permission_id) else {
+                if *by_person {
+                    // It can still say that the call has to be read first.
+                    self.status.clear();
+                }
+                let Some(pending) = self.pending_permissions.get(permission_id) else {
                     return;
                 };
-                let token = self.decision_tokens.get(request_id).cloned();
+                let token = self.decision_tokens.get(&pending.request_id).cloned();
                 if token.is_none() {
                     if let Some(submit) = self.pending_permission_submit.as_mut() {
-                        submit.decisions.insert(*permission_id, *allow);
+                        submit.decisions.insert(*permission_id, action.clone());
                         return;
                     }
                 }
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
-                let (pid, allow) = (*permission_id, *allow);
+                let (pid, allow, by_person) = (*permission_id, *allow, *by_person);
                 tokio::spawn(async move {
-                    if let Err(e) = client.permission_decision(pid, allow, token).await {
+                    if let Err(e) = client
+                        .permission_decision(pid, allow, by_person, token)
+                        .await
+                    {
                         let _ = tx.send(Action::Error(format!("decision: {e}")));
                     }
                 });
@@ -8258,39 +8251,64 @@ impl App {
         {
             if let Some(submit) = self.pending_permission_submit.take() {
                 slot.insert(submit.token);
-                for (permission_id, allow) in submit.decisions {
-                    if self.perm_request.get(&permission_id) == Some(&request_id) {
-                        let _ = self.actions_tx.send(Action::PermissionDecided {
-                            permission_id,
-                            allow,
-                        });
+                for (permission_id, decision) in submit.decisions {
+                    if self
+                        .pending_permissions
+                        .get(&permission_id)
+                        .is_some_and(|pending| pending.request_id == request_id)
+                    {
+                        let _ = self.actions_tx.send(decision);
                     }
                 }
             }
         }
     }
 
+    fn request_awaits_permission(&self, request_id: RequestId) -> bool {
+        self.pending_permissions
+            .values()
+            .any(|pending| pending.request_id == request_id)
+    }
+
     fn prune_deferred_permission_decisions(&mut self) {
         if let Some(submit) = self.pending_permission_submit.as_mut() {
             submit
                 .decisions
-                .retain(|id, _| self.perm_request.contains_key(id));
+                .retain(|id, _| self.pending_permissions.contains_key(id));
         }
     }
 
-    fn track_permission(&mut self, permission_id: PermissionId, request_id: RequestId) {
-        self.perm_request.insert(permission_id, request_id);
+    fn track_permission(
+        &mut self,
+        permission_id: PermissionId,
+        request_id: RequestId,
+        person_required: bool,
+    ) {
+        let pending = PendingPermission {
+            request_id,
+            person_required,
+        };
+        let is_new = self
+            .pending_permissions
+            .insert(permission_id, pending)
+            .is_none();
         // A replay or snapshot can include a different request in this session.
         // Use the known active request or let TurnAccepted bind the submit token.
         if self.active_request_id == Some(request_id) {
             self.claim_permission_token(request_id);
         }
-        if self.pending_permission_ids.insert(permission_id)
-            && self.skip_all_requests.contains(&request_id)
-        {
+        if is_new && self.skip_all_requests.contains(&request_id) {
+            self.skip_permission(permission_id, pending);
+        }
+    }
+
+    /// Allow one call because every approval is skipped.
+    fn skip_permission(&self, permission_id: PermissionId, pending: PendingPermission) {
+        if !pending.person_required {
             let _ = self.actions_tx.send(Action::PermissionDecided {
                 permission_id,
                 allow: true,
+                by_person: false,
             });
         }
     }
@@ -8451,6 +8469,19 @@ impl App {
         self.dragging_sessions = false;
         self.dragging_tree = false;
         self.dragging_term = false;
+        self.chat.forget_shown_approvals();
+    }
+
+    fn modal_open(&self) -> bool {
+        self.launch_open
+            || self.resume_open
+            || self.settings_open
+            || self.permissions_open
+            || self.models_open
+            || self.advisor_open
+            || self.memory_open
+            || self.lsp_open
+            || self.providers_open
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame) {
@@ -8570,6 +8601,9 @@ impl App {
             Center::Graph => self.graph.draw(frame, r_center),
             Center::WorkflowGraph => self.workflow_graph.draw(frame, r_center),
             Center::Board => self.board.draw(frame, r_center),
+        }
+        if self.center != Center::Chat || self.modal_open() || self.image_view.is_some() {
+            self.chat.forget_shown_approvals();
         }
         if tree_w > 0 {
             match self.right_rail_mode {
@@ -12815,8 +12849,13 @@ mod tests {
         );
         let pending = PermissionId::new_v4();
         let request_id = RequestId::new_v4();
-        app.pending_permission_ids.insert(pending);
-        app.perm_request.insert(pending, request_id);
+        app.pending_permissions.insert(
+            pending,
+            PendingPermission {
+                request_id,
+                person_required: false,
+            },
+        );
         while app.actions_rx.try_recv().is_ok() {}
         app.dispatch(Action::PermissionModeSaved(Ok(
             PermissionSettingsResponse {
@@ -12835,6 +12874,7 @@ mod tests {
             Ok(Action::PermissionDecided {
                 permission_id,
                 allow: true,
+                by_person: false,
             }) if permission_id == pending
         ));
         assert!(app.skip_all_requests.contains(&request_id));
@@ -12856,13 +12896,14 @@ mod tests {
                 tool: "write".into(),
                 reason: "permission required".into(),
                 args: serde_json::json!({}),
+                person_required: false,
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
         request.session_id = Some(session.0);
         while app.actions_rx.try_recv().is_ok() {}
         app.dispatch(Action::OceanEvent(Box::new(request)));
-        assert!(app.pending_permission_ids.contains(&next_permission));
+        assert!(app.pending_permissions.contains_key(&next_permission));
         assert!(matches!(
             app.actions_rx.try_recv(),
             Err(TryRecvError::Empty)
@@ -12884,6 +12925,7 @@ mod tests {
                 tool: "session_tool".into(),
                 reason: "approval required".into(),
                 args: serde_json::json!({}),
+                person_required: false,
             });
             env.session_id = event_session;
             env.request_id = Some(request_id);
@@ -12903,8 +12945,7 @@ mod tests {
                 RequestId::new_v4(),
                 PermissionId::new_v4(),
             ));
-            assert!(app.perm_request.is_empty());
-            assert!(app.pending_permission_ids.is_empty());
+            assert!(app.pending_permissions.is_empty());
             assert!(!render_app_to_string(&mut app, 90, 24).contains("session_tool"));
         }
         for key in ['y', 'n'] {
@@ -12935,12 +12976,141 @@ mod tests {
         )));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id: id, allow: true }) if id == permission_id
+            Ok(Action::PermissionDecided { permission_id: id, allow: true, by_person: false })
+                if id == permission_id
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
             Err(TryRecvError::Empty)
         ));
+    }
+
+    /// Skip-all reaches a waiting question in two ways: the save releases what
+    /// already waits, and what the same turn asks later. Neither may answer one
+    /// that needs a person, whether it came live or with a reconnect.
+    #[test]
+    fn skip_all_leaves_a_question_that_needs_a_person() {
+        use ocean_core::{EventEnvelope, OceanEvent, PermissionStatus};
+
+        for live in [true, false] {
+            let mut app = offline_app();
+            let session = AgentSessionId::new_v4();
+            app.session_id = Some(session);
+            let request_id = RequestId::new_v4();
+            let ask = |app: &mut App, person_required| {
+                let status = PermissionStatus {
+                    permission_id: PermissionId::new_v4(),
+                    request_id,
+                    session_id: Some(session.0),
+                    tool: "land_pr".into(),
+                    reason: "permission required for land_pr".into(),
+                    args: serde_json::json!({"number": 7}),
+                    created_at: chrono::Utc::now(),
+                    person_required,
+                };
+                let id = status.permission_id;
+                if live {
+                    let mut env = EventEnvelope::new(OceanEvent::PermissionRequest {
+                        tool: status.tool,
+                        reason: status.reason,
+                        args: status.args,
+                        person_required,
+                    });
+                    env.session_id = status.session_id;
+                    env.request_id = Some(request_id);
+                    env.permission_id = Some(id);
+                    app.dispatch(Action::OceanEvent(Box::new(env)));
+                } else {
+                    let mut waiting: Vec<_> = app
+                        .pending_permissions
+                        .iter()
+                        .map(|(id, pending)| PermissionStatus {
+                            permission_id: *id,
+                            person_required: pending.person_required,
+                            ..status.clone()
+                        })
+                        .collect();
+                    waiting.push(status);
+                    app.dispatch(Action::PendingPermissions(waiting));
+                }
+                id
+            };
+            let allowed = |app: &mut App| {
+                let mut ids = Vec::new();
+                while let Ok(action) = app.actions_rx.try_recv() {
+                    if let Action::PermissionDecided {
+                        permission_id,
+                        allow,
+                        by_person,
+                    } = action
+                    {
+                        assert!(allow && !by_person);
+                        ids.push(permission_id);
+                    }
+                }
+                ids
+            };
+
+            let ordinary = ask(&mut app, false);
+            let marked = ask(&mut app, true);
+            assert!(allowed(&mut app).is_empty());
+            app.dispatch(Action::PermissionModeSaved(Ok(
+                PermissionSettingsResponse {
+                    ok: true,
+                    error: None,
+                    persisted: Some(PermissionMode::SkipAll),
+                    effective: PermissionMode::SkipAll,
+                    env_override: None,
+                },
+            )));
+            assert_eq!(allowed(&mut app), [ordinary], "live: {live}");
+
+            let later = ask(&mut app, false);
+            let later_marked = ask(&mut app, true);
+            assert_eq!(allowed(&mut app), [later], "live: {live}");
+            for id in [marked, later_marked] {
+                assert!(app.pending_permissions[&id].person_required);
+            }
+        }
+    }
+
+    /// ⌃Y answers what the last frame showed, so a card behind a popup, or one
+    /// a tiny window dropped, is not answered.
+    #[test]
+    fn an_approval_that_the_app_does_not_show_is_not_answered() {
+        let mut app = offline_app();
+        let session = AgentSessionId::new_v4();
+        app.session_id = Some(session);
+        let mut env = ocean_core::EventEnvelope::new(ocean_core::OceanEvent::PermissionRequest {
+            tool: "land_pr".into(),
+            reason: "permission required for land_pr".into(),
+            args: serde_json::json!({"number": 7}),
+            person_required: false,
+        });
+        env.session_id = Some(session.0);
+        env.request_id = Some(RequestId::new_v4());
+        env.permission_id = Some(PermissionId::new_v4());
+        app.dispatch(Action::OceanEvent(Box::new(env)));
+        let ctrl_y = crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+
+        assert!(render_app_to_string(&mut app, 90, 24).contains("number: 7"));
+        assert!(app.chat.handle_key(ctrl_y).is_some());
+
+        app.permissions_open = true;
+        render_app_to_string(&mut app, 90, 24);
+        assert!(app.chat.handle_key(ctrl_y).is_none(), "behind a popup");
+        app.permissions_open = false;
+
+        app.center = Center::Graph;
+        render_app_to_string(&mut app, 90, 24);
+        assert!(app.chat.handle_key(ctrl_y).is_none(), "on another surface");
+        app.center = Center::Chat;
+
+        assert!(!render_app_to_string(&mut app, 39, 24).contains("number: 7"));
+        assert!(app.chat.handle_key(ctrl_y).is_none(), "window too small");
+
+        render_app_to_string(&mut app, 90, 24);
+        assert!(app.chat.handle_key(ctrl_y).is_some());
     }
 
     #[test]
@@ -12973,6 +13143,7 @@ mod tests {
             reason: "approval required".into(),
             args: serde_json::json!({}),
             created_at: chrono::Utc::now(),
+            person_required: false,
         };
         let envelope = |permission: &PermissionStatus, event| {
             let mut env = EventEnvelope::new(event);
@@ -12988,6 +13159,7 @@ mod tests {
                     tool: permission.tool.clone(),
                     reason: permission.reason.clone(),
                     args: permission.args.clone(),
+                    person_required: permission.person_required,
                 },
             )
         };
@@ -13001,12 +13173,13 @@ mod tests {
         let decide = |permission: &PermissionStatus, allow| Action::PermissionDecided {
             permission_id: permission.permission_id,
             allow,
+            by_person: true,
         };
 
         app.dispatch(request(&stale));
         app.dispatch(decide(&stale, true));
         app.dispatch(request(&foreign));
-        assert!(!app.pending_permission_ids.contains(&foreign.permission_id));
+        assert!(!app.pending_permissions.contains_key(&foreign.permission_id));
         app.dispatch(Action::PendingPermissions(vec![
             recovered.clone(),
             unrelated.clone(),
@@ -13015,7 +13188,9 @@ mod tests {
         ]));
         // A replay can repeat a card already installed by reconciliation.
         app.dispatch(request(&recovered));
+        app.set_notice("read the call first".into());
         app.dispatch(decide(&recovered, started_first));
+        assert!(app.status.is_empty());
         app.dispatch(decide(&unrelated, true));
         app.dispatch(decide(&settled, true));
         app.dispatch(envelope(
@@ -13044,22 +13219,22 @@ mod tests {
                 turn_id,
             });
         }
+        let tracked = |permission: &PermissionStatus| {
+            let pending = PendingPermission {
+                request_id: permission.request_id,
+                person_required: false,
+            };
+            (permission.permission_id, pending)
+        };
         assert_eq!(
-            app.pending_permission_ids,
-            HashSet::from([recovered.permission_id, unrelated.permission_id])
-        );
-        assert_eq!(
-            app.perm_request,
-            HashMap::from([
-                (recovered.permission_id, recovered.request_id),
-                (unrelated.permission_id, unrelated.request_id),
-            ])
+            app.pending_permissions,
+            HashMap::from([tracked(&recovered), tracked(&unrelated)])
         );
         assert_eq!(app.decision_tokens[&recovered.request_id], "submit-token");
         assert!(!app.decision_tokens.contains_key(&unrelated.request_id));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id, allow })
+            Ok(Action::PermissionDecided { permission_id, allow, by_person: true })
                 if permission_id == recovered.permission_id && allow == started_first
         ));
         assert!(matches!(
@@ -13074,8 +13249,8 @@ mod tests {
         // A cancellation in the replay can settle a gate without a decision frame.
         app.dispatch(envelope(&recovered, OceanEvent::Cancelled { reason: None }));
         assert_eq!(
-            app.pending_permission_ids,
-            HashSet::from([unrelated.permission_id])
+            app.pending_permissions,
+            HashMap::from([tracked(&unrelated)])
         );
         assert!(!render_app_to_string(&mut app, 90, 24).contains("recovered_tool"));
     }

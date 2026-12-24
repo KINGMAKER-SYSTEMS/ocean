@@ -37,6 +37,13 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.
+- `person_required` (`PermissionStatus`, `OceanEvent::PermissionRequest`,
+  `RoomRunPermission`) says that only a person who saw the call may allow it.
+  `PermissionDecisionRequest.by_person` is the client's word that one did; set it
+  only from a key press or a click. Both are additive and absent when false.
+- `permission.rs` decides what every screen shows of a waiting call: all fields,
+  nothing cut, hidden characters as codes, the agent's own reason last. The web
+  client includes the file by path, so it may use only serde and serde_json.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks
   a `context_tokens` reading taken before a failure or a turn-limit stop;
   consumers must not present a marked reading as the final request.
