@@ -10,7 +10,8 @@ use leptos::prelude::*;
 
 use super::format::avatar_identity_class;
 use crate::rooms::{
-    AgentSummary, ConsentActivation, InvocationState, RoomAgentBinding, RoomAgentRun, Rooms,
+    AgentSummary, ConsentActivation, InvocationState, RoomAgentBinding, RoomAgentRun, RoomMessage,
+    Rooms,
 };
 
 /// One radio group per sheet; the sheet mounts once (`mod.rs`).
@@ -440,17 +441,16 @@ fn binding_status_label(status: &str) -> &'static str {
 /// Explicit invocation from a committed message the authoritative caller
 /// authored. One trigger; active agents and their invocation state inside.
 #[component]
-pub(super) fn InvokeMenu(rooms: Rooms, message_seq: u64) -> impl IntoView {
+pub(super) fn InvokeMenu(rooms: Rooms, message: RoomMessage) -> impl IntoView {
     let open = RwSignal::new(false);
+    let message_seq = message.seq;
     move || {
         let caller = crate::rooms::invoke_caller(
             rooms.access.get().as_ref(),
             rooms.open_room.get().as_ref(),
             rooms.identity_id.get(),
         )?;
-        let transcript = rooms.transcript.get();
-        let message = transcript.iter().find(|m| m.seq == message_seq)?;
-        if !crate::rooms::message_invocable(message, &caller) {
+        if !crate::rooms::message_invocable(&message, &caller) {
             return None;
         }
         let agents = crate::rooms::invocable_bindings(&rooms.agent_bindings.get());

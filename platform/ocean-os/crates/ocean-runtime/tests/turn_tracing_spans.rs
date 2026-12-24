@@ -6,7 +6,7 @@
 //! span tree nests turn → agent_loop → round → tool_exec.
 //!
 //! We capture the `tracing_subscriber::fmt` output into an in-memory buffer
-//! (the same `Full` formatter + span-event config the daemon installs), drive
+//! (the same `Full` formatter the daemon installs), drive
 //! the *real* `run_agent` loop through a scripted `MockProvider` inside a parent
 //! `turn` span carrying a known `turn_id`, then assert that id (and the child
 //! span names) appear in the rendered output.
@@ -164,13 +164,11 @@ async fn turn_id_and_span_tree_render_in_subscriber_output() {
 
     // The same formatter shape the daemon installs (OCEAN-274): the default
     // `Full` format prints the active span scope (with fields) ahead of each
-    // event, and NEW/CLOSE span events make span open/close visible. ANSI off so
-    // the buffer holds plain text we can assert on. Installed thread-locally for
-    // the duration of this test only.
+    // event. ANSI off so the buffer holds plain text we can assert on. Installed
+    // thread-locally for the duration of this test only.
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buf.clone())
         .with_ansi(false)
-        .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
         .with_max_level(tracing::Level::INFO)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);

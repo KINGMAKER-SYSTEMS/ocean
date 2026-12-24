@@ -8,11 +8,11 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
-    clients::{self, HarnessProfile},
-    ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
-    PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
-    SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
-    TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    clients::{self, HarnessProfile, ProfileSource},
+    HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
+    PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
+    SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
+    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -36,7 +36,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    Session as StoredSession, SessionGoalError, TitleSource, SESSION_GOAL_MAX_BYTES,
+    FileEdits, Session as StoredSession, SessionGoalError, SessionWindow, SessionWork, TitleSource,
+    SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,6 +50,8 @@ pub use config::{
     DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
     SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
+mod settings;
+pub use settings::{Settings, SettingsProblem};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
 pub mod advisor_activity;
@@ -56,13 +59,20 @@ pub mod advisor_activity;
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
+mod context_record;
 mod durable;
+mod handoff;
+pub use handoff::HandoffError;
 mod memory_tools;
+pub mod settings_file;
+mod turn_hooks;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
 pub use ocean_memory::RoomMemoryAdmission;
+use turn_hooks::TurnHooks;
+pub use turn_hooks::TurnNotices;
 mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
@@ -209,29 +219,8 @@ pub const MAX_LIST_LIMIT: usize = 1000;
 /// Default and maximum result counts for transcript history search.
 pub const DEFAULT_HISTORY_SEARCH_LIMIT: usize = 20;
 pub const MAX_HISTORY_SEARCH_LIMIT: usize = 50;
-/// Bound request work before any transcript files are opened.
+/// Bound request work before any transcript text is read.
 pub const MAX_HISTORY_SEARCH_QUERY_CHARS: usize = 512;
-/// Maximum cumulative size of persisted session files searched by one request.
-pub const MAX_HISTORY_SEARCH_STORE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Search-capacity error returned before raw session files are deserialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistorySearchCapacityError {
-    pub observed_bytes: u64,
-    pub max_bytes: u64,
-}
-
-impl std::fmt::Display for HistorySearchCapacityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "transcript history store is {} bytes; search budget is {} bytes",
-            self.observed_bytes, self.max_bytes
-        )
-    }
-}
-
-impl std::error::Error for HistorySearchCapacityError {}
 
 /// Persisted session-model configuration used by daemon selection and config
 /// projection. `config_revision > 0` proves at least one explicit config RPC
@@ -318,8 +307,8 @@ impl SessionModelConfig {
     }
 }
 
-/// Classification of a deterministic transcript-text match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Classification of a deterministic transcript-text match, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryMatchKind {
     Exact,
@@ -396,7 +385,7 @@ fn sort_projects_newest_first(projects: &mut [Project]) {
 /// This is the in-memory counterpart to the store's SQL `LIMIT + 1` sentinel:
 /// the file-backed session/project stores load their (already bounded by the
 /// filesystem) set and slice it here, so a single response is still capped.
-fn paginate_by_id<T>(
+pub fn paginate_by_id<T>(
     items: Vec<T>,
     after: Option<&str>,
     limit: Option<usize>,
@@ -552,6 +541,9 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
+    /// The turn that ended under this lease. Fields are dropped in this order,
+    /// so its hooks run after the lane is free.
+    ended: std::sync::Mutex<Option<turn_hooks::Ended>>,
 }
 
 #[derive(Debug)]
@@ -608,6 +600,7 @@ impl SessionOperationLease {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            ended: Default::default(),
         }
     }
 
@@ -682,6 +675,8 @@ impl OwnedPlugins {
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
+    /// Answers for the whole session store without reading every file.
+    session_index: Arc<session::SessionIndex>,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -692,9 +687,6 @@ pub struct AgentRuntime {
     /// Owner of every session's browser (see [`Self::browser`]). `None` until
     /// capabilities are assembled.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
-    /// `[browser] idle_secs` from ocean.toml: how long a session's browser may
-    /// sit unused before the daemon's reaper closes it.
-    browser_idle_secs: u64,
     /// The same memory-store authority backing the registry's ordinary
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
@@ -713,19 +705,18 @@ pub struct AgentRuntime {
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
     steering: SteeringRegistry,
-    /// Lifecycle hooks from `<config_dir>/ocean.toml` (`[[hooks.Stop]]`).
+    /// `<config_dir>/ocean.toml` as it was when the runtime was built.
     ///
-    /// This is the plugin-agnostic wake/engagement seam: at turn end the runtime
-    /// fires the configured `Stop` hook subprocesses (ocean-hooks contract —
+    /// Its `[[hooks.Stop]]` are the plugin-agnostic wake/engagement seam: at
+    /// turn end the runtime fires the configured `Stop` hook subprocesses (ocean-hooks contract —
     /// `{cwd, session_id, stop_hook_active}` on stdin, optional
     /// `{"decision":"block","reason":…}` on stdout) and a blocking decision
     /// continues the turn with `reason` as the next user message. Ocean core
     /// knows nothing about any specific consumer (stitchpad, notifiers, audit
     /// loggers); those live entirely in operator config. Empty config → zero
     /// cost, zero behavior change.
-    hooks: ocean_hooks::HooksConfig,
-    provider_round_timeout_secs: HashMap<String, std::num::NonZeroU32>,
-    provider_retry: HashMap<String, config::ProviderRetryConfig>,
+    settings: Arc<Settings>,
+    turn_hooks: TurnHooks,
     /// Observed credential refusals affect fallback selection only, shared by
     /// this runtime's clones but isolated from independently constructed runtimes.
     provider_quarantine: Arc<ProviderRefusalQuarantine>,
@@ -799,29 +790,30 @@ impl AgentRuntime {
     /// the on-disk root is injected. `from_env` is the production default and
     /// simply resolves the dir from the environment first.
     pub fn with_config_dir(config_dir: PathBuf) -> anyhow::Result<Self> {
+        let settings = Settings::load(&config_dir);
+        Self::with_settings(config_dir, settings)
+    }
+
+    /// [`with_config_dir`](Self::with_config_dir), with settings the caller has
+    /// already read.
+    pub fn with_settings(config_dir: PathBuf, settings: Settings) -> anyhow::Result<Self> {
         let state = build_state_from_env(&config_dir)?;
-        // Stop hooks are fail-open at load: a malformed ocean.toml already logs
-        // loudly in `build_capability_registry`; the runtime must still start
-        // (matching the MCP posture), so hooks degrade to none rather than
-        // taking the agent down.
-        let daemon_config = config::DaemonConfig::load(&config_dir).unwrap_or_default();
         let runtime = Self {
             config_dir: config_dir.clone(),
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
             ))])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
-            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             undo: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
-            hooks: daemon_config.hooks,
-            provider_round_timeout_secs: daemon_config.provider_round_timeout_secs,
-            provider_retry: daemon_config.provider_retry,
+            turn_hooks: TurnHooks::new(config_dir, &settings),
+            settings: Arc::new(settings),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             #[cfg(test)]
             test_env: None,
@@ -849,6 +841,12 @@ impl AgentRuntime {
     /// and for the lifetime of the daemon.
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// What `ocean.toml` asked for when the runtime was built, and what of it
+    /// is not in effect.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// Issue one opaque Room-memory handle from authoritative admission
@@ -914,8 +912,8 @@ impl AgentRuntime {
     }
 
     /// Connect configured MCP servers and fold their tools into the capability
-    /// registry, on top of the built-ins. Reads `<config_dir>/ocean.toml`;
-    /// absent/empty config leaves the registry built-ins-only. Each server is
+    /// registry, on top of the built-ins. Without any configured in
+    /// `ocean.toml` the registry stays built-ins-only. Each server is
     /// connected with a timeout and non-fatally — a server that fails to start
     /// logs a warning and contributes no tools, never blocking startup.
     ///
@@ -933,11 +931,15 @@ impl AgentRuntime {
         mut self,
         longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     ) -> Self {
-        let built =
-            build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
+        let built = build_capability_registry(
+            &self.config_dir,
+            &self.settings.config,
+            longhouse,
+            &self.owned_plugins,
+        )
+        .await;
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
-        self.browser_idle_secs = built.browser_idle_secs;
         self.memory_factory = built.memory_factory;
         self.startup_native_mcp = built.startup_native_mcp;
         self
@@ -978,9 +980,14 @@ impl AgentRuntime {
         self.browser.as_ref()?.active_session().await
     }
 
-    /// `[browser] idle_secs` from ocean.toml (default 900).
+    /// `[browser] idle_secs` from ocean.toml (default 900): how long a session's
+    /// browser may sit unused before the daemon's reaper closes it.
     pub fn browser_idle_secs(&self) -> u64 {
-        self.browser_idle_secs
+        let browser = self.settings.config.browser.as_ref();
+        browser.map_or_else(
+            || config::BrowserSection::default().idle_secs,
+            |browser| browser.idle_secs,
+        )
     }
 
     /// Close every per-session browser and give every pool lease back. Called
@@ -1456,6 +1463,25 @@ impl AgentRuntime {
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
         req.request_id = Some(request_id);
+
+        if let Some(reason) = self.settings.refusal() {
+            tracing::error!(%reason, "turn refused");
+            return PromptResponse {
+                request_id: Some(request_id),
+                ok: false,
+                session_id: req.session_id,
+                code: Some(403),
+                stop_reason: "policy_hook_broken".into(),
+                model_rounds: 0,
+                wall_ms: 0,
+                stdout: String::new(),
+                terminal_error: None,
+                stderr: reason,
+                cwd: req.cwd,
+                usage: TokenUsage::default(),
+                tool_activity: String::new(),
+            };
+        }
 
         let start = Instant::now();
         // Report the turn/session cwd the daemon resolved from the client request,
@@ -2102,7 +2128,8 @@ impl AgentRuntime {
         /// blocks unconditionally must not spin the session forever.
         const MAX_STOP_HOOK_CONTINUATIONS: usize = 4;
 
-        if self.hooks.count_for(HookEvent::Stop) == 0 {
+        let hooks = &self.settings.config.hooks;
+        if hooks.count_for(HookEvent::Stop) == 0 {
             return turn;
         }
         let (
@@ -2119,8 +2146,7 @@ impl AgentRuntime {
         let mut stop_hook_active = false;
         for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
             let result =
-                ocean_hooks::run_hooks(&self.hooks, HookEvent::Stop, &context, stop_hook_active)
-                    .await;
+                ocean_hooks::run_hooks(hooks, HookEvent::Stop, &context, stop_hook_active).await;
             for warning in result.warnings {
                 tracing::warn!(%session_id, %warning, "stop hook warning");
                 stderr.push_str(&format!("stop-hook: {warning}\n"));
@@ -2266,10 +2292,22 @@ impl AgentRuntime {
         &self,
         workspace_root: Option<&str>,
     ) -> anyhow::Result<Vec<SessionSummary>> {
-        session::list(&self.config_dir, workspace_root)
+        self.session_index.list(workspace_root, None)
     }
 
-    /// Test-only observation: how often the session list and the resume load
+    /// The whole list for the page after `cursor`, a session id. A later page gets
+    /// it as the page before it did, so that reading a long list looks through the
+    /// store once.
+    pub fn list_sessions_for_page(
+        &self,
+        workspace_root: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        let after = cursor.and_then(|cursor| SessionId::parse_str(cursor).ok());
+        self.session_index.list(workspace_root, after)
+    }
+
+    /// Test-only observation: how often the session index and the resume load
     /// have read each session file in this runtime's store. Compiled only for
     /// this crate's own tests or under the `test-observe` feature, which
     /// production builds never enable.
@@ -2290,31 +2328,12 @@ impl AgentRuntime {
             query.chars().count() <= MAX_HISTORY_SEARCH_QUERY_CHARS,
             "history search query exceeds {MAX_HISTORY_SEARCH_QUERY_CHARS} characters",
         );
-        session::search_history(
-            &self.config_dir,
+        self.session_index.search(
             query,
             limit
                 .unwrap_or(DEFAULT_HISTORY_SEARCH_LIMIT)
                 .clamp(1, MAX_HISTORY_SEARCH_LIMIT),
         )
-    }
-
-    /// One bounded page of sessions (OCEAN-250), optionally scoped to a workspace.
-    ///
-    /// Sessions come back newest-first (`updated_ms DESC, id DESC`) exactly as
-    /// [`Self::list_sessions`] orders them; this slices that order by the `after`
-    /// cursor (a session id) and caps the page via [`clamp_list_limit`]. The
-    /// returned [`Page`] carries `next_cursor` (the last returned session's id, to
-    /// replay as the next `after`) and `has_more`. Page to the end by repeating
-    /// with `after = next_cursor` until `has_more` is false.
-    pub fn list_sessions_page(
-        &self,
-        workspace_root: Option<&str>,
-        after: Option<&str>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Page<SessionSummary>> {
-        let all = session::list(&self.config_dir, workspace_root)?;
-        Ok(paginate_by_id(all, after, limit, |s| s.id.to_string()))
     }
 
     /// Resolve the workspace root for an arbitrary cwd. Exposed so callers
@@ -2551,6 +2570,24 @@ impl AgentRuntime {
             .map(|session| session.map(session::session_detail))
     }
 
+    /// Part of a session: what a client needs to open one of any length at its
+    /// newest messages and scroll back. Unlike the whole detail it leaves out
+    /// the raw persisted messages.
+    pub fn session_window(
+        &self,
+        id: SessionId,
+        window: SessionWindow,
+    ) -> anyhow::Result<Option<SessionDetail>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| session::session_window(session, window)))
+    }
+
+    /// What a session did to its folder, as far as its record tells.
+    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| SessionWork::of(&session)))
+    }
+
     /// Read the persisted model/provider and explicit-pin provenance in one
     /// load so config projection and turn selection share the same authority.
     pub fn session_model_config_optional(
@@ -2661,6 +2698,36 @@ impl AgentRuntime {
             session::save(&self.config_dir, &session)?;
         }
         Ok(Some((SessionModelConfig::from_session(session), changed)))
+    }
+
+    /// Write a handover of a session into its workspace, for the next session to
+    /// start from. `changes` is what the session changed there. Returns
+    /// `Ok(None)` when no such session exists, and a [`HandoffError`] when it
+    /// cannot be handed over.
+    pub fn write_handoff(
+        &self,
+        id: SessionId,
+        note: Option<&str>,
+        changes: &SessionDiff,
+    ) -> anyhow::Result<Option<HandoffFile>> {
+        session::load_resumable(&self.config_dir, id)?
+            .map(|session| handoff::write(&session, note, changes))
+            .transpose()
+    }
+
+    /// The newest handover in the workspace that holds `cwd`.
+    pub fn latest_handoff(&self, cwd: &Path) -> anyhow::Result<Option<HandoffFile>> {
+        handoff::latest(&session::workspace_root(cwd))
+    }
+
+    /// The instruction files a turn in `cwd` loads, in the order the model
+    /// reads them.
+    pub fn rules_files(
+        &self,
+        cwd: &Path,
+        client_type: Option<&str>,
+    ) -> anyhow::Result<Vec<RulesFile>> {
+        system_prompt::rules_files(cwd, client_type, &self.config_dir)
     }
 
     /// Read the authoritative public session projection under the same mutation
@@ -2873,7 +2940,8 @@ impl AgentRuntime {
     /// persisted identity from here, then still runs the sweep. An unreadable
     /// store yields nothing here and is reported by the sweep.
     pub fn interrupted_turn_sessions(&self) -> Vec<session::Session> {
-        session::recovery_candidates(&self.config_dir)
+        self.session_index
+            .unfinished()
             .map(|(sessions, _)| sessions)
             .unwrap_or_default()
     }
@@ -2883,7 +2951,7 @@ impl AgentRuntime {
     /// failure for one session is returned in the error list without stopping
     /// recovery of later sessions.
     pub fn interrupt_unfinished_turns(&self) -> Vec<anyhow::Error> {
-        let (sessions, mut errors) = match session::recovery_candidates(&self.config_dir) {
+        let (sessions, mut errors) = match self.session_index.unfinished() {
             Ok(result) => result,
             Err(error) => return vec![error],
         };
@@ -2891,7 +2959,8 @@ impl AgentRuntime {
             let turn = session.durable_turn.as_mut().expect("unfinished candidate");
             let now = ocean_protocol::now_ms();
             turn.finished_ms = Some(now);
-            session.updated_ms = now;
+            // The daemon may have been down for hours since.
+            let last_saved_ms = std::mem::replace(&mut session.updated_ms, now);
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
             // #635: an interrupted ordinary turn is owed one continuation,
@@ -2899,8 +2968,11 @@ impl AgentRuntime {
             // admitting it still finds the decision on the next boot. Room
             // work cards and already-spent continuations are not owed one.
             session.pending_continuation = Self::pending_continuation_for(&session);
-            if let Err(error) = session::save(&self.config_dir, &session) {
-                errors.push(error.context(format!("recovering session {}", session.id)));
+            match session::save(&self.config_dir, &session) {
+                Ok(_) => drop(self.turn_hooks.ended(&session, last_saved_ms)),
+                Err(error) => {
+                    errors.push(error.context(format!("recovering session {}", session.id)))
+                }
             }
         }
         errors
@@ -2968,8 +3040,9 @@ impl AgentRuntime {
     /// Startup only, read-only: every authoritative session copy the last
     /// sweep left owing a restart continuation.
     pub fn pending_continuations(&self) -> Vec<(SessionId, PendingContinuation)> {
-        session::pending_continuations(&self.config_dir)
-            .map(|sessions| {
+        self.session_index
+            .owing_continuation()
+            .map(|(sessions, _)| {
                 sessions
                     .into_iter()
                     .filter_map(|session| {
@@ -3055,6 +3128,7 @@ impl AgentRuntime {
         });
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
+        *lease.ended.lock().unwrap() = self.turn_hooks.ended(&session, now);
         Ok(())
     }
 
@@ -3151,10 +3225,7 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let mut active_messages = match &session.context_history {
-            Some(history) => history.project(&session.messages),
-            None => session.messages.clone(),
-        };
+        let mut active_messages = session.active_messages();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, None, &mut active_messages);
         let split = compact_protected_split(&active_messages, model.context_window);
@@ -3342,14 +3413,18 @@ impl AgentRuntime {
             }
             updated.messages.splice(
                 ..split,
-                [
-                    Message::user_text(
-                        "The session was compacted. Below is a summary of the \
-                                    conversation that was replaced to save context.",
-                    ),
-                    summary,
-                ],
+                [Message::user_text(session::COMPACTED_NOTICE), summary],
             );
+            updated.rows_dropped = true;
+        }
+        if let Some(mut record) = updated.context.take() {
+            let mut history = updated.active_messages();
+            strip_unsent_thinking(&selection.provider, None, &mut history);
+            if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+                strip_assistant_thinking_content(&mut history);
+            }
+            context_record::compacted(&mut record, &history);
+            updated.context = Some(record);
         }
         updated.updated_ms = ocean_protocol::now_ms();
         session::save(&self.config_dir, &updated)?;
@@ -3783,8 +3858,15 @@ impl AgentRuntime {
         let client = clients::client(req.client_type.as_deref());
         let (client_text, client_profile) =
             client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+        let client_file = client_profile
+            .as_ref()
+            .is_some_and(|told| told.source == ProfileSource::File);
         session.client_profile = client_profile;
         let native_cli = snapshot.model.api == "native-cli";
+        if native_cli {
+            // Its requests are not measured, so the record would go stale.
+            session.context = None;
+        }
         let checkpoint_tools = !native_cli
             && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
@@ -3884,6 +3966,7 @@ impl AgentRuntime {
                 saved
             }
         });
+        let rows_dropped = session.rows_dropped;
         // Keep the checkpoint in uncapped coordinates while streaming; each
         // save projects it into the retained suffix, including orphan removal.
         let accepted_user_boundary = session.durable_turn.as_mut().map(|turn| {
@@ -3981,6 +4064,7 @@ impl AgentRuntime {
             requested_provider: _,
             reroute_reason: _,
             steering,
+            notices,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -4168,7 +4252,7 @@ impl AgentRuntime {
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
         };
-        let mut system_prompt = system_prompt::build_turn_system_prompt(
+        let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
             &req.cwd,
             client_text.as_deref(),
             &self.config_dir,
@@ -4190,10 +4274,14 @@ impl AgentRuntime {
         }
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
+            rules += instructions.len();
+        }
+        if client_file {
+            rules += client_text.as_ref().map_or(0, String::len);
         }
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
-            &self.provider_round_timeout_secs,
+            &self.settings.config.provider_round_timeout_secs,
             provider,
             &selection.model,
         );
@@ -4225,7 +4313,7 @@ impl AgentRuntime {
         }
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.retry_config = Some(provider_retry_config(
-            &self.provider_retry,
+            &self.settings.config.provider_retry,
             provider,
             &selection.model,
             ocean_protocol::retry::retry_config(),
@@ -4328,11 +4416,15 @@ impl AgentRuntime {
         let mut native_usage = None;
         let base_model_rounds = session.model_rounds;
         let mut completed_model_rounds: u32 = 0;
-        while let Some(ev) = rx.recv().await {
+        while let Some(ev) = turn_hooks::next_event(notices.as_ref(), &mut rx).await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
             }
             match ev {
+                AgentEvent::RequestMeasured { request, .. } => {
+                    session.context =
+                        Some(context_record::measured(&request, rules, &snapshot.model));
+                }
                 AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
                 AgentEvent::TurnStart { .. } => {
                     native_usage = None;
@@ -4407,11 +4499,13 @@ impl AgentRuntime {
                         }
                         if let Some(prefix) = capped_messages.take() {
                             session.messages = prefix;
+                            session.rows_dropped = rows_dropped;
                             if let Some(turn) = session.durable_turn.as_mut() {
                                 turn.accepted_user_boundary = accepted_user_boundary;
                             }
                         }
                     }
+                    session.edits.add(&messages, Path::new(&req.cwd));
                     if let Some(capped) = &mut capped_messages {
                         capped.extend(messages);
                         replace_capped_session_history(
@@ -5066,6 +5160,9 @@ pub struct PromptControl {
     /// failover retry delivers what the failed attempt never could. `None`
     /// for every turn that cannot be steered (rooms, subagents, direct calls).
     pub steering: Option<Arc<ocean_runtime::SteeringInbox>>,
+    /// Tells the `Notification` hooks when this turn needs a person. `None` for
+    /// direct callers.
+    notices: Option<TurnNotices>,
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -5380,7 +5477,14 @@ impl PromptControl {
             requested_provider: None,
             reroute_reason: None,
             steering: None,
+            notices: None,
         }
+    }
+
+    /// Tell the `Notification` hooks what this turn waits for.
+    pub fn with_notices(mut self, notices: Option<TurnNotices>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Let the operator steer this turn through `inbox` (see
@@ -5640,7 +5744,6 @@ struct BuiltCapabilities {
     /// The same provider the registry serves browser tools from, kept so the
     /// daemon can close, list and take over session browsers.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
-    browser_idle_secs: u64,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     startup_native_mcp: std::collections::HashSet<String>,
 }
@@ -5746,6 +5849,7 @@ fn search_engine(setting: &str) -> SearchEngine {
 
 async fn build_capability_registry(
     config_dir: &Path,
+    cfg: &DaemonConfig,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
@@ -5767,27 +5871,26 @@ async fn build_capability_registry(
     // `[browser]` in ocean.toml picks the browser: by default one shared
     // visible Chrome on `chrome-profile`; with `local_mode = "per_session"` a
     // private headless Chrome per session; with `backend = "remote"` a browser
-    // computer leased from the browser pool per session. A malformed ocean.toml falls back
-    // to the default section; the error is logged below.
-    let loaded_config = config::DaemonConfig::load(config_dir);
-    let browser_section = loaded_config
-        .as_ref()
-        .map(|cfg| cfg.browser.clone())
-        .unwrap_or_default();
-    let browser = Arc::new(ocean_runtime::tools::browser::BrowserProvider::with_config(
-        browser_provider_config(config_dir, &browser_section),
-    ));
-    providers.push(browser.clone());
-    // Whole-computer and phone control. Only the remote backend has a box, so
-    // this registers nothing for the local one. Plain HTTP to the pool: no
-    // Chromium code is involved, in any build.
-    if let Some(device) = ocean_runtime::tools::device::DeviceProvider::new(
-        browser.clone(),
-        browser_section.phones,
-        std::time::Duration::from_secs(browser_section.idle_secs),
-        std::time::Duration::from_secs(browser_section.release_after_turn_secs),
-    ) {
-        providers.push(Arc::new(device));
+    // computer leased from the browser pool per session. A `[browser]` that
+    // cannot be used means no browser.
+    let mut browser = None;
+    if let Some(section) = &cfg.browser {
+        let provider = Arc::new(ocean_runtime::tools::browser::BrowserProvider::with_config(
+            browser_provider_config(config_dir, section),
+        ));
+        providers.push(provider.clone());
+        // Whole-computer and phone control. Only the remote backend has a box,
+        // so this registers nothing for the local one. Plain HTTP to the pool:
+        // no Chromium code is involved, in any build.
+        if let Some(device) = ocean_runtime::tools::device::DeviceProvider::new(
+            provider.clone(),
+            section.phones,
+            std::time::Duration::from_secs(section.idle_secs),
+            std::time::Duration::from_secs(section.release_after_turn_secs),
+        ) {
+            providers.push(Arc::new(device));
+        }
+        browser = Some(provider);
     }
 
     // Code intelligence (W5 of the OMP port). Cheap to register: the provider
@@ -5807,22 +5910,6 @@ async fn build_capability_registry(
                 None
             }
         };
-
-    let cfg = match loaded_config {
-        Ok(c) => c,
-        Err(e) => {
-            // A malformed config shouldn't take the agent down — run with
-            // built-ins and make the misconfiguration loud.
-            tracing::error!(error = %e, "failed to load ocean.toml; running with built-in tools only");
-            return BuiltCapabilities {
-                registry: CapabilityRegistry::new(providers),
-                browser: Some(browser),
-                browser_idle_secs: browser_section.idle_secs,
-                memory_factory,
-                startup_native_mcp: Default::default(),
-            };
-        }
-    };
 
     // Offshore dispatch: agent work on the remote (tailnet) Ocean daemon inside
     // per-job git worktrees. Registered only when `[offshore]` is present AND
@@ -5884,9 +5971,9 @@ async fn build_capability_registry(
             }
         }
     }
-    if let Some(search) = cfg.web_search {
+    if let Some(search) = &cfg.web_search {
         providers.push(Arc::new(web_search::WebSearchProvider::new(
-            search,
+            search.clone(),
             search_servers,
         )));
     }
@@ -5914,14 +6001,13 @@ async fn build_capability_registry(
 
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
-        browser: Some(browser),
-        browser_idle_secs: browser_section.idle_secs,
+        browser,
         memory_factory,
         startup_native_mcp: cfg
             .mcp
             .server
-            .into_iter()
-            .map(|server| server.name)
+            .iter()
+            .map(|server| server.name.clone())
             .collect(),
     }
 }
@@ -6633,24 +6719,6 @@ fn load_last_model(config_dir: &std::path::Path) -> Option<String> {
 /// [`LAST_MODEL_FILE`]: a tiny plaintext file holding `true`/`false`.
 const YOLO_PREF_FILE: &str = "yolo_pref";
 
-fn write_pref_atomic(path: &std::path::Path, value: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(value.as_bytes())?;
-        file.sync_all()?;
-    }
-    if let Err(error) = durable::durable_rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
-}
-
 fn load_legacy_yolo_pref(config_dir: &std::path::Path) -> Option<bool> {
     let raw = std::fs::read_to_string(config_dir.join(YOLO_PREF_FILE)).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -6677,7 +6745,7 @@ fn load_permission_mode_file(config_dir: &std::path::Path) -> Option<PermissionM
 /// Persist the legacy boolean preference for compatibility callers.
 pub fn persist_yolo_pref(config_dir: &std::path::Path, enabled: bool) {
     let path = config_dir.join(YOLO_PREF_FILE);
-    if let Err(error) = write_pref_atomic(&path, if enabled { "true" } else { "false" }) {
+    if let Err(error) = durable::replace(&path, if enabled { "true" } else { "false" }) {
         tracing::warn!(path = %path.display(), %error, "failed to persist yolo preference");
     }
 }
@@ -6700,7 +6768,7 @@ pub fn persist_permission_mode(
     mode: PermissionMode,
 ) -> std::io::Result<()> {
     let path = config_dir.join(PERMISSION_MODE_PREF_FILE);
-    write_pref_atomic(&path, mode.as_str())?;
+    durable::replace(&path, mode.as_str())?;
     persist_yolo_pref(config_dir, mode == PermissionMode::SkipAll);
     Ok(())
 }
@@ -6971,6 +7039,7 @@ fn replace_capped_session_history(
     let original_len = messages.len();
     session.messages = cap_session_history(messages);
     let dropped = original_len - session.messages.len();
+    session.rows_dropped |= dropped > 0;
     if let Some(turn) = session.durable_turn.as_mut() {
         turn.accepted_user_boundary = accepted_user_boundary
             .and_then(|boundary| boundary.checked_sub(dropped))
@@ -7019,6 +7088,9 @@ mod tests {
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
+    mod session_inspect;
+    #[cfg(unix)]
+    mod turn_hooks;
     mod undo;
     #[cfg(unix)]
     mod web_search;
@@ -8567,21 +8639,28 @@ mod tests {
         path
     }
 
+    async fn registry_with_config(config_dir: &Path) -> BuiltCapabilities {
+        let config = Settings::load(config_dir).config;
+        build_capability_registry(config_dir, &config, None, &OwnedPlugins::default()).await
+    }
+
     /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
     /// process has just written directly can fail with ETXTBSY on Linux while
     /// another test forks, and a hook that fails to start is ignored.
-    fn stop_hook(script: &Path, args: &[&Path]) -> ocean_hooks::HooksConfig {
-        ocean_hooks::HooksConfig {
+    fn stop_hook(script: &Path, args: &[&Path]) -> Arc<Settings> {
+        let mut settings = Settings::default();
+        settings.config.hooks = ocean_hooks::HooksConfig {
             stop: vec![ocean_hooks::HookCommand {
-                command: "/bin/sh".into(),
                 args: std::iter::once(&script)
                     .chain(args)
                     .map(|path| path.display().to_string())
                     .collect(),
                 timeout_secs: 10,
-                enabled: true,
+                ..ocean_hooks::HookCommand::new("/bin/sh")
             }],
-        }
+            ..Default::default()
+        };
+        Arc::new(settings)
     }
 
     /// Build a `Some(ttl)` from a day count for the GC tests. The GC takes its
@@ -9866,7 +9945,7 @@ mod tests {
                 config_dir.clone(),
                 provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
             );
-            runtime.hooks = stop_hook(&hook_path, &[&hook_log]);
+            runtime.settings = stop_hook(&hook_path, &[&hook_log]);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9943,19 +10022,16 @@ mod tests {
 
     #[test]
     fn provider_retry_override_is_scoped_to_matching_provider() {
-        let daemon_config: config::DaemonConfig = toml::from_str(
-            "[provider_retry]\nglm = { max_attempts = 8 }\n\"glm/glm-5.4\" = { base_backoff_ms = 2000 }",
+        let retry = settings::parse(
+            b"[provider_retry]\nglm = { max_attempts = 8 }\n\"glm/glm-5.4\" = { base_backoff_ms = 2000 }",
         )
-        .unwrap();
+        .unwrap()
+        .config
+        .provider_retry;
         let fallback = ocean_protocol::retry::RetryConfig::default();
 
-        let glm = provider_retry_config(&daemon_config.provider_retry, "glm", "glm-5.4", &fallback);
-        let anthropic = provider_retry_config(
-            &daemon_config.provider_retry,
-            "anthropic",
-            "claude-sonnet-4",
-            &fallback,
-        );
+        let glm = provider_retry_config(&retry, "glm", "glm-5.4", &fallback);
+        let anthropic = provider_retry_config(&retry, "anthropic", "claude-sonnet-4", &fallback);
 
         assert_eq!(glm.max_attempts, 8);
         assert_eq!(glm.base_delay, std::time::Duration::from_millis(2000));
@@ -10168,7 +10244,7 @@ mod tests {
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
         );
-        runtime.hooks = stop_hook(&hook_path, &[]);
+        runtime.settings = stop_hook(&hook_path, &[]);
 
         let round = |content: Vec<Content>, stop_reason, total_tokens: u64| {
             ocean_protocol::AssistantMessage {
@@ -11823,11 +11899,7 @@ done
         let mut saved = Vec::new();
         for assembled in [false, true] {
             let registry = if assembled {
-                Arc::new(
-                    build_capability_registry(state.path(), None, &OwnedPlugins::default())
-                        .await
-                        .registry,
-                )
+                Arc::new(registry_with_config(state.path()).await.registry)
             } else {
                 // The production constructor's registry, built without its
                 // process-env model/credential read (`build_state_from_env`).
@@ -11869,9 +11941,7 @@ done
             saved.push((format!("artifact://{id}"), expected));
         } // All registries and tools destroyed before reopening.
 
-        let registry = build_capability_registry(state.path(), None, &OwnedPlugins::default())
-            .await
-            .registry;
+        let registry = registry_with_config(state.path()).await.registry;
         let read = registry
             .tools_for_session(&ctx)
             .await
@@ -11954,11 +12024,11 @@ done
         assert_eq!(runtime.browser_idle_secs(), 60);
         assert!(!runtime.browser().expect("browser provider").is_shared());
 
-        // A malformed ocean.toml falls back to the default section.
+        // A `[browser]` that cannot be used is not replaced by the default one.
         std::fs::write(dir.join("ocean.toml"), "[browser]\nmax_sessions = 0\n").unwrap();
         let runtime = boot_runtime().with_extensions(None).await;
-        assert_eq!(runtime.browser_idle_secs(), 900);
-        assert!(runtime.browser().is_some());
+        assert!(runtime.browser().is_none());
+        assert_eq!(runtime.settings().problems[0].section, "browser");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11968,7 +12038,7 @@ done
         let local =
             std::env::temp_dir().join(format!("ocean-browser-local-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&local).unwrap();
-        let built = build_capability_registry(&local, None, &OwnedPlugins::default()).await;
+        let built = registry_with_config(&local).await;
         let default_cfg = browser_provider_config(&local, &config::BrowserSection::default());
         assert_eq!(
             default_cfg.shared_profile,
@@ -12017,7 +12087,7 @@ done
             "[browser]\nbackend = \"remote\"\npool_url = \"http://pool.test:7790\"\n",
         )
         .unwrap();
-        let built = build_capability_registry(&remote, None, &OwnedPlugins::default()).await;
+        let built = registry_with_config(&remote).await;
         let browser = built.browser.expect("browser provider is kept");
         assert!(browser.remote_pool().is_some(), "remote backend is wired");
         // Nothing is leased until a browser tool runs.
@@ -12044,9 +12114,7 @@ done
         )
         .unwrap();
 
-        let registry = build_capability_registry(&config_dir, None, &OwnedPlugins::default())
-            .await
-            .registry;
+        let registry = registry_with_config(&config_dir).await.registry;
         assert!(
             registry.providers().iter().any(|p| p.id() == "offshore"),
             "offshore provider registered"
@@ -12075,9 +12143,7 @@ done
     async fn offshore_provider_absent_without_config_or_when_disabled() {
         let no_table = temp_config_dir("offshore-absent");
         std::fs::create_dir_all(&no_table).unwrap();
-        let registry = build_capability_registry(&no_table, None, &OwnedPlugins::default())
-            .await
-            .registry;
+        let registry = registry_with_config(&no_table).await.registry;
         assert!(
             !registry.providers().iter().any(|p| p.id() == "offshore"),
             "no table → no offshore provider"
@@ -12096,9 +12162,7 @@ done
             "#,
         )
         .unwrap();
-        let registry = build_capability_registry(&disabled, None, &OwnedPlugins::default())
-            .await
-            .registry;
+        let registry = registry_with_config(&disabled).await.registry;
         assert!(
             !registry.providers().iter().any(|p| p.id() == "offshore"),
             "enabled = false → no offshore provider"
@@ -12526,21 +12590,21 @@ done
         test_env: Option<ProviderEnv>,
     ) -> AgentRuntime {
         let state = state_from_provider_config(provider_config).unwrap();
+        let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
+            session_index: Arc::new(session::SessionIndex::new(&config_dir)),
+            turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
-            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             undo: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
-            hooks: ocean_hooks::HooksConfig::default(),
-            provider_round_timeout_secs: HashMap::new(),
-            provider_retry: HashMap::new(),
+            settings,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             test_env,
             test_compact_provider: None,
@@ -14030,6 +14094,33 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    #[tokio::test]
+    async fn a_policy_hook_that_is_not_in_effect_refuses_the_turn() {
+        let config_dir = temp_config_dir("policy-hook-broken");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut runtime = runtime(
+            config_dir.clone(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+        );
+        let request = || prompt_req("hello", None);
+        let control = || PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+        let allowed = runtime.prompt(request(), control()).await;
+        assert!(allowed.ok, "{}", allowed.stderr);
+        let saved = runtime.list_sessions(None).unwrap().len();
+
+        let rule = "[[hooks.Stopp]]\ncommand = 'check'\non_failure = 'block'\n";
+        std::fs::write(config_dir.join("ocean.toml"), rule).unwrap();
+        runtime.settings = Arc::new(Settings::load(&config_dir));
+        let refused = runtime.prompt(request(), control()).await;
+        assert!(!refused.ok);
+        assert_eq!(refused.stop_reason, "policy_hook_broken");
+        assert!(refused.stdout.is_empty());
+        assert!(refused.failure_message().contains("hooks, line 1"));
+        assert_eq!(runtime.list_sessions(None).unwrap().len(), saved);
+
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
     // OCEAN-275 end-to-end: a turn whose PRIMARY provider is degraded is routed
     // through `prompt()` to a ready alternate and SUCCEEDS, rather than failing.
     /// Stop hooks (the ocean-hooks seam): a configured `[[hooks.Stop]]` command
@@ -14056,7 +14147,7 @@ done
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
-        runtime.hooks = stop_hook(&hook_path, &[]);
+        runtime.settings = stop_hook(&hook_path, &[]);
 
         let res = runtime
             .prompt(
@@ -17498,55 +17589,6 @@ done
     }
 
     #[test]
-    fn list_sessions_page_is_bounded_and_pageable() {
-        let config_dir = temp_config_dir("list-sessions-page");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-
-        // Three sessions in the same workspace (the default cwd ".").
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let (id, _, _) = runtime.create_session(".", None).unwrap();
-            ids.push(id);
-        }
-
-        // Page of 2 then the rest via the cursor; union is all three, no dupes.
-        // (scope = None ⇒ all workspaces.)
-        let page1 = runtime.list_sessions_page(None, None, Some(2)).unwrap();
-        assert_eq!(page1.items.len(), 2);
-        assert!(page1.has_more);
-        let cursor = page1.next_cursor.clone().expect("more ⇒ cursor");
-
-        let page2 = runtime
-            .list_sessions_page(None, Some(&cursor), Some(2))
-            .unwrap();
-        assert_eq!(
-            page2.items.len(),
-            1,
-            "one session left after the first page"
-        );
-        assert!(!page2.has_more);
-        assert_eq!(page2.next_cursor, None);
-
-        let mut seen: Vec<SessionId> = page1.items.iter().map(|s| s.id).collect();
-        seen.extend(page2.items.iter().map(|s| s.id));
-        seen.sort();
-        let mut expected = ids.clone();
-        expected.sort();
-        assert_eq!(seen, expected, "paging covers every session exactly once");
-
-        // Default cap is bounded (not unbounded): with 3 sessions and no limit,
-        // the first default page holds all three and reports no more.
-        let page_default = runtime.list_sessions_page(None, None, None).unwrap();
-        assert_eq!(page_default.items.len(), 3);
-        assert!(!page_default.has_more);
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
     fn list_sessions_carries_client_type_cwd_and_user_count() {
         let config_dir = temp_config_dir("list-sessions-summary-fields");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
@@ -17574,7 +17616,9 @@ done
         legacy.updated_ms = s.updated_ms - 1;
         session::save(&config_dir, &legacy).unwrap();
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let got = listed.iter().find(|x| x.id == s.id).unwrap();
         assert_eq!(got.client_type.as_deref(), Some("tui"));
         assert_eq!(got.cwd.as_deref(), Some("/tmp/project-a/app"));
@@ -17617,7 +17661,9 @@ done
             session::save(&config_dir, session).unwrap();
         }
 
-        let listed = session::list(&config_dir, None).unwrap();
+        let listed = session::SessionIndex::new(&config_dir)
+            .list(None, None)
+            .unwrap();
         let roots: Vec<&str> = listed
             .iter()
             .map(|session| session.workspace_root.as_deref().unwrap_or(""))

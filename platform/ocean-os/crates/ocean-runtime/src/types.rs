@@ -750,6 +750,13 @@ pub enum AgentEvent {
         messages: Vec<Message>,
         context_change: Option<crate::context_checkpoint::ContextChange>,
     },
+    /// The provider answered a request; `request` says what it was made of.
+    /// Sent before the checkpoint that holds the answer, so the session layer
+    /// saves both together.
+    RequestMeasured {
+        session_id: Option<String>,
+        request: crate::RequestMeasure,
+    },
     AssistantMessage {
         session_id: Option<String>,
         message: Message,
@@ -931,6 +938,7 @@ impl AgentEvent {
             | AgentEvent::TurnStart { .. }
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::TurnCheckpoint { .. }
+            | AgentEvent::RequestMeasured { .. }
             | AgentEvent::AssistantMessage { .. }
             | AgentEvent::UserMessage { .. } => false,
         }
@@ -945,6 +953,7 @@ impl AgentEvent {
             | AgentEvent::TurnStart { session_id }
             | AgentEvent::TurnEnd { session_id }
             | AgentEvent::TurnCheckpoint { session_id, .. }
+            | AgentEvent::RequestMeasured { session_id, .. }
             | AgentEvent::AssistantMessage { session_id, .. }
             | AgentEvent::UserMessage { session_id, .. }
             | AgentEvent::SteeringDelivered { session_id, .. }
@@ -971,8 +980,8 @@ mod tests {
     use super::*;
     use ocean_protocol::Model;
 
-    /// The seven OCEAN-373 variants are not wire-relayed; everything that
-    /// carries client-visible output is. Full parity with the daemon bridge is
+    /// The run markers and session-layer deltas are not wire-relayed; everything
+    /// that carries client-visible output is. Full parity with the daemon bridge is
     /// pinned in `ocean-daemon` against the real bridge.
     #[test]
     fn wire_relay_classification_pins_the_ocean_373_filter() {
@@ -989,6 +998,10 @@ mod tests {
                 session_id: None,
                 messages: vec![message.clone()],
                 context_change: None,
+            },
+            AgentEvent::RequestMeasured {
+                session_id: None,
+                request: Default::default(),
             },
             AgentEvent::AssistantMessage {
                 session_id: None,

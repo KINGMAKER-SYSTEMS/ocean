@@ -39,7 +39,7 @@ pub(crate) const AGENT_EVENT_REPLAY_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// its turn-end. One entry per session bounds the map by active session count;
 /// this ceiling is a hard backstop against an unbounded churn of distinct
 /// session ids — when exceeded, the oldest terminal (smallest sequence) is
-/// dropped and the eviction is logged at warn.
+/// dropped. The first drop is logged at warn.
 pub(crate) const AGENT_EVENT_REPLAY_FLOOR_MAX_SESSIONS: usize = 1024;
 
 /// Shared SSE keep-alive interval for both the legacy `/v1/events` rail and the
@@ -194,6 +194,8 @@ pub(crate) struct AgentReplayHistory {
     /// session count (`floor_limit`), not payload bytes.
     floor: HashMap<AgentSessionId, AgentEventEnvelope>,
     floor_limit: usize,
+    /// Set once the floor has dropped a terminal.
+    floor_overflowed: bool,
     /// Next monotonic emission sequence. Assigned under the same lock that
     /// guards `envelopes`, so ordering is total and consistent with push order.
     next_seq: u64,
@@ -217,6 +219,7 @@ impl AgentReplayHistory {
             encoded_bytes: 0,
             floor: HashMap::new(),
             floor_limit,
+            floor_overflowed: false,
             next_seq: 0,
         }
     }
@@ -235,11 +238,14 @@ impl AgentReplayHistory {
         if is_new_session && self.floor.len() > self.floor_limit {
             if let Some((&oldest_session, _)) = self.floor.iter().min_by_key(|(_, env)| env.seq) {
                 self.floor.remove(&oldest_session);
-                tracing::warn!(
-                    floor_limit = self.floor_limit,
-                    "AgentReplayHistory: terminal floor exceeded session cap; \
-                     evicted oldest session's terminal"
-                );
+                // Every new session drops another one from now on: say so once.
+                if !std::mem::replace(&mut self.floor_overflowed, true) {
+                    tracing::warn!(
+                        floor_limit = self.floor_limit,
+                        "AgentReplayHistory: terminal floor exceeded session cap; \
+                         each new session now evicts the oldest session's terminal"
+                    );
+                }
             }
         }
     }
@@ -853,6 +859,17 @@ mod tests {
             !history.floor.contains_key(&sessions[0]),
             "the oldest session's terminal must be evicted past the cap"
         );
+    }
+
+    #[test]
+    fn a_full_terminal_floor_is_logged_once() {
+        let bus = AgentEventBus::new_with_history_limits(256, 4, usize::MAX).with_floor_limit(2);
+        let log = crate::turn_log::logged_by(|| {
+            for _ in 0..5 {
+                bus.emit(turn_finished(AgentSessionId::new_v4()));
+            }
+        });
+        assert_eq!(log.lines().count(), 1, "{log}");
     }
 
     #[test]

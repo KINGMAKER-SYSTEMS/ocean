@@ -9,18 +9,13 @@
 //! `chat::run_slash`, keyed on `name`.
 
 /// One entry in the palette. `name` carries the leading `/` (it's what renders
-/// and what execution matches on); `desc` is the one-line hint. `soon` marks a
-/// roadmap command whose backend isn't built on this branch yet — it renders
-/// greyed with a "soon" badge and, when run, surfaces an honest "not wired"
-/// hint instead of pretending. The palette is the discoverability surface for
-/// Ocean's harness capabilities, so the roadmap shows even before it's live.
+/// and what execution matches on); `desc` is the one-line hint.
 pub struct SlashCommand {
     pub name: &'static str,
     pub desc: &'static str,
     /// Breadcrumb group — sections the bare `/` menu and prefixes filtered rows
     /// (`session › /new`). Keep to one short lowercase word.
     pub group: &'static str,
-    pub soon: bool,
 }
 
 /// The built-in command set. One line per command — the palette, the fuzzy
@@ -28,46 +23,37 @@ pub struct SlashCommand {
 /// truth. Keep names short and lower-case; execution matches on `name`.
 /// Commands are ordered by group: the bare `/` menu renders these groups as
 /// sections (in first-appearance order), so keep each group's lines together.
-///
-/// LIVE commands work when pressed. `soon: true` commands advertise where the
-/// harness is going (the W3–W7 slices) and say so honestly when run.
 pub const COMMANDS: &[SlashCommand] = &[
     // ── session ────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/new",
         desc: "start a fresh session",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/stop",
         desc: "stop the active turn and clear queued follow-ups",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/abort",
         desc: "alias for /stop",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/restart",
         desc: "reopen this chat on the installed ocean and daemon",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/resume",
         desc: "resume a past session",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/sessions",
         desc: "focus the session rail",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/rewind",
@@ -79,192 +65,161 @@ pub const COMMANDS: &[SlashCommand] = &[
         name: "/web",
         desc: "open this chat in the web surface (browser)",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/desk",
         desc: "open this chat in the desktop app",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/beam",
         desc: "beam this chat to another device (QR + copied link)",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/models",
         desc: "pick a model + thinking level (live registry)",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/rename",
         desc: "rename this session",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/model",
         desc: "set the model directly (/model <id>; bare opens the picker)",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/thinking",
         desc: "set thinking directly (/thinking default|off|minimal|low|medium|high|xhigh|max)",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/advisor",
         desc: "pick a post-turn advisor model (or off) — a second opinion each turn",
         group: "session",
-        soon: false,
     },
     SlashCommand {
         name: "/login",
         desc: "provider logins (popup) or /login [claude|codex|chatgpt] [label] browser flow",
         group: "session",
-        soon: false,
     },
     // ── workspace ──────────────────────────────────────────────────────────
     SlashCommand {
         name: "/cd",
         desc: "switch the workspace root (/cd <path>; bare shows the current one)",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/files",
         desc: "focus the file tree",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/graph",
         desc: "open the graph view",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/board",
         desc: "open a room's Kanban board (/board <room-key>; bare re-enters)",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/terminal",
         desc: "focus the terminal",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/settings",
         desc: "open the settings panel",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/permissions",
         desc: "choose when Ocean pauses for approval",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/image",
         desc: "view an image inline (/image [path]; bare = newest in chat)",
         group: "workspace",
-        soon: false,
     },
     SlashCommand {
         name: "/providers",
         desc: "provider logins & API keys",
         group: "workspace",
-        soon: false,
     },
     // ── chat ───────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/copy",
         desc: "copy the last reply to the clipboard",
         group: "chat",
-        soon: false,
     },
     SlashCommand {
         name: "/clear",
         desc: "clear the chat transcript",
         group: "chat",
-        soon: false,
     },
     SlashCommand {
         name: "/pinned",
         desc: "show or hide the pinned component (/pinned show|hide)",
         group: "chat",
-        soon: false,
     },
     SlashCommand {
         name: "/help",
         desc: "list all commands",
         group: "chat",
-        soon: false,
     },
     SlashCommand {
         name: "/quit",
         desc: "exit ocean",
         group: "chat",
-        soon: false,
     },
-    // ── context (W3 roadmap) ───────────────────────────────────────────────
+    // ── context ────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/compact",
         desc: "summarize older context and keep the recent window",
         group: "context",
-        soon: false,
     },
     SlashCommand {
         name: "/context",
-        desc: "context-economy panel (W3)",
+        desc: "what fills the context window, and what came from the cache",
         group: "context",
-        soon: true,
     },
     SlashCommand {
         name: "/diff",
-        desc: "review pending edits (W3)",
+        desc: "what this session changed in its folder",
         group: "context",
-        soon: true,
     },
-    // ── intel (W5–W6 roadmap) ──────────────────────────────────────────────
+    // ── intel ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/lsp",
         desc: "language servers for this project (ready / install state)",
         group: "intel",
-        soon: false,
     },
     SlashCommand {
         name: "/rules",
-        desc: "manage stream rules (W6)",
+        desc: "which instruction files are loaded, in order",
         group: "intel",
-        soon: true,
     },
-    // ── agent (W7 roadmap) ─────────────────────────────────────────────────
+    // ── agent ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/memory",
         desc: "browse + search long-term memories (what the agent retained)",
         group: "agent",
-        soon: false,
     },
     SlashCommand {
         name: "/goal",
         desc: "show the session goal, or set one (done · clear)",
         group: "agent",
-        soon: false,
     },
     SlashCommand {
         name: "/handoff",
-        desc: "write handoff.md (W7)",
+        desc: "hand this chat over (/handoff [what is next]); in a new chat, take over",
         group: "agent",
-        soon: true,
     },
 ];
 
@@ -283,7 +238,7 @@ pub fn is_command(name: &str) -> bool {
 /// deterministic (important for the selection cursor and for tests).
 pub fn filter(query: &str) -> Vec<(&'static SlashCommand, i32)> {
     // Bare `/`: keep registry order so the menu renders as contiguous group
-    // sections (session / workspace / chat / roadmap groups).
+    // sections.
     if query.is_empty() {
         return COMMANDS.iter().map(|c| (c, 0)).collect();
     }
@@ -293,9 +248,6 @@ pub fn filter(query: &str) -> Vec<(&'static SlashCommand, i32)> {
         .collect();
     out.sort_by(|a, b| {
         b.1.cmp(&a.1)
-            // live (soon=false) sorts ahead of roadmap (soon=true) on score ties,
-            // so ranked results keep working commands above the roadmap.
-            .then_with(|| a.0.soon.cmp(&b.0.soon))
             .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
             .then_with(|| a.0.name.cmp(b.0.name))
     });
@@ -405,11 +357,6 @@ mod tests {
             Some("/login"),
             "\"log\" should rank /login first"
         );
-        assert_eq!(
-            ranked.first().map(|(cmd, _)| cmd.soon),
-            Some(false),
-            "/login should be live, not a roadmap placeholder"
-        );
     }
 
     #[test]
@@ -422,10 +369,6 @@ mod tests {
         assert_eq!(
             ranked[0].0.name, "/board",
             "\"boa\" should rank /board first"
-        );
-        assert!(
-            !ranked[0].0.soon,
-            "/board is live, not a roadmap placeholder"
         );
     }
 
@@ -469,10 +412,6 @@ mod tests {
         // The bare `/` menu renders as group SECTIONS, so every group's
         // commands must be contiguous in registry order (a group can't appear,
         // yield to another, then resume — that would split a section header).
-        // NOTE: "all live before all soon" is NOT an invariant anymore — a live
-        // command (`/memory`) legitimately lives in the roadmap-tier `agent`
-        // group. The menu is grouped by topic; live-before-soon is a *ranked*
-        // property, enforced by `filter`'s sort and the ranked tests.
         let bare = filter("");
         let mut seen = std::collections::HashSet::new();
         let mut last = "";
@@ -485,18 +424,6 @@ mod tests {
                 );
                 last = c.group;
             }
-        }
-    }
-
-    #[test]
-    fn ranked_results_rank_live_ahead_of_soon_on_ties() {
-        // "co" matches live /copy + /compact and soon /context. A working
-        // command must lead the ranked list.
-        let ranked = filter("co");
-        let first_live = ranked.iter().position(|(c, _)| !c.soon);
-        let first_soon = ranked.iter().position(|(c, _)| c.soon);
-        if let (Some(fl), Some(fs)) = (first_live, first_soon) {
-            assert!(fl < fs, "a soon command outranked a live one for 'co'");
         }
     }
 
