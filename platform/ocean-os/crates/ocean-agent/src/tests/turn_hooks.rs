@@ -1,0 +1,263 @@
+//! `TurnEnd` and `Notification` hooks of a runtime.
+use super::*;
+use crate::turn_hooks::next_event;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// A config folder whose hooks write what they are told into a file.
+struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self(tempfile::tempdir().unwrap());
+        fixture.settings(&format!(
+            "{}{}",
+            fixture.hook("TurnEnd"),
+            fixture.hook("Notification")
+        ));
+        fixture
+    }
+
+    fn settings(&self, text: &str) {
+        std::fs::write(self.0.path().join("ocean.toml"), text).unwrap();
+    }
+
+    fn hook(&self, event: &str) -> String {
+        let told = self.0.path().join("told");
+        format!(
+            "[[hooks.{event}]]\ncommand = \"/bin/sh\"\n\
+             args = ['-c', '(cat; echo) >> \"$0\"', {told:?}]\n"
+        )
+    }
+
+    fn runtime(&self) -> AgentRuntime {
+        let provider = provider_config(ProviderId::Fake, "fake-ok", false);
+        runtime(self.0.path().to_owned(), provider)
+    }
+
+    fn told(&self) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.0.path().join("told")).unwrap_or_default();
+        text.split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// What was told, once it is `count` things and stays so.
+    async fn wait(&self, count: usize) -> Vec<Value> {
+        for _ in 0..400 {
+            if self.told().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let told = self.told();
+        assert_eq!(told.len(), count, "{told:?}");
+        told
+    }
+}
+
+/// Admit a turn as the daemon does, before the agent runs.
+async fn admitted(runtime: &AgentRuntime) -> (SessionOperationLease, RequestId) {
+    let lease = runtime.session_operation(SessionId::new_v4()).await;
+    let request_id = RequestId::new_v4();
+    let client = Some("tui".to_owned());
+    let agent = Some("builder".to_owned());
+    runtime
+        .record_new_provenanced_turn_started_with_lease(
+            &lease, request_id, "hello", "/", client, agent, false, None, None,
+        )
+        .unwrap();
+    (lease, request_id)
+}
+
+fn response(lease: &SessionOperationLease, id: RequestId, ok: bool, why: &str) -> PromptResponse {
+    PromptResponse {
+        ok,
+        request_id: Some(id),
+        session_id: Some(lease.session_id()),
+        code: None,
+        stop_reason: why.into(),
+        model_rounds: 1,
+        wall_ms: 0,
+        stdout: String::new(),
+        terminal_error: None,
+        stderr: String::new(),
+        cwd: String::new(),
+        usage: TokenUsage::default(),
+        tool_activity: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn each_ending_is_told_once_and_only_after_the_session_is_free() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let endings = [
+        (true, "stop", "completed"),
+        (false, "provider_error", "failed"),
+        (false, "cancelled", "cancelled"),
+        (false, "max_turns", "max_turns"),
+        (true, "repeat", "repeat"),
+    ];
+    for (count, (ok, why, outcome)) in (1..).zip(endings) {
+        let (lease, id) = admitted(&runtime).await;
+        let result = response(&lease, id, ok, why);
+        // The agent saves the ending, and the daemon tries to again.
+        for _ in 0..2 {
+            runtime
+                .record_turn_completed_with_lease(&lease, &result)
+                .unwrap();
+        }
+        fixture.wait(count - 1).await;
+        let session_id = lease.session_id();
+        drop(lease);
+        let told = fixture.wait(count).await;
+        let told = told.last().unwrap();
+        assert_eq!(told["hook_event_name"], "TurnEnd");
+        assert_eq!(told["outcome"], outcome);
+        assert_eq!(told["session_id"], json!(session_id));
+        assert_eq!(told["turn_id"], json!(id));
+        assert_eq!(told["kind"], "chat");
+        assert_eq!(told["agent"], "builder");
+        assert_eq!(told["cwd"], "/");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_a_restart_cut_off_is_told_once() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let (lease, id) = admitted(&runtime).await;
+    drop(lease);
+    fixture.wait(0).await;
+    for _ in 0..2 {
+        assert!(runtime.interrupt_unfinished_turns().is_empty());
+    }
+    let told = fixture.wait(1).await;
+    assert_eq!(told[0]["outcome"], "interrupted");
+    assert_eq!(told[0]["turn_id"], json!(id));
+}
+
+#[tokio::test]
+async fn a_slow_hook_delays_no_turn() {
+    let fixture = Fixture::new();
+    fixture.settings("[[hooks.TurnEnd]]\ncommand = 'sleep'\nargs = ['60']\n");
+    let runtime = fixture.runtime();
+    let turns = async {
+        let first = runtime.prompt(prompt_req("one", None), PromptControl::yolo(false));
+        let first = first.await;
+        assert!(first.ok, "{}", first.stderr);
+        let second = prompt_req("two", first.session_id);
+        assert!(runtime.prompt(second, PromptControl::yolo(false)).await.ok);
+    };
+    let limit = Duration::from_secs(30);
+    tokio::time::timeout(limit, turns)
+        .await
+        .expect("no waiting");
+}
+
+#[tokio::test]
+async fn the_hooks_are_those_of_the_file_as_it_is_now() {
+    let fixture = Fixture::new();
+    fixture.settings("");
+    let runtime = fixture.runtime();
+    let end_a_turn = || async {
+        let (lease, id) = admitted(&runtime).await;
+        let result = response(&lease, id, true, "stop");
+        runtime
+            .record_turn_completed_with_lease(&lease, &result)
+            .unwrap();
+    };
+    end_a_turn().await;
+    fixture.wait(0).await;
+    fixture.settings(&fixture.hook("TurnEnd"));
+    end_a_turn().await;
+    fixture.wait(1).await;
+
+    // A slip of the pen does not silence the hooks that were there.
+    let runtime = fixture.runtime();
+    fixture.settings("not = [toml");
+    let (lease, id) = admitted(&runtime).await;
+    let result = response(&lease, id, true, "stop");
+    runtime
+        .record_turn_completed_with_lease(&lease, &result)
+        .unwrap();
+    drop(lease);
+    fixture.wait(2).await;
+}
+
+#[tokio::test]
+async fn a_turn_that_needs_somebody_says_why() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let (lease, _) = admitted(&runtime).await;
+    let silence = Duration::from_millis(50);
+    let notices = runtime.turn_hooks().notices(lease.session_id(), silence);
+    let (events, mut received) = mpsc::unbounded_channel();
+    let kinds = |told: Vec<Value>| -> Vec<String> {
+        let kind = |told: &Value| told["notification_type"].as_str().unwrap().to_owned();
+        told.iter().map(kind).collect()
+    };
+    let long = 8 * silence;
+
+    // Somebody was asked, so the silence is explained.
+    let asking = notices.ask_permission();
+    let quiet = tokio::time::timeout(long, next_event(Some(&notices), &mut received));
+    assert!(quiet.await.is_err());
+    assert_eq!(kinds(fixture.wait(1).await), ["permission_prompt"]);
+    drop(asking);
+
+    // Another try of the same turn does not say it again.
+    for notices in [notices.clone(), notices.clone()] {
+        let quiet = tokio::time::timeout(long, next_event(Some(&notices), &mut received));
+        assert!(quiet.await.is_err());
+    }
+    assert_eq!(kinds(fixture.wait(2).await)[1], "silent");
+
+    events
+        .send(AgentEvent::ToolExecutionStart {
+            session_id: None,
+            tool_call_id: "call".into(),
+            tool_name: "component_wait".into(),
+            args: json!({"id": "form"}),
+        })
+        .unwrap();
+    assert!(next_event(Some(&notices), &mut received).await.is_some());
+    let told = fixture.wait(3).await;
+    assert_eq!(told[2]["hook_event_name"], "Notification");
+    assert_eq!(kinds(told)[2], "question");
+}
+
+/// The event loop of a turn uses its notices.
+#[tokio::test]
+async fn a_silent_turn_is_noticed_while_it_runs() {
+    struct Slow;
+    #[async_trait]
+    impl ocean_protocol::Provider for Slow {
+        async fn stream(
+            &self,
+            _: &Model,
+            _: &ocean_protocol::Context,
+            _: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(ocean_protocol::Error::Cancelled)
+        }
+    }
+    let fixture = Fixture::new();
+    let model = ocean_runtime::FAKE_TOOL_MODEL;
+    let provider = provider_config(ProviderId::Fake, model, false);
+    let mut runtime = runtime(fixture.0.path().to_owned(), provider);
+    runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(Slow)));
+    let id = SessionId::new_v4();
+    let notices = runtime.turn_hooks().notices(id, Duration::from_millis(300));
+    let control = PromptControl::yolo(false).with_notices(Some(notices));
+    let turn = runtime.prompt(prompt_req("hello", Some(id)), control);
+    let told = tokio::select! {
+        result = turn => panic!("the turn ended: {result:?}"),
+        told = fixture.wait(1) => told,
+    };
+    assert_eq!(told[0]["notification_type"], "silent");
+}

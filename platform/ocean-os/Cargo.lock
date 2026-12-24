@@ -3601,6 +3601,7 @@ dependencies = [
  "clap",
  "ocean-agent",
  "ocean-core",
+ "ocean-hooks",
  "ocean-plugin",
  "ocean-runtime",
  "reqwest 0.12.28",
@@ -3765,6 +3766,9 @@ name = "ocean-hooks"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "libc",
+ "ocean-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -4048,6 +4052,7 @@ dependencies = [
  "libc",
  "ocean-agent-sdk",
  "ocean-board",
+ "ocean-cli",
  "ocean-core",
  "ocean-oauth",
  "ocean-observatory",

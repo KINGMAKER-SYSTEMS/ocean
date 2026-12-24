@@ -56,12 +56,19 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 env = ["GITHUB_TOKEN"]
 enabled = false
 
-# Runtime hooks run local commands at lifecycle points. They are plugin-agnostic:
-# Ocean writes JSON to stdin and any adapter can consume it:
-#   {"hook_event_name":"Stop","cwd":"...","session_id":"...","stop_hook_active":false,"metadata":{}}
-# Empty stdout means continue. To block/notify, print:
+# Hooks run a program when something happens in a turn. docs/HOOKS.md has the
+# events, the settings and the JSON that a program gets on stdin.
+# `ocean hooks add tell-me` writes entries like these for a desktop alert.
+[[hooks.TurnEnd]]
+name = "my-log"
+command = "~/bin/log-turn"
+match = ["failed", "interrupted"]
+kinds = ["chat", "foreman"]
+min_secs = 60
+
+# A `Stop` hook can let the turn go on. It prints
 #   {"decision":"block","reason":"..."}
-# Hooks fail open: timeouts/errors are logged and the turn still completes.
+# and nothing to let the turn end. Errors and timeouts also let it end.
 [[hooks.Stop]]
 command = "/path/to/any/plugin-or-local-adapter"
 timeout_secs = 15

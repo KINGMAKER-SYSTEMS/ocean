@@ -1440,7 +1440,7 @@ pub fn list(
 /// Count user messages carrying real operator text: non-empty after the surface
 /// flag and injected turn-prep are peeled off, and not agent-injected context.
 /// Feeds the legacy-record rule of `ocean_core::is_interactive_session`.
-fn count_real_user_messages(messages: &[Message]) -> usize {
+pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
     const NOISE: [&str; 6] = [
         "<environment_context",
         "<user_instructions",

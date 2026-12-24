@@ -60,11 +60,13 @@ pub mod agentdir;
 mod durable;
 mod memory_tools;
 pub mod settings_file;
+mod turn_hooks;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
 pub use ocean_memory::RoomMemoryAdmission;
+pub use turn_hooks::TurnNotices;
 mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
@@ -534,6 +536,9 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
+    /// The turn that ended under this lease. Fields are dropped in this order,
+    /// so its hooks run after the lane is free.
+    ended: std::sync::Mutex<Option<turn_hooks::Ended>>,
 }
 
 #[derive(Debug)]
@@ -590,6 +595,7 @@ impl SessionOperationLease {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            ended: Default::default(),
         }
     }
 
@@ -2906,8 +2912,11 @@ impl AgentRuntime {
             // admitting it still finds the decision on the next boot. Room
             // work cards and already-spent continuations are not owed one.
             session.pending_continuation = Self::pending_continuation_for(&session);
-            if let Err(error) = session::save(&self.config_dir, &session) {
-                errors.push(error.context(format!("recovering session {}", session.id)));
+            match session::save(&self.config_dir, &session) {
+                Ok(_) => drop(self.turn_hooks().ended(&session)),
+                Err(error) => {
+                    errors.push(error.context(format!("recovering session {}", session.id)))
+                }
             }
         }
         errors
@@ -3062,6 +3071,7 @@ impl AgentRuntime {
         });
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
+        *lease.ended.lock().unwrap() = self.turn_hooks().ended(&session);
         Ok(())
     }
 
@@ -4001,6 +4011,7 @@ impl AgentRuntime {
             requested_provider: _,
             reroute_reason: _,
             steering,
+            notices,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -4348,7 +4359,7 @@ impl AgentRuntime {
         let mut native_usage = None;
         let base_model_rounds = session.model_rounds;
         let mut completed_model_rounds: u32 = 0;
-        while let Some(ev) = rx.recv().await {
+        while let Some(ev) = turn_hooks::next_event(notices.as_ref(), &mut rx).await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
             }
@@ -5086,6 +5097,9 @@ pub struct PromptControl {
     /// failover retry delivers what the failed attempt never could. `None`
     /// for every turn that cannot be steered (rooms, subagents, direct calls).
     pub steering: Option<Arc<ocean_runtime::SteeringInbox>>,
+    /// Tells the `Notification` hooks when this turn needs a person. `None` for
+    /// direct callers.
+    notices: Option<TurnNotices>,
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -5400,7 +5414,14 @@ impl PromptControl {
             requested_provider: None,
             reroute_reason: None,
             steering: None,
+            notices: None,
         }
+    }
+
+    /// Tell the `Notification` hooks what this turn waits for.
+    pub fn with_notices(mut self, notices: Option<TurnNotices>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Let the operator steer this turn through `inbox` (see
@@ -6982,6 +7003,8 @@ mod tests {
     mod context_checkpoint;
     mod session_goal;
     #[cfg(unix)]
+    mod turn_hooks;
+    #[cfg(unix)]
     mod web_search;
 
     use super::*;
@@ -8540,14 +8563,14 @@ mod tests {
         let mut settings = Settings::default();
         settings.config.hooks = ocean_hooks::HooksConfig {
             stop: vec![ocean_hooks::HookCommand {
-                command: "/bin/sh".into(),
                 args: std::iter::once(&script)
                     .chain(args)
                     .map(|path| path.display().to_string())
                     .collect(),
                 timeout_secs: 10,
-                enabled: true,
+                ..ocean_hooks::HookCommand::new("/bin/sh")
             }],
+            ..Default::default()
         };
         Arc::new(settings)
     }

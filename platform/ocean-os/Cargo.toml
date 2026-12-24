@@ -131,6 +131,7 @@ ocean-store = { path = "crates/ocean-store" }
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }
 ocean-extension = { path = "crates/ocean-extension" }
 ocean-plugin = { path = "crates/ocean-plugin" }
+ocean-cli = { path = "crates/ocean-cli" }
 ocean-hooks = { path = "crates/ocean-hooks" }
 regex = "1"
 ocean-context = { path = "crates/ocean-context" }

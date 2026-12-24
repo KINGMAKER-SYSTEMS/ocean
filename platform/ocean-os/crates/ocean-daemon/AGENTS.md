@@ -308,8 +308,8 @@ target.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code
-  takes the values from `runtime.settings()`. Only project grants and approvals
-  are read again for each turn. `/health` lists what is
+  takes the values from `runtime.settings()`. Only project grants and approvals,
+  and the `TurnEnd` and `Notification` hooks, are read again. `/health` lists what is
   not in effect as `settings_problems`. Verify with
   `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the

@@ -34,6 +34,16 @@ transcripts by session id.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before anything is saved.
+- `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
+  task of their own. A turn's ending is noted where it is saved
+  (`record_turn_completed_with_lease`) and told when the session operation lease
+  is dropped, so every route tells it once and after the lane is free;
+  `interrupt_unfinished_turns` tells the turns that a restart cut off. These
+  hooks come from the file as it is at that moment. The daemon gives each turn
+  one `TurnNotices`, which its permission policy and the turn's event loop share.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
+  `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
+  [Hooks](../../docs/HOOKS.md).
 - `src/settings_file.rs` changes one named entry and keeps the owner's comments.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`

@@ -290,6 +290,8 @@ impl<'d> Reader<'d> {
         DaemonConfig {
             hooks: HooksConfig {
                 stop: self.hooks(HookEvent::Stop),
+                turn_end: self.hooks(HookEvent::TurnEnd),
+                notification: self.hooks(HookEvent::Notification),
             },
             voice: self.voice(),
             roles: self.map("roles"),
@@ -312,12 +314,17 @@ impl<'d> Reader<'d> {
 
     fn hooks(&mut self, event: HookEvent) -> Vec<HookCommand> {
         let section = format!("hooks.{}", event.as_str());
+        for entry in entries(self.find(&section)) {
+            if let Some(entry) = entry.as_table_like() {
+                self.check_table(&section, entry, &HookCommand::SETTINGS);
+            }
+        }
         self.list(&section, |entry, hook: &HookCommand| {
             ensure!(
                 !has_rule("", entry),
                 "this Ocean cannot enforce `{ON_FAILURE}`"
             );
-            hook.validate()
+            hook.validate(event)
         })
     }
 
@@ -356,15 +363,20 @@ impl<'d> Reader<'d> {
     /// Whether a table has only the settings that exist.
     fn check_names(&mut self, section: &str, known: &[&str]) -> bool {
         let before = self.problems.len();
-        let table = self.table_like(section);
-        for (key, item) in table.into_iter().flat_map(|table| table.iter()) {
+        if let Some(table) = self.table_like(section) {
+            self.check_table(section, table, known);
+        }
+        self.problems.len() == before
+    }
+
+    fn check_table(&mut self, section: &str, table: &dyn TableLike, known: &[&str]) {
+        for (key, item) in table.iter() {
             if !known.contains(&key) {
                 let known = known.join("`, `");
                 let reason = format!("unknown setting, expected one of `{known}`");
                 self.problem(section, key, item, None, reason);
             }
         }
-        self.problems.len() == before
     }
 
     /// One table, or nothing when it is absent or broken.
@@ -627,6 +639,48 @@ protect = ["/srv/data"]
     }
 
     #[test]
+    fn hooks_that_are_told_about_a_turn_are_read_with_their_filters() {
+        let settings = parsed(
+            r#"
+[[hooks.TurnEnd]]
+name = "tell-me"
+command = "~/bin/tell"
+match = ["failed", "completed"]
+kinds = ["chat", "foreman"]
+min_secs = 60
+env = ["TOKEN"]
+
+[[hooks.Notification]]
+command = "tell"
+match = ["silent"]
+"#,
+        );
+        assert_eq!(settings.problems, []);
+        let end = &settings.config.hooks.turn_end[0];
+        assert_eq!(end.name.as_deref(), Some("tell-me"));
+        assert_eq!(end.matches, ["failed", "completed"]);
+        assert_eq!(end.kinds.len(), 2);
+        assert_eq!((end.min_secs, end.timeout_secs), (60, 60));
+        assert_eq!(end.env, ["TOKEN"]);
+        assert_eq!(settings.config.hooks.notification[0].matches, ["silent"]);
+    }
+
+    #[test]
+    fn a_misspelled_hook_setting_is_shown_and_the_hook_still_runs() {
+        let settings = parsed("[[hooks.TurnEnd]]\ncommand = \"tell\"\nmin_sec = 60\n");
+        assert_eq!(settings.config.hooks.turn_end.len(), 1);
+        let [problem] = &settings.problems[..] else {
+            panic!("{:?}", settings.problems);
+        };
+        assert_eq!(
+            (problem.section.as_str(), problem.line),
+            ("hooks.TurnEnd", Some(3))
+        );
+        assert!(problem.reason.contains("`min_secs`"), "{}", problem.reason);
+        assert!(!problem.refuses_turns);
+    }
+
+    #[test]
     fn a_missing_file_gives_every_section_its_default() {
         let folders = Folders::new();
         let settings = folders.start();
@@ -654,6 +708,15 @@ protect = ["/srv/data"]
             ("[web_search]\nproviders = 1", "web_search"),
             ("[[hooks.Stop]]\ncommand = \" \"", "hooks.Stop"),
             ("[[hooks.Stopp]]\ncommand = \"x\"", "hooks"),
+            ("[[hooks.Stop]]\ncommand = \"./x\"", "hooks.Stop"),
+            (
+                "[[hooks.TurnEnd]]\ncommand = \"x\"\nkinds = [\"chats\"]",
+                "hooks.TurnEnd",
+            ),
+            (
+                "[[hooks.Notification]]\ncommand = \"x\"\nmatch = [\"failed\"]",
+                "hooks.Notification",
+            ),
             ("[[mcp.server]]\nname = \"a__b\"", "mcp.server"),
             ("[[project_mcp]]\nroot = 1", "project_mcp"),
             (

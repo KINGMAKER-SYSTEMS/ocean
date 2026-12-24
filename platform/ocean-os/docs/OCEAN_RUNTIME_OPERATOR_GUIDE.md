@@ -327,6 +327,9 @@ everything is in effect.
   misspelled event, and for a file that is not TOML and has an `on_failure` that
   the last good copy does not have. Correct the file and restart the daemon.
 
+`TurnEnd` and `Notification` hooks are read again each time they are needed, so
+a change to them counts without a restart. [Hooks](HOOKS.md) describes them.
+
 ### Browser backend
 
 Browser tools need a build with the `legacy-chromium` feature (other builds answer `browser_host_unavailable`). With no `[browser]` table nothing changes: all sessions share one visible Chrome on `<config_dir>/chrome-profile`. `[browser]` in `<config_dir>/ocean.toml` picks something else:

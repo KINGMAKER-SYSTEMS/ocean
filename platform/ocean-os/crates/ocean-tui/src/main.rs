@@ -7,9 +7,9 @@ mod splash;
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
-/// Ocean's terminal workbench.
+/// Without a command, Ocean's terminal workbench opens.
 #[derive(Debug, Parser)]
-#[command(name = "ocean-tui", about = "Ocean terminal workbench")]
+#[command(name = "ocean", about = "Ocean terminal workbench")]
 struct Cli {
     #[arg(
         long,
@@ -31,6 +31,9 @@ struct Cli {
     /// Resume the most recently updated interactive TUI session.
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     continue_session: bool,
+
+    #[command(subcommand)]
+    command: Option<ocean_cli::Command>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -39,6 +42,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    if let Some(command) = cli.command {
+        return ocean_cli::run(command);
+    }
     let root = resolve_project_root(cli.project.as_deref());
     shell::run(
         &cli.url,
@@ -139,6 +145,15 @@ mod tests {
         assert!(version_requested(
             [std::ffi::OsString::from("--version")].into_iter()
         ));
+    }
+
+    #[test]
+    fn a_known_command_runs_instead_of_the_terminal() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(command(&["ocean"]).is_none());
+        assert!(command(&["ocean", "--project", "/work", "-c"]).is_none());
+        assert!(command(&["ocean", "hooks", "add", "tell-me"]).is_some());
+        assert!(command(&["ocean", "notify"]).is_some());
     }
 
     #[test]

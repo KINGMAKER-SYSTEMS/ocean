@@ -768,6 +768,8 @@ struct DaemonPermissionPolicy {
     /// cards): called with the request when a waiter is registered and with
     /// `None` once it is decided or cancelled. Never decides anything.
     wait_hook: Option<PermissionWaitHook>,
+    /// Tells the `Notification` hooks that this turn waits.
+    notices: Option<ocean_agent::TurnNotices>,
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
@@ -3412,6 +3414,7 @@ fn build_prompt_control_inner(
     lifecycle: Option<LifecyclePermissionContext>,
     wait_hook: Option<PermissionWaitHook>,
 ) -> PromptControl {
+    let notices = session_id.map(|id| state.runtime.turn_notices(id));
     let control: Arc<dyn PermissionPolicy> = Arc::new(DaemonPermissionPolicy {
         mode,
         request_id,
@@ -3424,9 +3427,12 @@ fn build_prompt_control_inner(
         decision_token,
         lifecycle,
         wait_hook,
+        notices: notices.clone(),
     });
 
-    PromptControl::new(control).with_cancel(cancel)
+    PromptControl::new(control)
+        .with_cancel(cancel)
+        .with_notices(notices)
 }
 
 #[async_trait]
@@ -3552,6 +3558,7 @@ impl DaemonPermissionPolicy {
         if let Some(hook) = &self.wait_hook {
             hook(Some((permission_id, tool_name, args)));
         }
+        let _asking = self.notices.as_ref().map(|turn| turn.ask_permission());
 
         let cancelled = || {
             (
@@ -17804,6 +17811,7 @@ mod tests {
             decision_token,
             lifecycle: None,
             wait_hook: None,
+            notices: None,
         }
     }
 
