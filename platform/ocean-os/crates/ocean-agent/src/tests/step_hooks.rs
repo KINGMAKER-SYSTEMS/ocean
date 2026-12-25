@@ -373,6 +373,17 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
 }
 
 #[tokio::test]
+async fn the_chat_keeps_a_line_that_comes_after_its_last_message() {
+    let settings = "[[hooks.Stop]]\ncommand = 'false'\n";
+    let fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
+    let response = fixture.prompt("go", None).await;
+    let shown = fixture.shown(response.session_id);
+    let (role, line) = shown.last().unwrap();
+    assert_eq!(role, "notice");
+    assert!(line.starts_with("Hook `Stop#1` for Stop failed"), "{line}");
+}
+
+#[tokio::test]
 async fn a_chat_ends_when_nobody_uses_it_and_starts_again() {
     let mut fixture = Fixture::new("", vec![vec![Content::text("Done.")]]);
     let events = ["SessionStart", "SessionEnd"];
