@@ -513,8 +513,12 @@ outlines without a browser or canvas.
   lost too, then `cancelled` is about our own stop and the app takes it for somebody
   else's. The person reads that the message was stopped. The other way round, work that
   somebody has stopped would start again.
-- When a turn of the open chat has ended, `streaming` ends before the chat is loaded, not
-  because of it: the load can fail, and then nothing else would let the next message go.
+- When Ocean says that the turn of a message has ended, `streaming` stays true until the
+  chat is loaded. Its end is the sign to read the last reply aloud and to send the "Turn
+  complete" notice, so the reply must be in the transcript first. A load can also fail or
+  hang, and then nothing else would let the next message go: `Daemon::show_loaded` ends
+  the waiting then, after 30 s at the latest. If there is no reply after the last message,
+  nothing is read and there is no notice.
 - An unanswered message is part of the chat: a loaded snapshot keeps its row, and what
   is sent next waits behind it. "Sending…" and Stop are there exactly while a worker runs
   and the wish is `Send`; otherwise "Not sent yet." with "Try again" and "Remove".

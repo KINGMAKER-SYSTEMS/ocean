@@ -2276,22 +2276,22 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 });
             }
         }
-        // Falling edge = a turn just completed.
+        // Falling edge = a turn just completed, or a message has got no reply.
         if was && !now {
-            // Native OS notification when a turn finishes off-focus, so the
-            // user is pulled back to the answer (OS-presence slice). Same
-            // falling edge the TTS speak guards; independent of `muted`.
-            if !window_focused() {
-                let title = "Ocean".to_string();
-                wasm_bindgen_futures::spawn_local(async move {
-                    crate::host::notify(&title, "Turn complete").await;
-                });
-            }
             turns.with_untracked(|turns| {
-                let last = turns.iter().rev().find(|t| t.role == Role::Assistant);
-                if let Some(turn) = last {
-                    narrate(turn, true);
+                let Some(reply) = narrator::last_reply(turns) else {
+                    return;
+                };
+                // Native OS notification when a turn finishes off-focus, so the
+                // user is pulled back to the answer (OS-presence slice). Same
+                // falling edge the TTS speak guards; independent of `muted`.
+                if !window_focused() {
+                    let title = "Ocean".to_string();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        crate::host::notify(&title, "Turn complete").await;
+                    });
                 }
+                narrate(reply, true);
             });
         }
     });

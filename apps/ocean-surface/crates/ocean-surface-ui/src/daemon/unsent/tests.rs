@@ -6,11 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use super::super::is_session_id;
+use leptos::reactive::effect::ImmediateEffect;
+
+use super::super::{is_session_id, SnapshotSettle};
 use super::*;
-use crate::model::Turn as Row;
+use crate::model::{Block, Turn as Row};
+use crate::voice::narrator::last_reply;
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -26,6 +30,8 @@ thread_local! {
     static IDS: Cell<u32> = const { Cell::new(0) };
     /// How often a message was saved.
     static SAVES: Cell<u32> = const { Cell::new(0) };
+    /// How often the time for all loads was over.
+    static TIMES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The storage of a tab, for a test without a browser.
@@ -138,6 +144,19 @@ pub(super) fn wire(daemon: &Daemon) -> Net {
     Net(daemon.clone())
 }
 
+/// Load a chat with the real code.
+async fn read_chat(daemon: &Daemon, chat: &str, generation: u64) -> Result<(), String> {
+    let read = || async {
+        let answer = call(What::Load(chat.into()), || false).await;
+        let (_, detail) = answer.ok_or("no answer")?;
+        let detail = serde_json::from_value(detail).unwrap();
+        Ok((detail, SnapshotSettle::Fresh(Vec::new())))
+    };
+    let quiet = || std::future::ready(());
+    let load = daemon.recover_session_projection_with(chat, generation, read, quiet);
+    load.await
+}
+
 impl Wire for Net {
     async fn starts_once(&self) -> Option<bool> {
         let (_, health) = call(What::Health, || false).await?;
@@ -165,23 +184,20 @@ impl Wire for Net {
 
     fn load(&self, chat: String, words: Option<&'static str>) {
         let daemon = self.0.clone();
+        let generation = daemon.sse_generation.get_untracked();
+        let times = TIMES.get();
+        let limit = poll_fn(move |_| {
+            if TIMES.get() == times {
+                return Poll::Pending;
+            }
+            step();
+            Poll::Ready(())
+        });
         spawn(async move {
-            let loaded = call(What::Load(chat.clone()), || false).await;
-            if !daemon.shows(&chat) {
-                return;
-            }
-            if let Some((_, detail)) = loaded {
-                let ids = |name: &str| serde_json::from_value::<Vec<String>>(detail[name].clone());
-                let active = ids("active").unwrap();
-                daemon.hears_of(&active, true);
-                daemon.hears_of(&ids("finished").unwrap(), false);
-                let sends = daemon.outbox.is_sending(&chat);
-                daemon.streaming.set(!active.is_empty() || sends);
-                daemon.status.set("session loaded".into());
-            }
-            if let Some(words) = words {
-                daemon.status.set(words.into());
-            }
+            let load = read_chat(&daemon, &chat, generation);
+            daemon
+                .show_loaded(&chat, generation, words, load, limit)
+                .await;
         });
     }
 }
@@ -277,7 +293,18 @@ impl Ocean {
             .keys()
             .filter(known)
             .partition(|id| self.turns[*id].state == "running");
-        json!({ "active": active, "finished": finished })
+        let mut transcript = Vec::new();
+        for turn in self.turns.values().filter(|turn| turn.chat == chat) {
+            transcript.push(json!({ "role": "user", "text": turn.words }));
+            if turn.state == "completed" {
+                transcript.push(json!({ "role": "assistant", "text": reply_to(&turn.words) }));
+            }
+        }
+        json!({
+            "id": chat, "title": "Chat", "model": "", "transcript": transcript,
+            "state": if active.is_empty() { "stored" } else { "running" },
+            "active_requests": active, "finished_requests": finished,
+        })
     }
 
     /// The states of all turns with these words.
@@ -285,6 +312,10 @@ impl Ocean {
         let turns = self.turns.values().filter(|turn| turn.words == words);
         turns.map(|turn| turn.state).collect()
     }
+}
+
+fn reply_to(words: &str) -> String {
+    format!("Done: {words}")
 }
 
 fn turn_answer(id: &str, fields: Value) -> Value {
@@ -324,8 +355,11 @@ struct World {
     daemon: Daemon,
     ocean: Ocean,
     messages: BTreeMap<String, Message>,
-    /// The lines of the status that it has seen.
-    shown: Vec<String>,
+    /// Every line that the status has had.
+    shown: Arc<Mutex<Vec<String>>>,
+    /// How many of them `look` has seen.
+    seen: usize,
+    screen: ImmediateEffect,
 }
 
 const WORDS: &str = "ship it";
@@ -335,8 +369,11 @@ impl World {
         TAB.with_borrow_mut(BTreeMap::clear);
         CALLS.with_borrow_mut(Vec::clear);
         TASKS.with_borrow_mut(Vec::clear);
+        let daemon = page("s1");
+        let shown = Arc::default();
         Self {
-            daemon: page("s1"),
+            screen: screen(&daemon, &shown),
+            daemon,
             ocean: Ocean {
                 knows_ids: true,
                 turns: BTreeMap::new(),
@@ -344,7 +381,8 @@ impl World {
                 busy: BTreeSet::new(),
             },
             messages: BTreeMap::new(),
-            shown: Vec::new(),
+            shown,
+            seen: 0,
         }
     }
 
@@ -407,6 +445,8 @@ impl World {
     fn stop(&mut self) {
         if self.sends() == Some(true) {
             self.says(Last::Stop);
+            // Another turn that runs here gets a cancel of its own, from the browser.
+            self.daemon.active_turn_id.set(None);
             self.daemon.halt();
             assert!(!self.daemon.streaming.get_untracked());
         }
@@ -442,6 +482,7 @@ impl World {
         CALLS.with_borrow_mut(Vec::clear);
         TASKS.with_borrow_mut(Vec::clear);
         self.daemon = page(&self.open());
+        self.screen = screen(&self.daemon, &self.shown);
         for message in self.messages.values_mut() {
             if message.last == Last::Send {
                 message.last = Last::Hold;
@@ -452,6 +493,16 @@ impl World {
 
     fn come_back(&mut self) {
         self.daemon.connection_is_back();
+        self.run();
+    }
+
+    /// The stream of the open chat opens again, and loads the chat before that.
+    fn stream_loads(&mut self) {
+        let (daemon, chat) = (self.daemon.clone(), self.open());
+        spawn(async move {
+            let generation = daemon.sse_generation.get_untracked();
+            let _ = read_chat(&daemon, &chat, generation).await;
+        });
         self.run();
     }
 
@@ -545,6 +596,12 @@ impl World {
         self.run();
     }
 
+    /// Every load that has begun has had its time.
+    fn time_is_over(&mut self) {
+        TIMES.set(TIMES.get() + 1);
+        self.run();
+    }
+
     /// Lose every call until the message rests.
     fn lose_all(&mut self) {
         while let Some(name) = self.waits_for().first().copied() {
@@ -597,7 +654,11 @@ impl World {
         });
         let queued = self.daemon.queued_prompts.get_untracked();
         self.daemon.queued_prompts.set(Vec::new());
-        let failed = self.status().starts_with("turn failed");
+        let failed = {
+            let shown = self.shown.lock().unwrap();
+            let new = &shown[std::mem::replace(&mut self.seen, shown.len())..];
+            new.iter().any(|line| line.starts_with("turn failed"))
+        };
         let ocean = &self.ocean;
         let there = |words: &str| {
             let mut turns = ocean.turns.values().filter(|turn| turn.words == words);
@@ -618,10 +679,6 @@ impl World {
                 Last::Arrived
             };
         }
-        self.shown.push(self.status());
-        if failed {
-            self.daemon.status.set(String::new());
-        }
     }
 
     /// Everything is well again. Look at what the person has in the end.
@@ -636,6 +693,7 @@ impl World {
                 calls += 1;
                 assert!(calls < 100, "it never ends: {:?}", self.waits_for());
             }
+            self.time_is_over();
         }
         assert!(TASKS.with_borrow(Vec::is_empty));
         for (words, message) in &self.messages {
@@ -678,8 +736,15 @@ impl World {
     }
 
     fn has_shown(&self, words: &str) -> bool {
-        self.shown.iter().any(|line| line.contains(words))
+        let shown = self.shown.lock().unwrap();
+        shown.iter().any(|line| line.contains(words))
     }
+}
+
+/// Writes down every line of the status.
+fn screen(daemon: &Daemon, shown: &Arc<Mutex<Vec<String>>>) -> ImmediateEffect {
+    let (status, shown) = (daemon.status, Arc::clone(shown));
+    ImmediateEffect::new_isomorphic(move || shown.lock().unwrap().push(status.get()))
 }
 
 /// The app after its page was loaded, with this chat open.
@@ -852,24 +917,26 @@ fn what_somebody_stops_elsewhere_stays_stopped() {
     }
 }
 
+/// The answer to the message was lost, and the next try hears what became of it.
+fn repeated(state: &'static str) -> World {
+    let mut world = World::sending();
+    world.answer("health");
+    world.reach("post");
+    world.lose("post");
+    let id = world.ocean.turns.keys().next().unwrap().clone();
+    if state == "cancelled" {
+        world.stop_elsewhere(&id);
+    }
+    world.ocean.turns.get_mut(&id).unwrap().state = state;
+    world.answer("pause");
+    world.answer("health");
+    world.answer("post");
+    world
+}
+
 /// The chat could not be loaded after the last answer to a message.
 #[test]
 fn the_app_waits_for_no_turn_that_has_ended() {
-    let repeat = |state: &'static str| {
-        let mut world = World::sending();
-        world.answer("health");
-        world.reach("post");
-        world.lose("post");
-        let id = world.ocean.turns.keys().next().unwrap().clone();
-        if state == "cancelled" {
-            world.stop_elsewhere(&id);
-        }
-        world.ocean.turns.get_mut(&id).unwrap().state = state;
-        world.answer("pause");
-        world.answer("health");
-        world.answer("post");
-        (world, id)
-    };
     let ended_before_the_cancel = || {
         let mut world = World::sending();
         world.answer("health");
@@ -892,24 +959,88 @@ fn the_app_waits_for_no_turn_that_has_ended() {
         world
     };
     let cases: [(&str, &dyn Fn() -> World); 5] = [
-        ("stopped elsewhere", &|| repeat("cancelled").0),
-        ("completed", &|| repeat("completed").0),
-        ("failed", &|| repeat("failed").0),
+        ("stopped elsewhere", &|| repeated("cancelled")),
+        ("completed", &|| repeated("completed")),
+        ("failed", &|| repeated("failed")),
         ("ended before the cancel", &ended_before_the_cancel),
         ("lost pictures", &lost_pictures),
     ];
+    let overtaken = "the stream loads the chat instead, and that is lost";
     for (case, world) in cases {
-        let mut world = world();
-        world.lose("load");
-        assert_eq!(world.unsent(), None, "{case}");
-        assert!(!world.daemon.streaming.get_untracked(), "{case}");
+        for load in ["lost", "no answer", overtaken] {
+            let mut world = world();
+            assert!(world.daemon.streaming.get_untracked(), "{case}");
+            match load {
+                "lost" => world.lose("load"),
+                "no answer" => world.time_is_over(),
+                _ => {
+                    world.stream_loads();
+                    world.answer("load");
+                    world.lose("load");
+                    world.time_is_over();
+                }
+            }
+            assert_eq!(world.unsent(), None, "{case}, {load}");
+            assert!(!world.daemon.streaming.get_untracked(), "{case}, {load}");
+        }
     }
 
     // One that runs can be stopped, and its end is seen.
-    let (mut world, id) = repeat("running");
+    let mut world = repeated("running");
     world.lose("load");
     assert!(world.daemon.streaming.get_untracked());
-    assert_eq!(world.daemon.active_turn_id.get_untracked(), Some(id));
+    let id = world.ocean.turns.keys().next().cloned();
+    assert_eq!(world.daemon.active_turn_id.get_untracked(), id);
+}
+
+/// When the waiting ends, the app reads the last reply aloud.
+#[test]
+fn the_waiting_ends_with_the_reply_and_not_before() {
+    let heard_by = |world: &World| {
+        let (streaming, turns) = (world.daemon.streaming, world.daemon.turns);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hears = Arc::clone(&heard);
+        let reader = ImmediateEffect::new_isomorphic(move || {
+            if !streaming.get() {
+                let reply = turns.with_untracked(|turns| {
+                    let blocks = last_reply(turns)?.blocks.first().cloned();
+                    blocks.and_then(|block| match block {
+                        Block::Text(text) => Some(text),
+                        _ => None,
+                    })
+                });
+                hears.lock().unwrap().push(reply);
+            }
+        });
+        (heard, reader)
+    };
+    for (overtaken, loads) in [(false, true), (true, true), (false, false)] {
+        let mut world = repeated("completed");
+        let old = [Row::user("before"), Row::assistant("old".into())];
+        world
+            .daemon
+            .turns
+            .update(|turns| drop(turns.splice(0..0, old)));
+        let (heard, _reader) = heard_by(&world);
+        if overtaken {
+            world.stream_loads();
+            world.answer("load");
+            assert!(heard.lock().unwrap().is_empty());
+        }
+        if loads {
+            world.answer("load");
+        } else {
+            world.lose("load");
+        }
+        let reply = loads.then(|| reply_to(WORDS));
+        assert_eq!(*heard.lock().unwrap(), [reply]);
+
+        // The time for the load does not end the waiting for the next message.
+        world.send("and that", &[]);
+        world.answer("post");
+        world.time_is_over();
+        assert!(world.daemon.streaming.get_untracked());
+    }
 }
 
 #[test]
@@ -1143,8 +1274,7 @@ fn something(world: &mut World, random: &mut Random, log: &mut String) {
             world.reload();
         }
         7 => {
-            // As the stream does when it opens again.
-            wire(&world.daemon).load(open, None);
+            world.stream_loads();
             world.come_back();
         }
         8 => {
@@ -1166,6 +1296,7 @@ fn something(world: &mut World, random: &mut Random, log: &mut String) {
                 _ => {}
             }
         }
+        11 if random.below(2) == 0 => world.time_is_over(),
         11 => {
             if !world.ocean.busy.remove(&open) {
                 world.ocean.busy.insert(open);

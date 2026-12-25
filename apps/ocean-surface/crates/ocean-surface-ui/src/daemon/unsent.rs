@@ -11,6 +11,7 @@
 //! does meanwhile changes the message, and the worker looks at it again after
 //! everything that it has waited for.
 
+use std::future::Future;
 use std::pin::pin;
 
 use futures_util::future::{select, Either};
@@ -23,12 +24,15 @@ use serde_json::{json, Value};
 use super::{
     clear_persisted_session, surface_turn_failure, take_echoed_user_turn,
     AgentSessionCreateResponse, AgentTurnResponse, Daemon, DecisionGrant, RequestCancelResponse,
-    TurnImage, SESSION_BUSY_MARKER, VOICE_CLIENT_TYPE,
+    TurnImage, SESSION_BUSY_MARKER, SESSION_PROJECTION_RETIRED, VOICE_CLIENT_TYPE,
 };
 use crate::device::{in_time, within, ANSWER_TIMEOUT_MS};
 
 /// The pauses before a message goes again by itself.
 const PAUSES_MS: [u32; 4] = [1_000, 2_000, 4_000, 8_000];
+
+/// How long the app waits for a chat to load before it takes the next message.
+const LOAD_LIMIT_MS: u32 = 30_000;
 
 /// Before the id of the message, in the storage of this tab.
 const SAVED: &str = "ocean.unsent.";
@@ -375,7 +379,7 @@ pub(super) trait Wire {
     async fn cancel(&self, id: &str) -> Option<Cancelled>;
     /// Until the time is over or somebody comes back.
     async fn pause(&self, ms: u32);
-    /// Load a chat if it is open, and say these words afterwards.
+    /// Load the open chat with [`Daemon::show_loaded`].
     fn load(&self, chat: String, words: Option<&'static str>);
 }
 
@@ -413,12 +417,11 @@ impl Wire for Daemon {
         let daemon = self.clone();
         let generation = self.sse_generation.get_untracked();
         spawn(async move {
-            let loaded = daemon.recover_session_projection(&chat, generation).await;
-            daemon.finish_session_projection(&chat, generation, loaded);
-            // The load has a line of its own.
-            if let Some(words) = words.filter(|_| daemon.shows(&chat)) {
-                daemon.status.set(words.into());
-            }
+            let load = daemon.recover_session_projection(&chat, generation);
+            let limit = TimeoutFuture::new(LOAD_LIMIT_MS);
+            daemon
+                .show_loaded(&chat, generation, words, load, limit)
+                .await;
         });
     }
 }
@@ -430,6 +433,8 @@ pub(super) struct Outbox {
     /// What Ocean last said about ids. None after every new connection, because
     /// another Ocean may answer now.
     starts_once: RwSignal<Option<bool>>,
+    /// Counts the messages.
+    begun: RwSignal<u32>,
 }
 
 /// What a chat says about its unanswered message.
@@ -453,6 +458,7 @@ impl Outbox {
         Self {
             messages: RwSignal::new(saved_messages()),
             starts_once: RwSignal::new(None),
+            begun: RwSignal::new(0),
         }
     }
 
@@ -483,6 +489,7 @@ impl Outbox {
     pub(super) fn begin(self, mut message: Unsent) {
         message.working = true;
         save(&message);
+        self.begun.update(|begun| *begun += 1);
         self.messages.update(|all| all.push(message));
     }
 
@@ -669,7 +676,9 @@ impl Daemon {
         });
         if answer == Cancelled::Ended {
             self.arrived(id, id, false);
-            self.show_ended(wire, chat, None);
+            if self.shows(&chat) {
+                wire.load(chat, None);
+            }
         }
         true
     }
@@ -881,17 +890,50 @@ impl Daemon {
         }
     }
 
-    /// Ocean has a message of this chat, and as far as it said the turn does not run.
-    /// Show what became of it.
-    fn show_ended(&self, wire: &impl Wire, chat: String, words: Option<&'static str>) {
-        if !self.shows(&chat) {
-            return;
+    /// Load the open chat, say these words, and see to it that the app stops waiting
+    /// for a turn that has ended. The end of the waiting is when the app reads the
+    /// reply aloud, so the reply must be there first: a load that succeeds ends the
+    /// waiting itself, together with the new transcript.
+    async fn show_loaded(
+        &self,
+        chat: &str,
+        generation: u64,
+        words: Option<&'static str>,
+        load: impl Future<Output = Result<(), String>>,
+        limit: impl Future<Output = ()>,
+    ) {
+        let begun = self.outbox.begun.get_untracked();
+        let stop_waiting = || {
+            let runs = self.active_turn_id.with_untracked(Option::is_some);
+            if !runs && self.outbox.begun.get_untracked() == begun && self.shows(chat) {
+                self.streaming.set(false);
+            }
+        };
+        let load = pin!(async {
+            let loaded = load.await;
+            self.finish_session_projection(chat, generation, loaded.clone());
+            // The load has a line of its own.
+            if let Some(words) = words.filter(|_| self.shows(chat)) {
+                self.status.set(words.into());
+            }
+            loaded
+        });
+        let limit = pin!(async {
+            limit.await;
+            stop_waiting();
+        });
+        let first = select(load, limit).await;
+        match first {
+            Either::Left((Ok(()), _)) => {}
+            // A newer load has taken over, and nobody here hears whether it succeeds.
+            Either::Left((Err(error), limit)) if error == SESSION_PROJECTION_RETIRED => {
+                limit.await;
+            }
+            Either::Left((Err(_), _)) => stop_waiting(),
+            Either::Right(((), load)) => {
+                let _ = load.await;
+            }
         }
-        // The load can fail, so it must not be what ends the waiting.
-        if self.active_turn_id.with_untracked(Option::is_none) {
-            self.streaming.set(false);
-        }
-        wire.load(chat, words);
     }
 
     /// Take in what Ocean, or somebody on the way, says to a message.
@@ -910,7 +952,9 @@ impl Daemon {
                 // about a stop before that. Later it can be somebody else's stop.
                 if unanswered && !unwanted {
                     self.outbox.take(id);
-                    self.show_ended(wire, chat, Some(WAS_STOPPED));
+                    if open {
+                        wire.load(chat, Some(WAS_STOPPED));
+                    }
                     return;
                 }
                 self.outbox.change(id, |message| {
@@ -927,11 +971,9 @@ impl Daemon {
                     self.activity_revision
                         .update(|revision| *revision = revision.wrapping_add(1));
                 }
-                if !runs {
-                    self.show_ended(wire, chat, None);
-                } else if open && turn.repeated {
+                if open && (turn.repeated || !runs) {
                     // The start and some of the reply came while nobody listened.
-                    if !unwanted {
+                    if runs && !unwanted {
                         self.active_turn_id.set(Some(turn.turn_id));
                     }
                     wire.load(chat, None);
@@ -965,7 +1007,7 @@ impl Daemon {
         if error == CONFLICT {
             if message.pictures_lost {
                 // Ocean has it with its pictures.
-                self.show_ended(wire, message.session_id, Some(IS_THERE));
+                wire.load(message.session_id, Some(IS_THERE));
                 return;
             }
             error = format!("Ocean has another message with the id of this one ({CONFLICT}).");
