@@ -3859,7 +3859,6 @@ impl AgentRuntime {
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
             local_only,
-            mutation_sink: undo.clone().map(|undo| undo as _),
             resources: skills::addresses(&self.config_dir, &req.cwd),
             jobs: jobs.clone(),
         };

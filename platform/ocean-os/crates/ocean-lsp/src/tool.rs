@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ocean_runtime::types::{AgentTool, AgentToolResult};
+use ocean_runtime::types::{AgentTool, AgentToolResult, ToolExecutionResult};
+use ocean_runtime::ToolProgress;
 use serde_json::{json, Value};
 
 use crate::client::{byte_col_from_utf16, path_from_uri, uri_for, utf16_col, LspClient};
@@ -179,7 +180,26 @@ impl AgentTool for LspTool {
         })
     }
 
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+
+    async fn execute_reporting(
+        &self,
+        _id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        self.run(args, &progress)
+            .await
+            .map(ToolExecutionResult::plain)
+    }
+}
+
+impl LspTool {
+    async fn run(&self, args: Value, progress: &ToolProgress) -> Result<AgentToolResult, String> {
         let action = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -331,7 +351,7 @@ impl AgentTool for LspTool {
                     return Ok(AgentToolResult::text(out));
                 }
                 let prepared = prepare_workspace_edit(&per_file).await?;
-                write_prepared_edits(&prepared).await?;
+                write_prepared_edits(&prepared, progress).await?;
                 let mut out = format!("renamed → {new_name}\n");
                 for (file, _) in &prepared {
                     // The server's view of the file is now stale; re-sync once
@@ -443,10 +463,15 @@ async fn prepare_workspace_edit(
 
 /// I/O failures can still interrupt the commit; identify completed writes and
 /// the failed path (whose contents may have been partially written).
-async fn write_prepared_edits(prepared: &[(PathBuf, String)]) -> Result<(), String> {
+async fn write_prepared_edits(
+    prepared: &[(PathBuf, String)],
+    progress: &ToolProgress,
+) -> Result<(), String> {
     let mut written = Vec::new();
     for (path, text) in prepared {
-        tokio::fs::write(path, text).await.map_err(|e| {
+        let saved = tokio::fs::write(path, text).await;
+        progress.wrote(path);
+        saved.map_err(|e| {
             format!(
                 "write {}: {e}; failed file may be partially written; already written files: {}",
                 path.display(),
@@ -629,6 +654,7 @@ fn render_symbols(result: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_runtime::round_listener::RoundListener;
 
     #[test]
     fn render_locations_handles_all_shapes() {
@@ -864,7 +890,9 @@ mod tests {
         let per_file = collect_workspace_edit(&changes).unwrap();
         assert_eq!(per_file[0].0, file);
         let prepared = prepare_workspace_edit(&per_file).await.unwrap();
-        write_prepared_edits(&prepared).await.unwrap();
+        write_prepared_edits(&prepared, &ToolProgress::default())
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "fn bar() {}\nbar();\n"
@@ -897,7 +925,9 @@ mod tests {
             let prepared = prepare_workspace_edit(&per_file).await.unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc");
             assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
-            write_prepared_edits(&prepared).await.unwrap();
+            write_prepared_edits(&prepared, &ToolProgress::default())
+                .await
+                .unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
             assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
             assert_eq!(prepared.len(), 2);
@@ -977,7 +1007,9 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
-        write_prepared_edits(&prepared).await.unwrap();
+        write_prepared_edits(&prepared, &ToolProgress::default())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "longer_name();\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "renamed\n");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1002,7 +1034,18 @@ mod tests {
         // Deterministically force a commit failure even when running as root.
         std::fs::remove_file(&second).unwrap();
         std::fs::create_dir(&second).unwrap();
-        let err = write_prepared_edits(&prepared).await.unwrap_err();
+        #[derive(Default)]
+        struct Written(Mutex<Vec<PathBuf>>);
+        impl RoundListener for Written {
+            fn wrote(&self, path: &Path) {
+                self.0.lock().unwrap().push(path.to_owned());
+            }
+        }
+        let written = Arc::new(Written::default());
+        let progress = ToolProgress::heard_by(vec![written.clone()]);
+        let err = write_prepared_edits(&prepared, &progress)
+            .await
+            .unwrap_err();
         assert!(
             err.contains(&format!("write {}:", second.display())),
             "{err}"
@@ -1013,8 +1056,12 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "bar");
         assert_eq!(std::fs::read_to_string(&third).unwrap(), "foo");
+        // A part of the second file may be written.
+        assert_eq!(*written.0.lock().unwrap(), [first, second]);
         // Failure on the very first write explicitly reports no completed files.
-        let err = write_prepared_edits(&prepared[1..]).await.unwrap_err();
+        let err = write_prepared_edits(&prepared[1..], &progress)
+            .await
+            .unwrap_err();
         assert!(err.ends_with("already written files: (none)"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

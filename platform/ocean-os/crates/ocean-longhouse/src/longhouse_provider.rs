@@ -355,7 +355,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }

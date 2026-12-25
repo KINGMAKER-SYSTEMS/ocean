@@ -49,7 +49,6 @@ async fn hashline_read_then_edit_roundtrip() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -127,7 +126,6 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -216,7 +214,6 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -299,7 +296,6 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -688,12 +684,8 @@ async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A mutation sink sees exactly the files a `hashline_edit` committed — also
-/// when a later write of the same patch fails. `execute` can then only return
-/// a plain error string, which the agent loop turns into an outcome with no
-/// side effects, so the tool itself must report the writes that did land or
-/// their deferred diagnostics and generation fences would go stale. The failing
-/// file itself is never reported.
+/// A listener hears of each file that a `hashline_edit` wrote or began to write, also
+/// when the call fails.
 ///
 /// The failure must be injected at the commit boundary, after preflight.
 /// Preflight canonicalizes and reads every section before any write, so a
@@ -702,27 +694,20 @@ async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
 /// regular file keeps every preflight read intact and refuses only its write.
 #[tokio::test]
 async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
-    use async_trait::async_trait;
     use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::round_listener::RoundListener;
     use ocean_runtime::tools::hashline_edit::HashlineEditTool;
-    use ocean_runtime::types::{AgentTool, MutationSink, ToolSideEffect};
+    use ocean_runtime::types::AgentTool;
+    use ocean_runtime::ToolProgress;
+    use std::path::Path;
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Recording {
-        seen: Mutex<Vec<PathBuf>>,
-    }
+    struct Written(Mutex<Vec<PathBuf>>);
 
-    #[async_trait]
-    impl MutationSink for Recording {
-        fn record(&self, mutation: &ToolSideEffect) {
-            let ToolSideEffect::FileMutation { path, .. } = mutation else {
-                panic!("only file mutations are recorded");
-            };
-            self.seen.lock().unwrap().push(path.clone());
-        }
-        async fn drain(&self) -> Option<String> {
-            None
+    impl RoundListener for Written {
+        fn wrote(&self, path: &Path) {
+            self.0.lock().unwrap().push(path.to_owned());
         }
     }
 
@@ -732,13 +717,12 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     for path in ["first.txt", "second.txt", "third.txt"] {
         std::fs::write(dir.join(path), original).unwrap();
     }
-    let sink = Arc::new(Recording::default());
+    let written = Arc::new(Written::default());
     let edit = HashlineEditTool::new(
         Some(dir.clone()),
         Arc::new(Mutex::new(SnapshotStore::default())),
         Arc::new(Mutex::new(NoopLoopGuard::default())),
-    )
-    .with_mutation_sink(sink.clone());
+    );
     let hash = compute_file_hash(original);
     let patch = format!(
         "[first.txt#{hash}]\nSWAP 1:\n+FIRST\n\
@@ -762,7 +746,11 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     }
 
     let error = edit
-        .execute("fail", json!({"patch": patch}))
+        .execute_reporting(
+            "fail",
+            json!({"patch": patch}),
+            ToolProgress::heard_by(vec![written.clone()]),
+        )
         .await
         .expect_err("a failed commit is an error");
     assert!(
@@ -784,10 +772,9 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
         "nothing after the failing file was written"
     );
     assert_eq!(
-        sink.seen.lock().unwrap().as_slice(),
-        [dir.canonicalize().unwrap().join("first.txt")],
-        "the file committed before the failure reaches the mutation sink; the \
-         failing file and the never-attempted one do not"
+        *written.0.lock().unwrap(),
+        ["first.txt", "second.txt"].map(|name| dir.canonicalize().unwrap().join(name)),
+        "a part of the failing file may be written; the one after it is not reported"
     );
     permissions.set_mode(0o644);
     std::fs::set_permissions(&second, permissions).unwrap();

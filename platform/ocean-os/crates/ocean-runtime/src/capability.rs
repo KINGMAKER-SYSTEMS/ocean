@@ -259,13 +259,6 @@ pub struct SessionContext {
     /// What this chat sends to a model stays on its owner's own computers. A tool that
     /// asks models itself has to pass it on.
     pub local_only: bool,
-    /// Deferred consumer of committed code-tool writes (IDE01). When set, the
-    /// built-in `write`, `edit` and `hashline_edit` report each committed file
-    /// to it; `None` (the default) leaves their results unchanged.
-    ///
-    /// Not `Debug`-printed: the sink is an opaque trait object, so the manual
-    /// `Debug` impl below reports only whether one is bound.
-    pub mutation_sink: Option<crate::types::SharedMutationSink>,
     /// What `read` can open by an address besides artifacts, such as `skill://`.
     pub resources: crate::tools::resource_uri::ResourceRegistry,
     /// Set when this chat can have jobs. `jobs` is offered then, and `bash` runs its
@@ -287,7 +280,6 @@ impl std::fmt::Debug for SessionContext {
             )
             .field("context_window", &self.context_window)
             .field("local_only", &self.local_only)
-            .field("mutation_sink", &self.mutation_sink.is_some())
             .field("resources", &self.resources)
             .field("jobs", &self.jobs.is_some())
             .finish()
@@ -321,7 +313,6 @@ impl Default for SessionContext {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }
@@ -603,16 +594,10 @@ impl CapabilityProvider for BuiltinProvider {
                         *tool = Arc::new(read.with_more_resources(&ctx.resources));
                     }
                     "write" => {
-                        *tool = Arc::new(
-                            crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone())
-                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
-                        );
+                        *tool = Arc::new(crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone()));
                     }
                     "edit" => {
-                        *tool = Arc::new(
-                            crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone())
-                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
-                        );
+                        *tool = Arc::new(crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone()));
                     }
                     "ls" => {
                         let mut bound = crate::tools::ls::LsTool::for_cwd(ctx.cwd.clone());
@@ -661,8 +646,7 @@ impl CapabilityProvider for BuiltinProvider {
                         Some(ctx.cwd.clone()),
                         self.snapshots_for(session_id),
                         self.noop_guard_for(session_id),
-                    )
-                    .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                    ),
                 ));
             }
         }
@@ -1203,7 +1187,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }
@@ -1703,7 +1686,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         };
@@ -1770,7 +1752,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         };

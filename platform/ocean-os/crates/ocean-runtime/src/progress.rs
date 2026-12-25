@@ -1,13 +1,17 @@
-//! What a tool call prints while it runs. Pieces are put together here, before
-//! the channel of the turn, because that channel has no limit.
+//! What a tool call reports while it runs: the files that it writes, and what it
+//! prints. Pieces of that are put together here, before the channel of the turn,
+//! because that channel has no limit.
 
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ocean_agent_sdk::live_output::newest;
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
+
+use crate::round_listener::RoundListener;
 
 /// A piece is at most this long, and no more than that waits to be sent.
 const PIECE_BYTES: usize = 8 * 1024;
@@ -19,19 +23,20 @@ const PIECE_AFTER: Duration = Duration::from_millis(50);
 /// The shortest time between two pieces of a call.
 const PIECE_EVERY: Duration = Duration::from_millis(250);
 
-/// Where a running tool reports its output. Nobody listens to a default one.
+/// Where a running tool reports. Nobody listens to a default one.
 ///
-/// A handle is for one stream, because a character can arrive in two parts. Clone
-/// it for another stream of the same call.
+/// A handle is for one stream of output, because a character can arrive in two
+/// parts. Clone it for another stream of the same call.
 #[derive(Default)]
 pub struct ToolProgress {
-    shared: Option<Arc<Shared>>,
+    shared: Arc<Shared>,
     /// The start of a character whose end is still to come.
     cut: Vec<u8>,
 }
 
 #[derive(Default)]
 struct Shared {
+    listeners: Vec<Arc<dyn RoundListener>>,
     waiting: Mutex<Waiting>,
     arrived: Notify,
 }
@@ -57,21 +62,33 @@ impl Clone for ToolProgress {
 }
 
 impl ToolProgress {
-    pub(crate) fn new() -> (Self, Reporter) {
-        let shared = Arc::new(Shared::default());
-        let progress = Self {
-            shared: Some(shared.clone()),
-            cut: Vec::new(),
+    pub fn heard_by(listeners: Vec<Arc<dyn RoundListener>>) -> Self {
+        let shared = Shared {
+            listeners,
+            ..Shared::default()
         };
-        (progress, Reporter(shared))
+        Self {
+            shared: Arc::new(shared),
+            cut: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reporter(&self) -> Reporter {
+        Reporter(self.shared.clone())
+    }
+
+    /// Report a file as soon as it is written. The listeners have heard of it when
+    /// this returns, whether the call then succeeds, fails or is stopped. A call that
+    /// writes several files also reports the one that failed: a part of it may be there.
+    pub fn wrote(&self, path: &Path) {
+        for listener in &self.shared.listeners {
+            listener.wrote(path);
+        }
     }
 
     /// Report what the tool has just printed. This never waits.
     pub fn output(&mut self, bytes: &[u8]) {
-        let Some(shared) = &self.shared else {
-            return;
-        };
-        let mut waiting = shared.waiting();
+        let mut waiting = self.shared.waiting();
         if waiting.binary {
             return;
         }
@@ -86,7 +103,7 @@ impl ToolProgress {
             waiting.add("\n[binary output]\n");
         }
         drop(waiting);
-        shared.arrived.notify_one();
+        self.shared.arrived.notify_one();
     }
 }
 
@@ -157,7 +174,8 @@ mod tests {
         tool: impl FnOnce(ToolProgress) -> F,
     ) -> Vec<(u128, u64, String)> {
         let start = Instant::now();
-        let (progress, reporter) = ToolProgress::new();
+        let progress = ToolProgress::default();
+        let reporter = progress.reporter();
         let mut pieces = Vec::new();
         let report = reporter.run(|offset, piece| {
             pieces.push((start.elapsed().as_millis(), offset, piece));

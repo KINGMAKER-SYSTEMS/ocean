@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 use super::*;
-use crate::types::{mutation_effect, MutationSink, SharedMutationSink};
+use crate::round_listener::RoundListener;
 
 mod in_the_loop;
 mod taking_back;
@@ -115,9 +115,7 @@ impl World {
     /// Writes a file and reports it, as an edit tool does.
     fn edit(&self, recorder: &Arc<Recorder>, path: &str, text: &str) {
         self.write(path, text);
-        let sink: SharedMutationSink = recorder.clone();
-        let edit = mutation_effect(Some(&sink), &self.project.join(path));
-        recorder.record(&edit.unwrap());
+        recorder.wrote(&self.project.join(path));
     }
 
     /// The only repository in the store.

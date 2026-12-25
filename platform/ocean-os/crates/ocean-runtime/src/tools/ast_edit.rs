@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::walk_control::WalkControl;
 use crate::capability::SharedTool;
-use crate::types::{AgentTool, AgentToolResult, Concurrency};
+use crate::progress::ToolProgress;
+use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
 
 const SOURCE_LIMIT: usize = 64 * 1024;
 const PREVIEW_LIMIT: usize = 12 * 1024;
@@ -235,7 +236,18 @@ impl AgentTool for Apply {
             .ok_or_else(|| "unknown or already offered structural preview".into())
     }
 
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+
+    async fn execute_reporting(
+        &self,
+        _id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         let id = preview_id(&args)?;
         let preview = {
             let mut pending = self.pending.lock().map_err(err)?;
@@ -289,9 +301,10 @@ impl AgentTool for Apply {
             .set_permissions(metadata.permissions())
             .map_err(err)?;
         staged.persist(&target).map_err(err)?;
-        Ok(output(
+        progress.wrote(&target);
+        Ok(ToolExecutionResult::plain(output(
             json!({"applied": true, "path": preview.path, "after_version": version(&preview.after)}),
-        ))
+        )))
     }
 }
 
@@ -445,6 +458,7 @@ fn err(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::round_listener::Written;
 
     fn edit_tools(root: &Path) -> [SharedTool; 3] {
         for_turn(root.to_owned(), true).try_into().ok().unwrap()
@@ -606,8 +620,12 @@ mod tests {
             apply.explicit_permission_preview(&args).unwrap(),
             Some(preview.clone())
         );
-        let result = apply.execute("approved", args.clone()).await.unwrap();
+        let written = Arc::new(Written::default());
+        let progress = ToolProgress::heard_by(vec![written.clone()]);
+        let result = apply.execute_reporting("approved", args.clone(), progress);
+        let result = result.await.unwrap().into_result();
         assert_eq!(result.details["after_version"], preview["after_version"]);
+        assert_eq!(*written.0.lock().unwrap(), [file.canonicalize().unwrap()]);
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             "fn next() {}\nfn f() { next(); }\n"

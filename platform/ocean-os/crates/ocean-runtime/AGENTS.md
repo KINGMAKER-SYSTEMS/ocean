@@ -192,7 +192,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   round after a tool result, except the last: all at once, two seconds each, and
   their answers join the same runtime note. A listener is given what the model
   still sees, earlier notes included, and should work out from that what it has
-  said, because a turn can go on in another process. Verify with
+  said, because a turn can go on in another process.
+  It is also the one way to hear which files a round wrote. A tool that writes a file
+  calls `ToolProgress::wrote` right after it, in `execute_reporting`, and every
+  listener and the undo record have heard of it when that returns: a call that fails
+  or is stopped afterwards loses nothing. What a round read stands in the history. A
+  wrapper around a tool must pass `progress` on. Verify with
   `cargo test --locked -p ocean-runtime --test round_listener`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
@@ -423,11 +428,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     see: taking that back would destroy the file. Left-out files that people care
     about (`Marks`) are also named when a command writes them.
   - `judge` never claims for one chat what a call of another chat may have
-    changed, even one without a record. Edit tools name their files through
-    `MutationSink`, also to the calls that run in another project folder; a new tool
-    that names every file it writes belongs in `EDIT_TOOLS`. A call waits for the
-    edits that overlap it before it judges. A file that edits of two chats named is
-    shared, but commands do not make another chat's edit shared.
+    changed, even one without a record. The recorder is a `RoundListener`: it hears
+    which files the edit tools write, also for the calls that run in another project
+    folder. A new tool that names every file it writes belongs in `EDIT_TOOLS`. A call
+    waits for the edits that overlap it before it judges. A file that edits of two
+    chats named is shared, but commands do not make another chat's edit shared.
   - Only a tool whose `AgentTool::writes_files` is true is recorded. Everything that
     changes meanwhile counts as its work, so a tool that waits, works on another
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.

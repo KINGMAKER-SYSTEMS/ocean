@@ -4,15 +4,13 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::fs;
 
+use crate::progress::ToolProgress;
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::resource_uri::refuse_mutation;
-use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
+use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 pub struct WriteTool {
     cwd: Option<PathBuf>,
-    /// Deferred consumer of committed writes (IDE01). `None` (the default and
-    /// every direct construction) emits no mutation effect.
-    mutation_sink: Option<SharedMutationSink>,
 }
 
 impl Default for WriteTool {
@@ -23,33 +21,11 @@ impl Default for WriteTool {
 
 impl WriteTool {
     pub fn new() -> Self {
-        Self {
-            cwd: None,
-            mutation_sink: None,
-        }
+        Self { cwd: None }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
-        Self {
-            cwd: Some(cwd),
-            mutation_sink: None,
-        }
-    }
-
-    /// Report each committed write to `sink` (IDE01). Only a successful
-    /// `fs::write` produces an effect; the effect is never placed on the live
-    /// event bus.
-    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
-        self.mutation_sink = Some(sink);
-        self
-    }
-
-    /// [`Self::with_mutation_sink`] for an optional sink: `None` leaves the
-    /// tool unbound, so a session without a deferred consumer keeps its
-    /// byte-identical legacy results.
-    pub fn with_opt_mutation_sink(mut self, sink: Option<SharedMutationSink>) -> Self {
-        self.mutation_sink = sink;
-        self
+        Self { cwd: Some(cwd) }
     }
 }
 
@@ -78,7 +54,17 @@ impl AgentTool for WriteTool {
             "required": ["path", "content"]
         })
     }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+    async fn execute_reporting(
+        &self,
+        _id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -105,12 +91,10 @@ impl AgentTool for WriteTool {
         fs::write(&path, content)
             .await
             .map_err(|e| format!("write {display_path}: {e}"))?;
-        let mut result =
+        progress.wrote(&path);
+        let result =
             AgentToolResult::text(format!("wrote {} bytes to {}", content.len(), display_path));
-        result
-            .side_effects
-            .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
-        Ok(result)
+        Ok(ToolExecutionResult::plain(result))
     }
 }
 
