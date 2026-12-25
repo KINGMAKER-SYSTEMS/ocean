@@ -26,12 +26,20 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from http.client import HTTPException
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_CONFIG = "~/.config/ocean-mesh/config.json"
 BEAT_SECONDS = 60
 STALE_SECONDS = 3 * BEAT_SECONDS
 MAX_OUTPUT_CHARS = 200_000
+
+# A mesh message always gets the same turn id, so a seat runs it once however often it is handled.
+TURN_IDS = uuid.UUID("5d0f3c7e-9a41-5b8d-8f26-3e7c1b9a4d60")
+PAUSES = (1, 2, 4, 8)  # before a request goes again, the same as in every other client
+ANSWER_LIMIT = 15      # seconds a seat may take for an answer that it does not hold back
+HELD_SECONDS = 50      # one request waits this long for news about a turn; Ocean's own limit is 55
 
 
 class MeshError(Exception):
@@ -59,7 +67,8 @@ def http(method, url, body=None, headers=None, timeout=30):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        with e:
+            return e.code, e.read()
 
 
 # ---------------------------------------------------------------- config
@@ -186,8 +195,47 @@ def tailnet_name():
         return socket.gethostname()
 
 
-def run_on_seat(seat, msg, timeout, default_cwd):
-    """One synchronous turn on a local seat daemon. Returns a dict of result fields.
+def ask_seat(seat, method, path, body=None, limit=ANSWER_LIMIT):
+    """One request to a seat: (status, JSON object). Without an answer the status is None and the
+    object has the "error"."""
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        s, b = http(method, seat["url"].rstrip("/") + path, data, {"content-type": "application/json"}, limit)
+    except (OSError, HTTPException) as e:
+        return None, {"error": f"no answer from the seat: {e}"}
+    try:
+        r = json.loads(b)
+    except ValueError:
+        r = None
+    return s, r if isinstance(r, dict) else {"error": f"seat HTTP {s}: {b[:300].decode(errors='replace')}"}
+
+
+def start_turn(seat, turn):
+    """Send the turn until the seat answers. Returns why it does not run, or None."""
+    sent = False
+    for pause in (*PAUSES, None):
+        # A repeat is only safe with the daemon that answers now.
+        s, r = ask_seat(seat, "GET", "/health")
+        if s == 200:
+            if int(r.get("session_messages") or 0) < 3:
+                return "the seat's daemon is too old for the mesh; update it" + (
+                    ". It cannot tell whether the turn runs" if sent else "")
+            size = len(json.dumps(turn))
+            s, r = ask_seat(seat, "POST", "/v1/agent/turns", turn, ANSWER_LIMIT + size / 50_000)
+            sent = True
+            if r.get("ok"):
+                return None
+            # With a turn_id these are the daemon's own words: nothing runs.
+            known = "turn_id" in r and r.get("error") != "message_lookup_failed"
+            if s is not None and (400 <= s < 500 or known):
+                return f"the seat refused the turn: {r.get('error')}"
+        if pause is not None:
+            time.sleep(pause)
+    return ("nobody can tell whether the turn runs: " if sent else "") + str(r.get("error"))
+
+
+def run_on_seat(seat, msg, mid, timeout, default_cwd):
+    """One turn on a local seat daemon. Returns a dict of result fields.
 
     The daemon refuses a turn with no working directory, so one is always sent: the message's,
     else the seat's, else the device's scratch directory.
@@ -195,24 +243,52 @@ def run_on_seat(seat, msg, timeout, default_cwd):
     cwd = os.path.expanduser(msg.get("cwd") or seat.get("cwd") or default_cwd)
     if not os.path.isdir(cwd):
         return {"status": "error", "error": f"working directory does not exist on this device: {cwd}"}
-    body = {"prompt": msg["prompt"], "create_if_missing": True, "cwd": cwd}
-    if msg.get("session"):
-        body["session_id"] = msg["session"]
-    s, b = http("POST", seat["url"].rstrip("/") + "/v1/prompt", json.dumps(body).encode(),
-                {"content-type": "application/json"}, timeout=timeout)
-    try:
-        r = json.loads(b)
-    except ValueError:
-        return {"status": "error", "error": f"seat HTTP {s}: {b[:300].decode(errors='replace')}"}
-    ok = s == 200 and r.get("ok")
-    return {
-        "status": "done" if ok else "error",
-        "stdout": (r.get("stdout") or "")[:MAX_OUTPUT_CHARS],
-        "stderr": (r.get("stderr") or "")[:MAX_OUTPUT_CHARS],
-        "session": r.get("session_id"),
-        "wall_ms": r.get("wall_ms"),
-        **({} if ok else {"error": f"seat HTTP {s}, ok={r.get('ok')}"}),
-    }
+    until = time.monotonic() + timeout
+    turn = {"prompt": msg["prompt"], "create_if_missing": True, "cwd": cwd, "on_restart": "resume",
+            "message_id": str(uuid.uuid5(TURN_IDS, mid)),
+            "session_id": msg.get("session") or str(uuid.uuid5(TURN_IDS, "session " + mid))}
+    refusal = start_turn(seat, turn)
+    if refusal:
+        return {"status": "error", "error": refusal}
+    rev, pauses = "", iter(PAUSES)
+    while time.monotonic() < until:
+        held = min(HELD_SECONDS, int(until - time.monotonic()) + 1)
+        s, m = ask_seat(seat, "GET", f"/v1/messages/{turn['message_id']}?wait={held}&after={rev}",
+                        limit=held + ANSWER_LIMIT)
+        if s == 200 and "state" in m:
+            if m["state"] not in ("queued", "running", "waiting"):
+                return turn_result(seat, m)
+            pauses = iter(PAUSES)
+            if m.get("rev") != rev:
+                rev = m.get("rev")
+                continue
+            # A daemon that shuts down answers at once, again and again.
+        elif s is not None and 400 <= s < 500:
+            return {"status": "error", "error": f"the seat does not know the turn any more: {m.get('error')}"}
+        time.sleep(next(pauses, PAUSES[-1]))
+    ask_seat(seat, "POST", f"/v1/requests/{turn['message_id']}/cancel", {})
+    return {"status": "error", "session": turn["session_id"],
+            "error": f"no answer after {timeout}s, so the turn was stopped"}
+
+
+def turn_result(seat, m):
+    """The result fields of a turn that has ended."""
+    r = m.get("result") or {}
+    text = r.get("text") or ""
+    if r.get("truncated", True):
+        # Only the end is in the result. The session has all that the agent said.
+        _, answer = ask_seat(seat, "GET", f"/v1/sessions/{m.get('session_id')}")
+        entries = (answer.get("session") or {}).get("transcript") or []
+        start, end = m.get("started_ms") or 0, m.get("finished_ms") or float("inf")
+        whole = "".join(e["text"].rstrip("\n") + "\n" for e in entries
+                        if e.get("role") == "assistant" and e.get("text")
+                        and start <= (e.get("timestamp_ms") or 0) <= end)
+        text = max(text, whole, key=len)
+    fields = {"status": "done", "stdout": text[:MAX_OUTPUT_CHARS], "session": m.get("session_id"),
+              "wall_ms": r.get("wall_ms")}
+    if m["state"] != "done":
+        fields.update(status="error", error=r.get("error") or m.get("reason") or m["state"])
+    return fields
 
 
 # ---------------------------------------------------------------- agent
@@ -256,7 +332,7 @@ class Agent:
 
     def work(self, day, mid, msg, claim, seat_name):
         try:
-            fields = run_on_seat(self.seats[seat_name], msg, self.turn_timeout, self.default_cwd)
+            fields = run_on_seat(self.seats[seat_name], msg, mid, self.turn_timeout, self.default_cwd)
         except Exception as e:
             fields = {"status": "error", "error": f"{type(e).__name__}: {e}"}
         with self.lock:
@@ -510,8 +586,6 @@ def print_result(r):
         print(r.get("stdout", ""))
         return
     print(f"{r.get('status')}: {r.get('error') or ''}".rstrip(), file=sys.stderr)
-    if r.get("stderr"):
-        print(r["stderr"], file=sys.stderr)
     sys.exit(1 if r.get("status") != "claimed" else 3)
 
 

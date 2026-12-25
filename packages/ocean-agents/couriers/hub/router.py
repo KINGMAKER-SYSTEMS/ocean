@@ -6,22 +6,19 @@ Discovers every `courier.toml` under couriers/, builds the slash-command →
 courier table, and dispatches an invocation:
 
   • deterministic courier → exec its harness entry directly (no LLM)
-  • agentic courier        → POST /v1/prompt to the Ocean daemon, scoped to the
-                             courier's dir (the daemon auto-loads its CLAUDE.md),
-                             then route the agent's reply back over transport.
+  • agentic courier        → a turn of the Ocean daemon, scoped to the courier's
+                             dir (the daemon auto-loads its CLAUDE.md), then
+                             route the agent's reply back over transport.
 
 This is the routing layer of the hub described in ../ARCHITECTURE.md. Slack
 slash-command intake (the front door) is a separate, outward-facing layer that
 calls into this router; it is intentionally not built here.
 
-Daemon invocation contract (grounded in ocean-os, read-only):
-  POST /v1/prompt is **synchronous and blocking** — it returns a complete
-  `PromptResponse` JSON body (ocean-core/src/lib.rs PromptResponse), NOT a
-  fire-and-forget ack. The reply text the agent produced is in `stdout`; the
-  resumable session id is in `session_id` (a UUID). So the reply path does not
-  need to consume the `/v1/agent/events` SSE stream — the round-trip already
-  lands the answer in the response body. We parse it, defensively, and hand the
-  reply text to the transport for delivery.
+Daemon invocation contract (platform/ocean-os/docs/SESSION_MESSAGES.md):
+  Each run gives its turn an id of its own and sends the same request again until
+  the daemon answers. The daemon starts one id once, so a lost answer never runs a
+  command twice. It saves how the turn ends, and `GET /v1/messages/{id}` waits for
+  that, also across a restart of the daemon.
 
 Session-key consistency (design spec §5):
   Slack threads must reuse the same daemon session so context survives across
@@ -38,6 +35,7 @@ Usage:
   router.py run [--dry-run] [--channel <id>] [--thread-ts <ts>] [--session-key <k>] \
                 <slash> [args...]
 """
+import http.client
 import json
 import os
 import subprocess
@@ -63,10 +61,15 @@ DAEMON_URL = os.environ.get("OCEAN_DAEMON_URL", "http://127.0.0.1:4780")
 # UUID across processes/restarts — that's the whole point of session reuse.
 _SESSION_NS = uuid.UUID("6f9b1e2a-0c3d-5a7b-8e4f-1a2b3c4d5e6f")
 
-# How long to wait on the daemon. The agent turn runs server-side and the call
-# blocks until it finishes, so this is generous; override via env for slow turns.
-DAEMON_TIMEOUT = float(os.environ.get("OCEAN_DAEMON_TIMEOUT", "300"))
-DAEMON_MAX_TRIES = int(os.environ.get("OCEAN_DAEMON_MAX_TRIES", "3"))
+# How long a turn may take, also while the daemon is away. Nobody waits for it any
+# longer, so it is stopped then.
+DAEMON_TIMEOUT = float(os.environ.get("OCEAN_DAEMON_TIMEOUT", "900"))
+# The pauses before a request goes again, the same as in every other client.
+PAUSES = (1, 2, 4, 8)
+# How long the daemon may take for an answer that it does not hold back.
+ANSWER_LIMIT = 15
+# How long one request waits for news about a turn. The daemon's own limit is 55.
+HELD_SECONDS = 50
 
 
 def session_key(courier: str, channel: str | None, thread_ts: str | None,
@@ -96,90 +99,110 @@ def session_id_for(key: str) -> str:
     return str(uuid.uuid5(_SESSION_NS, key))
 
 
-def call_daemon(payload: dict) -> dict[str, Any]:
-    """POST /v1/prompt with timeout, transient-failure retry, and a typed result.
-
-    Returns a dict that ALWAYS has an "ok" bool. On success it carries the parsed
-    daemon `PromptResponse` under "response"; on failure it carries an "error"
-    string and "kind" classifier. Never raises — callers branch on "ok".
-
-    /v1/prompt is synchronous: the daemon runs the whole agent turn and returns
-    the reply in the response body, so a single blocking call is the reply path.
-    """
-    data = json.dumps(payload).encode()
-    last_err = "unknown"
-    for attempt in range(1, DAEMON_MAX_TRIES + 1):
-        req = urllib.request.Request(
-            f"{DAEMON_URL}/v1/prompt",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+def request(method: str, path: str, body: dict | None = None,
+            limit: float = ANSWER_LIMIT) -> tuple[int | None, dict[str, Any]]:
+    """One request to the daemon: its status and its JSON object. Without an answer
+    the status is None and the object has the `error`."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(f"{DAEMON_URL}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
         try:
-            with urllib.request.urlopen(req, timeout=DAEMON_TIMEOUT) as r:
-                raw = r.read().decode()
-        except urllib.error.HTTPError as e:
-            # 5xx is transient (daemon overloaded / restarting); 4xx is a bug in
-            # our request — don't hammer it.
-            body = ""
-            try:
-                body = e.read().decode()
-            except Exception:  # noqa: BLE001
-                pass
-            last_err = f"http_{e.code}: {body[:300]}".strip()
-            if 500 <= e.code < 600 and attempt < DAEMON_MAX_TRIES:
-                time.sleep(min(2 ** attempt, 8))
+            with urllib.request.urlopen(req, timeout=limit) as answer:
+                status, raw = answer.status, answer.read()
+        except urllib.error.HTTPError as answer:
+            with answer:
+                status, raw = answer.code, answer.read()
+    except (OSError, http.client.HTTPException) as e:
+        return None, {"error": f"no answer from the daemon ({DAEMON_URL}): {e}"}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {"error": f"http_{status}: {raw[:300].decode(errors='replace')}"}
+    return status, parsed
+
+
+def failed(kind: str, error: Any) -> dict[str, Any]:
+    return {"ok": False, "kind": kind, "error": str(error or kind)}
+
+
+def start_turn(turn: dict[str, Any]) -> dict[str, Any] | None:
+    """Send the turn until the daemon answers. Returns why it does not run, or None."""
+    sent = False
+    for pause in (*PAUSES, None):
+        # A repeat is only safe with the daemon that answers now.
+        status, answer = request("GET", "/health")
+        if status == 200:
+            if int(answer.get("session_messages") or 0) < 3:
+                return failed("daemon_too_old", "the daemon is too old for this router; update it"
+                              + (". It cannot tell whether the command runs" if sent else ""))
+            size = len(json.dumps(turn))
+            status, answer = request("POST", "/v1/agent/turns", turn, ANSWER_LIMIT + size / 50_000)
+            sent = True
+            if answer.get("ok"):
+                return None
+            # With a `turn_id` these are the daemon's own words: nothing runs.
+            known = "turn_id" in answer and answer.get("error") != "message_lookup_failed"
+            if status is not None and (400 <= status < 500 or known):
+                return failed("refused", answer.get("error"))
+        if pause is not None:
+            time.sleep(pause)
+    if sent:
+        return failed("unknown", f"nobody can tell whether the command runs: {answer.get('error')}")
+    return failed("daemon_down", answer.get("error"))
+
+
+def run_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    """Run one turn and wait for its end. Never raises: "ok" tells whether it went
+    well, and then "reply" has the agent's words. Otherwise "error" and "kind" say
+    what went wrong."""
+    until = time.monotonic() + DAEMON_TIMEOUT
+    refusal = start_turn(turn)
+    if refusal:
+        return refusal
+    path = f"/v1/messages/{turn['message_id']}"
+    rev, pauses = "", iter(PAUSES)
+    while (left := until - time.monotonic()) > 0:
+        held = min(HELD_SECONDS, int(left) + 1)
+        status, message = request("GET", f"{path}?wait={held}&after={rev}", limit=held + ANSWER_LIMIT)
+        if status == 200 and "state" in message:
+            if message["state"] not in ("queued", "running", "waiting"):
+                return ended(message)
+            pauses = iter(PAUSES)
+            if message.get("rev") != rev:
+                rev = message.get("rev")
                 continue
-            return {"ok": False, "kind": "http_error", "error": last_err}
-        except urllib.error.URLError as e:
-            # Connection refused / DNS / timeout — daemon down or slow. Retry.
-            last_err = f"daemon unreachable ({DAEMON_URL}): {e.reason}"
-            if attempt < DAEMON_MAX_TRIES:
-                time.sleep(min(2 ** attempt, 8))
-                continue
-            return {"ok": False, "kind": "daemon_down", "error": last_err}
-        except TimeoutError:
-            last_err = f"daemon timed out after {DAEMON_TIMEOUT:.0f}s"
-            if attempt < DAEMON_MAX_TRIES:
-                time.sleep(min(2 ** attempt, 8))
-                continue
-            return {"ok": False, "kind": "timeout", "error": last_err}
-
-        # Parse the body defensively — the daemon is the source of truth, but a
-        # truncated/garbled body must not crash the courier (Pyright-safe: every
-        # field access below is guarded, no None-subscripting).
-        try:
-            parsed: Any = json.loads(raw)
-        except json.JSONDecodeError:
-            return {"ok": False, "kind": "bad_body",
-                    "error": f"daemon returned non-JSON: {raw[:300]}"}
-        if not isinstance(parsed, dict):
-            return {"ok": False, "kind": "bad_body",
-                    "error": f"daemon returned non-object JSON: {raw[:200]}"}
-        if not parsed.get("ok", False):
-            return {"ok": False, "kind": "daemon_reported_error",
-                    "error": str(parsed.get("stderr") or parsed.get("error")
-                                 or "daemon reported ok=false"),
-                    "response": parsed}
-        return {"ok": True, "response": parsed}
-
-    return {"ok": False, "kind": "daemon_down", "error": last_err}
+            # A daemon that shuts down answers at once, again and again.
+        elif status is not None and 400 <= status < 500:
+            return failed("unknown", message.get("error"))
+        time.sleep(next(pauses, PAUSES[-1]))
+    request("POST", f"/v1/requests/{turn['message_id']}/cancel", {})
+    return failed("timeout", f"no answer after {DAEMON_TIMEOUT:.0f}s, so the turn was stopped")
 
 
-def extract_reply(response: dict[str, Any]) -> str:
-    """Pull the agent's reply text out of a daemon PromptResponse, type-safely.
+def ended(message: dict[str, Any]) -> dict[str, Any]:
+    result = message.get("result") or {}
+    if message["state"] != "done":
+        return failed(message["state"], result.get("error") or message.get("reason"))
+    text = result.get("text") or ""
+    if result.get("truncated", True):
+        text = max(text, text_in_session(message), key=len)
+    return {"ok": True, "session_id": message.get("session_id"),
+            "reply": text.strip() or "(the agent returned no text for this turn)",
+            "usage": result.get("usage"), "wall_ms": result.get("wall_ms")}
 
-    The reply lives in `stdout`; fall back to `stderr` for a failed turn so the
-    operator still sees *something* rather than silence. Guarded so a missing or
-    non-string field can never raise (Pyright None-subscript safe).
-    """
-    out = response.get("stdout")
-    if isinstance(out, str) and out.strip():
-        return out.strip()
-    err = response.get("stderr")
-    if isinstance(err, str) and err.strip():
-        return err.strip()
-    return "(the agent returned no text for this turn)"
+
+def text_in_session(message: dict[str, Any]) -> str:
+    """All that the agent said in this turn. A long result has only its end."""
+    _, answer = request("GET", f"/v1/sessions/{message.get('session_id')}")
+    entries = (answer.get("session") or {}).get("transcript") or []
+    start, end = message.get("started_ms") or 0, message.get("finished_ms") or float("inf")
+    texts = [entry["text"].removesuffix("\n") for entry in entries
+             if entry.get("role") == "assistant" and entry.get("text")
+             and start <= (entry.get("timestamp_ms") or 0) <= end]
+    return "\n".join(texts)
 
 
 def deliver_reply(channel: str | None, thread_ts: str | None, text: str) -> dict:
@@ -309,10 +332,10 @@ def cmd_run(args):
     if rest:
         prompt = (prompt + "\n\nOperator args: " + " ".join(rest)).strip()
 
-    # Stable session per Slack thread (spec §5) → daemon resumes context. We send
-    # both the human-readable key (for logs/observability) and the UUID the daemon
-    # actually keys on; create_if_missing so the first message in a thread reserves
-    # that id rather than erroring on the strict resume path.
+    # Stable session per Slack thread (spec §5) → daemon resumes context. The human
+    # sees the readable key and the daemon gets the UUID; create_if_missing so the
+    # first message in a thread reserves that id rather than erroring on the strict
+    # resume path.
     skey = session_key(hit["courier"], channel, thread_ts, explicit_key)
     sid = session_id_for(skey)
     payload = {
@@ -321,41 +344,41 @@ def cmd_run(args):
         "client_type": "surface-slack",
         "session_id": sid,
         "create_if_missing": True,
+        # One id for this Slack message, whatever happens to the answers.
+        "message_id": str(uuid.uuid4()),
+        "on_restart": "resume",
     }
     if dry:
         print(json.dumps({"ok": True, "mode": "agentic",
-                          "POST": f"{DAEMON_URL}/v1/prompt",
+                          "POST": f"{DAEMON_URL}/v1/agent/turns",
                           "session_key": skey, "session_id": sid,
                           "channel": channel, "thread_ts": thread_ts,
                           "body": payload}, indent=2))
         return
 
-    result = call_daemon(payload)
+    result = run_turn(payload)
     if not result["ok"]:
-        # Daemon down / errored. Try to tell the operator in-thread so the failure
-        # isn't silent; either way exit non-zero with a structured error.
-        note = f":warning: courier `{slash}` couldn't reach the agent: {result['error']}"
+        # Try to tell the operator in-thread so the failure isn't silent; either way
+        # exit non-zero with a structured error.
+        note = f":warning: courier `{slash}` got no answer from the agent: {result['error']}"
         delivered = deliver_reply(channel, thread_ts, note) if channel else {"ok": False}
-        print(json.dumps({"ok": False, "kind": result.get("kind"),
+        print(json.dumps({"ok": False, "kind": result["kind"],
                           "error": result["error"], "session_key": skey,
                           "reply_delivered": bool(delivered.get("ok"))}, indent=2),
               file=sys.stderr)
         sys.exit(1)
 
-    response = result["response"]
-    reply = extract_reply(response)
-    out_session = response.get("session_id") or sid
-    delivered = deliver_reply(channel, thread_ts, reply)
+    delivered = deliver_reply(channel, thread_ts, result["reply"])
     print(json.dumps({
         "ok": True,
         "mode": "agentic",
         "session_key": skey,
-        "session_id": out_session,
-        "reply": reply,
+        "session_id": result["session_id"],
+        "reply": result["reply"],
         "reply_delivered": bool(delivered.get("ok")),
         "delivery": delivered if not delivered.get("ok") else {"ok": True},
-        "usage": response.get("usage"),
-        "wall_ms": response.get("wall_ms"),
+        "usage": result["usage"],
+        "wall_ms": result["wall_ms"],
     }, indent=2))
 
 

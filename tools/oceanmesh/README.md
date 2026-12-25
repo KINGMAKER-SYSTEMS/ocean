@@ -1,6 +1,6 @@
 # oceanmesh
 
-> **About this copy.** This is the fleet's existing Ocean mesh agent, brought into the canonical repository so it is not lost. It was written on 2026-11-20 and has run since then on the Mac Studio as the login service `com.risingtides.ocean-mesh`, from `~/dev/ocean-bedrock/oceanmesh.py`. That folder had no git remote, so this is the first copy under version control. It is a single Python file that works alongside the Rust daemon: the Studio's agent heartbeats its seven seat daemons to Ocean Bedrock under `/shared/mesh` and runs prompts addressed to `seat@studio` on them. The files are unchanged except that the Studio's tailnet host name in the setup example is now a placeholder. `fake_bedrock.py` is the in-memory Bedrock stand-in the README's recovery tests used.
+> **About this copy.** This is the fleet's existing Ocean mesh agent, brought into the canonical repository so it is not lost. It was written on 2026-11-20 and has run since then on the Mac Studio as the login service `com.risingtides.ocean-mesh`, from `~/dev/ocean-bedrock/oceanmesh.py`. That folder had no git remote, so this is the first copy under version control. It is a single Python file that works alongside the Rust daemon: the Studio's agent heartbeats its seven seat daemons to Ocean Bedrock under `/shared/mesh` and runs prompts addressed to `seat@studio` on them. At first the files were unchanged except that the Studio's tailnet host name in the setup example is now a placeholder. Since 2026-12-25 the agent sends each prompt as a turn with an id. `fake_bedrock.py` is the in-memory Bedrock stand-in the README's recovery tests used.
 
 One address space for every Ocean seat on the tailnet, with Ocean Bedrock as the hub.
 
@@ -33,6 +33,8 @@ python3 oceanmesh.py result <id>
 
 `send` takes `--cwd` (working directory on the target device) and `--session` (continue a session on that seat). A seat runs one turn at a time; extra messages wait in the inbox.
 
+The agent makes the id of the turn from the id of the message, and Ocean starts one id once. So a lost answer, or a message that is handled twice, never runs a prompt twice, and a restart of the seat's daemon does not lose the turn. The seat's daemon has to report `session_messages` of 3 or more in `/health`; an older one gets no prompts. A turn that takes longer than `turn_timeout_seconds` (default 1800) is stopped.
+
 ## What it stores in Bedrock
 
 Plain JSON under `/shared/mesh`. Nothing is deleted.
@@ -60,7 +62,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 
 ## When things go wrong
 
-- **Agent killed mid-turn:** the next agent on that device marks the turn as an error on startup. It is never re-run automatically, because the seat may already have changed files.
+- **Agent killed mid-turn:** the next agent on that device marks the turn as an error on startup. The seat goes on with it, and its session has the answer.
 - **Agent stopped cleanly (SIGTERM, Ctrl-C):** every running turn is marked as an error before the agent exits.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
