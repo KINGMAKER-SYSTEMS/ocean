@@ -545,7 +545,7 @@ impl DaemonClient {
 
     /// Whether the daemon has an address of this computer.
     pub(super) fn is_on_this_computer(&self) -> bool {
-        reqwest::Url::parse(&self.base).is_ok_and(|url| is_loopback(&url))
+        reqwest::Url::parse(&self.base).is_ok_and(|url| ocean_providers::is_loopback_url(&url))
     }
 
     /// Show the permissions that already wait in the chat that was just opened.
@@ -1545,16 +1545,6 @@ fn rejection_reason(body: &str) -> Option<String> {
         out.push('…');
     }
     Some(out)
-}
-
-fn is_loopback(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
 }
 
 fn too_old(command: &str) -> String {

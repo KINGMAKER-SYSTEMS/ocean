@@ -532,7 +532,8 @@ impl Connect {
         let mut cards = self.cards(screen).into_iter().peekable();
         while let Some(card) = cards.next() {
             if card.fits(screen) || cards.peek().is_none() {
-                self.attention.shown = card.draw(frame) && self.busy.is_none();
+                self.attention.shown =
+                    card.draw(frame, self.attention.hurried) && self.busy.is_none();
                 return;
             }
         }

@@ -11,6 +11,7 @@ use super::*;
 use crate::{
     persistent_rooms::with_rooms,
     request_control::register_running_request,
+    scripted_model::{with_model, PROMPT},
     session_messages::{Owed, SessionMessages},
     tests::{
         authorize_room_agent_fixture, canonical_test_workspace, process_env_guard_async,
@@ -22,77 +23,13 @@ use crate::{
 /// The secret of the turns that start on this computer.
 const SECRET: &str = "a-secret-of-one-turn";
 
-const PROMPT: &str = "Write it down.";
-
 const TURNS: &str = "POST /v1/agent/turns";
-
-/// A model that makes these calls, one after the other, and then stops.
-struct Script(Vec<(&'static str, Value)>);
-
-#[async_trait]
-impl ocean_protocol::Provider for Script {
-    async fn stream(
-        &self,
-        _: &ocean_protocol::Model,
-        context: &ocean_protocol::Context,
-        _: &ocean_protocol::StreamOptions,
-    ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
-        use ocean_protocol::{AssistantMessage, AssistantMessageEvent, Content};
-        use ocean_protocol::{Message, StopReason};
-        // The fake model's window is so small that older calls are left out.
-        let last = context
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                Message::User { content, .. } if json!(content).to_string().contains(PROMPT) => {
-                    Some(0)
-                }
-                Message::ToolResult(result) => {
-                    Some(result.tool_call_id.parse::<usize>().unwrap() + 1)
-                }
-                _ => None,
-            });
-        let done = last.unwrap();
-        let (content, reason) = match self.0.get(done) {
-            None => (Content::text("done"), StopReason::Stop),
-            Some((tool, arguments)) => (
-                Content::ToolCall {
-                    id: done.to_string(),
-                    name: (*tool).into(),
-                    arguments: arguments.clone(),
-                    thought_signature: None,
-                },
-                StopReason::ToolUse,
-            ),
-        };
-        let message = AssistantMessage {
-            content: vec![content],
-            api: "fake".into(),
-            provider: "fake".into(),
-            model: ocean_runtime::FAKE_TOOL_MODEL.into(),
-            usage: Default::default(),
-            stop_reason: reason,
-            error_message: None,
-            timestamp: 0,
-        };
-        Ok(Box::pin(futures::stream::iter([Ok(
-            AssistantMessageEvent::Done { reason, message },
-        )])))
-    }
-}
 
 /// An Ocean with an open door that asks before it runs a tool.
 struct Fixture {
     ocean: Ocean,
     _env: TestEnvRestore,
     _guard: tokio::sync::MutexGuard<'static, ()>,
-}
-
-fn with_model(state: &mut AppState, script: &[(&'static str, Value)]) {
-    let runtime = Arc::get_mut(&mut state.runtime).expect("runtime not yet shared");
-    runtime.set_test_turn_provider(Arc::new(Script(script.to_vec())));
-    runtime.set_model(ocean_runtime::FAKE_TOOL_MODEL).unwrap();
 }
 
 /// Keep the messages in a file, as Ocean does, and see what an earlier one left.
@@ -680,27 +617,51 @@ async fn what_a_device_sends_comes_from_the_web_app_whatever_it_says() {
 
 #[tokio::test]
 async fn removing_a_device_stops_its_turns_and_nobody_elses() {
-    let work = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&[write(work.path(), "a")]).await;
-    let devices = &fixture.ocean.state.devices;
-    let (device, phone) = join(devices, "Ana's phone", true);
-    let (_, tablet) = join(devices, "Ana's tablet", true);
-    let route = TURNS;
-    let own = fixture.start().await;
-    let (_, sent) = fixture.device(&phone, route, fixture.turn()).await;
-    let (_, other) = fixture.device(&tablet, route, fixture.turn()).await;
-    for turn in [&own, &sent, &other] {
-        fixture.question(turn).await;
+    for message in [None, Some(Uuid::new_v4().to_string())] {
+        let work = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(&[write(work.path(), "a")]).await;
+        let devices = &fixture.ocean.state.devices;
+        let (device, phone) = join(devices, "Ana's phone", true);
+        let (_, tablet) = join(devices, "Ana's tablet", true);
+        let route = TURNS;
+        let own = fixture.start().await;
+        let mut turn = fixture.turn();
+        turn["message_id"] = json!(message);
+        let (_, sent) = fixture.device(&phone, route, turn).await;
+        let (_, other) = fixture.device(&tablet, route, fixture.turn()).await;
+        for turn in [&own, &sent, &other] {
+            fixture.question(turn).await;
+        }
+        // The chat that the phone writes in also waits for work of its own, and
+        // another one works on what the phone's message sent.
+        let table = rusqlite::Connection::open(fixture.ocean.folder.path().join("messages.db"));
+        let table = table.unwrap();
+        let waits = |session: &str, parent: Option<&String>| {
+            let id = Uuid::new_v4().to_string();
+            let row = "INSERT INTO session_messages (id, origin, turn_id, body_hash,
+                from_label, to_session, parent_id, state, created_ms)
+                VALUES (?1, ?1, ?1, '', 'tui', ?2, ?3, 'waiting', 1)";
+            table.execute(row, (&id, session, parent)).unwrap();
+            id
+        };
+        let task = waits(sent["session_id"].as_str().unwrap(), None);
+        let beneath = waits(&Uuid::new_v4().to_string(), message.as_ref());
+
+        let remove = format!("DELETE /v1/devices/{}", device.id);
+        let (status, _) = fixture.ocean.owner(&remove, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        fixture.stops(&sent).await;
+        let ended = message.as_ref().map_or("waiting", |_| "cancelled");
+        for (id, state) in [(task, "waiting"), (beneath, ended)] {
+            let seen = fixture.message_after(&json!(id), &Value::Null).await;
+            assert_eq!(seen["state"], state, "{seen}");
+        }
+        let route = "DELETE /v1/devices/self";
+        assert_eq!(fixture.device(&tablet, route, json!({})).await.0, 200);
+        fixture.stops(&other).await;
+        fixture.question(&own).await;
+        assert!(!work.path().join("a").exists());
     }
-    let remove = format!("DELETE /v1/devices/{}", device.id);
-    let (status, _) = fixture.ocean.owner(&remove, json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    fixture.stops(&sent).await;
-    let route = "DELETE /v1/devices/self";
-    assert_eq!(fixture.device(&tablet, route, json!({})).await.0, 200);
-    fixture.stops(&other).await;
-    fixture.question(&own).await;
-    assert!(!work.path().join("a").exists());
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -336,6 +337,15 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(installed.read_bytes(), before)
         self.assertEqual(os.readlink(self.current), str(installed))
         self.assertTrue(self.state["loaded"])
+
+    def test_a_hangup_does_not_reach_the_web_build_under_nohup(self):
+        # The program that waits for the web build is the parent of this script.
+        self.write_web_build('kill -HUP $PPID; sleep 0.5; mkdir "$1"')
+        env = self.prepare()
+        completed = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True, timeout=20,
+                                   preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn(b"# app", (self.libexec / f"ocean-daemon-{NEW_SHA}").read_bytes())
 
     def test_ctrl_c_ends_the_web_build_and_the_installation(self):
         self.write_web_build('/bin/sleep 60 & echo "building $!."; wait')

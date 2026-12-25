@@ -36,7 +36,9 @@ def end(number, _frame):
 
 child = subprocess.Popen(sys.argv[2:], start_new_session=True)
 for number in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(number, end)
+    # nohup starts a program that ignores the hangup.
+    if signal.getsignal(number) != signal.SIG_IGN:
+        signal.signal(number, end)
 signal.alarm(int(sys.argv[1]))
 try:
     sys.exit(child.wait())

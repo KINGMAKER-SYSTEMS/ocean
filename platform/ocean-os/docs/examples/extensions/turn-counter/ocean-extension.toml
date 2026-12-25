@@ -1,0 +1,11 @@
+schema_version = 1
+id = "example.turn-counter"
+name = "Turn counter"
+version = "1.0.0"
+min_ocean_version = "0.1.0"
+
+[[services]]
+id = "counter"
+entry = "counter"
+events = ["turn_finished"]
+restart = "on-failure"

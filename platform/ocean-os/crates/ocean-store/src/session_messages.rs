@@ -1,16 +1,21 @@
-//! One row per agent turn that its caller sent with an id of its own.
+//! One row per message: work that a session does for a program or for another
+//! session, in the state it has reached.
 //!
 //! The row is what lets the daemon answer a repeated request with the first
-//! answer, tell the caller how the turn ended, and continue it once after a
-//! restart. It holds a hash of the request, the turn's state and its result,
-//! and the request itself only as long as a restart may still run it. The
-//! daemon decides what a repeat means and what a request and a result hold;
-//! this store only keeps the rows.
+//! answer, tell the caller how the turn ended, continue it once after a restart,
+//! and keep work until its session is free. It holds a hash of the request, the
+//! turn's state and its result, and the request itself only as long as the
+//! daemon may still run it. A message can be sent while its sender works on one
+//! of its own, its parent. Such messages form a tree, and a stop reaches
+//! everything beneath. The daemon decides what a repeat means, what a request and
+//! a result hold and when a turn starts; this store keeps the rows.
 
 use std::path::Path;
 
 use ocean_core::{RequestId, SessionId};
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
+};
 
 use super::{apply_durability_pragmas, enforce_owner_only_db_mode, Result, RoomStoreError};
 
@@ -29,7 +34,15 @@ const SESSION_MESSAGES_DDL: &str = "
         finished_ms INTEGER,
         result      TEXT,
         body        TEXT,
-        cancel_ms   INTEGER
+        cancel_ms   INTEGER,
+        kind          TEXT NOT NULL DEFAULT 'task',
+        from_session  TEXT,
+        from_turn     TEXT,
+        parent_id     TEXT,
+        origin        TEXT,
+        depth         INTEGER NOT NULL DEFAULT 0,
+        deadline_ms   INTEGER,
+        not_before_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS session_messages_running
         ON session_messages (turn_id) WHERE state = 'running';
@@ -38,20 +51,53 @@ const SESSION_MESSAGES_DDL: &str = "
 ";
 
 /// The columns that the first version of the table did not have.
-const ADDED_COLUMNS: [(&str, &str); 3] = [
+const ADDED_COLUMNS: [(&str, &str); 11] = [
     ("result", "TEXT"),
     ("body", "TEXT"),
     ("cancel_ms", "INTEGER"),
+    ("kind", "TEXT NOT NULL DEFAULT 'task'"),
+    ("from_session", "TEXT"),
+    ("from_turn", "TEXT"),
+    ("parent_id", "TEXT"),
+    ("origin", "TEXT"),
+    ("depth", "INTEGER NOT NULL DEFAULT 0"),
+    ("deadline_ms", "INTEGER"),
+    ("not_before_ms", "INTEGER"),
 ];
+
+/// Run once the table has every column. A row of an older version, which knows
+/// no chains, is the first of its own.
+const COMPLETE: &str = "
+    CREATE INDEX IF NOT EXISTS session_messages_unfinished
+        ON session_messages (to_session) WHERE finished_ms IS NULL;
+    CREATE INDEX IF NOT EXISTS session_messages_children
+        ON session_messages (parent_id) WHERE parent_id IS NOT NULL;
+    UPDATE session_messages SET origin = id WHERE origin IS NULL;
+";
 
 /// The newest rows, without their requests and results.
 const LIST: &str = "
     SELECT id, body_hash, from_label, to_session, state, reason, turn_id,
            attempt, created_ms, started_ms, finished_ms, NULL AS result,
-           NULL AS body, cancel_ms
+           NULL AS body, cancel_ms, kind, from_session, from_turn, parent_id,
+           origin, depth, deadline_ms, not_before_ms
     FROM session_messages
     WHERE (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
+";
+
+/// The oldest queued row of each session that has no turn or open task. Left
+/// alone, SQLite walks the whole table in the order of time.
+const NEXT_OF_EACH_SESSION: &str = "
+    SELECT id, to_session, not_before_ms FROM session_messages AS next
+    INDEXED BY session_messages_unfinished
+    WHERE finished_ms IS NULL AND state = 'queued' AND NOT EXISTS (
+        SELECT 1 FROM session_messages AS other
+        WHERE other.finished_ms IS NULL AND other.to_session = next.to_session
+          AND (other.state <> 'queued'
+               OR (other.created_ms, other.rowid) < (next.created_ms, next.rowid))
+    )
+    ORDER BY created_ms, rowid
 ";
 
 /// Create the table, or add what an earlier version of it did not have.
@@ -71,13 +117,33 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    tx.execute_batch(COMPLETE)?;
+    tx.commit()?;
+    // If this fails, nothing of it stays, the store opens all the same, and the
+    // next one that opens it tries again.
+    let _ = stop_what_was_left_open(conn);
+    Ok(())
+}
+
+/// An older Ocean ends a message without looking at what is beneath it.
+fn stop_what_was_left_open(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let left_open = "?1 AND parent_id IN (
+        SELECT id FROM session_messages
+        WHERE state IN ('cancelled', 'interrupted') OR (state = 'failed' AND reason = 'deadline')
+    )";
+    stop_on(&tx, left_open, true, chrono::Utc::now().timestamp_millis())?;
     tx.commit()?;
     Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMessageState {
+    /// Saved, and its turn has not started.
+    Queued,
     Running,
+    /// Its turn has ended, but not the task.
+    Waiting,
     Done,
     Failed,
     Cancelled,
@@ -88,7 +154,9 @@ pub enum SessionMessageState {
 impl SessionMessageState {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Running => "running",
+            Self::Waiting => "waiting",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -98,7 +166,9 @@ impl SessionMessageState {
 
     pub fn parse(value: &str) -> Result<Self> {
         Ok(match value {
+            "queued" => Self::Queued,
             "running" => Self::Running,
+            "waiting" => Self::Waiting,
             "done" => Self::Done,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
@@ -109,6 +179,11 @@ impl SessionMessageState {
                 )))
             }
         })
+    }
+
+    /// Whether a message in this state has not ended.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Waiting)
     }
 }
 
@@ -129,11 +204,101 @@ pub struct SessionMessage {
     pub finished_ms: Option<i64>,
     /// JSON the daemon saved with the final state, until it is cleaned up.
     pub result: Option<String>,
-    /// JSON with the request, as long as a restart may still run it: until it
-    /// was resumed or ended, and never for a turn that must not be resumed.
+    /// JSON with the request, as long as the daemon may still run it: until it
+    /// was resumed or ended, and for a turn that must not be resumed only until it
+    /// starts.
     pub body: Option<String>,
-    /// When a caller first asked to cancel the turn.
+    /// When the message was first asked to stop, by somebody or by its deadline.
     pub cancel_ms: Option<i64>,
+    /// What it is. So far everything is a `task`.
+    pub kind: String,
+    /// The session and the turn that sent it, and the message that this turn
+    /// worked on.
+    pub from_session: Option<SessionId>,
+    pub from_turn: Option<RequestId>,
+    pub parent_id: Option<RequestId>,
+    /// The first message of the chain, and how many are above this one.
+    pub origin: RequestId,
+    pub depth: u32,
+    /// When it has to be finished.
+    pub deadline_ms: Option<i64>,
+    /// When its turn may start.
+    pub not_before_ms: Option<i64>,
+}
+
+impl SessionMessage {
+    /// The reason of a message that somebody stopped.
+    pub const CANCELLED: &str = "cancelled";
+    /// The reason of a message whose time ran out.
+    pub const DEADLINE: &str = "deadline";
+
+    /// A queued task that is the first of its chain. The caller fills in the rest.
+    pub fn new(id: RequestId, to_session: Option<SessionId>, created_ms: i64) -> Self {
+        Self {
+            id,
+            body_hash: String::new(),
+            from_label: String::new(),
+            to_session,
+            state: SessionMessageState::Queued,
+            reason: None,
+            turn_id: id,
+            attempt: 1,
+            created_ms,
+            started_ms: None,
+            finished_ms: None,
+            result: None,
+            body: None,
+            cancel_ms: None,
+            kind: "task".into(),
+            from_session: None,
+            from_turn: None,
+            parent_id: None,
+            origin: id,
+            depth: 0,
+            deadline_ms: None,
+            not_before_ms: None,
+        }
+    }
+
+    /// How the message ends once it has been asked to stop.
+    pub fn stopped(&self) -> Option<(SessionMessageState, &'static str)> {
+        let asked = self.cancel_ms?;
+        Some(match self.deadline_ms {
+            Some(deadline) if deadline <= asked => (SessionMessageState::Failed, Self::DEADLINE),
+            _ => (SessionMessageState::Cancelled, Self::CANCELLED),
+        })
+    }
+}
+
+/// Which messages are to stop, each with everything beneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopMessages {
+    Message(RequestId),
+    /// All that a session has running or waiting.
+    Session(SessionId),
+    /// The same for the session of this message.
+    SessionOf(RequestId),
+}
+
+/// What became of a message that was to be queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    Saved,
+    /// As many messages as allowed already wait for its session.
+    ReceiverFull,
+    /// Its parent has ended or is to stop, or there is none.
+    ParentEnded,
+}
+
+/// What there is to do now, and when to look again.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DueMessages {
+    /// The messages that were past their deadline, and those beneath them.
+    pub stopped: Vec<SessionMessage>,
+    /// The next message of each session that has nothing else to do.
+    pub ready: Vec<(RequestId, SessionId)>,
+    /// The nearest deadline or start.
+    pub next_ms: Option<i64>,
 }
 
 /// Takes the connection, so a caller can insert inside its own transaction.
@@ -142,8 +307,10 @@ fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<()> {
         "INSERT INTO session_messages (
              id, body_hash, from_label, to_session, state, reason,
              turn_id, attempt, created_ms, started_ms, finished_ms, result,
-             body, cancel_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             body, cancel_ms, kind, from_session, from_turn, parent_id, origin,
+             depth, deadline_ms, not_before_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             message.id.to_string(),
             message.body_hash,
@@ -159,9 +326,98 @@ fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<()> {
             message.result,
             message.body,
             message.cancel_ms,
+            message.kind,
+            message.from_session.map(|id| id.to_string()),
+            message.from_turn.map(|id| id.to_string()),
+            message.parent_id.map(|id| id.to_string()),
+            message.origin.to_string(),
+            message.depth,
+            message.deadline_ms,
+            message.not_before_ms,
         ],
     )?;
     Ok(())
+}
+
+fn get_on(conn: &Connection, id: RequestId) -> Result<Option<SessionMessage>> {
+    conn.prepare("SELECT * FROM session_messages WHERE id = ?1")?
+        .query_row([id.to_string()], |row| Ok(read_row(row)))
+        .optional()?
+        .transpose()
+}
+
+/// Queue a message, in its place below its parent.
+fn enqueue_on(conn: &Connection, message: &SessionMessage, limit: u32) -> Result<Enqueued> {
+    let mut message = message.clone();
+    if let Some(parent) = message.parent_id {
+        let parent = get_on(conn, parent)?;
+        let open = |parent: &SessionMessage| parent.state.is_open() && parent.cancel_ms.is_none();
+        let Some(parent) = parent.filter(open) else {
+            return Ok(Enqueued::ParentEnded);
+        };
+        (message.origin, message.depth) = (parent.origin, parent.depth + 1);
+    }
+    let queued: u32 = conn.query_row(
+        "SELECT count(*) FROM session_messages
+         WHERE finished_ms IS NULL AND to_session = ?1 AND state = 'queued'",
+        [message.to_session.map(|id| id.to_string())],
+        |row| row.get(0),
+    )?;
+    if queued >= limit {
+        return Ok(Enqueued::ReceiverFull);
+    }
+    insert_on(conn, &message)?;
+    Ok(Enqueued::Saved)
+}
+
+/// Ask the messages that match, and all beneath them, to stop. One without a turn
+/// ends at once. Returns those that had not been asked before, as they are now.
+fn stop_on(
+    conn: &Connection,
+    top: &str,
+    value: impl ToSql,
+    now: i64,
+) -> Result<Vec<SessionMessage>> {
+    let mut statement = conn.prepare(&format!(
+        "WITH RECURSIVE tree (id) AS (
+             SELECT id FROM session_messages WHERE {top}
+             UNION
+             SELECT below.id FROM session_messages AS below
+             JOIN tree ON below.parent_id = tree.id
+         )
+         SELECT * FROM session_messages
+         WHERE id IN tree AND finished_ms IS NULL AND cancel_ms IS NULL
+         ORDER BY created_ms, rowid"
+    ))?;
+    let rows = statement.query_map([value], |row| Ok(read_row(row)))?;
+    let mut stopped: Vec<_> = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .collect::<Result<_>>()?;
+    for message in &mut stopped {
+        message.cancel_ms = Some(now);
+        if message.state != SessionMessageState::Running {
+            let (state, reason) = message
+                .stopped()
+                .unwrap_or((message.state, SessionMessage::CANCELLED));
+            (message.state, message.reason) = (state, Some(reason.into()));
+            (message.finished_ms, message.body) = (Some(now), None);
+        }
+        conn.execute(
+            "UPDATE session_messages
+             SET cancel_ms = ?2, state = ?3, reason = ?4, finished_ms = ?5, body = ?6
+             WHERE id = ?1",
+            params![
+                message.id.to_string(),
+                message.cancel_ms,
+                message.state.as_str(),
+                message.reason,
+                message.finished_ms,
+                message.body,
+            ],
+        )?;
+    }
+    Ok(stopped)
 }
 
 fn parse_id(value: &str) -> Result<RequestId> {
@@ -171,14 +427,15 @@ fn parse_id(value: &str) -> Result<RequestId> {
 }
 
 fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
+    let id = |name: &str| {
+        let id = row.get::<_, Option<String>>(name)?;
+        id.map(|id| parse_id(&id)).transpose()
+    };
     Ok(SessionMessage {
         id: parse_id(&row.get::<_, String>("id")?)?,
         body_hash: row.get("body_hash")?,
         from_label: row.get("from_label")?,
-        to_session: row
-            .get::<_, Option<String>>("to_session")?
-            .map(|id| parse_id(&id))
-            .transpose()?,
+        to_session: id("to_session")?,
         state: SessionMessageState::parse(&row.get::<_, String>("state")?)?,
         reason: row.get("reason")?,
         turn_id: parse_id(&row.get::<_, String>("turn_id")?)?,
@@ -189,6 +446,14 @@ fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
         result: row.get("result")?,
         body: row.get("body")?,
         cancel_ms: row.get("cancel_ms")?,
+        kind: row.get("kind")?,
+        from_session: id("from_session")?,
+        from_turn: id("from_turn")?,
+        parent_id: id("parent_id")?,
+        origin: parse_id(&row.get::<_, String>("origin")?)?,
+        depth: row.get("depth")?,
+        deadline_ms: row.get("deadline_ms")?,
+        not_before_ms: row.get("not_before_ms")?,
     })
 }
 
@@ -224,11 +489,59 @@ impl SessionMessageStore {
     }
 
     pub fn get(&self, id: RequestId) -> Result<Option<SessionMessage>> {
-        self.conn
-            .prepare("SELECT * FROM session_messages WHERE id = ?1")?
-            .query_row([id.to_string()], |row| Ok(read_row(row)))
-            .optional()?
-            .transpose()
+        get_on(&self.conn, id)
+    }
+
+    fn write(&self) -> Result<Transaction<'_>> {
+        let behavior = TransactionBehavior::Immediate;
+        Ok(Transaction::new_unchecked(&self.conn, behavior)?)
+    }
+
+    /// Queue a message, unless `limit` others already wait for its session. Its
+    /// place in the chain follows from its parent. Fails if its id is taken.
+    pub fn enqueue(&self, message: &SessionMessage, limit: u32) -> Result<Enqueued> {
+        let tx = self.write()?;
+        let enqueued = enqueue_on(&tx, message, limit)?;
+        tx.commit()?;
+        Ok(enqueued)
+    }
+
+    /// Stop what is past its deadline, and tell what may start.
+    pub fn due(&self, now: i64) -> Result<DueMessages> {
+        let deadline = || -> Result<Option<i64>> {
+            Ok(self.conn.query_row(
+                "SELECT min(deadline_ms) FROM session_messages
+                 WHERE finished_ms IS NULL AND cancel_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        let mut due = DueMessages {
+            next_ms: deadline()?,
+            ..DueMessages::default()
+        };
+        if due.next_ms.is_some_and(|deadline| deadline <= now) {
+            let tx = self.write()?;
+            let overdue = "finished_ms IS NULL AND cancel_ms IS NULL AND deadline_ms <= ?1";
+            due.stopped = stop_on(&tx, overdue, now, now)?;
+            tx.commit()?;
+            due.next_ms = deadline()?;
+        }
+        let mut statement = self.conn.prepare(NEXT_OF_EACH_SESSION)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let not_before: Option<i64> = row.get("not_before_ms")?;
+            match not_before.filter(|start| *start > now) {
+                Some(start) => {
+                    due.next_ms = Some(due.next_ms.map_or(start, |next| next.min(start)));
+                }
+                None => due.ready.push((
+                    parse_id(&row.get::<_, String>("id")?)?,
+                    parse_id(&row.get::<_, String>("to_session")?)?,
+                )),
+            }
+        }
+        Ok(due)
     }
 
     /// Rows whose turn has not ended, oldest first.
@@ -259,15 +572,38 @@ impl SessionMessageStore {
             .collect()
     }
 
-    /// Save that a caller wants the turn of an unfinished row cancelled. The
-    /// time of the first cancel stays.
-    pub fn cancel(&self, id: RequestId, now: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE session_messages SET cancel_ms = coalesce(cancel_ms, ?2)
-             WHERE id = ?1 AND state = 'running'",
-            params![id.to_string(), now],
+    /// Ask messages to stop, and all beneath them. One without a turn ends at
+    /// once. Returns those that had not been asked before, as they are now: the
+    /// turns of the `running` ones are still to be told.
+    pub fn stop(&self, which: StopMessages, now: i64) -> Result<Vec<SessionMessage>> {
+        let (top, id) = match which {
+            StopMessages::Message(id) => ("id = ?1 AND finished_ms IS NULL", id),
+            StopMessages::Session(id) => (
+                "to_session = ?1 AND finished_ms IS NULL AND state <> 'queued'",
+                id,
+            ),
+            StopMessages::SessionOf(id) => (
+                "to_session = (SELECT to_session FROM session_messages WHERE id = ?1)
+                 AND finished_ms IS NULL AND state <> 'queued'",
+                id,
+            ),
+        };
+        let tx = self.write()?;
+        let stopped = stop_on(&tx, top, id.to_string(), now)?;
+        tx.commit()?;
+        Ok(stopped)
+    }
+
+    /// Start the turn of a queued row. It keeps its request only if a restart may
+    /// `resume` it. False when it no longer waits.
+    pub fn start(&self, id: RequestId, resume: bool, now: i64) -> Result<bool> {
+        let started = self.conn.execute(
+            "UPDATE session_messages
+             SET state = 'running', started_ms = ?3, body = CASE WHEN ?2 THEN body END
+             WHERE id = ?1 AND state = 'queued'",
+            params![id.to_string(), resume, now],
         )?;
-        Ok(())
+        Ok(started == 1)
     }
 
     /// Give an unfinished row another turn, for the request it holds. That uses
@@ -283,9 +619,10 @@ impl SessionMessageStore {
         Ok(resumed == 1)
     }
 
-    /// Set the final state and the result of a running row in one update, and
-    /// forget its request. The first outcome stays: a row that already ended is
-    /// left alone.
+    /// Set the final state and the result of an open row in one update, and forget
+    /// its request. The first outcome stays: a row that already ended is left
+    /// alone. What is beneath a message that was stopped or interrupted stops with
+    /// it, and is returned as by [`Self::stop`].
     pub fn finish(
         &self,
         id: RequestId,
@@ -293,14 +630,24 @@ impl SessionMessageStore {
         reason: Option<&str>,
         result: Option<&str>,
         finished_ms: i64,
-    ) -> Result<()> {
-        self.conn.execute(
+    ) -> Result<Vec<SessionMessage>> {
+        use SessionMessageState::{Cancelled, Interrupted};
+        let tx = self.write()?;
+        let ended = tx.execute(
             "UPDATE session_messages
              SET state = ?2, reason = ?3, result = ?4, finished_ms = ?5, body = NULL
-             WHERE id = ?1 AND state = 'running'",
+             WHERE id = ?1 AND finished_ms IS NULL",
             params![id.to_string(), state.as_str(), reason, result, finished_ms],
         )?;
-        Ok(())
+        let cut_short =
+            matches!(state, Cancelled | Interrupted) || reason == Some(SessionMessage::DEADLINE);
+        let stopped = if ended == 1 && cut_short {
+            stop_on(&tx, "parent_id = ?1", id.to_string(), finished_ms)?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        Ok(stopped)
     }
 
     /// Clear results that finished before `results_from`, and remove rows that
@@ -334,22 +681,44 @@ mod tests {
     use crate::SqliteRoomStore;
 
     fn message(id: u128, state: SessionMessageState) -> SessionMessage {
+        let session = SessionId::from_u128(9);
         SessionMessage {
-            id: RequestId::from_u128(id),
             body_hash: "hash".into(),
             from_label: "test".into(),
-            to_session: Some(SessionId::from_u128(9)),
             state,
-            reason: None,
-            turn_id: RequestId::from_u128(id),
-            attempt: 1,
-            created_ms: 1_000,
             started_ms: Some(1_000),
-            finished_ms: None,
-            result: None,
-            body: None,
-            cancel_ms: None,
+            ..SessionMessage::new(RequestId::from_u128(id), Some(session), 1_000)
         }
+    }
+
+    /// A queued message for one of the sessions, sent at this time.
+    fn queued(id: u128, session: u128, created_ms: i64) -> SessionMessage {
+        let (id, session) = (RequestId::from_u128(id), SessionId::from_u128(session));
+        SessionMessage {
+            body: Some("{}".into()),
+            ..SessionMessage::new(id, Some(session), created_ms)
+        }
+    }
+
+    fn enqueue(store: &SessionMessageStore, row: &SessionMessage) {
+        assert_eq!(store.enqueue(row, 16).unwrap(), Enqueued::Saved);
+    }
+
+    fn row(store: &SessionMessageStore, id: u128) -> SessionMessage {
+        store.get(RequestId::from_u128(id)).unwrap().unwrap()
+    }
+
+    fn state(store: &SessionMessageStore, id: u128) -> (SessionMessageState, Option<String>) {
+        let row = row(store, id);
+        (row.state, row.reason)
+    }
+
+    fn ids(rows: &[SessionMessage]) -> Vec<u128> {
+        rows.iter().map(|row| row.id.as_u128()).collect()
+    }
+
+    fn ready(due: &DueMessages) -> Vec<u128> {
+        due.ready.iter().map(|(id, _)| id.as_u128()).collect()
     }
 
     #[test]
@@ -379,6 +748,11 @@ mod tests {
         row.id = RequestId::from_u128(2);
         row.reason = Some("code".into());
         (row.body, row.cancel_ms) = (Some("{}".into()), Some(2_000));
+        let other = RequestId::from_u128(7);
+        (row.from_session, row.from_turn) = (Some(other), Some(other));
+        (row.parent_id, row.origin, row.depth) = (Some(other), other, 1);
+        (row.deadline_ms, row.not_before_ms) = (Some(3_000), Some(4_000));
+        row.kind = "note".into();
         store.insert(&row).unwrap();
         drop((store, rooms));
 
@@ -448,7 +822,9 @@ mod tests {
     fn every_state_reads_back_as_written() {
         let store = SessionMessageStore::open_in_memory().unwrap();
         for (id, state) in [
+            SessionMessageState::Queued,
             SessionMessageState::Running,
+            SessionMessageState::Waiting,
             SessionMessageState::Done,
             SessionMessageState::Failed,
             SessionMessageState::Cancelled,
@@ -499,6 +875,11 @@ mod tests {
         older_store_keeps_working(
             &FIRST_DDL.replace("finished_ms INTEGER", "finished_ms INTEGER, result TEXT"),
         );
+        // The third knew the request and the cancel, but no chains.
+        older_store_keeps_working(&FIRST_DDL.replace(
+            "finished_ms INTEGER",
+            "finished_ms INTEGER, result TEXT, body TEXT, cancel_ms INTEGER",
+        ));
     }
 
     fn older_store_keeps_working(ddl: &str) {
@@ -569,24 +950,308 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_is_noted_once_and_only_for_an_unfinished_turn() {
+    fn a_stop_is_noted_once_and_only_for_an_unfinished_turn() {
         let store = SessionMessageStore::open_in_memory().unwrap();
         let rows = [
             message(1, SessionMessageState::Running),
             message(2, SessionMessageState::Running),
-            message(3, SessionMessageState::Done),
+            message(3, SessionMessageState::Running),
         ];
         for row in &rows {
             store.insert(row).unwrap();
         }
         let [mut asked, other, done] = rows;
-        for now in [5, 6] {
-            store.cancel(asked.id, now).unwrap();
-            store.cancel(done.id, now).unwrap();
+        store
+            .finish(done.id, SessionMessageState::Done, None, None, 4)
+            .unwrap();
+        let done = store.get(done.id).unwrap().unwrap();
+        for (now, told) in [(5, vec![1]), (6, vec![])] {
+            assert_eq!(
+                ids(&store.stop(StopMessages::Message(asked.id), now).unwrap()),
+                told
+            );
+            assert_eq!(store.stop(StopMessages::Message(done.id), now).unwrap(), []);
         }
         asked.cancel_ms = Some(5);
         for row in [asked, other, done] {
             assert_eq!(store.get(row.id).unwrap(), Some(row));
+        }
+    }
+
+    #[test]
+    fn a_message_takes_its_place_below_its_parent() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        store
+            .insert(&message(1, SessionMessageState::Running))
+            .unwrap();
+        let below = |id, parent| SessionMessage {
+            parent_id: Some(RequestId::from_u128(parent)),
+            ..queued(id, id, 2_000)
+        };
+        enqueue(&store, &below(2, 1));
+        enqueue(&store, &below(3, 2));
+        let place = |id| {
+            let row = row(&store, id);
+            (row.origin.as_u128(), row.depth)
+        };
+        assert_eq!([place(1), place(2), place(3)], [(1, 0), (1, 1), (1, 2)]);
+        assert!(store.enqueue(&below(3, 2), 16).is_err(), "the id is taken");
+
+        // Nothing new appears below a message that is over or about to be.
+        store
+            .stop(StopMessages::Message(row(&store, 1).id), 5)
+            .unwrap();
+        for parent in [1, 2, 9] {
+            let enqueued = store.enqueue(&below(4, parent), 16).unwrap();
+            assert_eq!(enqueued, Enqueued::ParentEnded);
+        }
+        assert_eq!(store.get(RequestId::from_u128(4)).unwrap(), None);
+    }
+
+    #[test]
+    fn only_so_many_messages_wait_for_one_session() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        for id in 1..=2 {
+            assert_eq!(
+                store.enqueue(&queued(id, 9, 1), 2).unwrap(),
+                Enqueued::Saved
+            );
+        }
+        let full = store.enqueue(&queued(3, 9, 1), 2).unwrap();
+        assert_eq!(full, Enqueued::ReceiverFull);
+        assert_eq!(store.get(RequestId::from_u128(3)).unwrap(), None);
+        let other = store.enqueue(&queued(4, 8, 1), 2).unwrap();
+        assert_eq!(other, Enqueued::Saved);
+        // One that runs no longer waits.
+        assert!(store.start(RequestId::from_u128(1), false, 5).unwrap());
+        assert_eq!(store.enqueue(&queued(3, 9, 1), 2).unwrap(), Enqueued::Saved);
+    }
+
+    #[test]
+    fn each_session_gets_its_oldest_message_when_it_has_nothing_else_to_do() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        // Of two rows of the same moment, the one added first is the older.
+        for (id, session, created_ms) in [(1, 9, 20), (2, 9, 10), (3, 9, 10), (4, 8, 30)] {
+            enqueue(&store, &queued(id, session, created_ms));
+        }
+        let due = || store.due(100).unwrap();
+        assert_eq!(ready(&due()), [2, 4]);
+        assert_eq!((due().stopped, due().next_ms), (Vec::new(), None));
+
+        let id = RequestId::from_u128;
+        assert!(store.start(id(2), false, 100).unwrap());
+        assert_eq!(ready(&due()), [4], "the turn of 2 has the session");
+        store
+            .conn
+            .execute_batch("UPDATE session_messages SET state = 'waiting' WHERE state = 'running'")
+            .unwrap();
+        assert_eq!(ready(&due()), [4], "2 is still open");
+        store
+            .finish(id(2), SessionMessageState::Done, None, None, 101)
+            .unwrap();
+        assert_eq!(ready(&due()), [3, 4]);
+    }
+
+    #[test]
+    fn a_message_starts_at_its_time_and_keeps_its_place_until_then() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let later = SessionMessage {
+            not_before_ms: Some(500),
+            ..queued(1, 9, 10)
+        };
+        enqueue(&store, &later);
+        enqueue(&store, &queued(2, 9, 20));
+        let due = store.due(499).unwrap();
+        assert_eq!((ready(&due), due.next_ms), (vec![], Some(500)));
+        let due = store.due(500).unwrap();
+        assert_eq!((ready(&due), due.next_ms), (vec![1], None));
+        // The nearest of all times counts.
+        let sooner = SessionMessage {
+            deadline_ms: Some(300),
+            ..queued(3, 8, 10)
+        };
+        enqueue(&store, &sooner);
+        assert_eq!(store.due(100).unwrap().next_ms, Some(300));
+    }
+
+    #[test]
+    fn a_started_message_keeps_its_request_only_for_a_restart() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        for (id, resume, body) in [(1, true, Some("{}")), (2, false, None)] {
+            let sent = queued(id, id, 10);
+            enqueue(&store, &sent);
+            assert!(store.start(sent.id, resume, 50).unwrap());
+            assert!(!store.start(sent.id, resume, 60).unwrap(), "it has started");
+            let started = SessionMessage {
+                state: SessionMessageState::Running,
+                started_ms: Some(50),
+                body: body.map(Into::into),
+                ..sent
+            };
+            assert_eq!(row(&store, id), started);
+        }
+    }
+
+    #[test]
+    fn a_deadline_ends_what_waits_and_stops_what_runs() {
+        use SessionMessageState::{Failed, Queued, Running, Waiting};
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        for (id, state, deadline_ms) in [
+            (1, Queued, 100),
+            (2, Running, 100),
+            (3, Waiting, 100),
+            (4, Queued, 101),
+        ] {
+            let mut row = queued(id, id, 10);
+            (row.state, row.deadline_ms) = (state, Some(deadline_ms));
+            store.insert(&row).unwrap();
+        }
+        let due = store.due(99).unwrap();
+        assert_eq!((due.stopped, due.next_ms), (Vec::new(), Some(100)));
+        let due = store.due(100).unwrap();
+        assert_eq!(ids(&due.stopped), [1, 2, 3]);
+        assert_eq!((ready(&due), due.next_ms), (vec![4], Some(101)));
+        let late = (Failed, Some(SessionMessage::DEADLINE.to_owned()));
+        assert_eq!([state(&store, 1), state(&store, 3)], [late.clone(), late]);
+        assert_eq!(row(&store, 1).finished_ms, Some(100));
+        // The turn of this one is still to be told, and is not told twice.
+        let running = row(&store, 2);
+        assert_eq!((running.state, running.cancel_ms), (Running, Some(100)));
+        assert_eq!(running.stopped(), Some((Failed, SessionMessage::DEADLINE)));
+        assert_eq!(store.due(100).unwrap().stopped, []);
+    }
+
+    /// The version before knows nothing of what is beneath a message.
+    #[test]
+    fn opening_the_store_stops_what_an_older_ocean_left_beneath_an_ended_message() {
+        use SessionMessageState::{Cancelled, Queued, Running};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let ends = [
+            ("interrupted", "unknown_outcome", Cancelled),
+            ("cancelled", "cancelled", Cancelled),
+            ("failed", "deadline", Cancelled),
+            ("failed", "error", Queued),
+            ("done", "completed", Queued),
+        ];
+        for (parent, (state, reason, _)) in (1..).zip(ends) {
+            store.insert(&queued(parent, parent, 10)).unwrap();
+            // The daemon decides about a running one when it starts.
+            let (child, grandchild, running) = (parent + 10, parent + 20, parent + 30);
+            for (id, above, state) in [
+                (child, parent, Queued),
+                (grandchild, child, Queued),
+                (running, child, Running),
+            ] {
+                let mut row = queued(id, id, 20);
+                (row.state, row.parent_id) = (state, Some(RequestId::from_u128(above)));
+                store.insert(&row).unwrap();
+            }
+            let parent = RequestId::from_u128(parent).to_string();
+            let end = "UPDATE session_messages SET state = ?2, reason = ?3, finished_ms = 30 WHERE id = ?1";
+            store
+                .conn
+                .execute(end, params![parent, state, reason])
+                .unwrap();
+        }
+        drop(store);
+
+        let store = SessionMessageStore::open(&path).unwrap();
+        for (parent, (ending, reason, expected)) in (1..).zip(ends) {
+            for id in [parent + 10, parent + 20] {
+                assert_eq!(state(&store, id).0, expected, "{ending}, {reason}");
+            }
+            let running = row(&store, parent + 30);
+            assert_eq!(running.state, Running, "{ending}, {reason}");
+            assert_eq!(running.cancel_ms.is_some(), expected == Cancelled);
+        }
+    }
+
+    #[test]
+    fn a_stop_reaches_everything_beneath_and_nothing_else() {
+        use SessionMessageState::{Cancelled, Done, Failed, Interrupted, Queued, Running, Waiting};
+        // 1 has 2 and 3 below it, 3 has 4, and 4 has 5. 6 waits for the session
+        // of 1, and 7 has nothing to do with any of them.
+        let tree = || {
+            let store = SessionMessageStore::open_in_memory().unwrap();
+            for (id, session, parent, state) in [
+                (1, 1, None, Waiting),
+                (2, 2, Some(1), Queued),
+                (3, 3, Some(1), Running),
+                (4, 4, Some(3), Waiting),
+                (5, 5, Some(4), Running),
+                (6, 1, None, Queued),
+                (7, 7, None, Running),
+            ] {
+                let mut row = queued(id, session, 10);
+                (row.state, row.parent_id) = (state, parent.map(RequestId::from_u128));
+                store.insert(&row).unwrap();
+            }
+            store
+        };
+        let id = RequestId::from_u128;
+        let after = |store: &SessionMessageStore| {
+            (1..=7)
+                .map(|id| {
+                    let row = row(store, id);
+                    (row.state, row.cancel_ms.is_some())
+                })
+                .collect::<Vec<_>>()
+        };
+        let whole_tree = [
+            (Cancelled, true),
+            (Cancelled, true),
+            (Running, true),
+            (Cancelled, true),
+            (Running, true),
+            (Queued, false),
+            (Running, false),
+        ];
+        for which in [
+            StopMessages::Message(id(1)),
+            StopMessages::Session(id(1)),
+            StopMessages::SessionOf(id(6)),
+        ] {
+            let store = tree();
+            assert_eq!(ids(&store.stop(which, 50).unwrap()), [1, 2, 3, 4, 5]);
+            assert_eq!(after(&store), whole_tree, "{which:?}");
+            assert_eq!(row(&store, 1).body, None);
+            let before = after(&store);
+            assert_eq!(store.stop(which, 60).unwrap(), []);
+            assert_eq!(after(&store), before);
+        }
+
+        // A message that is cut short takes what is beneath it along.
+        for (state, reason, beneath) in [
+            (Cancelled, Some(SessionMessage::CANCELLED), vec![4, 5]),
+            (Interrupted, None, vec![4, 5]),
+            (Failed, Some(SessionMessage::DEADLINE), vec![4, 5]),
+            (Failed, Some("error"), vec![]),
+            (Done, None, vec![]),
+        ] {
+            let store = tree();
+            let stopped = store.finish(id(3), state, reason, None, 50).unwrap();
+            assert_eq!(ids(&stopped), beneath, "{state:?} {reason:?}");
+            let again = store.finish(id(3), Cancelled, None, None, 60).unwrap();
+            assert_eq!(again, [], "it has ended");
+        }
+    }
+
+    #[test]
+    fn what_there_is_to_do_is_found_without_reading_the_table() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let mut explain = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_OF_EACH_SESSION}"))
+            .unwrap();
+        let plan = explain.query_map([], |step| step.get::<_, String>("detail"));
+        let plan: Vec<String> = plan.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        for step in plan
+            .iter()
+            .filter(|step| step.contains(" next") || step.contains(" other"))
+        {
+            assert!(step.contains("session_messages_unfinished"), "{plan:?}");
         }
     }
 
@@ -613,7 +1278,7 @@ mod tests {
         let state = SessionMessageState::Failed;
         store.finish(ended.id, state, None, None, 5).unwrap();
         let cancelled = insert(4, Some("{}"));
-        store.cancel(cancelled.id, 5).unwrap();
+        store.stop(StopMessages::Message(cancelled.id), 5).unwrap();
         for id in [without.id, ended.id, cancelled.id, turn(5)] {
             assert!(!store.resume(id, turn(12), 3_000).unwrap());
         }

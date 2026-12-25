@@ -156,9 +156,11 @@ async fn removing_the_last_device_offers_to_turn_access_off() {
     // The same key, still held, repeats after more than half a second.
     fixture.press_after(Duration::from_millis(700), KeyCode::Char('y'));
     fixture.at_once(KeyCode::Char('y'));
-    assert!(fixture
-        .card()
-        .contains("Turn phone access off as well? y yes"));
+    let card = fixture.card();
+    assert!(
+        card.contains("Turn phone access off as well? One moment, then press the key again."),
+        "{card}"
+    );
     list(&fixture.daemon, access(false), json!([]));
     fixture.type_in("y");
     let card = fixture.until("Phone access: off.").await;

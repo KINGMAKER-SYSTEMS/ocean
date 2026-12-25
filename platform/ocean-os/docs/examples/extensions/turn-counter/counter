@@ -1,0 +1,57 @@
+#!/bin/sh
+# Counts the turns that Ocean finishes.
+#
+# Ocean and this service exchange one line of JSON at a time over standard input
+# and output, without spaces between its parts. Standard error is for diagnostics.
+# When the input ends, Ocean has ended, and the service has to end as well: nobody
+# else stops it after a crash.
+#
+# $HOME is the service's own data folder. The file "turns" there holds the count
+# and the place of the last event in it: the start of Ocean, the activation of
+# this service and the event's number. One rename saves them together. After a
+# crash Ocean sends what follows that place, so no turn is counted twice.
+set -eu
+
+# Puts a text field of the frame into $value.
+field() {
+  value=${frame#*\""$1"\":\"}
+  value=${value%%\"*}
+}
+
+send() {
+  printf '{"protocol":"ocean.extension.service","version":1,"frame":%s}\n' "$1"
+}
+
+IFS= read -r frame
+field daemon_boot_id
+boot=$value
+field activation_epoch
+activation=$value
+
+count=0
+resume=null
+if [ -f "$HOME/turns" ]; then
+  read -r count last_boot last_activation last <"$HOME/turns"
+  resume="{\"daemon_boot_id\":\"$last_boot\",\"activation_epoch\":\"$last_activation\",\"after_sequence\":\"$last\"}"
+fi
+send "\"service_hello\",\"subscriptions\":[\"turn_finished\"],\"resume\":$resume"
+
+while IFS= read -r frame; do
+  case $frame in
+  *'"frame":"event"'*)
+    field sequence
+    count=$((count + 1))
+    echo "$count $boot $activation $value" >"$HOME/turns.new"
+    mv "$HOME/turns.new" "$HOME/turns"
+    send "\"ack\",\"sequence\":\"$value\""
+    ;;
+  *'"frame":"ping"'*)
+    field nonce
+    send "\"pong\",\"nonce\":\"$value\""
+    ;;
+  *'"frame":"shutdown"'*)
+    send '"shutdown_complete"'
+    exit 0
+    ;;
+  esac
+done

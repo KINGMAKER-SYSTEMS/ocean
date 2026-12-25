@@ -130,14 +130,14 @@ impl<'a> Restore<'a> {
                 stays.push(source.name);
             }
         }
+        let mut unknown = Vec::new();
         for entry in fs::read_dir(&unpacked)? {
             let name = entry?.file_name();
-            ensure!(
-                items.iter().any(|item| name == *item.name),
-                "this Ocean does not know what {name:?} in the copy is: use the newer Ocean \
-                 that made it"
-            );
+            if !items.iter().any(|item| name == *item.name) {
+                unknown.push(name.to_string_lossy().into_owned());
+            }
         }
+        unknown.sort();
         let replaced = format!("replaced-{}", Utc::now().format(TIME));
         let plan = Plan {
             copy: name_of(&copy),
@@ -156,6 +156,7 @@ impl<'a> Restore<'a> {
             work,
             plan,
             stays,
+            unknown,
         })
     }
 
@@ -177,7 +178,7 @@ impl<'a> Restore<'a> {
                 })?;
             }
         }
-        // Only the plan and an empty folder are left.
+        // Only the plan and what this Ocean does not know are left.
         Work::new(&self.places.copies)?.remove(&folder)?;
         Ok(Restored {
             copy: plan.copy,
@@ -193,6 +194,9 @@ pub struct Ready<'a> {
     plan: Plan,
     /// The data that the copy does not have. A restore leaves it alone.
     pub stays: Vec<&'static str>,
+    /// What a newer Ocean has put into the copy and this one does not know. It is
+    /// not put back.
+    pub unknown: Vec<String>,
 }
 
 impl<'a> Ready<'a> {

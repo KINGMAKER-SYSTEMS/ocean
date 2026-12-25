@@ -412,13 +412,28 @@ target.
   `RunningMessage`, which the turn task does last: a caller finds the request list
   final and the session free. Until then `SessionMessages::unfinished` has the
   message, and every read shows it as `running`, whoever woke the caller. The same
-  map tells a cancel which turn to stop, so that a turn without a `message_id` is
-  cancelled without touching the table. Resuming a row notifies as well.
-  Whatever else changes a `rev` has to do the same. Results go after 7 days and
+  map tells a cancel which turn to stop. A turn without a `message_id` has no row:
+  it is cancelled without waiting for the table, and the rows of its session are
+  stopped beside it. Resuming a row notifies as well.
+  Whatever else changes a `rev` has to do the same.
+  `SessionMessages::enqueue` saves work that Ocean itself gives to a session as
+  `queued`. No route does that. `message_dispatcher.rs` is the one task that starts
+  it, through `turn_continuation::admit` like a resumed turn: with the lease and the
+  slot in hand, unattended, and only on a model that is there. It never starts a
+  message while its session has an open row, a lease or an owed continuation, and
+  leaves `DISPATCH_RESERVED_SLOTS` free. A tool list saved with the message travels
+  in `MessageClaim`, never in a request, and is the strict list of every turn of it.
+  The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
+  and, only while a message waits for one, on `AgentRuntime::session_freed` and
+  `TurnLimiter::freed`; both have this one listener. Whatever else can make a
+  message startable has to wake it, and a pass that changes nothing must not.
+  Every stop is saved for the whole tree by the store. Where that is saved,
+  `pass_on` hands the running ones to the dispatcher, because the caller may be
+  gone. `POST /v1/requests/{id}/cancel` stops the whole session; removing a
+  connected device stops only the message that its running turn works on. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
   routes.
-  Turns without a `message_id` use none of this. `docs/SESSION_MESSAGES.md`
-  has the design of the whole system and marks what is built; a test here
+  `docs/SESSION_MESSAGES.md` has the design of the whole system and marks what is built; a test here
   compares its marks with the code. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
@@ -907,14 +922,15 @@ target.
   by package. Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
-- `POST /v1/extensions/install` and `POST /v1/extensions/{id}/trust`, `/enable`
-  and `/disable` are the only routes that change extensions, and only a terminal
-  on this machine may use them: they need the operator key, a loopback peer, a
-  loopback `Host` and no mark of a relaying proxy. A plain TCP forward leaves none,
-  so behind one only the key decides. `main` serves the router with
-  `into_make_service_with_connect_info` for that; without a known peer they
-  refuse. After a commit the answer waits for the supervisor: 200 when its
-  services are as committed, otherwise 202. `AppState::extension_changes` tracks
+- `POST /v1/extensions/install`, `POST /v1/extensions/{id}/trust`, `/enable`,
+  `/disable` and `/update`, and `DELETE /v1/extensions/{id}` are the only routes
+  that change extensions, and only a terminal on this machine may use them: they
+  need the operator key, a loopback peer, a loopback `Host` and no mark of a
+  relaying proxy. A plain TCP forward leaves none, so behind one only the key
+  decides. `main` serves the router with `into_make_service_with_connect_info`
+  for that; without a known peer they refuse. After a commit the answer waits
+  for the supervisor: 200 when its services are as committed and a removed
+  package's files are gone, otherwise 202. `AppState::extension_changes` tracks
   every change. A client that hangs up does not end one, and
   `stop_extension_host` waits up to 10 s for them while it stops the services.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve

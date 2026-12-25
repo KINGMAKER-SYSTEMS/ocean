@@ -310,7 +310,7 @@ impl DevicesView {
             ]),
             _ => {}
         }
-        self.attention.shown = card.draw(frame) && self.busy.is_none();
+        self.attention.shown = card.draw(frame, self.attention.hurried) && self.busy.is_none();
     }
 
     fn keys(&self) -> &'static str {

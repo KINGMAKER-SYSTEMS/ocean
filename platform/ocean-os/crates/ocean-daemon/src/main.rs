@@ -38,7 +38,7 @@ use ocean_core::{
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
 // scope on `SqliteRoomStore` for the persistent-room handlers (OCEAN-107).
-use ocean_store::RoomStore;
+use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
     sync::{oneshot, RwLock},
@@ -175,6 +175,8 @@ mod longhouse_preparation;
 mod longhouse_topics;
 /// Per-turn Longhouse advisory preparation and model-facing presentation.
 mod longhouse_turn_preparation;
+/// Starts queued messages and stops those whose time or sender is gone.
+mod message_dispatcher;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
 mod metrics;
 mod model_catalog;
@@ -237,6 +239,8 @@ mod room_summary;
 mod room_tools;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
+#[cfg(test)]
+mod scripted_model;
 mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
@@ -248,6 +252,7 @@ mod tool_servers;
 mod turn_agent;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
 mod turn_continuation;
+mod turn_limiter;
 /// The one log line of a finished turn.
 mod turn_log;
 /// The store where turns record what they change, and the routes that take turns
@@ -341,10 +346,12 @@ use request_control::{
     PermissionWaiter, RequestRegistry,
 };
 use room_federation::FederationSupervisor;
+use session_messages::MessageClaim;
 use slack_canvas_fulfillment::{
     canvas_fulfillment_get, canvas_fulfillment_post, gc_canvas_fulfillments, CanvasFulfillmentStore,
 };
 use turn_agent::{named_agent, resolve_turn_agent, PlainTurn};
+use turn_limiter::{TurnLimiter, TurnPermit};
 use workspace_policy::{resolve_bound_cwd, session_detail_scope_check};
 use yolo_settings::{
     effective_permission_mode, effective_yolo, permission_env_override, permission_settings_get,
@@ -603,18 +610,12 @@ type RevokerHandle = Arc<ocean_longhouse::Revoker>;
 // number of turns *running concurrently* in the daemon. A permit is taken when a
 // turn starts and released (via an owned permit dropped) on EVERY exit path —
 // success, error, timeout, cancellation, or a panic in the turn future — because
-// dropping the `OwnedSemaphorePermit` returns it to the pool unconditionally.
+// dropping the `TurnPermit` returns it to the pool unconditionally.
 //
 // At capacity the daemon REJECTS new turns immediately (HTTP 429 / `ok:false`)
 // rather than queueing them: a runaway client gets fast backpressure instead of
 // an unbounded wait, and legitimate clients can retry. The cap is sized for
 // normal multi-room / multi-client operation (see [`max_concurrent_turns`]).
-
-/// Bounded permit pool capping concurrently-running turns (OCEAN-304). Cloneable
-/// (it's an `Arc<Semaphore>`) so it can live on [`AppState`] and be moved into a
-/// spawned turn task. `try_acquire_owned` is the only acquisition used — it never
-/// blocks, so a full pool is an instant rejection, never a queue.
-type TurnLimiter = Arc<tokio::sync::Semaphore>;
 
 /// Default ceiling on concurrent turns when `OCEAN_MAX_CONCURRENT_TURNS` is unset
 /// or unparseable. High enough that normal multi-room / multi-client use never
@@ -877,6 +878,11 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/messages", get(session_messages::list))
         .route("/v1/messages/{id}", get(session_messages::get))
+        .route("/v1/messages/{id}/cancel", post(session_messages::cancel))
+        .route(
+            "/v1/messages/cancel",
+            post(session_messages::cancel_session),
+        )
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -911,6 +917,14 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route(
             "/v1/extensions/{id}/disable",
             post(extension_registry::mutation::disable),
+        )
+        .route(
+            "/v1/extensions/{id}/update",
+            post(extension_registry::mutation::update),
+        )
+        .route(
+            "/v1/extensions/{id}",
+            axum::routing::delete(extension_registry::mutation::remove),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -1528,7 +1542,7 @@ async fn main() -> anyhow::Result<()> {
         metrics: turn_metrics.clone(),
         // OCEAN-304: concurrent-turn ceiling. One permit per running turn;
         // exhaustion → 429/busy at intake instead of unbounded provider fan-out.
-        turn_limiter: Arc::new(tokio::sync::Semaphore::new(max_concurrent_turns())),
+        turn_limiter: TurnLimiter::new(max_concurrent_turns()),
         advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
     };
 
@@ -1601,6 +1615,7 @@ async fn main() -> anyhow::Result<()> {
     // through normal admission. Detached so readiness never waits on it; each
     // continuation queues on the turn limiter.
     tokio::spawn(turn_continuation::take_up(state.clone(), owed_turns));
+    tokio::spawn(message_dispatcher::run(state.clone()));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -2137,6 +2152,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/agent/turns",
         "GET /v1/messages",
         "GET /v1/messages/{id}",
+        "POST /v1/messages/{id}/cancel",
+        "POST /v1/messages/cancel",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2151,6 +2168,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/extensions/{id}/trust",
         "POST /v1/extensions/{id}/enable",
         "POST /v1/extensions/{id}/disable",
+        "POST /v1/extensions/{id}/update",
+        "DELETE /v1/extensions/{id}",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2342,6 +2361,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/agent/turns",
             "GET /v1/messages",
             "GET /v1/messages/{id}",
+            "POST /v1/messages/{id}/cancel",
+            "POST /v1/messages/cancel",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -2356,6 +2377,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/extensions/{id}/trust",
             "POST /v1/extensions/{id}/enable",
             "POST /v1/extensions/{id}/disable",
+            "POST /v1/extensions/{id}/update",
+            "DELETE /v1/extensions/{id}",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -2576,8 +2599,9 @@ struct HealthEnvelope {
     /// daemon with nothing to collect.
     room_maintenance: room_maintenance::RoomMaintenanceReport,
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
-    /// more when `/v1/messages` serves results, and `3` or more when
-    /// `on_restart` and `create_if_missing` are honoured too.
+    /// more when `/v1/messages` serves results, `3` or more when `on_restart`
+    /// and `create_if_missing` are honoured too, and `4` or more when a cancel
+    /// reaches everything beneath a message.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3355,11 +3379,20 @@ async fn create_request(
     })
 }
 
+/// Stop a turn, and with it all that its session has running or waiting.
 async fn cancel_request(
     State(state): State<AppState>,
     Path(request_id): Path<RequestId>,
 ) -> Json<RequestControlResponse> {
-    let Some(turn_id) = state.session_messages.cancel(request_id).await else {
+    let requests = state.requests.read().await;
+    // One that has ended leaves the session to whoever has it now.
+    let session_id = requests
+        .get(&request_id)
+        .filter(|request| !request.is_terminal())
+        .and_then(|request| request.status.session_id);
+    drop(requests);
+    let messages = &state.session_messages;
+    let Some(turn_id) = messages.stop_turn(request_id, session_id).await else {
         return Json(RequestControlResponse {
             ok: true,
             request_id,
@@ -3367,6 +3400,15 @@ async fn cancel_request(
             message: "cancelled before the turn could resume after a restart".into(),
         });
     };
+    tell_turn_to_stop(&state, request_id, turn_id).await
+}
+
+/// Signal a running turn. The answer goes by the id that the caller used.
+async fn tell_turn_to_stop(
+    state: &AppState,
+    request_id: RequestId,
+    turn_id: RequestId,
+) -> Json<RequestControlResponse> {
     let mut requests = state.requests.write().await;
     let Some(control) = requests.get_mut(&turn_id) else {
         return Json(RequestControlResponse {
@@ -7220,9 +7262,11 @@ fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
-    _turn_permit: tokio::sync::OwnedSemaphorePermit,
-    continuation_lease: Option<ocean_agent::SessionOperationLease>,
-    message: Option<session_messages::MessageClaim>,
+    _turn_permit: TurnPermit,
+    // Of a turn that Ocean starts itself: it goes on with one that a restart cut
+    // off, or starts a queued message.
+    held_lease: Option<ocean_agent::SessionOperationLease>,
+    message: Option<MessageClaim>,
     device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     let AgentTurnRequest {
@@ -7396,7 +7440,7 @@ pub(crate) async fn agent_turn_admission(
     // Resolve once before session lease/lifecycle/registration. The owned
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
-    let is_continuation = continuation_lease.is_some();
+    let ocean_starts_it = held_lease.is_some();
     let agent = named_agent(agent);
     let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
@@ -7457,7 +7501,7 @@ pub(crate) async fn agent_turn_admission(
     // Admission owns the session mutation lane before any TurnStarted or
     // request-registry claim. This makes lifecycle truth match execution and
     // lets compact reject an already-admitted turn without a check/lock race.
-    let session_lease = match continuation_lease {
+    let session_lease = match held_lease {
         Some(lease) => Ok(lease),
         None => {
             let session_id = core_sid(session_id);
@@ -7484,7 +7528,8 @@ pub(crate) async fn agent_turn_admission(
     let client_type = resolve_turn_client_type(client_type, is_new_session);
     let admission_state = state.clone();
     let workspace = cwd.clone();
-    let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
+    // Nobody waits for the first words of such a turn, so its model has to be there.
+    let needed_model = ocean_starts_it.then(|| model_resolution.announced_model.clone());
     // An unknown role or a blank model would run on the global model instead.
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
@@ -7502,9 +7547,7 @@ pub(crate) async fn agent_turn_admission(
         if let Some(reason) = exact_refusal {
             return Err(reason.into());
         }
-        if continuation_model
-            .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
-        {
+        if needed_model.is_some_and(|model| !admission_state.runtime.model_is_routable(&model)) {
             return Err("model_unavailable".into());
         }
         if let Some(model) = exact_name {
@@ -7540,7 +7583,8 @@ pub(crate) async fn agent_turn_admission(
         }
     });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
-    let turn_origin = is_continuation.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
+    let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_queued);
+    let turn_origin = continues.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -7643,12 +7687,18 @@ pub(crate) async fn agent_turn_admission(
         RequestState::Running,
     )
     .await;
-    // Removing the device stops the work it started.
+    // Removing the device stops the work it started, and nothing else that the
+    // session has.
+    let message_id = message.as_ref().map(MessageClaim::message_id);
     let ends_with_device = device.map(|device| {
         let state = state.clone();
         AbortOnDropHandle::new(tokio::spawn(async move {
             state.devices.gone(&device).await;
-            let _ = cancel_request(State(state), Path(request_id)).await;
+            if let Some(id) = message_id {
+                let its_message = StopMessages::Message(id.0);
+                state.session_messages.try_stop(its_message).await;
+            }
+            let _ = tell_turn_to_stop(&state, request_id, request_id).await;
         }))
     });
     // Mint one request-scoped atomic terminal authority and distribute clones
@@ -8212,7 +8262,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        message.as_ref().is_some_and(|message| message.resumes()),
+        message.is_some() && ocean_starts_it,
         lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
@@ -8255,12 +8305,17 @@ pub(crate) async fn agent_turn_admission(
     // turn's toolset (an unknown name refuses the turn), and its
     // declared model drives the turn unless the caller or role selects another.
     // The fallback policy limits substitutions for whichever model is selected.
-    let control = match agent_tool_allowlist {
+    // The list saved with a queued message narrows it further, and is strict.
+    let saved_tools = message
+        .as_ref()
+        .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
-        Some(tools) if tools.is_empty() => control.without_tools(),
-        Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
-        Some(tools) => control.with_tool_allowlist(tools),
-        None => control,
+        (Some(tools), _) if tools.is_empty() => control.without_tools(),
+        (_, Some(tools)) => control.with_strict_tool_allowlist(tools),
+        (Some(tools), None) if require_named_agent => control.with_strict_tool_allowlist(tools),
+        (Some(tools), None) => control.with_tool_allowlist(tools),
+        (None, None) => control,
     };
     let control = match &agent {
         Some(name) => control.with_agent_name(name),
@@ -18159,6 +18214,18 @@ mod tests {
 
     #[tokio::test]
     async fn permission_policy_publishes_waiting_then_exactly_one_resolution_without_payloads() {
+        use AgentPermissionDecision::{Allow, AllowSession, Deny};
+        let reason = "must-not-serialize".to_owned();
+        for (decision, outcome) in [
+            (Allow, "allowed"),
+            (AllowSession, "allowed"),
+            (Deny { reason }, "denied"),
+        ] {
+            permission_is_told_as(decision, outcome).await;
+        }
+    }
+
+    async fn permission_is_told_as(decision: AgentPermissionDecision, outcome: &str) {
         use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind;
         use std::time::Duration;
 
@@ -18193,13 +18260,10 @@ mod tests {
             .get_mut(&permission_id)
             .and_then(|waiter| waiter.sender.take())
             .expect("waiter sender");
-        sender
-            .send(AgentPermissionDecision::Allow)
-            .expect("decision");
-        assert!(matches!(
-            check.await.expect("check task"),
-            AgentPermissionDecision::Allow
-        ));
+        sender.send(decision).expect("decision");
+        let checked = check.await.expect("check task");
+        let refused = matches!(checked, AgentPermissionDecision::Deny { .. });
+        assert_eq!(refused, outcome == "denied");
 
         let retained = dispatcher.attach().retained;
         assert_eq!(
@@ -18214,10 +18278,9 @@ mod tests {
             .map(ocean_agent_sdk::extension_lifecycle::encode_frame)
             .collect::<Result<Vec<_>, _>>()
             .expect("encode");
-        assert!(!wire
-            .concat()
-            .windows("must-not-serialize".len())
-            .any(|window| { window == "must-not-serialize".as_bytes() }));
+        let wire = String::from_utf8(wire.concat()).unwrap();
+        assert!(!wire.contains("must-not-serialize"), "{wire}");
+        assert!(wire.contains(&format!("\"{outcome}\"")), "{wire}");
     }
 
     #[tokio::test]
@@ -18433,7 +18496,7 @@ mod tests {
             // OCEAN-304: generous cap in test helpers so existing concurrency
             // behavior is unchanged; the backpressure tests build their own state
             // with a deliberately small cap to exercise rejection/release.
-            turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+            turn_limiter: TurnLimiter::new(256),
             advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
         }
     }
@@ -20106,7 +20169,7 @@ esac
     /// deterministically without racing a real provider.
     fn capped_turn_state(cap: usize) -> AppState {
         let mut state = permission_test_state();
-        state.turn_limiter = Arc::new(tokio::sync::Semaphore::new(cap));
+        state.turn_limiter = TurnLimiter::new(cap);
         state
     }
 
@@ -22995,7 +23058,7 @@ esac
             // OCEAN-304: generous cap in test helpers so existing concurrency
             // behavior is unchanged; the backpressure tests build their own state
             // with a deliberately small cap to exercise rejection/release.
-            turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+            turn_limiter: TurnLimiter::new(256),
             advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
         }
     }
@@ -24347,7 +24410,7 @@ esac
             session_messages: session_messages::SessionMessages::in_memory(shutdown.clone()),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
-            turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+            turn_limiter: TurnLimiter::new(256),
             advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
         };
         (state, db_path)
@@ -26627,7 +26690,7 @@ esac
             // OCEAN-304: generous cap in test helpers so existing concurrency
             // behavior is unchanged; the backpressure tests build their own state
             // with a deliberately small cap to exercise rejection/release.
-            turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+            turn_limiter: TurnLimiter::new(256),
             advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
         }
     }
@@ -33408,9 +33471,7 @@ esac
         let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent.find("    } = resolved_agent;").unwrap();
-        let agent_lease = agent
-            .find("let session_lease = match continuation_lease")
-            .unwrap();
+        let agent_lease = agent.find("let session_lease = match held_lease").unwrap();
         let agent_scope = agent.find("let lifecycle_scope =").unwrap();
         let agent_prep = agent.find(prep_call).unwrap();
         let agent_apply = agent.find(apply_call).unwrap();
@@ -35323,17 +35384,17 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 189 = 158 (through local background Ollama preloading, #1026) plus
+        // 193 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
-        // status reads, installing, trusting, enabling and disabling one, the
-        // owner's device action, the eight owner routes for connected
-        // devices, the four routes of session_inspect, the tool server list,
-        // GET /v1/host-sessions, the list of running turns with the route that
-        // takes an entry off it, the two message reads and the two undo routes.
+        // status reads, the six changes of one, the owner's device action, the
+        // eight owner routes for connected devices, the four routes of
+        // session_inspect, the tool server list, GET /v1/host-sessions, the list of
+        // running turns with the route that takes an entry off it, the two message
+        // reads, the two message cancels and the two undo routes.
         assert_eq!(
             banner.len(),
-            189,
+            193,
             "route baseline changed; review the manifest"
         );
 

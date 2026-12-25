@@ -1,66 +1,21 @@
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    process::{Command, Output},
-    thread,
-    time::{Duration, Instant},
-};
+mod fixture;
 
-use serde_json::{json, Value};
+use std::process::Output;
+
+use fixture::{stdout_json, Reply};
+use serde_json::json;
 
 const BUSY: &str = r#"{"ok":false,"error":"extension_state_busy","retryable":true}"#;
 
-/// Run `ocean-rs extension ARGS` against a local fixture that gives one reply
-/// per request and then stops listening. Returns the request lines.
+/// The lines of the requests that `ocean-rs extension ARGS` sends for `replies`.
 fn run(args: &[&str], replies: &[(u16, &str)]) -> (Vec<String>, Output) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    let replies: Vec<(u16, String)> = replies
+    let replies = replies
         .iter()
-        .map(|(status, body)| (*status, (*body).to_owned()))
+        .map(|(status, body)| Reply::Http(*status, (*body).to_owned()))
         .collect();
-    let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut requests = Vec::new();
-        for (status, body) in replies {
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "CLI did not send request");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(err) => panic!("accept: {err}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut lines = BufReader::new(&stream).lines();
-            requests.push(lines.next().unwrap().unwrap());
-            while !lines.next().unwrap().unwrap().is_empty() {}
-            write!(
-                &stream,
-                "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        }
-        requests
-    });
-    let output = Command::new(env!("CARGO_BIN_EXE_ocean-rs"))
-        .env_remove("OCEAN_DAEMON_URL")
-        .env("NO_PROXY", "*")
-        .args(["--url", &url, "extension"])
-        .args(args)
-        .output()
-        .unwrap();
-    (server.join().unwrap(), output)
-}
-
-fn stdout_json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!("{err}: {}", String::from_utf8_lossy(&output.stderr));
-    })
+    let (requests, output) = fixture::run(args, replies, |_| ());
+    let lines = requests.into_iter().map(|request| request.line).collect();
+    (lines, output)
 }
 
 #[test]
@@ -107,9 +62,8 @@ fn a_busy_list_is_retried_and_then_reported() {
     assert_eq!(stdout_json(&output), ready);
     assert!(output.status.success());
 
-    // The fixture stops after five replies, so a sixth request would fail to
-    // connect and print no JSON.
-    let (_, output) = run(&["list"], &[(503, BUSY); 5]);
+    let (requests, output) = run(&["list"], &[(503, BUSY); 5]);
+    assert_eq!(requests.len(), 5);
     assert_eq!(stdout_json(&output)["error"], "extension_state_busy");
     assert!(!output.status.success());
 }
@@ -117,7 +71,8 @@ fn a_busy_list_is_retried_and_then_reported() {
 #[test]
 fn other_failures_are_not_retried() {
     let body = r#"{"ok":false,"error":"extension_state_unavailable"}"#;
-    let (_, output) = run(&["list"], &[(500, body)]);
+    let (requests, output) = run(&["list"], &[(500, body)]);
+    assert_eq!(requests.len(), 1);
     assert_eq!(stdout_json(&output)["error"], "extension_state_unavailable");
     assert!(!output.status.success());
 }

@@ -25,6 +25,8 @@ pub(super) struct Attention {
     pub(super) shown: bool,
     /// The last key that did not count, or when the card came.
     pub(super) resting_since: Option<Instant>,
+    /// The last key came too early, and nobody has said so yet.
+    pub(super) hurried: bool,
 }
 
 impl Attention {
@@ -32,6 +34,7 @@ impl Attention {
         Self {
             shown: false,
             resting_since: Some(Instant::now()),
+            hurried: false,
         }
     }
 
@@ -44,6 +47,7 @@ impl Attention {
             .resting_since
             .is_none_or(|since| since.elapsed() >= REST);
         let counts = plain && rested && self.shown;
+        self.hurried = plain && !rested && self.shown;
         self.resting_since = (!rested || !self.shown).then(Instant::now);
         counts
     }
@@ -78,8 +82,11 @@ impl Card {
     }
 
     /// Draws the card whole or not at all, and returns whether it did: nobody
-    /// can say yes to half a sentence.
-    pub(super) fn draw(mut self, frame: &mut Frame) -> bool {
+    /// can say yes to half a sentence. Tells somebody who `hurried` what to do.
+    pub(super) fn draw(mut self, frame: &mut Frame, hurried: bool) -> bool {
+        if hurried {
+            self.keys = hint("One moment, then press the key again.");
+        }
         let screen = frame.area();
         let whole = self.fits(screen);
         if !whole {
