@@ -21,8 +21,8 @@ collect intent, attach to sessions, and call the daemon.
 Surface advertises structural edit preview support on direct text turns.
 A call that needs a person (`person_required`: these edits, and room tools that
 change something) is allowed only on a card that shows all of it above the
-buttons: the full permission card, or the room's work card. Only those Approve
-clicks send `by_person`. The Island attention row summarizes the call and has no
+buttons: the full permission card, or the room's work card. Only clicks there send
+`by_person`. The Island attention row summarizes the call and has no
 Approve for it. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- permission_actions_require_focused_submitter_authority needs_a_person`.
 
@@ -477,10 +477,82 @@ outlines without a browser or canvas.
   Staged images leave `pending_images` with the prompt they were staged for.
   A daemon `409 session has an active operation` answer to a send re-queues
   that prompt at the head (taking back its echoed user row) and retries every
-  1.5 s, up to 40 times, before the old error block appears. Stop, New Session
-  and a session switch clear the queue; a queued follow-up never starts the
-  moment a turn is cancelled. The live-activity label for "turn accepted, no
-  block yet" reads "Thinking…".
+  1.5 s, up to 40 times, before the old error block appears. The same happens
+  when no answer comes to the request for a new session; a refusal of it (4xx, or
+  the daemon's own) is shown at once. Stop, New Session and a session switch clear
+  the queue; a queued follow-up never starts the moment a turn is cancelled. The
+  live-activity label for "turn accepted, no block yet" reads "Thinking…".
+
+- `daemon/unsent.rs` holds every typed or spoken message until Ocean answers it, at
+  most one for each chat, and one that has no chat yet. The message has a `message_id`
+  and goes out again with the same bytes: after 1, 2, 4 and 8 s, when the stream, the
+  network or the person comes back, and then on "Try again". Only Ocean ends that, with an answer to the request,
+  a `turn_started` or a session snapshot that names the turn. HTML, a 5xx of a proxy
+  and silence are no answer. Never put new words under an old id.
+- Ocean must start one id once for this, and go on with the message after a restart as
+  it does without an id. `/health` says both with `session_messages` 5 or more. The
+  proxy passes it on, with 0 for a daemon without the field
+  and null when no daemon answers; null means wait and ask again. It is
+  asked once for each connection and before every repeat, because an older daemon may
+  have taken over. That one gets a message once and without an id, and a lost answer is
+  an error for the person.
+- Each of these messages has one worker, `Daemon::work`, which does one thing at a time
+  and looks at the message again after everything it has waited for. Nothing else posts
+  the message or sends a cancel for it. The person and the page change the message and
+  call `start`: it wakes the worker, or gives the message one if it rests. So nothing
+  can overtake a try, and no message waits for another.
+- The person decides `wish`: `Send`, `Hold` (after a reload, or after a refusal while
+  another chat was open), `Stop` or `Remove`. `stop` says whether Ocean must still hear
+  of it: `Due`, or `Asked` from before a cancel goes out until its answer is here. "Try
+  again" takes back what is `Due`, never what is `Asked`: then the answer to the cancel
+  decides. Ocean never runs an id again that it has stopped (`spent`), so the same words
+  get a new id. `cancelled` as the answer to the first try since the person sent the
+  message is about an earlier stop; after a lost try it can be a stop on another screen,
+  so the message leaves the outbox, and the app says so if the chat is open. One case is
+  accepted: if the first cancel got through but its answer was lost, the next one gets
+  "request not found" (Ocean has restarted), and the first answer after "Try again" is
+  lost too, then `cancelled` is about our own stop and the app takes it for somebody
+  else's. The person reads that the message was stopped. The other way round, work that
+  somebody has stopped would start again.
+- When Ocean says that the turn of a message has ended, `streaming` stays true until the
+  chat is loaded. Its end is the sign to read the last reply aloud and to send the "Turn
+  complete" notice, so the reply must be in the transcript first. A load can also fail or
+  hang, and then nothing else would let the next message go: `Daemon::show_loaded` ends
+  the waiting then, after 30 s at the latest. If there is no reply after the last message,
+  nothing is read and there is no notice.
+- An unanswered message is part of the chat: a loaded snapshot keeps its row, and what
+  is sent next waits behind it. "Sending…" and Stop are there exactly while a worker runs
+  and the wish is `Send`; otherwise "Not sent yet." with "Try again" and "Remove".
+  "Remove" takes the row away at once and keeps the id until Ocean does not run it. If
+  Ocean has the message after all though nobody wants it, it is part of the chat, and
+  only the stop stays in the outbox.
+- `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
+  by itself then but a stop. Every change is saved before the request that it is about,
+  and only a change of what is saved, because a message can have a large photo.
+  Over 1 MB the message is saved without its pictures. The version before must be able to
+  read it, so `wish` is saved as `stand` with the names of that version.
+- `daemon/unsent/tests.rs` runs the real worker against a model of Ocean, and a test
+  decides when each answer comes or whether it is lost. Add a new order of events there.
+  The random test prints the seed and all that has happened when it fails.
+- `daemon/update.rs` compares the file names in the head of this page with those in
+  `GET /`, when the page starts and when the person, the network or the stream comes
+  back. Trunk puts a hash of the contents into each name, so other names are another
+  version. Do not compare with `/health`: the proxy's app is not the daemon's. The page
+  loads the other version by itself only if nothing would be lost, and each tab gets a
+  version that way only once, so two Oceans behind one name cannot make a loop.
+  Otherwise `UpdateNotice` shows a line with "Reload". Nothing happens until all files
+  of the other version are here. Anything new on the page that a reload would end must
+  count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. A closed dialog
+  that stays on the page needs `hidden`, or no update loads by itself. Nothing else may
+  reload the page, also not a new `sw.js`.
+- `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
+  reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
+  too, before the one in `localStorage`, which another tab can change.
+  What was sent or emptied must not come back: a reply is taken out when it arrives,
+  also if its thread is closed by then.
+- A request with a time limit goes through `within` in `device.rs`, which aborts it when
+  the time is over. A forgotten request goes out once the network is back, after the
+  person was told that it did not.
 
 ## Session Contract
 
@@ -561,7 +633,8 @@ Web surface session UI:
   A list can hold thousands of sessions and is drawn again whenever its newest
   one changes, so `session_rows` draws the newest hundred and as many again each
   time the reader asks; do not draw a whole list.
-- The panel polls the whole list every two seconds. The proxy tags each page of
+- Off a connected device the panel polls the whole list every two seconds
+  (`daemon/session_list.rs`). The proxy tags each page of
   `GET /v1/agent/sessions` with a hash of its content and answers `304` to a
   browser that holds it, so an unchanged list costs no transfer. The client does
   nothing for it: the page rides on the browser's own cache.
@@ -601,13 +674,13 @@ Web surface session UI:
   opened or actively connected.
 - Sessions-panel live state (OCEAN A1 / v7): abortable poll rail — every
   async fetch is wrapped in `abortable()` with the `AbortHandle` stored in
-  `RwSignal<Option<AbortHandle>>`. Only `fetch_all_sessions().await` lives
+  `RwSignal<Option<AbortHandle>>`. Only `load_sessions().await` lives
   inside abortable. `poll_guard_write(current_gen, my_gen, panel_open)` is
   called before every `session_list.set()` — gen match + panel open required,
   so a settled stale fetch after close/reopen can never write. After matching
   all three outcomes, ONE unified `poll_release_in_flight` gen-gated guard
   releases `in_flight` (reads the actual `poll_in_flight.get_untracked()`, not
-  a literal). Interval uses `leptos::prelude::set_interval_with_handle(_, Duration::from_secs(2))`
+  a literal). Interval uses `leptos::prelude::set_interval_with_handle`
   → `RwSignal<Option<IntervalHandle>>` (thin i32 Copy+Send+Sync wrapper, no raw
   Closure/i32/forget leak). `handle.clear()` in `stop_polling`. The three
   production deciders (`poll_guard_write`, `poll_should_skip`,
@@ -861,7 +934,10 @@ ships today and are updated slice by slice.
     forwarding, to exactly those routes, and only when its operator login is
     on and the session gate has admitted the request; an unreadable key is a
     503 before forwarding, and with `OCEAN_SURFACE_AUTH=off` it attaches
-    nothing, so the daemon keeps refusing.
+    nothing, so the daemon keeps refusing. `POST /v1/agent/turns` gets the key
+    under the same terms and only for a daemon on the same computer, but goes on
+    without it: the daemon reads it there only as proof that a person waits, which
+    puts the turn ahead of jobs and allows nothing else (`people.rs` in the daemon).
   - Tauri desktop: the page calls the `room_owner_mutation` command (main
     window only) with a fixed `kind` (`rename_owner`, `run_permission`,
     `agent_settings`, `browser_takeover`, `browser_takeover_refresh`,
@@ -1225,8 +1301,8 @@ ships today and are updated slice by slice.
   roster and mention id comes only from the safe access member projection.
   Composer writes are enabled only for `Local` and `Live` access.
 - Federated outbox items render outside the confirmed transcript. Pending items
-  are informational; only failed items expose the daemon retry action, and the
-  returned access projection applies immediately behind the room-generation
+  are informational; only failed items expose the daemon retry and discard
+  actions (no retry in a revoked room), and the returned access projection applies immediately behind the room-generation
   guard before any duplicate SSE projection arrives.
 - Invite creation and redemption use daemon-owned outbound routes. Native
   `ocean://room/{key}/join?code={code}` links are strict attacker-triggerable
@@ -1290,6 +1366,14 @@ ships today and are updated slice by slice.
   activation the binding will carry, requested capabilities and digest.
   Decline, expiry or cancellation received natively
   before the dispatch claim sends zero authorization/revoke requests.
+- A reauthorization starts with the grants that the daemon would keep
+  (`kept_grants` of its preview, `held_grants` in the shell), ticked in the sheet, so that approving a changed agent takes
+  nothing away unnoticed. `room_consent/renewal.rs` approves a changed agent in all
+  rooms that wait for it: Rust reads what changed, one native dialog shows it with
+  the grants each room keeps, and the daemon gets exactly that digest and those rooms.
+  `rooms_workspace/renewal.rs` shows the change on every host; only the native one can
+  approve. `rooms_workspace/notes.rs` shows the summary and the notes that members pin
+  for the room's agents.
 - Activation choice (ocean#167 follow-up; ruling from
   `docs/OCEAN_ROOMS_DESIGN_DIRECTION.md` §5.1 step 3, "three radio groups
   with the daemon defaults selected and nothing else pre-ticked: activation
@@ -1575,6 +1659,22 @@ ships today and are updated slice by slice.
   with their methods and paths, refuse unexpected ids and unknown kinds, and
   bound the id alphabet: a 64-byte `[A-Za-z0-9_-]` id parses while empty,
   65-byte, `/`, `.`, `%`, space and non-ASCII ids are refused).
+
+### Extensions
+
+- `src/extensions_panel.rs` shows the daemon's installed extensions and only reads.
+  State, reason and next command come from
+  `platform/ocean-os/crates/ocean-core/src/extensions.rs`, included by path, so the
+  terminal app says the same. It has no button that changes one: the daemon takes a
+  change only from a terminal on its own machine. Reached from the header `⋯` row and
+  the command palette; `tests/extensions_panel.rs` pins the row and the single GET.
+  A connected device does not offer the panel, because Ocean refuses it the list.
+- The proxy routes `GET /v1/extensions` and nothing else below that path. It hands on
+  the fields of `ExtensionList` only, without the operator key; a package's source
+  folder, its grants and process ids stay behind. A list without those fields comes
+  from an older daemon and becomes a 404.
+- Verification: `cargo test -p ocean-surface-ui extensions` and
+  `cargo test -p ocean-surface-proxy extensions`.
 
 ## Workspace Files lifecycle
 
@@ -1897,17 +1997,49 @@ Verify with `cargo test --locked -p ocean-surface-ui` and
 Phones and laptops get this app from the daemon's door for connected devices, not from
 the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
 
-- The door's `/api/config` has a `device`, which sets `Daemon::on_device`. It has no
-  map key and no call settings.
-- A 401 `device_not_connected` from `/api/config` goes to `/connect?next=<this page>`.
-  The page and its script belong to the daemon, and `public/sw.js` leaves both alone.
+- The door's `/api/config` has a `device` and the `computer`, which set `Daemon::device`
+  (`device.rs`). Elsewhere it is off and none of this applies. It has no map key and no
+  call settings.
+- `available_on_device` in `device.rs` is the one list of what a device is offered.
+  Ask `device.offers(Feature::…)` before you draw a control that needs a route. Its test
+  compares the list with the routes in the daemon's `door.rs`, so a new feature needs its
+  routes there.
+- A device answers any approval without a decision token (`Daemon::can_answer`,
+  `approvals.rs`). The questions of a room stand above its message box, from
+  `GET /v1/permissions`: a work card has only a short name for most calls. "Always
+  allow" is offered, on every host, when the question has `can_always_allow`.
+- `approvals::send_answer` never takes a missing reply for a yes. It looks whether the
+  question still waits. A 404 is "already answered".
+- `waiting.rs` is the list on top of the chats: the open permissions, and from
+  `GET /v1/running` the forms and choices that wait. Its rows have no Allow.
+- `alerts.rs` turns the alerts of this device on and off; the daemon sends them and
+  `public/sw.js` shows them. Ask the browser for its permission only in the handler of a
+  tap. Every push must show an alert, also if Ocean cannot be asked, because Apple ends
+  the permission of an app that stays silent. An alert never says what a call would do.
+  "Turn complete" (`host::notify`) shares that permission and asks for it without a tap,
+  so it stays off on a device (`Device::tells_of_ended_turns`).
+  A device that leaves or was removed ends its subscription (`alerts::unsubscribe`), so
+  that joining again does not turn alerts on by itself.
+- A device loads the 30 newest chats, with one request, and 30 more on "More". An open
+  list (the Island's, or the sessions panel) refreshes every 10 s, and
+  `fetch_attention` runs every 30 s and after each question or answer on the control
+  stream. `Device::may_ask` stops both while the page is hidden. A new timer for news
+  goes through it and `Device::news_every`. Search there is Recall, because only the
+  daemon knows all chats.
+- A stream that ended, a request without an answer and a return to the page all lead to
+  `Device::find_computer`. It asks `GET /v1/devices/self`, takes in the right to send,
+  and waits with growing pauses while nobody answers. Only Ocean's own word that the
+  device is unknown leads to `/connect`.
+- A 401 `device_not_connected` from `/api/config` goes to `/connect?next=<this page>`,
+  and a device that was removed takes `&gone=1` along. The page and its script belong to
+  the daemon, and `public/sw.js` leaves both alone.
 - Every page there has a content security policy. Scripts run only from this app's own
   files and from `index.html` as it was built. Code that loads a script from another
   site must still show something useful when it is blocked, as the TikTok and Instagram
   cards show their link.
 
 Verify with `cargo test --locked -p ocean-surface-ui` and
-`node --test scripts/sw-connect.test.mjs`.
+`node --test scripts/sw-alerts.test.mjs scripts/sw-connect.test.mjs`.
 
 ## File Preview Deep-Link (Lane D)
 

@@ -27,7 +27,9 @@ mod composer;
 mod format;
 mod members;
 mod mentions;
+mod notes;
 mod read_cursor;
+mod renewal;
 mod room_list;
 #[cfg(test)]
 mod test_support;
@@ -38,6 +40,8 @@ mod workspace_binding;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::daemon::kept;
+use crate::device::Feature;
 use crate::older::ReadBack;
 use crate::room_messages;
 use crate::rooms::{author_display_name, local_speaker_id, RoomMessage, Rooms};
@@ -49,13 +53,14 @@ use attachments::{AttachmentInput, FilesPanel, RoomAttachmentsState};
 use banners::{AccessStateBanner, InviteResult, OutboxPanel, PendingInviteBanner};
 use composer::{
     clear_confirmed_room_draft, message_send_admitted, normalized_message_body,
-    outbox_matches_failed_message, retire_pending_room_send, room_draft_identity,
-    should_clear_composer, transition_room_draft, ChannelComposer, PendingRoomSend,
-    PendingRoomSends, RoomDraftIdentity, RoomDrafts,
+    outbox_matches_failed_message, reply_is_confirmed, retire_pending_room_send,
+    room_draft_identity, should_clear_composer, transition_room_draft, ChannelComposer,
+    PendingReplies, PendingRoomSend, PendingRoomSends, RoomDraftIdentity, RoomDrafts,
 };
 use format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time, today_day_key};
 use members::MembersPanel;
 use mentions::{mention_roster, MentionState};
+use notes::NotesSection;
 use read_cursor::{
     applied_read_seq, first_unread_root_seq, read_advance_needs_queue, read_advance_request,
     ready_read_target, transcript_is_near_bottom, transcript_pass_action, transcript_read_hydrated,
@@ -200,13 +205,16 @@ pub fn RoomsWorkspace(
     });
 
     // ── Center-rail: composer signal + focus/scroll refs ────────────────
-    let composer = RwSignal::new(String::new());
+    let open_room = room_draft_identity(rooms.url.get_untracked(), rooms.open_key.get_untracked());
+    let composer = RwSignal::new(
+        open_room
+            .as_ref()
+            .map(RoomDraftIdentity::kept_draft)
+            .unwrap_or_default(),
+    );
     let room_drafts = RwSignal::new(RoomDrafts::new());
     let pending_room_sends = RwSignal::new(PendingRoomSends::new());
-    let active_draft_room = RwSignal::new(room_draft_identity(
-        rooms.url.get_untracked(),
-        rooms.open_key.get_untracked(),
-    ));
+    let active_draft_room = RwSignal::new(open_room);
     Effect::new(move |_| {
         let next = room_draft_identity(rooms.url.get(), rooms.open_key.get());
         let mut current = active_draft_room.get_untracked();
@@ -226,8 +234,20 @@ pub fn RoomsWorkspace(
             drafts.insert(identity, visible);
         });
     });
+    Effect::new(move |_| {
+        room_drafts.with(|drafts| {
+            for (room, draft) in drafts {
+                room.keep_draft(draft);
+            }
+        });
+    });
     let thread_composer = RwSignal::new(String::new());
     let selected_thread_root_seq = RwSignal::new(None::<u64>);
+    let open_thread_place = Signal::derive(move || {
+        let root = selected_thread_root_seq.get()?;
+        Some(active_draft_room.get()?.thread(root))
+    });
+    kept::follow(thread_composer, open_thread_place, || ());
     // Team-platform P6: the right rail shows search when no thread is open.
     let search_open = RwSignal::new(false);
     let members_open = RwSignal::new(false);
@@ -339,12 +359,13 @@ pub fn RoomsWorkspace(
             .unwrap_or_default()
     });
     let open_thread_root = Memo::new(move |_| open_thread.with(|rows| rows.first().cloned()));
-    let thread_send_in_flight = RwSignal::new(false);
+    let pending_replies = RwSignal::new(PendingReplies::new());
+    let thread_send_in_flight = Memo::new(move |_| {
+        let root = selected_thread_root_seq.get();
+        root.is_some_and(|root| pending_replies.with(|pending| pending.contains_key(&root)))
+    });
     let copied_invite_link = RwSignal::new(None::<String>);
     let invite_copy_error = RwSignal::new(None::<(String, String)>);
-    let thread_last_sent_draft = RwSignal::new(String::new());
-    let thread_last_sent_wire = RwSignal::new(String::new());
-    let thread_last_sent_seq = RwSignal::new(0u64);
     let list_ref: NodeRef<leptos::html::Div> = NodeRef::new();
 
     // Mention truth source: the open room's daemon-provided roster ids.
@@ -572,10 +593,6 @@ pub fn RoomsWorkspace(
                 selected_thread_root_seq.set(None);
             }
             thread_composer.set(String::new());
-            thread_send_in_flight.set(false);
-            thread_last_sent_draft.set(String::new());
-            thread_last_sent_wire.set(String::new());
-            thread_last_sent_seq.set(0);
         }
     });
 
@@ -587,37 +604,26 @@ pub fn RoomsWorkspace(
     // The visible latch follows the active room. A navigation advances the
     // Rooms generation and fences the old POST result, so retire that room's
     // pending latch while its draft remains available if its outcome is unknown.
-    Effect::new(
-        move |previous: Option<(Option<RoomDraftIdentity>, u64, Option<u64>)>| {
-            let current = (
-                room_draft_identity(rooms.url.get(), rooms.open_key.get()),
-                rooms.generation_snapshot(),
-                selected_thread_root_seq.get(),
-            );
-            if let Some((previous_room, previous_generation, previous_root)) = previous {
-                if previous_room != current.0 || previous_generation != current.1 {
-                    if let Some(previous_room) = previous_room.as_ref() {
-                        pending_room_sends.update(|pending| {
-                            retire_pending_room_send(pending, previous_room);
-                        });
-                    }
-                    send_in_flight.set(current.0.as_ref().is_some_and(|identity| {
-                        pending_room_sends.with_untracked(|pending| pending.contains_key(identity))
-                    }));
-                    thread_send_in_flight.set(false);
-                    thread_last_sent_draft.set(String::new());
-                    thread_last_sent_wire.set(String::new());
-                    thread_last_sent_seq.set(0);
-                } else if previous_root != current.2 {
-                    thread_send_in_flight.set(false);
-                    thread_last_sent_draft.set(String::new());
-                    thread_last_sent_wire.set(String::new());
-                    thread_last_sent_seq.set(0);
+    Effect::new(move |previous: Option<(Option<RoomDraftIdentity>, u64)>| {
+        let current = (
+            room_draft_identity(rooms.url.get(), rooms.open_key.get()),
+            rooms.generation_snapshot(),
+        );
+        if let Some((previous_room, previous_generation)) = previous {
+            if previous_room != current.0 || previous_generation != current.1 {
+                if let Some(previous_room) = previous_room.as_ref() {
+                    pending_room_sends.update(|pending| {
+                        retire_pending_room_send(pending, previous_room);
+                    });
                 }
+                send_in_flight.set(current.0.as_ref().is_some_and(|identity| {
+                    pending_room_sends.with_untracked(|pending| pending.contains_key(identity))
+                }));
+                pending_replies.set(PendingReplies::new());
             }
-            current
-        },
-    );
+        }
+        current
+    });
 
     let do_send = move || {
         let draft = composer.get_untracked();
@@ -686,10 +692,14 @@ pub fn RoomsWorkspace(
             .max()
             .unwrap_or(0);
         rooms.status.set(String::new());
-        thread_last_sent_draft.set(draft);
-        thread_last_sent_wire.set(wire.clone());
-        thread_last_sent_seq.set(max_seq);
-        thread_send_in_flight.set(true);
+        let reply = PendingRoomSend {
+            original_draft: draft,
+            wire: wire.clone(),
+            sent_at_seq: max_seq,
+        };
+        pending_replies.update(|pending| {
+            pending.insert(root_seq, reply);
+        });
         rooms.post_message(wire, Some(root_seq));
     };
 
@@ -747,47 +757,38 @@ pub fn RoomsWorkspace(
         }
     });
 
-    Effect::new(move |_: Option<()>| {
-        if !thread_send_in_flight.get() {
-            return;
-        }
-        let Some(root_seq) = selected_thread_root_seq.get() else {
+    // The thread may be closed by the time its reply arrives. The kept draft goes all
+    // the same, or the reply would stand there again, ready to be sent twice.
+    Effect::new(move |_| {
+        let mut pending = pending_replies.get();
+        let Some(room) = active_draft_room.get().filter(|_| !pending.is_empty()) else {
             return;
         };
-        let wire = thread_last_sent_wire.get();
-        let sent_at_seq = thread_last_sent_seq.get();
         let me = speaker_id(rooms);
-        let me = me.as_str();
-        let confirmed = rooms.transcript.get().iter().any(|m| {
-            m.seq > sent_at_seq
-                && m.body == wire
-                && m.author_id == me
-                && m.thread_parent_seq == Some(root_seq)
-        });
-        if confirmed {
-            let original = thread_last_sent_draft.get_untracked();
-            if should_clear_composer(&thread_composer.get_untracked(), &original) {
-                thread_composer.set(String::new());
-            }
-            thread_last_sent_draft.set(String::new());
-            thread_last_sent_wire.set(String::new());
-            thread_last_sent_seq.set(0);
-            thread_send_in_flight.set(false);
-            return;
-        }
-
-        let failed_outbox = rooms.access.get().is_some_and(|access| {
-            access
-                .outbox
-                .iter()
-                .any(|item| outbox_matches_failed_message(item, me, &wire, Some(root_seq)))
-        });
+        let transcript = rooms.transcript.get();
+        let access = rooms.access.get();
         let request_failed = rooms.status.get().starts_with("message ");
-        if failed_outbox || request_failed {
-            thread_last_sent_draft.set(String::new());
-            thread_last_sent_wire.set(String::new());
-            thread_last_sent_seq.set(0);
-            thread_send_in_flight.set(false);
+        let before = pending.len();
+        pending.retain(|root_seq, reply| {
+            if reply_is_confirmed(*root_seq, reply, &transcript, &me) {
+                let original = &reply.original_draft;
+                kept::drop_sent_draft(&room.thread(*root_seq), original);
+                if selected_thread_root_seq.get_untracked() == Some(*root_seq)
+                    && should_clear_composer(&thread_composer.get_untracked(), original)
+                {
+                    thread_composer.set(String::new());
+                }
+                return false;
+            }
+            let failed_outbox = access.as_ref().is_some_and(|access| {
+                access.outbox.iter().any(|item| {
+                    outbox_matches_failed_message(item, &me, &reply.wire, Some(*root_seq))
+                })
+            });
+            !failed_outbox && !request_failed
+        });
+        if pending.len() < before {
+            pending_replies.set(pending);
         }
     });
 
@@ -958,7 +959,7 @@ pub fn RoomsWorkspace(
                                         </span>
                                     })}
                                     <div class="rooms-workspace__center-actions">
-                                        {(!joined).then(|| view! {
+                                        {move || (!joined && rooms.device.offers(Feature::ManageRooms)).then(|| view! {
                                             <button
                                                 class="rooms-workspace__join-btn"
                                                 type="button"
@@ -1190,7 +1191,11 @@ pub fn RoomsWorkspace(
                                                             {crate::room_markdown::body_view(room_messages::conversation_body(&m), member_ids)}
                                                         </div>
                                                         {move || {
-                                                            if should_show_thread_button(&m) {
+                                                            let has_replies = move || {
+                                                                reply_counts.with(|counts| counts.contains_key(&root_seq))
+                                                            };
+                                                            let can_open = rooms.device.offers(Feature::Sending) || has_replies();
+                                                            if should_show_thread_button(&m) && can_open {
                                                                 let reply_count = move || {
                                                                     reply_counts.with(|counts| counts.get(&root_seq).copied().unwrap_or(0))
                                                                 };
@@ -1316,6 +1321,9 @@ pub fn RoomsWorkspace(
                                 <OutboxPanel rooms=rooms />
 
                                 <crate::room_attention::WorkingIndicator rooms=rooms />
+                                {move || rooms.device.is_on().then(|| view! {
+                                    <crate::approvals::RoomApprovals daemon=daemon_sv.get_value() rooms=rooms />
+                                })}
                                 // Composer + status line
                                 // The attach control takes the local-store
                                 // gate, not the composer's: an upload lands
@@ -1426,13 +1434,14 @@ pub fn RoomsWorkspace(
                                 />
                             }.into_any()
                         } else {
-                            // Room details: the roster, then the room's
-                            // default folder (design §5.2) with its Bind /
+                            // Room details: the roster, what the room keeps
+                            // for its agents, then the room's default folder (design §5.2) with its Bind /
                             // Unbind through the daemon PATCH. Sections, not
                             // tabs, until `inspect` lands (S6/S7).
                             view! {
                                 <div class="rooms-workspace__right-section-title">"Members"</div>
                                 <MembersPanel rooms=rooms />
+                                <NotesSection rooms=rooms />
                                 <DefaultFolderSection rooms=rooms projects=projects />
                             }.into_any()
                         }

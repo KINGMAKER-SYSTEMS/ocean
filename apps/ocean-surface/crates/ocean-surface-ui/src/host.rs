@@ -963,6 +963,9 @@ pub struct RoomConsentPreview {
     pub definition_revision: Option<String>,
     #[serde(default)]
     pub requested_capabilities: Vec<String>,
+    /// The grants that the agent holds in this room and may keep.
+    #[serde(default)]
+    pub held_grants: Vec<String>,
     /// `authorize` | `reauthorize`.
     pub mode: String,
     #[serde(default)]
@@ -1124,6 +1127,36 @@ pub async fn room_agent_revoke(
         ("displayName", display_name),
     ]);
     Some(match tauri_invoke("room_agent_revoke", &args).await {
+        Ok(val) => consent_decode(&val),
+        Err(err) => Err(consent_error(err)),
+    })
+}
+
+/// Outcome of one renewal: `applied` | `declined` | `refused` | `unknown`, and for
+/// an applied one what became of each room.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct AgentRenewal {
+    pub state: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub rooms: Vec<AgentRenewalRoom>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct AgentRenewalRoom {
+    pub room_name: String,
+    pub renewed: bool,
+}
+
+/// Natively show what changed in the folder `package_id`, and if the person
+/// confirms, approve it in every room that waits for it. `None` off-Tauri.
+pub async fn room_agent_renew(package_id: &str) -> Option<Result<AgentRenewal, String>> {
+    if !room_consent_supported() {
+        return None;
+    }
+    let args = consent_args(&[("packageId", package_id)]);
+    Some(match tauri_invoke("room_agent_renew", &args).await {
         Ok(val) => consent_decode(&val),
         Err(err) => Err(consent_error(err)),
     })

@@ -22,9 +22,7 @@ use std::{
 
 use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
-use ocean_agent::{
-    AgentRuntime, BadEnding, CoolingAccount, SessionOverview, TurnEnding, TurnSigns,
-};
+use ocean_agent::{AgentRuntime, BadEnding, SessionOverview, TurnEnding, TurnSigns};
 use ocean_core::{
     classify_session, PermissionStatus, RequestId, RequestState, RequestStatus, SessionId,
     SessionKind, SessionSummary,
@@ -34,6 +32,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
+use crate::provider_auth::{spent_logins, SpentLogin};
 use crate::{
     pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError, AppState,
 };
@@ -98,6 +97,12 @@ struct NeedsYou {
     chat: Option<SessionId>,
     #[serde(skip)]
     turn: Option<RequestId>,
+    /// The tool that waits for a permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    /// The key of the room whose agent asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<String>,
     title: String,
     folder: Option<String>,
     since_ms: i64,
@@ -177,6 +182,13 @@ pub(super) async fn attention(state: &AppState) -> Vec<AttentionItem> {
     needs_you.into_iter().filter_map(item).collect()
 }
 
+/// The ids of the questions that nobody has answered or seen.
+pub(super) async fn questions(state: &AppState) -> Result<HashSet<String>, ApiError> {
+    let needs_you = unseen(state).await?.needs_you.into_iter();
+    let questions = needs_you.filter(|entry| matches!(entry.kind, Kind::Question));
+    Ok(questions.map(|entry| entry.id).collect())
+}
+
 /// What nobody has seen yet, beside what runs.
 async fn unseen(state: &AppState) -> Result<Overview, ApiError> {
     let mut overview = overview(state).await?;
@@ -214,10 +226,14 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         .collect();
     let runtime = state.runtime.clone();
     let ids = ids.into_iter().collect::<Vec<_>>();
-    let sessions = spawn_blocking(move || runtime.session_overview(&ids)).await;
-    let sessions = match sessions {
-        Ok(Ok(sessions)) => sessions,
-        Ok(Err(error)) => {
+    let provider_logins = state.provider_logins.clone();
+    let read = spawn_blocking(move || {
+        let logins = spent_logins(&provider_logins.provider_env());
+        (runtime.session_overview(&ids), logins)
+    });
+    let (sessions, logins) = match read.await {
+        Ok((Ok(sessions), logins)) => (sessions, logins),
+        Ok((Err(error), _)) => {
             tracing::warn!(%error, "the sessions could not be read for the list of running turns");
             return Err(unavailable());
         }
@@ -227,7 +243,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         requests,
         permissions,
         sessions,
-        logins: ocean_agent::cooling_accounts(),
+        logins,
         now_ms: Utc::now().timestamp_millis(),
     };
     Ok(facts.joined(&state.runtime))
@@ -239,7 +255,7 @@ struct Facts {
     requests: Vec<RequestStatus>,
     permissions: Vec<PermissionStatus>,
     sessions: SessionOverview,
-    logins: Vec<CoolingAccount>,
+    logins: Vec<SpentLogin>,
     now_ms: i64,
 }
 
@@ -258,12 +274,17 @@ impl Facts {
         let mut needs_you = Vec::new();
         for asked in self.permissions {
             let turn = about(asked.session_id, asked.request_id);
-            needs_you.push(turn.needs_you(
+            let question = turn.needs_you(
                 Kind::Question,
                 asked.permission_id.to_string(),
                 asked.created_at.timestamp_millis(),
                 format!("It asks to use `{}`.", asked.tool),
-            ));
+            );
+            needs_you.push(NeedsYou {
+                tool: Some(asked.tool),
+                room: asked.room,
+                ..question
+            });
         }
         let mut running = Vec::new();
         for request in &self.requests {
@@ -293,8 +314,7 @@ impl Facts {
                 })
                 .map(failure),
         );
-        let logins = self.logins.into_iter();
-        needs_you.extend(logins.filter(|login| login.plan_spent).map(empty_plan));
+        needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
         Overview { running, needs_you }
     }
@@ -317,6 +337,8 @@ impl Turn {
             kind,
             chat: self.chat,
             turn: Some(self.id),
+            tool: None,
+            room: None,
             title: self.title,
             folder: self.folder,
             since_ms,
@@ -359,24 +381,26 @@ fn failure((chat, ending): (SessionSummary, BadEnding)) -> NeedsYou {
     turn.needs_you(Kind::Failed, since_ms.to_string(), since_ms, text)
 }
 
-fn empty_plan(login: CoolingAccount) -> NeedsYou {
+fn empty_plan(login: SpentLogin) -> NeedsYou {
     let kind = Kind::PlanEmpty;
-    let CoolingAccount {
+    let SpentLogin {
         provider,
         account,
         since_ms,
-        ..
+        until_ms,
     } = login;
     NeedsYou {
         id: format!("{}:{provider}:{account}:{since_ms}", kind.name()),
         kind,
         chat: None,
         turn: None,
+        tool: None,
+        room: None,
         title: provider,
         folder: None,
         since_ms,
         text: format!("The plan of the login `{account}` is used up."),
-        until_ms: Some(login.until_ms),
+        until_ms: Some(until_ms),
     }
 }
 

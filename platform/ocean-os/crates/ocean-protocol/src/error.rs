@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::failure::{self, FailureClass};
+use crate::failure::FailureClass;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -153,13 +153,13 @@ impl Error {
     /// - transport failures and dropped streams — the primary endpoint is
     ///   unreachable;
     /// - a rate limit or an overloaded upstream;
-    /// - a spent quota, an empty balance (HTTP `402`) or a model outside the
-    ///   plan — another provider has its own account;
+    /// - a spent quota, an empty balance (HTTP `402`), a rejected login or a model
+    ///   outside the plan — another provider has its own account;
     /// - [`Error::RetryExhausted`] around one of these.
     ///
     /// Returns `false` for everything that is a **caller/content** problem and so
-    /// would fail identically on any provider — other `4xx` (bad request, auth
-    /// rejected, content filter, context-length), invalid/empty responses,
+    /// would fail identically on any provider — other `4xx` (bad request, content
+    /// filter, context-length), invalid/empty responses,
     /// JSON/IO errors, an unsupported provider, and cancellation. Failing those
     /// over would only duplicate the failure (and any cost) against a second
     /// provider for no benefit.
@@ -171,6 +171,7 @@ impl Error {
                     | FailureClass::Overloaded
                     | FailureClass::QuotaSpent
                     | FailureClass::NoBalance
+                    | FailureClass::LoginRejected
                     | FailureClass::ModelUnavailable
                     | FailureClass::Interrupted
                     | FailureClass::Unreachable
@@ -180,48 +181,8 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// One provider account hit its limit. Another login for the same provider has
-/// its own limits, so this is the signal to switch accounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountLimit {
-    /// The plan's usage allowance or balance is spent (not a short burst limit).
-    pub quota_exhausted: bool,
-    /// Seconds until the provider said the allowance resets, when it said.
-    pub resets_in_secs: Option<u64>,
-}
-
-impl Error {
-    /// `Some` when the provider refused this account for its rate limit, quota
-    /// or balance, including after the retry helper gave up on it.
-    pub fn account_limit(&self) -> Option<AccountLimit> {
-        let failure = self.failure();
-        let quota_exhausted = match failure.class {
-            FailureClass::RateLimited => false,
-            FailureClass::QuotaSpent | FailureClass::NoBalance => true,
-            _ => return None,
-        };
-        Some(AccountLimit {
-            quota_exhausted,
-            resets_in_secs: failure.resets_in.map(|wait| wait.as_secs()),
-        })
-    }
-}
-
-/// Whether a 429 body says the plan's allowance or balance is spent. Retrying
-/// such a request on the same account only burns the retry budget.
-pub fn quota_exhausted_body(body: &str) -> bool {
-    matches!(
-        failure::classify(429, body).class,
-        FailureClass::QuotaSpent | FailureClass::NoBalance
-    )
-}
-
 /// Seconds until reset from a limit body: `resets_in_seconds`, or a
 /// `resets_at` / `reset_at` Unix time (seconds or milliseconds).
-pub fn quota_reset_secs(body: &str) -> Option<u64> {
-    reset_secs(&serde_json::from_str(body).ok()?)
-}
-
 pub(crate) fn reset_secs(json: &serde_json::Value) -> Option<u64> {
     fn find(value: &serde_json::Value, key: &str) -> Option<i64> {
         match value {
@@ -345,53 +306,16 @@ mod tests {
     }
 
     #[test]
-    fn codex_usage_limit_is_an_exhausted_account_with_its_reset() {
-        let err = Error::ProviderError {
-            status: 429,
-            body: r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":3600}}"#.into(),
-        };
-        let limit = err.account_limit().expect("429 is an account limit");
-        assert!(limit.quota_exhausted);
-        assert_eq!(limit.resets_in_secs, Some(3600));
-        let wrapped = Error::RetryExhausted {
-            attempts: 3,
-            retry_after: None,
-            source: Box::new(err),
-        };
-        assert!(wrapped.account_limit().is_some());
-    }
-
-    #[test]
-    fn burst_rate_limit_is_an_account_limit_but_not_exhausted() {
-        let err = Error::ProviderError {
-            status: 429,
-            body: "slow down".into(),
-        };
-        let limit = err.account_limit().unwrap();
-        assert!(!limit.quota_exhausted);
-        assert_eq!(limit.resets_in_secs, None);
-        assert!(Error::ProviderError {
-            status: 503,
-            body: String::new()
+    fn a_reset_at_a_time_is_read_as_a_wait() {
+        let now = u64::try_from(crate::now_ms() / 1_000).unwrap();
+        for at in [now + 600, (now + 600) * 1_000] {
+            let secs = reset_secs(&serde_json::json!({"error": {"resets_at": at}})).unwrap();
+            assert!((590..=600).contains(&secs), "{at}: {secs}");
         }
-        .account_limit()
-        .is_none());
-    }
-
-    #[test]
-    fn zai_weekly_limit_and_reset_at_are_recognized() {
-        assert!(quota_exhausted_body(
-            r#"{"error":{"code":"1310","message":"Weekly limit"}}"#
-        ));
-        assert!(quota_exhausted_body(r#"{"error":{"code": 1310}}"#));
-        assert!(!quota_exhausted_body(r#"{"error":{"code":13100}}"#));
-        let future = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 600;
-        let secs = quota_reset_secs(&format!(r#"{{"error":{{"resets_at":{future}}}}}"#)).unwrap();
-        assert!((590..=600).contains(&secs));
+        assert_eq!(
+            reset_secs(&serde_json::json!({"error": {"resets_at": now}})),
+            None
+        );
     }
 
     #[test]
@@ -417,19 +341,12 @@ mod tests {
             body: "bad request".into()
         }
         .is_retryable_availability());
-        // 401 auth rejected — the key is wrong, not absent; a rejected key is a
-        // caller problem we surface, not silently route around.
-        assert!(!Error::ProviderError {
-            status: 401,
-            body: "unauthorized".into()
+        // A rejected login and an empty balance: another provider has its own
+        // account.
+        for (status, body) in [(401, "unauthorized"), (402, "payment required")] {
+            let body = body.into();
+            assert!(Error::ProviderError { status, body }.is_retryable_availability());
         }
-        .is_retryable_availability());
-        // 402 is an empty balance: another provider has its own account.
-        assert!(Error::ProviderError {
-            status: 402,
-            body: "payment required".into()
-        }
-        .is_retryable_availability());
         // Content filter / unprocessable — deterministic across providers.
         assert!(!Error::ProviderError {
             status: 422,

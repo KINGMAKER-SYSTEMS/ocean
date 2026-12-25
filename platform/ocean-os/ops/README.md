@@ -149,6 +149,18 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```
 
+## Counting missed rules
+
+`rule_count.py` compares the 14 days before a day with the 14 days after it: in
+how many chats an agent changed a folder without having its `AGENTS.md`, and how
+often eight rules that a program can check were broken. It reads the saved chats
+and Git, changes nothing, and prints numbers only.
+
+```sh
+python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 2026-12-25
+python3 -B -m unittest discover -s ops -p test_rule_count.py
+```
+
 ## Browser pool
 
 `ops/browser-pool/pool_service.py` holds the runtime abstraction, the
@@ -881,6 +893,35 @@ silently override the pin with whatever `stable` is installed, unlike CI.
 > `./target/release/ocean-daemon` by hand — you'd get two daemons fighting over
 > `:4780`. launchd owns it now.
 
+### The web app inside the daemon
+
+`install-ocean-daemon.sh` and `update-ocean-daemon.sh` first build the web app for
+[connected devices](../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md) with
+`packaging/build-web-bundle.sh`, then the daemon with the app inside. This needs Trunk
+in the version that the script names, and the Rust target `wasm32-unknown-unknown`:
+
+```bash
+cargo install --locked trunk@0.21.14
+(cd ../../apps/ocean-surface && rustup target add wasm32-unknown-unknown)
+```
+
+The first time it also needs the internet, for the tools that Trunk fetches. If a tool
+is missing or the app cannot be built, the daemon is built without the app and one line
+in the log says so. The updater's `state.json` has `web_app`, which says whether the
+last build has the app inside; `GET /health` says it for the running daemon. An updater
+that was installed before this needs `ops/install-ocean-daemon-update.sh` once.
+
+If the installed daemon has no app, install the tools and run `install-ocean-daemon.sh`
+again: it replaces the program of the same commit. It never replaces one by a build
+without the app. The updater adds the app with the next version of `main`.
+
+To put the app into a daemon by hand:
+
+```bash
+packaging/build-web-bundle.sh /tmp/ocean-web    # an empty folder
+OCEAN_WEB_BUNDLE=/tmp/ocean-web cargo build --locked --release -p ocean-daemon
+```
+
 ### The updater agent (`dev.risingtides.ocean-daemon-update`)
 
 The installer also loads the **daemon updater** described in
@@ -901,7 +942,8 @@ holds its revision, and the next run uses it instead of building a newer one.
 Otherwise a busy daemon would never get an update, because `main` moves on before
 it is idle. A waiting build is dropped when it is 24 hours old, was rejected, is
 not newer than the installed revision (so also on the first run after it was
-installed), or when `origin/main` no longer contains it. The last condition is
+installed), or when `origin/main` no longer contains it. If it is still the newest
+`main`, it is taken again without a second build. The last condition is
 checked again under the shared installer lock right
 before the restart (`skip`, reason `target-superseded`).
 A new build starts only six hours after the last update or recovery
@@ -966,7 +1008,9 @@ guard failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;
-otherwise the log and status report unproven recovery.
+otherwise the log and status report unproven recovery. In all of these checks a
+`/ready` that is not ok only because the login is at a provider's limit
+(`ready_again_at` is set) counts as ready: no other version could end that.
 
 | Thing | Value |
 |---|---|
@@ -1035,7 +1079,9 @@ executable artifact whose `--version` reports that revision, and `current` must
 be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
 `ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
 checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Migrating an ad-hoc
+arguments, environment, credentials and permission posture. Give the unit
+`KillMode=process`: commands that go on in the background outlive a restart of the
+daemon, and with the default systemd kills them. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks

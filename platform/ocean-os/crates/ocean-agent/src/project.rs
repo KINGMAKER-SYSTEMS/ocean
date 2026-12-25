@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ocean_core::{Project, ProjectId};
 
+use crate::git_project::git_dir;
+
 /// `<config_dir>/projects.json`.
 fn projects_path(config_dir: &Path) -> PathBuf {
     config_dir.join("projects.json")
@@ -141,36 +143,11 @@ pub struct WorktreeInfo {
 ///   relative paths against the containing directory, read `HEAD` there
 /// - any malformed or missing state → `(false, None)`
 pub fn git_head_info(dir: &Path) -> (bool, Option<String>) {
-    let dot_git = dir.join(".git");
-    let head_path = if dot_git.is_dir() {
-        dot_git.join("HEAD")
-    } else if dot_git.is_file() {
-        match std::fs::read_to_string(&dot_git) {
-            Ok(content) => {
-                let gitdir_line = content.lines().next().unwrap_or("");
-                let inner = gitdir_line
-                    .strip_prefix("gitdir:")
-                    .map(|s| s.trim())
-                    .unwrap_or("");
-                if inner.is_empty() {
-                    return (false, None);
-                }
-                let git_dir = Path::new(inner);
-                let resolved = if git_dir.is_absolute() {
-                    git_dir.to_path_buf()
-                } else {
-                    dot_git.parent().unwrap_or(Path::new(".")).join(git_dir)
-                };
-                resolved.join("HEAD")
-            }
-            Err(_) => return (false, None),
-        }
-    } else {
-        // No .git at all
+    let Some(git_dir) = git_dir(dir) else {
         return (false, None);
     };
 
-    let head_content = match std::fs::read_to_string(&head_path) {
+    let head_content = match std::fs::read_to_string(git_dir.join("HEAD")) {
         Ok(c) => c,
         Err(_) => return (true, None), // .git exists but HEAD is unreadable
     };
@@ -214,6 +191,7 @@ mod tests {
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         }
     }
 

@@ -34,6 +34,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Blob, BlobEvent, MediaRecorder, MediaStream};
 
+use crate::device::{Device, Feature};
 use crate::tts;
 
 /// What the orb is doing right now. Drives styling + the hint label.
@@ -100,6 +101,7 @@ pub fn VoiceOrb(
     /// Opens the explicit pre-session Voice Planner picker. This is an action,
     /// not a persisted VoiceMode and never participates in keyboard cycling.
     on_plan: Callback<()>,
+    device: Device,
 ) -> impl IntoView {
     let state = RwSignal::new(RecState::Idle);
     // Shared recorder slot the start/stop handlers both reach into.
@@ -519,7 +521,7 @@ pub fn VoiceOrb(
                     // speech-to-speech entry point, positioned first in the menu.
                     // Not a persisted mode — entering it device-gates the classic
                     // capture modes (mode → Off) so exactly one thing owns the mic.
-                    {{
+                    {move || device.offers(Feature::Calls).then(|| {
                         let rt_stage_for_menu_error = realtime::stage();
                         let rt_stage_for_menu_label = realtime::stage();
                         let rt_stage_for_menu_off = realtime::stage();
@@ -579,8 +581,9 @@ pub fn VoiceOrb(
                                 }
                             }}
                         }
-                    }}
+                    })}
 
+                    <Show when=move || device.offers(Feature::Calls)>
                     <button
                         class="voice-menu__item"
                         type="button"
@@ -597,6 +600,7 @@ pub fn VoiceOrb(
                         <span class="voice-menu__item-label">"Plan by voice"</span>
                         <span class="voice-menu__item-desc">"Describe work; review a proposal before anything is created."</span>
                     </button>
+                    </Show>
 
                     <button
                         class=move || mode_classes(mode::VoiceMode::Dictate)

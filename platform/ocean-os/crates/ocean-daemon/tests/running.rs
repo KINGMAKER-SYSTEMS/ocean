@@ -97,6 +97,8 @@ async fn the_silent_the_asking_and_the_interrupted_chats_are_found_by_title() {
     let configure = |command: &mut std::process::Command| {
         command
             .env("OCEAN_STUCK_SECONDS", "3")
+            // Without the owner's key these turns get only the slots of programs.
+            .env("OCEAN_MAX_CONCURRENT_TURNS", "30")
             .env("OCEAN_GLM_API_KEY", "fixture-key")
             .env("OCEAN_GLM_BASE_URL", &provider)
             .env("OCEAN_FAKE_TOOL_TARGET_PATH", root.join("private-plan"));
