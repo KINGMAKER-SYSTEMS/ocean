@@ -19,6 +19,9 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
+mod card;
+pub(in crate::shell) mod connect;
+pub(in crate::shell) mod devices;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -542,15 +545,19 @@ fn surface_handoff_url(target: SurfaceTarget, id: AgentSessionId) -> String {
 
 /// Base URL of the ocean-surface web proxy for `/web`. Defaults to the
 /// proxy's documented loopback port (`OCEAN_SURFACE_BIND` defaults to
-/// `0.0.0.0:8790`); set `OCEAN_SURFACE_URL` when it is served elsewhere
+/// `0.0.0.0:8790`).
+fn surface_web_base() -> String {
+    published_surface().unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
+}
+
+/// `OCEAN_SURFACE_URL`: where the web proxy is served for other devices
 /// (LAN/tailnet host, tunnel). Trailing slashes are trimmed so the query
 /// joins cleanly.
-fn surface_web_base() -> String {
+fn published_surface() -> Option<String> {
     std::env::var("OCEAN_SURFACE_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
 }
 
 struct SpaceHold {
@@ -853,6 +860,8 @@ pub struct App {
     /// (typed into the overlay), the selection cursor, and hit-testing rects.
     memory_open: bool,
     rewind: Option<rewind::Rewind>,
+    connect: Option<connect::Connect>,
+    devices: Option<devices::DevicesView>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
@@ -1134,6 +1143,8 @@ impl App {
             advisor_ctl: None,
             memory_open: false,
             rewind: None,
+            connect: None,
+            devices: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1777,6 +1788,14 @@ impl App {
             self.rewind_event(&evt);
             return;
         }
+        if self.connect.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.connect_event(&evt);
+            return;
+        }
+        if self.devices.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.devices_event(&evt);
+            return;
+        }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
             match evt {
@@ -2307,6 +2326,8 @@ impl App {
     /// core on a 4-core host with a long transcript).
     fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
         let mut dirty = self.models_poll_loads(now);
+        dirty |= self.card_tick();
+        self.connect_tick(now);
         if let Some(id) = self
             .space_hold
             .as_ref()
@@ -4182,25 +4203,7 @@ impl App {
                 }
                 None => self.set_notice("no session yet — send a message first".into()),
             },
-            // `/beam`: hand the bound session to ANOTHER device. The app
-            // resolves the same session-addressed web URL `/web` opens
-            // (loopback by default; `OCEAN_SURFACE_URL` points it at the
-            // public surface), copies it for pasting anywhere, and chat
-            // renders the scannable QR on the BeamReady follow-up.
-            Action::BeamSession => match self.session_id {
-                Some(id) => {
-                    let url = surface_handoff_url(SurfaceTarget::Web, id);
-                    let text = url.clone();
-                    let tx = self.actions_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = copy_to_clipboard(&text) {
-                            let _ = tx.send(Action::Status(format!("copy failed: {e}")));
-                        }
-                    });
-                    follow_up = Some(Action::BeamReady { url });
-                }
-                None => self.set_notice("no session yet — send a message first".into()),
-            },
+            Action::BeamSession => follow_up = self.beam(published_surface()),
             // `/model <id>`: update immediately, then pin the selection through
             // daemon session-config authority. An active turn owns the session
             // lease, so the latest generation waits through that expected 409
@@ -4574,6 +4577,8 @@ impl App {
             // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
             Action::Rewind(action) => self.rewind_action(action),
+            Action::Connect(action) => self.connect_action(action),
+            Action::Devices(action) => self.devices_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -4869,6 +4874,10 @@ impl App {
                             .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
                     }
+                }
+                ocean_core::OceanEvent::DeviceChange { .. } => {
+                    self.connect_look_now();
+                    self.devices_look_now();
                 }
                 _ => {}
             },
@@ -6693,6 +6702,28 @@ impl App {
             self.advisor_hit
                 .push((Rect::new(inner.x, ry, inner.width, 1), ri));
         }
+    }
+
+    /// `/beam`: hand the bound session to another device. A published web surface
+    /// has an address for the session: copy it, and let the chat draw its QR code.
+    /// Without one, connecting the device is the way there.
+    fn beam(&mut self, surface: Option<String>) -> Option<Action> {
+        let Some(surface) = surface else {
+            return Some(Action::Connect(connect::ConnectAction::Open));
+        };
+        let Some(id) = self.session_id else {
+            self.set_notice("no session yet — send a message first".into());
+            return None;
+        };
+        let url = format!("{surface}/?session={id}");
+        let text = url.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = copy_to_clipboard(&text) {
+                let _ = tx.send(Action::Status(format!("copy failed: {e}")));
+            }
+        });
+        Some(Action::BeamReady { url })
     }
 
     /// Open the panel on `topic` and ask the daemon for what it shows.
@@ -8553,6 +8584,9 @@ impl App {
         self.dragging_tree = false;
         self.dragging_term = false;
         self.chat.forget_shown_approvals();
+        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
+        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        connect.chain(devices).for_each(|card| card.shown = false);
     }
 
     fn modal_open(&self) -> bool {
@@ -8564,6 +8598,8 @@ impl App {
             || self.advisor_open
             || self.memory_open
             || self.rewind.is_some()
+            || self.connect.is_some()
+            || self.devices.is_some()
             || self.inspect.is_some()
             || self.providers_open
     }
@@ -8812,6 +8848,12 @@ impl App {
             self.draw_memory(frame);
         }
         if let Some(view) = &mut self.rewind {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.connect {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.devices {
             view.draw(frame);
         }
         if let Some(panel) = &mut self.inspect {
@@ -11016,6 +11058,8 @@ mod tests {
         ));
     }
 
+    mod connect;
+    mod devices;
     mod flow;
     mod goal;
     mod inspect;
@@ -12814,6 +12858,7 @@ mod tests {
                 reason: "permission required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
@@ -12843,6 +12888,7 @@ mod tests {
                 reason: "approval required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
             env.session_id = event_session;
             env.request_id = Some(request_id);
@@ -12924,6 +12970,8 @@ mod tests {
                     args: serde_json::json!({"number": 7}),
                     created_at: chrono::Utc::now(),
                     person_required,
+                    can_always_allow: false,
+                    room: None,
                 };
                 let id = status.permission_id;
                 if live {
@@ -12932,6 +12980,7 @@ mod tests {
                         reason: status.reason,
                         args: status.args,
                         person_required,
+                        can_always_allow: false,
                     });
                     env.session_id = status.session_id;
                     env.request_id = Some(request_id);
@@ -13003,6 +13052,7 @@ mod tests {
             reason: "permission required for land_pr".into(),
             args: serde_json::json!({"number": 7}),
             person_required: false,
+            can_always_allow: false,
         });
         env.session_id = Some(session.0);
         env.request_id = Some(RequestId::new_v4());
@@ -13061,6 +13111,8 @@ mod tests {
             args: serde_json::json!({}),
             created_at: chrono::Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         };
         let envelope = |permission: &PermissionStatus, event| {
             let mut env = EventEnvelope::new(event);
@@ -13077,6 +13129,7 @@ mod tests {
                     reason: permission.reason.clone(),
                     args: permission.args.clone(),
                     person_required: permission.person_required,
+                    can_always_allow: false,
                 },
             )
         };
@@ -13691,18 +13744,6 @@ mod tests {
             expected
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beam_without_a_session_sets_an_honest_notice() {
-        // `/beam` with nothing bound must not copy, spawn, or render a QR —
-        // just say why.
-        let mut app = offline_app();
-        assert!(app.session_id.is_none());
-
-        app.dispatch(Action::BeamSession);
-
-        assert_eq!(app.status, "no session yet — send a message first");
     }
 
     #[test]

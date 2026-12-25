@@ -22,6 +22,38 @@ if ! command -v timeout >/dev/null; then
 fi
 # --- end portable timeout ------------------------------------------------------
 
+# Run a command for at most $1 seconds. The limit (status 124) and Ctrl+C both end
+# it with everything that it started; `timeout` can do only one of the two.
+bounded() {
+  python3 -c '
+import os, signal, subprocess, sys
+
+class Ended(Exception):
+    pass
+
+def end(number, _frame):
+    raise Ended(number)
+
+child = subprocess.Popen(sys.argv[2:], start_new_session=True)
+for number in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    # nohup starts a program that ignores the hangup.
+    if signal.getsignal(number) != signal.SIG_IGN:
+        signal.signal(number, end)
+signal.alarm(int(sys.argv[1]))
+try:
+    sys.exit(child.wait())
+except Ended as ended:
+    os.killpg(child.pid, signal.SIGTERM)
+    child.wait()
+    number = ended.args[0]
+    if number == signal.SIGALRM:
+        sys.exit(124)
+    # Bash would go on after Ctrl+C if this did not die of it too.
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+' "$@"
+}
+
 start_idle_deadline() {
   IDLE_DEADLINE="$(python3 -c 'import sys,time; print(time.monotonic() + int(sys.argv[1]))' "$IDLE_MAX_WAIT")"
 }
@@ -127,6 +159,31 @@ while time.monotonic() < deadline:
 sys.exit(1)
 PY_IDLE
 }
+
+# Only for the source installers: build the daemon of revision $2 in the component
+# folder $1. The web app goes inside, by way of the folder $3, if it can be built,
+# and only then is that folder there afterwards. Nothing that is wrong with the web
+# app may keep a new daemon away.
+build_daemon() (
+  local web="$3" status=0
+  cd "$1" || exit
+  daemon() {
+    OCEAN_BUILD_REVISION="$1" cargo build --locked -p ocean-daemon --release \
+      --features legacy-chromium --target-dir "$PWD/target"
+  }
+  rm -rf "$web"
+  bounded 3600 packaging/build-web-bundle.sh "$web" || status=$?
+  case "$status" in
+    0)
+      if OCEAN_WEB_BUNDLE="$web" daemon "$2"; then exit 0; fi
+      log "building the daemon again without the web app: the build with it failed" ;;
+    3) log "building the daemon without the web app: trunk or its Rust target is missing" ;;
+    *) log "building the daemon without the web app: the build of the app failed ($status)" ;;
+  esac
+  rm -rf "$web"
+  unset OCEAN_WEB_BUNDLE
+  daemon "$2"
+)
 
 publish_artifact() {
   local source="$1" dest="$2" temporary

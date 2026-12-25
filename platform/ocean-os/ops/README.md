@@ -881,6 +881,35 @@ silently override the pin with whatever `stable` is installed, unlike CI.
 > `./target/release/ocean-daemon` by hand — you'd get two daemons fighting over
 > `:4780`. launchd owns it now.
 
+### The web app inside the daemon
+
+`install-ocean-daemon.sh` and `update-ocean-daemon.sh` first build the web app for
+[connected devices](../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md) with
+`packaging/build-web-bundle.sh`, then the daemon with the app inside. This needs Trunk
+in the version that the script names, and the Rust target `wasm32-unknown-unknown`:
+
+```bash
+cargo install --locked trunk@0.21.14
+(cd ../../apps/ocean-surface && rustup target add wasm32-unknown-unknown)
+```
+
+The first time it also needs the internet, for the tools that Trunk fetches. If a tool
+is missing or the app cannot be built, the daemon is built without the app and one line
+in the log says so. The updater's `state.json` has `web_app`, which says whether the
+last build has the app inside; `GET /health` says it for the running daemon. An updater
+that was installed before this needs `ops/install-ocean-daemon-update.sh` once.
+
+If the installed daemon has no app, install the tools and run `install-ocean-daemon.sh`
+again: it replaces the program of the same commit. It never replaces one by a build
+without the app. The updater adds the app with the next version of `main`.
+
+To put the app into a daemon by hand:
+
+```bash
+packaging/build-web-bundle.sh /tmp/ocean-web    # an empty folder
+OCEAN_WEB_BUNDLE=/tmp/ocean-web cargo build --locked --release -p ocean-daemon
+```
+
 ### The updater agent (`dev.risingtides.ocean-daemon-update`)
 
 The installer also loads the **daemon updater** described in
@@ -901,7 +930,8 @@ holds its revision, and the next run uses it instead of building a newer one.
 Otherwise a busy daemon would never get an update, because `main` moves on before
 it is idle. A waiting build is dropped when it is 24 hours old, was rejected, is
 not newer than the installed revision (so also on the first run after it was
-installed), or when `origin/main` no longer contains it. The last condition is
+installed), or when `origin/main` no longer contains it. If it is still the newest
+`main`, it is taken again without a second build. The last condition is
 checked again under the shared installer lock right
 before the restart (`skip`, reason `target-superseded`).
 A new build starts only six hours after the last update or recovery

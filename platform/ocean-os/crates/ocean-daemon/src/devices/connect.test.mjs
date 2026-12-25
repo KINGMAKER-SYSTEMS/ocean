@@ -219,6 +219,17 @@ test('a waiting page survives a lost connection and a restart of the app', async
   assert.deepEqual(refused.shown(), ['join']);
 });
 
+test('a device that was removed is told so, until it joins again', async () => {
+  const page = await open('/connect?next=%2F%3Fsession%3Da1&gone=1',
+    [UNKNOWN, NUMBER, CONNECTED]);
+  assert.equal(page.problem(), 'This device is no longer connected.');
+  assert.deepEqual(page.shown(), ['join']);
+  await page.tap('connect');
+  assert.equal(page.problem(), null);
+  assert.equal(page.went, `${ORIGIN}/?session=a1`);
+  assert.equal((await open('/connect?next=%2F', [UNKNOWN])).problem(), null);
+});
+
 test('a link that was used already is not offered again', async () => {
   for (const [state, text] of [['refused', /did not let/], ['waiting', /no longer knows/]]) {
     const page = await open(`/connect#${CODE}`, [{ ok: true, state }]);

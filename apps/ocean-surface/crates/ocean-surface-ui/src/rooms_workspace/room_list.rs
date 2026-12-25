@@ -7,6 +7,7 @@ use wasm_bindgen::JsCast;
 
 use super::working_directory::WorkingDirectoryPicker;
 use crate::daemon::ProjectInfo;
+use crate::device::Feature;
 use crate::rooms::{CreateResolution, Room, Rooms};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -592,6 +593,7 @@ pub(super) fn RoomListRail(
             }}
 
             // One entry menu on every host; invitation codes stay in UI memory.
+            <Show when=move || rooms.device.offers(Feature::ManageRooms)>
             <div class="rooms-workspace__left-create"
                 on:keydown=move |ev| {
                     if ev.key() == "Escape" && entry.get_untracked().is_some() {
@@ -695,6 +697,7 @@ pub(super) fn RoomListRail(
                     >"Cancel"</button>
                 </Show>
             </div>
+            </Show>
         </div>
     }
 }
