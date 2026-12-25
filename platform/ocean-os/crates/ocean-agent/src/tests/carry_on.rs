@@ -371,6 +371,34 @@ async fn a_turn_that_waited_goes_on_with_the_round_that_nobody_answered() {
     assert_eq!(record.accepted_user_boundary, Some(1));
 }
 
+/// A turn that has waited waits again when its provider is down for longer than a round
+/// waits. One that a person has just sent tells them.
+#[tokio::test(start_paused = true)]
+async fn an_outage_puts_only_a_turn_that_has_waited_back() {
+    for (goes_on, tries) in [(true, 6), (false, 3)] {
+        let mut replies = vec![refused("deepseek", 429, SPENT)];
+        replies.extend((0..tries).map(|_| refused("deepseek", 503, "down")));
+        let mut turn = Turn::new(replies);
+        let id = turn.request.session_id.unwrap();
+        let mut resting = Vec::new();
+        for going_on_after in [None, goes_on.then_some(1)] {
+            let lease = turn.runtime.session_operation(id).await;
+            let control = PromptControl::yolo(true).with_exact_model(true);
+            let control = control.going_on_after(going_on_after);
+            let left = control.resting.clone();
+            turn.request.request_id = Some(RequestId::new_v4());
+            let request = turn.request.clone();
+            let answer = turn.runtime.prompt_with_lease(request, control, &lease);
+            assert!(!answer.await.ok);
+            resting = left.get();
+        }
+        assert_eq!(turn.script.replies.lock().unwrap().len(), 0, "{goes_on}");
+        let routes: Vec<_> = resting.iter().map(|route| &route.model[..]).collect();
+        let expected: &[&str] = if goes_on { &["deepseek-v4-pro"] } else { &[] };
+        assert_eq!(routes, expected);
+    }
+}
+
 /// A stand-in fails in its own way. The person asked for another model and has to know
 /// why that one did not run.
 #[tokio::test]

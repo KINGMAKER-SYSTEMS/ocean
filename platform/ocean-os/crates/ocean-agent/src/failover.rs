@@ -133,10 +133,13 @@ impl AgentRuntime {
             let chat_route = self.chat_route(lease.id);
             renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
-                let resting = resting_routes(env, &tried, &control, chat_route.as_deref());
+                let mut resting = resting_routes(env, &tried, &control, chat_route.as_deref());
                 let error = first_error.unwrap_or(error);
                 let error = all_refused(&control, &tried[0].selection, &refusals, error);
                 let error = with_free_again(error, resting.first());
+                if resting.is_empty() && control.goes_on_after.is_some() && is_outage(&error) {
+                    resting = vec![RestingRoute::out_of_reach(&tried[0].selection)];
+                }
                 control.resting.set(resting);
                 return Err(error);
             };
@@ -253,6 +256,16 @@ fn resting_routes(
     ocean_providers::resting_routes(env, tried, chat_route, named, |it| {
         control.permits_fallback(it)
     })
+}
+
+/// Whether the provider is down or cannot be reached. That passes, but nobody knows when.
+fn is_outage(error: &anyhow::Error) -> bool {
+    use ocean_protocol::FailureClass::{Overloaded, Unreachable};
+    matches!(
+        error.downcast_ref(),
+        Some(AgentError::Provider(error))
+            if matches!(error.root().failure().class, Overloaded | Unreachable)
+    )
 }
 
 /// `error` with the time when `first` can answer again.

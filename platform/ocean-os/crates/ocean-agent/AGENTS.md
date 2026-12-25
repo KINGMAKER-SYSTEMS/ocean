@@ -497,7 +497,8 @@ transcripts by session id.
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
   `cargo test -p ocean-agent hub_route`. The other side is `src/lend.rs`: one request
-  of another Ocean with the logins of this one, through the same account pool. Its
+  of another Ocean with the logins of this one, through the same account pool, always
+  in priority order: a borrowed turn is one request per round. Its
   answers end a rest but do not make a route count as one that ran a turn here.
 - Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
@@ -522,7 +523,8 @@ transcripts by session id.
   limit ends, and the daemon decides whether the chat waits. The turn that goes on
   hours later is another one (`going_on_after`): it takes over the request's
   `accepted_user_boundary`, adds no message, and counts only its own rounds and
-  tokens, because the turn before it has reported the others.
+  tokens, because the turn before it has reported the others. Its first round waits as
+  long as a later one, and an outage beyond that puts it back to waiting.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - `src/local_only.rs` decides whether a chat stays on its owner's own computers.

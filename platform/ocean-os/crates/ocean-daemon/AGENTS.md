@@ -558,14 +558,17 @@ target.
 - `provider_wait.rs` lets a person's chat wait when no provider can serve it, and owns
   `POST /v1/requests/{id}/start`. The turn ends for good. `begin` turns its message
   into a `waiting` row before clients hear of the end, and gives a turn without a row
-  one. `Watch` tells the dispatcher what may go on: at its time, early when a route no
-  longer rests, when the clock was set back, or when its device is gone. `Watch` also
-  tells clients every change (`ocean.turn_waiting`), so nothing else has to. The next
+  one. `look` tells the dispatcher what may go on: at its time, early when a route no
+  longer rests, when the clock was set back, or when its device is gone. `look` also
+  tells clients every change (`ocean.turn_waiting`) from what they were `told` last, so
+  nothing else has to. Change a waiting row only with its admission lock
+  (`claim_provider_wait`), because the turn that begins has read it before. The next
   turn has a new id and goes through `agent_turn_admission` like any other, but
   `PromptControl::going_on_after` makes it ask the unanswered round without a new
   message. That holds only while the turn that stopped is the last one of the
   session: `claim_wait` checks it under the lease, and every admitted turn and every
-  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats;
+  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats and
+  keeps the deadline that the message came with;
   a row that is started without it would be asked without end. Which clients wait is
   `Client::waits` in `ocean-core`: set it only for one that shows the wait and can
   stop it. Verify with `cargo test --locked -p ocean-daemon provider_wait` and

@@ -3845,7 +3845,7 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
             notices,
-            goes_on_after: _,
+            goes_on_after,
             resting: _,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
@@ -4091,6 +4091,7 @@ impl AgentRuntime {
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
         cfg.rounds_done = earlier_rounds;
+        cfg.goes_on = goes_on_after.is_some();
         // Without `read` the model could not follow a link into the store.
         if cfg.tools.iter().any(|tool| tool.name() == "read") {
             cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);

@@ -166,9 +166,9 @@ mod identity;
 mod listeners;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
 mod local_model_discovery;
+mod local_only;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
 /// registry-first projection, durable title grant/bind, and raw-token delivery.
-mod local_only;
 mod longhouse_convene;
 /// Persisted-title and read-projection mutation HTTP adapters.
 mod longhouse_governance_control;

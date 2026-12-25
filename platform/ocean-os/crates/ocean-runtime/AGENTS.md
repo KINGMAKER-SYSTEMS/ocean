@@ -60,7 +60,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   after 500 ms and 1 second, unless a request loop has already given up on it. A
   connection that closes before any answer is a failed connection
   (`is_request()`), not a dropped stream.
-  When the turn has a finished round and `wait_helps`, three more attempts follow
+  When the turn has a finished round or goes on after a wait (`AgentConfig::goes_on`),
+  and `wait_helps`, three more attempts follow
   after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
   an earlier attempt of the round was cut off. Native routes do not wait this
   long. A longer stated wait takes the place of any of these. One round waits at

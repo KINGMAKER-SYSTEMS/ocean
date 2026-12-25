@@ -29,7 +29,7 @@ use tokio::{
 };
 
 use super::{
-    provider_wait::{Due, Watch},
+    provider_wait::{self, Due},
     session_messages::{Outcome, SavedRequest, FIRST_RETRY, LAST_RETRY, LOOKUP_FAILED, NOT_SAVED},
     tell_turn_to_stop, turn_continuation,
     turn_limiter::TurnPermit,
@@ -89,7 +89,6 @@ pub(crate) async fn run(state: AppState) {
 async fn dispatch(state: AppState) {
     let messages = Arc::clone(&state.session_messages);
     let mut starts = JoinSet::new();
-    let mut waits = Watch::default();
     let mut pause = Pause {
         until: None,
         delay: FIRST_RETRY,
@@ -103,7 +102,7 @@ async fn dispatch(state: AppState) {
         let due = async {
             // First, because it stops what is past its deadline.
             let queued = messages.due().await?;
-            anyhow::Ok((queued, waits.look(&state).await?))
+            anyhow::Ok((queued, provider_wait::look(&state).await?))
         };
         match due.await {
             Ok((

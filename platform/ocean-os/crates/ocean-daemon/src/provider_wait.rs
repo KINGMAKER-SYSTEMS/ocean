@@ -9,8 +9,9 @@
 //!   ([`Client::waits`]). Every other caller has the refusal and its time at once.
 //! - It goes on early when another chat got an answer on one of the routes, when the
 //!   person signed in with another account, or when they say so ([`start`]).
-//! - If it is refused again, it waits again, at least a minute and longer each time,
-//!   but a day in all. A finished round starts the day over.
+//! - If it is refused again, or its provider is out of reach then, it waits again, at
+//!   least a minute and longer each time, but a day in all. A finished round starts the
+//!   day over.
 //! - Whatever else the chat does ends the wait: the next turn has the unfinished work
 //!   in its history. A turn of an Ocean that knew nothing of the wait is noticed
 //!   when its time comes.
@@ -38,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     devices::DeviceCaller,
     model_picker::provider_name,
-    session_messages::{MessageClaim, RunningMessage, SavedRequest, LOOKUP_FAILED},
+    session_messages::{lock, MessageClaim, RunningMessage, SavedRequest, LOOKUP_FAILED},
     AppState,
 };
 
@@ -66,6 +67,9 @@ pub(crate) struct Wait {
     refusals: u32,
     /// The one restart that may resume a message was used up.
     restarted: bool,
+    /// The deadline that the message came with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<i64>,
 }
 
 impl Wait {
@@ -76,6 +80,7 @@ impl Wait {
         routes: Vec<RestingRoute>,
         rounds: u32,
         restarted: bool,
+        deadline_ms: Option<i64>,
         now: i64,
     ) -> Option<(Self, i64)> {
         let back_ms = routes.first()?.until.saturating_mul(1000);
@@ -93,6 +98,7 @@ impl Wait {
             at_least_ms,
             refusals,
             restarted,
+            deadline_ms,
         };
         let until = back_ms.max(now + at_least_ms);
         (until <= wait.since_ms + LONGEST_MS).then_some((wait, until))
@@ -100,6 +106,10 @@ impl Wait {
 
     pub(crate) fn is_restarted(&self) -> bool {
         self.restarted
+    }
+
+    pub(crate) fn deadline_ms(&self) -> Option<i64> {
+        self.deadline_ms
     }
 
     /// Whether the turn may go on although its time has not come.
@@ -131,7 +141,7 @@ pub(crate) struct Shown {
     pub(crate) until_ms: i64,
 }
 
-fn shown(row: &SessionMessage) -> Option<Shown> {
+pub(crate) fn shown(row: &SessionMessage) -> Option<Shown> {
     let (_, wait) = saved(row)?;
     let first = wait.routes.first()?;
     Some(Shown {
@@ -241,6 +251,7 @@ impl Waiter {
         routes: Vec<RestingRoute>,
         result: &PromptResponse,
         config_dir: String,
+        deadline_ms: Option<i64>,
     ) -> Option<SessionMessage> {
         let now = Utc::now().timestamp_millis();
         let Draft {
@@ -257,7 +268,8 @@ impl Waiter {
             result.model_rounds,
         )?);
         let rounds = result.model_rounds;
-        let (wait, until) = Wait::next(before.as_ref(), routes, rounds, restarted, now)?;
+        let (wait, until) =
+            Wait::next(before.as_ref(), routes, rounds, restarted, deadline_ms, now)?;
         let body = SavedRequest {
             config_dir,
             device,
@@ -274,7 +286,7 @@ impl Waiter {
             reason: Some(SessionMessage::PROVIDER_LIMIT.into()),
             turn_id: self.turn,
             started_ms: Some(started_ms),
-            deadline_ms: Some(until + LONGEST_MS),
+            deadline_ms: deadline_ms.into_iter().chain([until + LONGEST_MS]).min(),
             not_before_ms: Some(until),
             body: Some(serde_json::to_string(&body).expect("turn request serializes")),
             ..SessionMessage::new(message.unwrap_or(self.turn), result.session_id, started_ms)
@@ -297,34 +309,48 @@ pub(crate) async fn begin(
         return;
     };
     if let Some(message) = &mut message {
-        message.free_again_ms = Some(first.until.saturating_mul(1000));
+        let at_ms = first.until.saturating_mul(1000);
+        message.free_again_ms = Some(at_ms).filter(|at| *at > Utc::now().timestamp_millis());
     }
-    let Some(waiter) = waiter else {
+    let Some(waiter) = waiter.filter(|waiter| !waiter.cancel.is_cancelled()) else {
         return;
+    };
+    let messages = &state.session_messages;
+    let deadline_ms = match waiter.draft.message {
+        Some(id) => match messages.deadline(id).await {
+            Ok(deadline_ms) => deadline_ms,
+            Err(error) => {
+                tracing::warn!(message_id = %id, %error, "could not read a message that is to wait");
+                return;
+            }
+        },
+        None => None,
     };
     let cancel = waiter.cancel.clone();
     let config_dir = super::session_messages::config_dir(&state.runtime);
-    let Some(row) = waiter.row(routes, result, config_dir) else {
+    let Some(row) = waiter.row(routes, result, config_dir, deadline_ms) else {
         return;
     };
-    let shown = shown(&row);
-    let waits = state.session_messages.wait_for_provider(row, message);
-    if !waits.await {
+    let (id, shown) = (row.id, shown(&row));
+    if !messages.wait_for_provider(row, message).await {
         return;
     }
     state.runtime.goes_on_later(lease);
-    tell(state, session_id, shown.as_ref());
-    if let (true, Some(shown)) = (cancel.is_cancelled(), shown) {
+    if let Some(shown) = shown {
+        begun(state, session_id, shown);
+    }
+    if cancel.is_cancelled() {
         // The person stopped the turn while this was saved.
-        state.session_messages.stop_wait(shown.message).await;
+        messages.stop_wait(id).await;
     }
 }
 
-/// Watches what waits, for the dispatcher.
-#[derive(Default)]
-pub(crate) struct Watch {
-    /// What clients were told last.
-    told: HashMap<SessionId, Shown>,
+/// Tell the clients at once. The dispatcher tells them what comes after it, also if
+/// the wait is over before it looks.
+pub(crate) fn begun(state: &AppState, session_id: SessionId, shown: Shown) {
+    let mut told = lock(&state.session_messages.told);
+    tell(state, session_id, Some(&shown));
+    told.insert(session_id, shown);
 }
 
 /// What may go on now, and when to look again.
@@ -334,44 +360,51 @@ pub(crate) struct Due {
     pub(crate) next_ms: Option<i64>,
 }
 
-impl Watch {
-    pub(crate) async fn look(&mut self, state: &AppState) -> anyhow::Result<Due> {
-        let rows = state.session_messages.provider_waits().await?;
-        let chat = |row: &SessionMessage| Some((row.to_session?, shown(row)?));
-        let waiting: HashMap<_, _> = rows.iter().filter_map(chat).collect();
-        for (session_id, shown) in &waiting {
-            if self.told.get(session_id) != Some(shown) {
-                tell(state, *session_id, Some(shown));
-            }
-        }
-        for session_id in self.told.keys() {
-            if !waiting.contains_key(session_id) {
+/// For the dispatcher: look at what waits, and tell the clients what has changed.
+pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
+    let messages = &state.session_messages;
+    // What is told after this may be newer than the rows.
+    let before = lock(&messages.told).clone();
+    let rows = messages.provider_waits().await?;
+    let chat = |row: &SessionMessage| Some((row.to_session?, shown(row)?));
+    let waiting: HashMap<_, _> = rows.iter().filter_map(chat).collect();
+    {
+        let mut told = lock(&messages.told);
+        told.retain(|session_id, shown| {
+            let over = before.get(session_id) == Some(shown) && !waiting.contains_key(session_id);
+            if over {
                 tell(state, *session_id, None);
             }
-        }
-        self.told = waiting;
-        if rows.is_empty() {
-            return Ok(Due::default());
-        }
-        let now = Utc::now().timestamp_millis();
-        let next = rows.iter().filter_map(|row| row.not_before_ms);
-        let next_ms = next
-            .filter(|at| *at > now)
-            .chain([now + LOOK_EVERY.as_millis() as i64])
-            .min();
-        let state = state.clone();
-        // It reads the logins and what is known about them.
-        let ready = tokio::task::spawn_blocking(move || {
-            rows.iter()
-                .filter(|row| is_due(&state, row, now))
-                .filter_map(|row| Some((row.id, row.to_session?)))
-                .collect()
+            !over
         });
-        Ok(Due {
-            ready: ready.await?,
-            next_ms,
-        })
+        for (session_id, shown) in waiting {
+            if told.get(&session_id) != Some(&shown) {
+                tell(state, session_id, Some(&shown));
+                told.insert(session_id, shown);
+            }
+        }
     }
+    if rows.is_empty() {
+        return Ok(Due::default());
+    }
+    let now = Utc::now().timestamp_millis();
+    let next = rows.iter().filter_map(|row| row.not_before_ms);
+    let next_ms = next
+        .filter(|at| *at > now)
+        .chain([now + LOOK_EVERY.as_millis() as i64])
+        .min();
+    let state = state.clone();
+    // It reads the logins and what is known about them.
+    let ready = tokio::task::spawn_blocking(move || {
+        rows.iter()
+            .filter(|row| is_due(&state, row, now))
+            .filter_map(|row| Some((row.id, row.to_session?)))
+            .collect()
+    });
+    Ok(Due {
+        ready: ready.await?,
+        next_ms,
+    })
 }
 
 fn is_due(state: &AppState, row: &SessionMessage, now: i64) -> bool {
@@ -408,12 +441,12 @@ pub(crate) async fn start(
         tracing::warn!(request_id = %id, %error, "could not start a waiting turn");
         refuse(StatusCode::SERVICE_UNAVAILABLE, LOOKUP_FAILED)
     };
-    let row = match state.session_messages.provider_wait(id).await {
-        Ok(row) => row,
+    let claimed = match state.session_messages.claim_provider_wait(id).await {
+        Ok(claimed) => claimed,
         Err(error) => return failed(error),
     };
-    let row = row.and_then(|row| Some((saved(&row)?, row)));
-    let Some(((mut saved, mut wait), row)) = row else {
+    let claimed = claimed.and_then(|(row, admission)| Some((saved(&row)?, row, admission)));
+    let Some(((mut saved, mut wait), row, _admission)) = claimed else {
         return refuse(StatusCode::NOT_FOUND, "not_waiting");
     };
     if let Some(model) = model_id {
@@ -455,7 +488,7 @@ mod tests {
     }
 
     fn next(before: Option<&Wait>, back_ms: i64, rounds: u32, now: i64) -> Option<(Wait, i64)> {
-        Wait::next(before, vec![route(back_ms)], rounds, false, now)
+        Wait::next(before, vec![route(back_ms)], rounds, false, None, now)
     }
 
     /// A provider that names a moment and refuses then would be asked without end.
@@ -476,6 +509,43 @@ mod tests {
         let (fresh, until) = next(Some(&wait), now + 1000, 1, now).unwrap();
         assert_eq!((fresh.since_ms, fresh.refusals), (now, 0));
         assert_eq!(until, now + 1000);
+    }
+
+    /// The day that a wait lasts at most must not outlive the time that the sender gave.
+    #[test]
+    fn a_deadline_of_the_message_holds_while_it_waits_and_is_kept() {
+        let row = |deadline_ms: Option<i64>, back_ms: i64| {
+            let request = json!({ "prompt": "work", "cwd": "/w", "client_type": "tui" });
+            let draft = Draft {
+                request: serde_json::from_value(request).unwrap(),
+                device: None,
+                tools: None,
+                local_only: false,
+                message: None,
+                before: None,
+                restarted: false,
+            };
+            let waiter = Waiter {
+                draft,
+                turn: RequestId::new_v4(),
+                cancel: CancellationToken::new(),
+            };
+            let result = crate::turn_failure(RequestId::nil(), SessionId::nil(), "refused");
+            let row = waiter.row(vec![route(back_ms)], &result, "/c".into(), deadline_ms);
+            let row = row.unwrap();
+            let kept = saved(&row).unwrap().1.deadline_ms;
+            (row.not_before_ms.unwrap(), row.deadline_ms.unwrap(), kept)
+        };
+        let now = Utc::now().timestamp_millis() / 1000 * 1000;
+        let until = now + 60 * MINUTE_MS;
+        let soon = now + 10 * MINUTE_MS;
+        assert_eq!(row(Some(soon), until), (until, soon, Some(soon)));
+        let late = until + 2 * LONGEST_MS;
+        assert_eq!(
+            row(Some(late), until),
+            (until, until + LONGEST_MS, Some(late))
+        );
+        assert_eq!(row(None, until), (until, until + LONGEST_MS, None));
     }
 
     #[test]

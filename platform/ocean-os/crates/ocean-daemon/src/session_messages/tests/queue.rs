@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::{
     message_dispatcher::{self, DISPATCH_RESERVED_SLOTS},
+    provider_wait,
     turn_limiter::TurnLimiter,
 };
 
@@ -808,6 +809,12 @@ async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
     let id = Uuid::new_v4();
     let until = in_ms(1500);
     let session = fixture.waiting(id, until, None).await;
+    // It came with a deadline of its own, which holds for its next turn.
+    let deadline = in_ms(3_600_000);
+    fixture.sql(&format!(
+        "UPDATE session_messages SET body = json_set(body, '$.wait.deadline_ms', {})",
+        deadline.unwrap()
+    ));
     fixture.dispatch();
     fixture.has_started(id).await;
     assert!(Utc::now().timestamp_millis() >= until.unwrap());
@@ -818,6 +825,7 @@ async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
     assert_eq!(told[1], Value::Null);
     let row = fixture.row(id).await.unwrap();
     assert!(row.body.is_some(), "a person wrote it");
+    assert_eq!(row.deadline_ms, deadline);
 
     // The daemon stops in the middle of that turn.
     drop(model);
@@ -830,6 +838,50 @@ async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
     let prompts = fixture.prompts(session);
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     assert!(prompts[0] == "ping" && prompts[1].starts_with(CONTINUATION_MARKER));
+}
+
+/// The clients heard of the wait when the turn ended, and the dispatcher never saw it.
+#[tokio::test]
+async fn clients_hear_that_a_wait_is_over_that_ended_at_once() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = Uuid::new_v4();
+    let session = fixture.waiting(id, in_ms(3_600_000), None).await;
+    let shown = provider_wait::shown(&fixture.row(id).await.unwrap()).unwrap();
+    provider_wait::begun(&fixture.state, session, shown);
+    let cancel = format!("/v1/requests/{id}/cancel");
+    fixture.post_cancel(&cancel, None).await;
+    fixture.dispatch();
+    assert_eq!(ended_as(&fixture.over(id).await), STOPPED);
+    wait_for(async || (fixture.told().len() == 2).then_some(())).await;
+    let told = fixture.told();
+    assert_eq!(told[0]["message"], json!(id));
+    assert_eq!(told[1], Value::Null);
+}
+
+/// A turn that begins has read its request, so a change comes too late and says so.
+#[tokio::test]
+async fn a_wait_cannot_be_changed_while_its_turn_begins() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = Uuid::new_v4();
+    fixture.waiting(id, in_ms(-1000), None).await;
+    let messages = &fixture.state.session_messages;
+    let claimed = messages.claim_due(AgentTurnId(id), &fixture.state.runtime);
+    let claimed = claimed.await.unwrap().expect("its time has come");
+    let start = Request::post(format!("/v1/requests/{id}/start"))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let mut start = tokio::spawn(send(fixture.state.clone(), start));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut start).await;
+    assert!(early.is_err(), "it was changed meanwhile");
+    let went_on = messages.with_store(move |store| store.go_on(id, Uuid::new_v4(), true, None, 1));
+    assert!(went_on.await.unwrap());
+    drop(claimed);
+    let (status, answer) = start.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["error"], "not_waiting");
 }
 
 /// An older Ocean knows nothing of the wait, and lets the chat go on beside it.

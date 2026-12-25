@@ -19,6 +19,26 @@ impl SessionMessages {
         Ok(rows.find(|row| row.id == id || row.turn_id == id))
     }
 
+    /// [`Self::provider_wait`], with the right to change it: its next turn does not
+    /// begin meanwhile.
+    pub(crate) async fn claim_provider_wait(
+        &self,
+        id: RequestId,
+    ) -> anyhow::Result<Option<(SessionMessage, OwnedMutexGuard<()>)>> {
+        let Some(row) = self.provider_wait(id).await? else {
+            return Ok(None);
+        };
+        let admission = self.admission(AgentTurnId(row.id)).await;
+        let row = self.provider_wait(row.id).await?;
+        Ok(row.map(|row| (row, admission)))
+    }
+
+    /// The deadline that a message came with, while its turn runs.
+    pub(crate) async fn deadline(&self, id: RequestId) -> anyhow::Result<Option<i64>> {
+        let row = self.with_store(move |store| store.get(id)).await?;
+        Ok(row.and_then(|row| row.deadline_ms))
+    }
+
     /// Save that the turn of this row has ended and that its message waits. False
     /// when that is not saved or the message was asked to stop.
     pub(crate) async fn wait_for_provider(

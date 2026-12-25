@@ -317,10 +317,10 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 | A spent quota or balance, a rejected login, a model outside the plan, refused content, or a busy local model | Never |
 | An idle stall, a dropped stream or the per-attempt ceiling; a rate limit or an overload after visible output | Once per round, after `500` ms |
 | A rate limit, an overload or a failed connection before any output | After `500` ms and `1` s, unless the request helper has already given up |
-| The same, when the turn has a finished round and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
+| The same, when the turn has a finished round or [has waited](OPERATIONS.md#when-a-provider-stops), and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
 | Any other failure, in the last round of a turn | After `500` ms and `1` s |
 
-A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. A new provider has to read the whole conversation again without its cache, so a turn with finished rounds waits longer before it moves. After the wait [another provider](OPERATIONS.md#when-a-provider-stops) takes the round. Halt ends a wait at once.
+A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has neither a finished round nor waited. A new provider has to read the whole conversation again without its cache, so a turn with finished rounds waits longer before it moves. After the wait [another provider](OPERATIONS.md#when-a-provider-stops) takes the round. Halt ends a wait at once.
 
 With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait, also inside a reply, and passes a broken reply on as a broken one. After a long wait the hub sends one request too. A hub that shuts down counts as an overload, or as a dropped stream when a reply was already under way. A hub older than this rule reports every refusal as an overload, and a reply that fails behind it is not sent again, so update the hub first.
 
@@ -1355,7 +1355,8 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 }
 ```
 
-Both lists have the newest entry first. All times are milliseconds since 1970.
+Both lists have the newest entry first; the chats that wait come after the turns that
+run. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
 of `GET /v1/requests`, or `waiting`. Such a turn does not run: no provider can serve it
 now, and it [goes on by itself](OPERATIONS.md#when-a-provider-stops). It has a field

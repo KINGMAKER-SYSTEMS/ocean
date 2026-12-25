@@ -82,7 +82,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
     pending_permissions_snapshot,
-    provider_wait::Wait,
+    provider_wait::{Shown, Wait},
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
@@ -483,6 +483,8 @@ pub(crate) struct SessionMessages {
     interrupted_sessions: Mutex<HashSet<SessionId>>,
     /// Messages that have been asked to stop and whose turns do not know yet.
     stopping: Mutex<Vec<AgentTurnId>>,
+    /// What clients were told last about the chats that wait for a provider.
+    pub(crate) told: Mutex<HashMap<SessionId, Shown>>,
     /// Wakes the held requests when a turn has started or ended or its permissions
     /// change.
     changed: Notify,
@@ -502,6 +504,7 @@ impl SessionMessages {
             unsaved: Mutex::default(),
             interrupted_sessions: Mutex::default(),
             stopping: Mutex::default(),
+            told: Mutex::default(),
             changed: Notify::new(),
             news: Notify::new(),
             #[cfg(test)]
@@ -1301,8 +1304,10 @@ impl MessageClaim {
             }
             Start::GoesOn { resume, .. } => {
                 let resume = *resume;
-                let go_on =
-                    move |store: &SessionMessageStore| store.go_on(id, turn_id, resume, now);
+                let deadline_ms = self.wait.as_ref().and_then(Wait::deadline_ms);
+                let go_on = move |store: &SessionMessageStore| {
+                    store.go_on(id, turn_id, resume, deadline_ms, now)
+                };
                 self.messages.with_store(go_on).await
             }
         };
@@ -1561,7 +1566,7 @@ pub(crate) async fn cancel_session(
     Ok(Json(json!({ "ok": true, "messages": stopped })))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

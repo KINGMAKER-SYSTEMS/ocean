@@ -29,6 +29,8 @@ struct Provider {
     spent_for: i64,
     /// Until when that is, in Unix seconds.
     spent_until: i64,
+    /// How long it is down after that.
+    down_for: i64,
     /// Who was asked, with how many tool results and requests of a person.
     asked: Vec<(String, usize, usize)>,
 }
@@ -49,19 +51,23 @@ async fn provider(
     let messages = request["messages"].as_array().unwrap();
     let count = |role| messages.iter().filter(|it| it["role"] == role).count();
     let (results, requests) = (count("tool"), count("user"));
-    let spent_until = {
+    let (spent_until, down_until) = {
         let mut shared = shared.lock().unwrap();
         shared.asked.push((name.clone(), results, requests));
         if name == "glm" && results == 1 && shared.spent_until == 0 {
             shared.spent_until = Utc::now().timestamp() + shared.spent_for;
         }
-        shared.spent_until
+        let spent_until = shared.spent_until;
+        (spent_until, spent_until + shared.down_for)
     };
     if name == "glm" && results == 1 && spent_until > Utc::now().timestamp() {
         // Z.AI's code for a spent plan.
         let error = json!({"code": "1308", "message": "fixture limit", "resets_at": spent_until});
         let body = Json(json!({ "error": error }));
         return (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+    }
+    if name == "glm" && results == 1 && down_until > Utc::now().timestamp() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let choice = if name == "glm" && results < 2 {
         let command = json!({"command": format!("echo {results} >> ran.txt")}).to_string();
@@ -254,6 +260,17 @@ async fn a_chat_goes_on_by_itself_when_its_provider_is_back() {
     let told = std::fs::read_to_string(fixture.root.join("told.jsonl")).unwrap();
     assert_eq!(told.matches("\"outcome\"").count(), 1, "{told}");
     assert!(told.contains("completed"), "{told}");
+}
+
+/// The limit is over, and the provider is down for a moment. Hours of waiting do not end
+/// in an error for that.
+#[tokio::test]
+async fn an_outage_right_after_the_wait_is_waited_out() {
+    let fixture = Fixture::new(3).await;
+    fixture.provider.lock().unwrap().down_for = 6;
+    let (chat, _) = fixture.send(json!({"client_type": "tui"})).await;
+    fixture.ended(&chat, "completed").await;
+    assert_eq!(fixture.ran(), "0\n1\n");
 }
 
 /// The person sees the wait again after a restart, tries too early and then with

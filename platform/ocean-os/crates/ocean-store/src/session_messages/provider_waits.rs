@@ -74,18 +74,32 @@ impl SessionMessageStore {
         Ok(changed == 1)
     }
 
-    /// Give a waiting message its next turn. It keeps its request only if a restart
-    /// may `resume` it. False when it no longer waits.
-    pub fn go_on(&self, id: RequestId, turn_id: RequestId, resume: bool, now: i64) -> Result<bool> {
+    /// Give a waiting message its next turn, which ends at its own `deadline_ms` if it
+    /// has one. It keeps its request only if a restart may `resume` it. False when it
+    /// no longer waits.
+    pub fn go_on(
+        &self,
+        id: RequestId,
+        turn_id: RequestId,
+        resume: bool,
+        deadline_ms: Option<i64>,
+        now: i64,
+    ) -> Result<bool> {
         let went_on = self.conn.execute(
             &format!(
                 "UPDATE session_messages
                  SET state = 'running', reason = NULL, turn_id = ?2, attempt = attempt + 1,
-                     started_ms = ?3, not_before_ms = NULL, deadline_ms = NULL,
+                     started_ms = ?3, not_before_ms = NULL, deadline_ms = ?5,
                      body = CASE WHEN ?4 THEN body END
                  WHERE id = ?1 AND {WAITS}"
             ),
-            params![id.to_string(), turn_id.to_string(), now, resume],
+            params![
+                id.to_string(),
+                turn_id.to_string(),
+                now,
+                resume,
+                deadline_ms
+            ],
         )?;
         Ok(went_on == 1)
     }
@@ -152,8 +166,9 @@ mod tests {
 
         assert!(store.change_wait(row(&store, 1).id, "other", 300).unwrap());
         let next = RequestId::from_u128(11);
-        assert!(store.go_on(row(&store, 1).id, next, true, 310).unwrap());
-        assert!(!store.go_on(row(&store, 1).id, next, true, 311).unwrap());
+        let go_on = |id, resume, now| store.go_on(row(&store, id).id, next, resume, None, now);
+        assert!(go_on(1, true, 310).unwrap());
+        assert!(!go_on(1, true, 311).unwrap());
         assert!(!store.change_wait(row(&store, 1).id, "late", 1).unwrap());
         let went_on = row(&store, 1);
         assert_eq!(
@@ -162,7 +177,7 @@ mod tests {
         );
         assert_eq!(went_on.body.as_deref(), Some("other"));
         assert_eq!((went_on.not_before_ms, went_on.deadline_ms), (None, None));
-        assert!(store.go_on(row(&store, 2).id, next, false, 700).unwrap());
+        assert!(go_on(2, false, 700).unwrap());
         assert_eq!(row(&store, 2).body, None);
     }
 

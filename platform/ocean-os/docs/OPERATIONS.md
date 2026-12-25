@@ -203,7 +203,9 @@ so: "This chat stays on your own computers." No request of it goes to a hosted m
 not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
 gives to another chat. A turn, a role or an agent that names a hosted model for it fails
 with that reason. The chat may leave again when you choose a hosted model for it, with
-`/model`, in the web app or in the editor, and the client says that too.
+`/model`, in the web app or in the editor, and the client says that too. The web app
+keeps its model when you open another chat, which is no choice for that chat. It then
+offers "Let it leave" when a message was refused.
 
 Your own computers are this one, those on your network or tailnet and your mesh peers.
 A local engine behind a public address is not one of them, and neither is a model of
@@ -235,7 +237,8 @@ provider.
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
 and keeps one turn on its starting login across rounds unless that login is
-refused. Unset it or set it to `0` to retain priority-order behavior.
+refused. Unset it or set it to `0` to retain priority-order behavior. Requests that a
+[login hub](#login-hub) serves for other hosts always start in priority order.
 
 A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in

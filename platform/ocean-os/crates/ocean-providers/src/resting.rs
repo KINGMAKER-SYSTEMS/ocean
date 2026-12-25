@@ -20,6 +20,15 @@ pub struct RestingRoute {
 }
 
 impl RestingRoute {
+    /// A route that may answer again at any moment.
+    pub fn out_of_reach(selection: &ModelSelection) -> Self {
+        Self {
+            provider: selection.provider.as_str().to_owned(),
+            model: selection.model.clone(),
+            until: crate::unix_epoch_secs(),
+        }
+    }
+
     fn of(env: &ProviderEnv, health: &HealthTable, config: &ProviderConfig) -> Option<Self> {
         let details = health.for_config(env, config)?;
         let limit = matches!(
