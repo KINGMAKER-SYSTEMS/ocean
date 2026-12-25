@@ -62,7 +62,9 @@ pub mod advisor_activity;
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
 mod context_record;
+mod device_tool;
 mod durable;
+pub use device_tool::DeviceToolHandle;
 pub use durable::replace as replace_file;
 mod failover;
 mod handoff;
@@ -3761,6 +3763,7 @@ impl AgentRuntime {
             (Vec::new(), Vec::new())
         });
 
+        let device_tool = control.admitted_device_tool();
         let PromptControl {
             permission,
             cancel,
@@ -3782,6 +3785,7 @@ impl AgentRuntime {
             room_resources,
             room_mail,
             room_turn_tools,
+            device_tool: _,
             tools_disabled,
             hashline_edits,
             artifact_spill,
@@ -3943,6 +3947,8 @@ impl AgentRuntime {
                 tools.extend(room.tools(session_id));
             }
         }
+        // Behind the others, so that they stay as they were.
+        tools.extend(device_tool);
 
         if !tools_disabled {
             known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
@@ -4717,6 +4723,8 @@ pub struct PromptControl {
     /// appended only after the ambient capability intersection.
     room_mail: Option<AdmittedRoomMail>,
     room_turn_tools: Option<AdmittedRoomTurnTools>,
+    /// The owner's machines, for a chat. See [`PromptControl::with_device_tool`].
+    device_tool: Option<DeviceToolHandle>,
     /// Fail-closed per-turn control that suppresses every tool source, including
     /// dynamically registered and folder-agent subprocess capabilities.
     pub tools_disabled: bool,
@@ -4842,8 +4850,10 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 6] = [
+/// Built-in tools a turn offers only under its harness profile or workspace, or
+/// only when the owner has machines.
+const TURN_GATED_TOOL_NAMES: [&str; 7] = [
+    DEVICE_ACTION_TOOL,
     "jobs",
     "lsp",
     "hashline_edit",
@@ -4976,7 +4986,7 @@ fn apply_admitted_room_tools(
 }
 
 /// The reserved name of the daemon-owned device action tool (#526). Only the
-/// opaque admitted handle below can supply it.
+/// opaque admitted handle below can supply it, and [`DeviceToolHandle`] in a chat.
 pub const DEVICE_ACTION_TOOL: &str = "device_action";
 
 /// Daemon-admitted room voice tools and, for a binding that holds a device
@@ -5100,6 +5110,7 @@ impl PromptControl {
             room_resources: None,
             room_mail: None,
             room_turn_tools: None,
+            device_tool: None,
             tools_disabled: false,
             hashline_edits: false,
             artifact_spill: false,
@@ -6494,6 +6505,7 @@ mod tests {
     mod compact_session;
     mod context_checkpoint;
     mod cut_results;
+    mod device_tool;
     mod failover;
     mod logins;
     mod saved_history;

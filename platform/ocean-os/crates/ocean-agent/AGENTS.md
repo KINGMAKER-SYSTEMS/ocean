@@ -777,6 +777,11 @@ transcripts by session id.
   against ambient providers. The daemon checks authority for each operation,
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
+- `device_tool.rs`: a chat of the owner gets `device_action` through
+  `PromptControl::with_device_tool`, added last and only after the reserved names were
+  removed. A Room turn, `without_tools()`, and a tool list or a capability limit that
+  does not name it leave it out. Verify with
+  `cargo test --locked -p ocean-agent --lib device_tool`.
 
 - `src/account_pool.rs` wraps the HTTP provider route of a turn, and of a
   request of its own (the advisor, a title, a compaction), when

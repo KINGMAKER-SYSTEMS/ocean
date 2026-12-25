@@ -3,7 +3,8 @@
 Ocean can run a few agreed actions on another machine over SSH, for example ask
 it for its status. Each machine gets a key of its own, and on the machine that
 key starts one program, the gate, and nothing else. An agent picks an action by
-name. It never writes a command.
+name. It never writes a command. A question about the machine is answered at once;
+every change to it asks a person first.
 
 Nothing is set up by default. Ocean's computer needs macOS or Linux and OpenSSH
 8.7 or later.
@@ -57,12 +58,44 @@ Nothing is set up by default. Ocean's computer needs macOS or Linux and OpenSSH
    This route runs only actions that read. Arguments and a reason go in the body:
    `{"args":{"disk":"/"},"reason":"…"}`.
 
-6. To let a room agent ask, list the grant in its package's `agent.toml`
+6. Ask in a chat: "is the box free?" Every action in the file is offered to
+   [your own chats](#in-your-own-chats) from the next message on, without a grant.
+
+7. To let a room agent ask, list the grant in its package's `agent.toml`
    (`capabilities = ["device:box:status"]`) and approve it for that agent in the
    room. Ocean checks the approval again on every call. The list limits direct
    turns too, and a device grant gives them no tool: also list what they need, for
    example `builtin:read`. `ocean agents lint` reports a list that leaves a direct
    turn without tools.
+
+## In your own chats
+
+List only actions that you accept from a program that runs as you: such a program
+can say that it is the terminal, and then it is offered them too.
+
+- The terminal, the web app, the desktop app and the browser extension have the
+  machines, also when you use the web app from a phone that may send. Nothing else
+  has: not `ocean-rs`, factory workers, chat adapters, voice, timers or helper agents,
+  and not a turn that Ocean takes up again by itself after a restart. A chat asks the
+  machine for its helpers.
+- An agent with a `tools` list of its own has them only if the list names
+  `device_action`. The same goes for `capabilities`.
+- A chat is offered the first 40 actions of the file. The log says how many were left
+  out.
+- An edit of the file counts from the next message. If an action was removed or
+  changed since the turn began, that turn can no longer run it.
+
+## Changes
+
+An action with `writes = true` asks a person every time, in every approval mode.
+"Always allow" does not cover it, and neither a program nor a parent agent can answer
+for you. The question names the machine, the action, every argument, what is left of
+the daily limit, and the agent's reason. Nobody is asked about a change that the limits
+forbid. Where nobody can answer, a change is refused at once.
+
+If the last run of the same action was cut off, the question says so: "The last restart
+at 14:02 was cut off. It may have run. Check the machine before you allow this." Look
+at the machine first. Your yes lets it run again.
 
 ## The gate
 
@@ -123,7 +156,7 @@ the broken rule.
 | `argv` | The words to send. The first one is fixed. `"--requester", "{requester}"` must be there once, and Ocean fills in who asks. `"{disk}"` stands for the argument `disk` and is always one whole word |
 | `output` | The fields of the answer that are passed on, for example `memory_free_gb`, `services.main`, or `disks.*.free_gb` for that field of every entry in a list. Numbers, true and false, and texts of up to 64 characters from `A-Za-z0-9 ._:/%+-` get through, and 32 entries of a list. Without `output`, only the exit code is passed on |
 | `writes` | `true` for an action that changes something. It then needs a cap and a cooldown |
-| `daily_cap`, `cooldown_minutes` | Uses per UTC day (1 to 10,000) and minutes between two uses (1 to 527,040). Each requester has its own count |
+| `daily_cap`, `cooldown_minutes` | Uses per UTC day (1 to 10,000) and minutes between two uses (1 to 527,040). All rooms, chats and you together have one count per machine and action |
 | `reason_required` | `true` if the caller must say why. A reason is one line of up to 500 characters |
 
 | `[[devices.<device>.actions.arg]]` | |
@@ -145,10 +178,14 @@ and 64 words and 32 arguments per action.
 | `device_failed` | It ran and ended with `exit_code` |
 | `could_not_connect` | The action was not sent, and the use is not counted. The reason is `wrong_host_key` (another machine answered, or the machine has a new key), `key_refused` (`authorized_keys` does not have the key), `unreachable` (for example switched off) or `connection_lost` (the connection broke, or 30 seconds passed, before the machine had answered the test command; if this happens every time, the gate hangs or ends with 255) |
 | `machine_not_limited` | The machine did not clearly refuse the test command, so the action was not sent. Check the line in `authorized_keys`. Some networks answer port 22 themselves and skip that file, as Tailscale SSH does: turn that off for this machine, or use another port |
-| `not_known_whether_it_ran` | An action that writes was on its way or running when the connection broke, 30 seconds passed, or the turn was stopped. Look at the machine before anybody tries again |
+| `not_known_whether_it_ran` | An action that writes was on its way or running when the connection broke, 30 seconds passed, or the turn was stopped. Look at the machine before anybody tries again. The next question about this action says it too |
 | `interrupted` | The same for an action that reads, or the turn was stopped before any action was sent. It can be asked again |
 | `key_missing`, `key_not_a_file`, `key_not_yours`, `key_open_to_others` | The key file breaks its rule, and ssh was not started |
-| `daily_cap_reached`, `cooldown_active` | The limit from the file. An action that writes also counts as still running if Ocean could not record its end, for example because the power went out. Look at the machine, then change `"pending":1` to `"pending":0` in the `device-quota-*.json` file that has it (see [Records](#records)) |
+| `daily_cap_reached`, `cooldown_active` | The limit from the file |
+| `already_running` | The same change is running on this machine right now |
+| `earlier_run_unknown` | Another run of this action was cut off after you were asked. The agent has to ask again, and the new question says so |
+| `authority_changed` | The turn was stopped, a grant was taken away, or the action no longer stands in the file as it did when the turn began |
+| `not_asked` | A change reached this point without a question to a person |
 | `ledger_unreadable`, `ledger_unwritable` | Ocean cannot count uses, so nothing ran |
 
 Every other refusal says in its own text what is wrong; nothing ran then either.
@@ -161,17 +198,16 @@ answer from stdout.
 
 Every attempt is written to `device-actions.jsonl` in the state folder
 (`$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`): the time, who asked, the
-room, the action, the names of the arguments, the reason, the result and the
-duration. A room agent's attempt also appears in its room, without the reason.
+room or the chat, the action, the names of the arguments, the reason, the result and
+the duration. A room agent's attempt also appears in its room, without the reason.
 Neither place gets argument values or anything the machine said. Keep secrets out
-of reasons. The `device-quota-*.json` files beside it hold the counts; keep them
-with the ledger.
-
-In the Automatic permission mode, an agent that may use any writing action waits
-for approval at each device call.
+of reasons. The `device-use-*.json` files beside it, one per machine and action, hold
+the counts and the start of a change whose end is not known; keep them with the
+ledger. The `device-quota-*.json` files of an older Ocean are no longer read.
 
 ## What this does not stop
 
 A program that runs under your account on Ocean's computer can read the keys and
-ask for the same actions. Agree only to actions you would accept from any such
-program, and let the gate itself limit the ones that matter.
+ask for the same actions, and it can claim to be the person who answers a question.
+Agree only to actions you would accept from any such program, and let the gate itself
+limit the ones that matter.

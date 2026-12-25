@@ -322,6 +322,128 @@ mod tests {
         assert_eq!(open, fixture.tools_of(None).await);
     }
 
+    const TOOL: &str = ocean_agent::DEVICE_ACTION_TOOL;
+
+    /// Every kind of client that sends turns, and the limits of an agent.
+    #[tokio::test]
+    async fn the_owners_machines_are_offered_only_where_a_person_can_answer() {
+        let fixture = Fixture::new(&[
+            ("reader", "tools = ['read']"),
+            ("keeper", "tools = ['read', 'device_action']"),
+            ("limited", "capabilities = ['builtin:read']"),
+            (
+                "granted",
+                "capabilities = ['builtin:read', 'device_action']",
+            ),
+            (
+                "roomy",
+                "capabilities = ['read', 'device:workbench:status']",
+            ),
+            ("bare", "tools = []"),
+        ])
+        .await;
+        let tools = async |fields: Value| {
+            let (status, answer) = fixture.post(TURNS, fields).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            fixture.ended(&answer).await;
+            let offered = std::mem::take(&mut *fixture.offered.lock().unwrap());
+            assert_eq!(offered.len(), 1);
+            offered.into_iter().next().unwrap()
+        };
+        let from = |client: &str| json!({ "client_type": client, "decision_token": "secret" });
+        // Without machines nothing is added, and the name in a list is no mistake.
+        let before = tools(from("tui")).await;
+        assert!(!before.iter().any(|name| name == TOOL), "{before:?}");
+        let keeper = json!({ "client_type": "tui", "decision_token": "secret", "agent": "keeper" });
+        assert_eq!(tools(keeper.clone()).await, ["read"]);
+
+        let file = fixture.state.runtime.config_dir().join("devices.toml");
+        std::fs::write(&file, crate::device_actions::test_devices()).unwrap();
+        for client in ["tui", "surface-web", "surface-tauri", "surface-extension"] {
+            let offered = tools(from(client)).await;
+            let (machines, others): (Vec<_>, Vec<_>) =
+                offered.into_iter().partition(|name| name == TOOL);
+            assert_eq!(machines, [TOOL], "{client}");
+            if client == "tui" {
+                assert_eq!(others, before, "nothing else changed");
+            }
+            let silent = tools(json!({ "client_type": client })).await;
+            assert!(!silent.iter().any(|name| name == TOOL), "{client}");
+        }
+        for client in [
+            "factory",
+            "cli",
+            "agentsworld-chat",
+            "surface-slack",
+            "ocean-imessage",
+            "leo-voice",
+            "ocean-subagent",
+            "heartbeat",
+            "ocean-room/planning",
+            "somebody-else",
+        ] {
+            let offered = tools(from(client)).await;
+            assert!(!offered.iter().any(|name| name == TOOL), "{client}");
+        }
+        assert!(!tools(json!({ "decision_token": "secret" }))
+            .await
+            .iter()
+            .any(|name| name == TOOL));
+
+        for (agent, expected) in [
+            ("reader", &["read"][..]),
+            ("keeper", &["read", TOOL]),
+            ("limited", &["read"]),
+            ("granted", &["read", TOOL]),
+            ("roomy", &["read"]),
+            ("bare", &[]),
+        ] {
+            let mut fields = keeper.clone();
+            fields["agent"] = json!(agent);
+            assert_eq!(tools(fields).await, expected, "{agent}");
+        }
+    }
+
+    /// The person started the turn, but nobody may be there when Ocean resumes it.
+    /// A wake that arrives in the same chat has nobody in front of it either.
+    #[tokio::test]
+    async fn a_turn_that_ocean_resumes_has_no_machines() {
+        let config = "tools = ['write', 'device_action']\nyolo = false";
+        let mut fixture = Fixture::new(&[("writer", config)]).await;
+        let file = fixture.state.runtime.config_dir().join("devices.toml");
+        std::fs::write(file, crate::device_actions::test_devices()).unwrap();
+        fixture.model_writes(&fixture.dir.path().join("written.txt"));
+        let fields = json!({
+            "agent": "writer",
+            "client_type": "tui",
+            "decision_token": "secret",
+        });
+        let (status, turn) = fixture.post(TURNS, fields.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+        fixture.asks_for_permission().await;
+
+        (fixture.state, fixture.offered) = daemon(&fixture.dir);
+        let runtime = fixture.state.runtime.clone();
+        assert!(runtime.interrupt_unfinished_turns().is_empty());
+        continue_after_restart(fixture.state.clone(), runtime.pending_continuations()).await;
+        fixture.ended(&turn).await;
+
+        for (client, expected) in [
+            ("agentsworld-wake", &["write"][..]),
+            ("tui", &["write", TOOL]),
+        ] {
+            let mut next = fields.clone();
+            next["session_id"] = turn["session_id"].clone();
+            next["client_type"] = json!(client);
+            let (status, turn) = fixture.post(TURNS, next).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+            fixture.ended(&turn).await;
+            let offered = fixture.offered.lock().unwrap().clone();
+            assert_eq!(offered.first().unwrap(), &["write"], "the resumed turn");
+            assert_eq!(offered.last().unwrap(), expected, "{client}");
+        }
+    }
+
     /// The fixture daemon skips all approvals.
     #[tokio::test]
     async fn only_yolo_false_makes_a_turn_ask_for_permission() {

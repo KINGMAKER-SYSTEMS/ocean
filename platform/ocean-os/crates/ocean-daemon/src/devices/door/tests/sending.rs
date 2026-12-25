@@ -1002,3 +1002,45 @@ async fn a_request_on_its_way_in_ends_with_the_device_or_the_door() {
         drop(body);
     }
 }
+
+/// A phone that may send has the owner's machines in its chats as well. A change
+/// waits for a person there too, and "always allow" is not one.
+#[tokio::test]
+async fn a_device_that_may_send_answers_for_a_machine_one_change_at_a_time() {
+    let restart = json!({ "device": "workbench", "action": "restart" });
+    let fixture = Fixture::new(&[(ocean_agent::DEVICE_ACTION_TOOL, restart)]).await;
+    let state = &fixture.ocean.state;
+    let machines = format!(
+        r#"{}
+        [[devices.workbench.actions]]
+        name = "restart"
+        argv = ["restart", "--requester", "{{requester}}"]
+        writes = true
+        daily_cap = 1
+        cooldown_minutes = 1
+        "#,
+        crate::device_actions::test_devices()
+    );
+    std::fs::write(state.runtime.config_dir().join("devices.toml"), machines).unwrap();
+    let (_, phone) = join(&state.devices, "Ana's phone", true);
+    let mut turn = fixture.turn();
+    turn["client_type"] = json!("surface-web");
+    let (status, turn) = fixture.device(&phone, TURNS, turn).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    let question = fixture.question(&turn).await;
+    assert_eq!(question.args["machine"], "workbench");
+    for answer in [
+        json!({ "decision": "allow" }),
+        json!({ "decision": "allow_session", "by_person": true }),
+    ] {
+        let status = fixture.answers(&phone, &question, answer).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    // A yes would start ssh, and no test may.
+    let deny = json!({ "decision": "deny" });
+    assert_eq!(
+        fixture.answers(&phone, &question, deny).await,
+        StatusCode::OK
+    );
+    fixture.ended(&turn).await;
+}

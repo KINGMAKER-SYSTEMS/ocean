@@ -3884,7 +3884,9 @@ impl PermissionPolicy for DaemonPermissionPolicy {
         }
         if self.decision_token.is_none() {
             return AgentPermissionDecision::Deny {
-                reason: "explicit approval requires a submitter decision token".into(),
+                reason: "a person has to allow this, and nobody can answer in this turn. \
+                         Start it from a chat where you can answer"
+                    .into(),
             };
         }
         self.request_permission(tool_name, preview, true).await
@@ -8373,6 +8375,13 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|ctx| ctx.structural_edit_previews),
         decision_token.is_some(),
     );
+    let machines = harness_profile::machines(
+        prompt_req.client_type.as_deref(),
+        decision_token.is_some() && !ocean_starts_it,
+    );
+    let device_tool = machines
+        .then(|| device_actions::chat_device_tool(&state, core_sid(session_id), &cancel))
+        .flatten();
     let control = build_prompt_control_inner(
         &state,
         request_id,
@@ -8410,6 +8419,7 @@ pub(crate) async fn agent_turn_admission(
     // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
     .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
+    .with_device_tool(device_tool)
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the

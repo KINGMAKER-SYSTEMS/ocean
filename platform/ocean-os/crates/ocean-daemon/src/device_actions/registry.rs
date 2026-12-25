@@ -121,7 +121,8 @@ pub(super) struct Device {
 /// A whole `devices.toml`, already validated.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DeviceRegistry {
-    devices: BTreeMap<String, Device>,
+    /// In file order, which decides what a chat is offered first.
+    devices: Vec<Device>,
 }
 
 /// The rule a registry breaks, and the device and action it is about. It never
@@ -217,13 +218,13 @@ impl DeviceRegistry {
             file.devices.len() <= MAX_DEVICES,
             "there are too many devices",
         )?;
-        let mut devices = BTreeMap::new();
+        let mut devices = Vec::with_capacity(file.devices.len());
         for (id, table) in file.devices {
             let device = Device::build(&id, table).map_err(|error| RegistryError {
                 device: valid_name(&id),
                 ..error
             })?;
-            devices.insert(id, device);
+            devices.push(device);
         }
         Ok(Self { devices })
     }
@@ -235,15 +236,15 @@ impl DeviceRegistry {
 
     /// The one device named by `device_id`, if the registry declares it.
     pub(super) fn device(&self, device_id: &str) -> Option<&Device> {
-        self.devices.get(device_id)
+        self.devices.iter().find(|device| device.id == device_id)
     }
 
     /// Every grant string the registry can back, in `device:<device>:<action>`
-    /// form. A grant outside this set names something that does not exist.
-    #[cfg(test)]
-    fn grant_ids(&self) -> Vec<String> {
+    /// form and in file order. A grant outside this set names something that does
+    /// not exist.
+    pub(super) fn grant_ids(&self) -> Vec<String> {
         self.devices
-            .values()
+            .iter()
             .flat_map(|device| device.actions.iter().map(|a| a.grant_id()))
             .collect()
     }
@@ -252,7 +253,21 @@ impl DeviceRegistry {
     /// declares exactly it.
     pub(crate) fn action_for_grant(&self, grant: &str) -> Option<&DeviceActionSpec> {
         let (device, action) = split_grant(grant)?;
-        self.devices.get(device)?.action(action)
+        self.device(device)?.action(action)
+    }
+
+    /// Whether `grant` names the same action on the same machine in both, or
+    /// nothing in either. The other actions of that machine do not matter.
+    pub(super) fn agrees_with(&self, other: &Self, grant: &str) -> bool {
+        let entry = |registry: &Self| {
+            let action = registry.action_for_grant(grant)?.clone();
+            let machine = Device {
+                actions: Vec::new(),
+                ..registry.device(&action.device)?.clone()
+            };
+            Some((machine, action))
+        };
+        entry(self) == entry(other)
     }
 }
 
@@ -458,9 +473,8 @@ impl DeviceActionSpec {
     }
 
     /// `device:<device>:<action>`, the exact grant string a binding must hold.
-    #[cfg(test)]
-    fn grant_id(&self) -> String {
-        grant_id(&self.device, &self.action)
+    pub(super) fn grant_id(&self) -> String {
+        format!("{DEVICE_GRANT_PREFIX}{}:{}", self.device, self.action)
     }
 
     pub(super) fn argument_descriptions(&self) -> impl Iterator<Item = String> + '_ {
@@ -624,11 +638,6 @@ impl OutputFields {
     }
 }
 
-#[cfg(test)]
-fn grant_id(device: &str, action: &str) -> String {
-    format!("{DEVICE_GRANT_PREFIX}{device}:{action}")
-}
-
 /// Split `device:<device>:<action>` into its exact two parts. Anything else —
 /// a different prefix, an empty segment, or a third colon — is not a grant.
 pub(crate) fn split_grant(grant: &str) -> Option<(&str, &str)> {
@@ -754,7 +763,33 @@ fn whole_match(pattern: &str) -> Option<regex::Regex> {
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RegistryFile {
-    devices: BTreeMap<String, DeviceTable>,
+    #[serde(deserialize_with = "in_file_order")]
+    devices: Vec<(String, DeviceTable)>,
+}
+
+fn in_file_order<'de, D: serde::Deserializer<'de>>(
+    tables: D,
+) -> Result<Vec<(String, DeviceTable)>, D::Error> {
+    struct Tables;
+    impl<'de> serde::de::Visitor<'de> for Tables {
+        type Value = Vec<(String, DeviceTable)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut tables: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut devices = Vec::new();
+            while let Some(device) = tables.next_entry()? {
+                devices.push(device);
+            }
+            Ok(devices)
+        }
+    }
+    tables.deserialize_map(Tables)
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -929,12 +964,36 @@ argv = ["device-gate", "pump", "--requester", "{requester}", "pause", "--pump", 
         assert_eq!(
             registry.grant_ids(),
             vec![
-                "device:greenhouse:heater",
-                "device:greenhouse:pump_pause",
                 "device:printer:print_submit",
                 "device:printer:print_status",
+                "device:greenhouse:heater",
+                "device:greenhouse:pump_pause",
             ]
         );
+    }
+
+    #[test]
+    fn two_files_agree_about_an_action_only_if_nothing_about_it_changed() {
+        let before = registry();
+        let heater = "device:greenhouse:heater";
+        for (from, to, agrees) in [
+            ("", "", true),
+            // Another machine, and another action of the same one.
+            ("printer.example", "other.example", true),
+            ("max = 4", "max = 5", true),
+            // The same machine elsewhere, and the action itself.
+            ("2001:db8::7", "2001:db8::8", false),
+            ("/keys/green house#1", "/keys/new", false),
+            (r#"["on", "off"]"#, r#"["on"]"#, false),
+            (r#""heater""#, r#""heating""#, false),
+        ] {
+            let now = parse(&REGISTRY.replace(from, to)).unwrap();
+            assert_eq!(now.agrees_with(&before, heater), agrees, "{from} {to}");
+            assert_eq!(before.agrees_with(&now, heater), agrees, "{from} {to}");
+        }
+        // Neither has it.
+        assert!(before.agrees_with(&before, "device:greenhouse:water"));
+        assert!(!DeviceRegistry::default().agrees_with(&before, heater));
     }
 
     #[test]
