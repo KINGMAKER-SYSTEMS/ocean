@@ -632,8 +632,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   it again, because terminals send a held key as a run of presses. `Ctrl+N` opens a
   line for a sentence to the agent (`components/denial.rs`); its text never reaches
   the composer. `press_approval` and `denial_key` are the only code that sends
-  `by_person`. The folder in the title is known only for a turn that this terminal
-  started.
+  `by_person`. The folder in the title is the one of the turn that asks
+  (`turn_folders`), known only when this terminal started it.
   A settled card shows `ocean_core::permission_answer`, which names the connected
   device that answered.
   Verify: `cargo test --locked -p ocean-tui -- approval allowed ctrl_ a_no_ a_card`
@@ -671,8 +671,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   plus Unicode cell widths.
 - The editor never writes over a file that somebody else changed
   (`shell/editor/on_disk.rs`). A tab remembers size, time and hash of its file. Saving
-  writes a new file beside it, looks once more and renames; if the file is not the known
-  one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
+  writes a new file beside it, looks once more and renames; where the folder refuses that,
+  or the file has another owner or a second name, it writes in place. If the file is not the
+  known one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
   rules of the cards above, so that typing on answers nothing. A failure stays above the
   text and the tab stays unsaved. The tab on the screen looks at its file once a second
   and reloads it, unless it has changes of its own.

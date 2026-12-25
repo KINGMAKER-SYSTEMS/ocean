@@ -141,16 +141,11 @@ fn read(path: &Path) -> io::Result<(Option<Vec<u8>>, OnDisk)> {
 
 fn write(path: &Path, text: &str, known: &OnDisk) -> io::Result<Written> {
     let file = behind_links(path)?;
-    let mut new = beside(&file)?;
-    new.write_all(text.as_bytes())?;
-    new.as_file().sync_all()?;
-    let written = OnDisk {
-        stamp: stamp_of(&new.as_file().metadata()?),
-        hash: Some(hash(text.as_bytes())),
-    };
+    let new = beside(&file, text)?;
+    let mine = Some(hash(text.as_bytes()));
     // Look last, so that hardly any time is left for a change that nobody sees.
     let (theirs, found) = read(&file)?;
-    if found.hash == written.hash {
+    if found.hash == mine {
         return Ok(Written::Yes(found));
     }
     if found.hash != known.hash {
@@ -162,15 +157,26 @@ fn write(path: &Path, text: &str, known: &OnDisk) -> io::Result<Written> {
             attention: Attention::new(),
         }));
     }
-    new.persist(&file).map_err(|error| error.error)?;
-    Ok(Written::Yes(written))
+    let stamp = match new {
+        Some(new) => {
+            let stamp = stamp_of(&new.as_file().metadata()?);
+            match new.persist(&file) {
+                Ok(_) => stamp,
+                Err(refused) if takes_no_new_file(&refused.error) => in_place(&file, text)?,
+                Err(error) => return Err(error.error),
+            }
+        }
+        None => in_place(&file, text)?,
+    };
+    Ok(Written::Yes(OnDisk { stamp, hash: mine }))
 }
 
-/// The file that takes the place of `file`, with the same mode.
-fn beside(file: &Path) -> io::Result<tempfile::NamedTempFile> {
+/// A file with `text` and the mode of `file` that can take its place. None: only
+/// `file` itself can be written, or keeps its owner and its other names.
+fn beside(file: &Path, text: &str) -> io::Result<Option<tempfile::NamedTempFile>> {
     // A rename would also replace a file that this person may not write.
     let old = match fs::OpenOptions::new().write(true).open(file) {
-        Ok(old) => Some(old.metadata()?.permissions()),
+        Ok(old) => Some(old.metadata()?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
@@ -179,11 +185,51 @@ fn beside(file: &Path) -> io::Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     let folder = file.parent().filter(|folder| *folder != Path::new(""));
-    let new = builder.tempfile_in(folder.unwrap_or(Path::new(".")))?;
-    if let Some(mode) = old {
-        new.as_file().set_permissions(mode)?;
+    let mut new = match builder.tempfile_in(folder.unwrap_or(Path::new("."))) {
+        Err(error) if old.is_some() && takes_no_new_file(&error) => return Ok(None),
+        new => new?,
+    };
+    if let Some(old) = old {
+        if !replaceable(&old, &new.as_file().metadata()?) {
+            return Ok(None);
+        }
+        new.as_file().set_permissions(old.permissions())?;
     }
-    Ok(new)
+    new.write_all(text.as_bytes())?;
+    new.as_file().sync_all()?;
+    Ok(Some(new))
+}
+
+/// The folder refuses a new file or a rename, whatever is in it. A full disk is
+/// not such a case: writing in place would lose the old text there.
+fn takes_no_new_file(error: &io::Error) -> bool {
+    use io::ErrorKind::{CrossesDevices, PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    matches!(
+        error.kind(),
+        PermissionDenied | ReadOnlyFilesystem | ResourceBusy | CrossesDevices
+    )
+}
+
+/// Whether nothing but the text differs once `new` has the name of `old`.
+#[cfg(unix)]
+fn replaceable(old: &fs::Metadata, new: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    old.nlink() == 1 && (old.uid(), old.gid()) == (new.uid(), new.gid())
+}
+
+#[cfg(not(unix))]
+fn replaceable(_old: &fs::Metadata, _new: &fs::Metadata) -> bool {
+    true
+}
+
+fn in_place(file: &Path, text: &str) -> io::Result<Stamp> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(file)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(stamp_of(&file.metadata()?))
 }
 
 /// The file that a link leads to, which does not have to be there yet.

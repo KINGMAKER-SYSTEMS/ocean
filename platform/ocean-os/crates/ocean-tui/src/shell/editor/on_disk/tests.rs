@@ -236,6 +236,50 @@ mod unix {
     }
 
     #[test]
+    fn a_file_with_two_names_keeps_both() {
+        let (folder, path, mut tab, hl) = tab("one");
+        let other = folder.path().join("other");
+        fs::hard_link(&path, &other).unwrap();
+        tab.insert_char('X', &hl);
+        fs::write(&other, "theirs").unwrap();
+        tab.save();
+        assert!(tab.conflict.is_some());
+        assert_eq!(on_disk(&other), "theirs");
+        tab.keep_mine();
+        assert_eq!(on_disk(&other), "Xone");
+        assert!(!tab.dirty && !tab.follow_disk(&hl));
+    }
+
+    #[test]
+    fn a_file_is_saved_where_the_folder_takes_no_new_one() {
+        let (folder, path, mut tab, hl) = tab("one and more");
+        let new = folder.path().join("new.txt");
+        let mut new_tab = EditorTab::open(new.clone(), &hl).unwrap();
+        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        tab.set_text("two", &hl);
+        tab.save();
+        new_tab.insert_char('X', &hl);
+        new_tab.save();
+        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tab.problem, None);
+        assert_eq!(on_disk(&path), "two");
+        assert!(!tab.dirty && !tab.follow_disk(&hl));
+        assert!(new_tab.problem.is_some() && new_tab.dirty && !new.exists());
+    }
+
+    /// Writing in place would first empty the file, and then not fit either.
+    #[test]
+    fn a_full_disk_is_no_reason_to_write_in_place() {
+        for (kind, refused) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::ResourceBusy, true),
+            (io::ErrorKind::StorageFull, false),
+        ] {
+            assert_eq!(takes_no_new_file(&kind.into()), refused, "{kind}");
+        }
+    }
+
+    #[test]
     fn links_in_a_circle_are_an_error() {
         let folder = tempfile::tempdir().unwrap();
         let link = folder.path().join("a");

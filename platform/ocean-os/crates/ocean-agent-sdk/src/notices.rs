@@ -17,9 +17,9 @@ pub fn compacted(messages: usize) -> String {
     format!("context compacted, {messages} messages summarized for the model")
 }
 
-/// The user took changes of the project back.
+/// The user took changes of the project back, or put them back again.
 pub fn undone(files: &str) -> String {
-    format!("changes taken back in {files}")
+    format!("changes taken back or put back in {files}")
 }
 
 const JOB_START: &str = "<session_message ";

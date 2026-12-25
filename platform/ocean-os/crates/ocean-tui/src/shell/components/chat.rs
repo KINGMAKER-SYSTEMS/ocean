@@ -657,8 +657,8 @@ pub struct ChatComponent {
     drawer_hits: Vec<DrawerHit>,
     /// The waiting approval cards the last frame showed, for ⌃Y, ⌃R and ⌃N.
     approvals: ApprovalCards,
-    /// Where the turn that asks runs, if this terminal started it.
-    pub(crate) turn_folder: Option<String>,
+    /// Where the turns run that this terminal started and that have asked.
+    pub(crate) turn_folders: HashMap<RequestId, String>,
     /// Open while a no is written.
     denial: Option<Denial>,
     /// Exact visible cells for safe repo-local Markdown links.
@@ -3072,7 +3072,8 @@ impl ChatComponent {
         }) {
             return;
         }
-        let mut card = permission_card(tool, args, self.turn_folder.as_deref());
+        let folder = request_id.and_then(|turn| self.turn_folders.get(&turn));
+        let mut card = permission_card(tool, args, folder.map(String::as_str));
         self.turns.push(Turn::Permission {
             permission_id,
             request_id,
@@ -7542,12 +7543,15 @@ mod tests {
 
     #[test]
     fn a_card_says_what_the_call_does_and_offers_its_answers() {
-        let mut chat = ChatComponent {
-            turn_folder: Some("~/dev/app".into()),
-            ..ChatComponent::default()
-        };
+        let mut chat = ChatComponent::default();
         let command = json!({"command": "cargo test"});
-        chat.update(&asks_to_use("bash", PermissionId::new_v4(), command, true));
+        let question = asks_to_use("bash", PermissionId::new_v4(), command, true);
+        let Action::OceanEvent(event) = &question else {
+            unreachable!()
+        };
+        let turn = event.request_id.unwrap();
+        chat.turn_folders.insert(turn, "~/dev/app".into());
+        chat.update(&question);
         let screen = render_chat_to_string(&mut chat, 100, 24);
         assert_eq!(
             card_text(&screen),

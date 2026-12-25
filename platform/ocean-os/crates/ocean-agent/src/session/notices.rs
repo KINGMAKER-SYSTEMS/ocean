@@ -153,9 +153,9 @@ mod tests {
             lines,
             [
                 "(Job 3, `make`, ended: exit 0 (after 12 s).)",
-                "(changes taken back in \"a.rs\")",
+                "(changes taken back or put back in \"a.rs\")",
                 "go on",
-                "(changes taken back in \"b.rs\")",
+                "(changes taken back or put back in \"b.rs\")",
             ]
         );
     }

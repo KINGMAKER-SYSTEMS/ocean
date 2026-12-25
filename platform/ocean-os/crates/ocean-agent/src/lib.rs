@@ -3695,7 +3695,7 @@ impl AgentRuntime {
         }
 
         session.mark_request_accepted();
-        if let Some(notice) = control.reroute_notice(&snapshot.provider_config.selection) {
+        if let Some(notice) = control.reroute_notice.clone() {
             session.add_notice(notice);
         }
         // Acceptance is durable before any provider or tool can run.
@@ -3807,6 +3807,7 @@ impl AgentRuntime {
             requested_model: _,
             requested_provider: _,
             reroute_reason: _,
+            reroute_notice: _,
             steering,
             notices,
             jobs,
@@ -4813,6 +4814,8 @@ pub struct PromptControl {
     /// reroute-created session to the requested ROUTE, not the substitute.
     pub requested_provider: Option<String>,
     pub reroute_reason: Option<String>,
+    /// What the chat says about the last move, until a dispatch has saved it.
+    reroute_notice: Option<String>,
     /// Mid-turn steering inbox for this operator turn (see
     /// `ocean_runtime::AgentConfig::steering`). The daemon owns it: it creates
     /// one per turn, registers it for its steer route, and closes it when the
@@ -5139,6 +5142,7 @@ impl PromptControl {
             requested_model: None,
             requested_provider: None,
             reroute_reason: None,
+            reroute_notice: None,
             steering: None,
             notices: None,
             jobs: None,

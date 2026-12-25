@@ -162,6 +162,9 @@ impl AgentRuntime {
             state = next;
         };
 
+        // A continuation is no further move, and the chat has the line of this one.
+        control.reroute_notice = None;
+
         // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
         // before releasing it, give configured `[[hooks.Stop]]` subprocesses a
         // chance to block the stop and continue the session with new input —
@@ -195,28 +198,21 @@ impl PromptControl {
             (Some(model), Some(provider)) => (model.clone(), provider.clone()),
             _ => (from.model.clone(), from.provider.as_str().to_string()),
         };
+        let requested = reroute_event_route(&model, &provider, &to.model);
+        let effective = reroute_event_route(&to.model, to.provider.as_str(), &model);
+        let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, reason);
+        self.reroute_notice = Some(notice);
         if let Some(sink) = &self.event_sink {
             let _ = sink.send(AgentEvent::ModelRerouted {
                 session_id: session_id.map(|id| id.to_string()),
-                requested: reroute_event_route(&model, &provider, &to.model),
-                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                requested,
+                effective,
                 reason: reason.to_string(),
             });
         }
         self.requested_model = Some(model);
         self.requested_provider = Some(provider);
         self.reroute_reason = Some(reason.to_string());
-    }
-
-    /// What [`Self::note_reroute`] told the clients about the move to `to`.
-    pub(crate) fn reroute_notice(&self, to: &ocean_providers::ModelSelection) -> Option<String> {
-        let (model, provider) = (self.requested_model.as_ref()?, &self.requested_provider);
-        let provider = provider.as_deref().unwrap_or_default();
-        Some(ocean_agent_sdk::notices::model_rerouted(
-            &reroute_event_route(model, provider, &to.model),
-            &reroute_event_route(&to.model, to.provider.as_str(), model),
-            self.reroute_reason.as_deref().unwrap_or_default(),
-        ))
     }
 }
 

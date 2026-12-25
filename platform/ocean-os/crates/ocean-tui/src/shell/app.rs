@@ -631,6 +631,8 @@ struct PendingInterruptSend {
 
 struct PendingPermissionSubmit {
     token: String,
+    /// Where the turn runs, as its cards name it.
+    folder: String,
     /// Each one is an [`Action::PermissionDecided`].
     decisions: HashMap<PermissionId, Action>,
 }
@@ -799,8 +801,6 @@ pub struct App {
     pending_permission_submit: Option<PendingPermissionSubmit>,
     decision_tokens: HashMap<RequestId, String>,
     pending_permissions: HashMap<PermissionId, PendingPermission>,
-    /// Where the last turn runs that this terminal started.
-    turn_folder: String,
     alerts: alerts::Alerts,
     /// Requests that were already active when this TUI received a daemon-
     /// confirmed effective skip-all save. Only these request ids may bridge
@@ -1113,7 +1113,6 @@ impl App {
             pending_permission_submit: None,
             decision_tokens: HashMap::new(),
             pending_permissions: HashMap::new(),
-            turn_folder: String::new(),
             alerts: alerts::Alerts::new(super::client::config_dir()),
             skip_all_requests: HashSet::new(),
             r_body: Rect::default(),
@@ -3317,6 +3316,9 @@ impl App {
                     );
                 } else if self.chat.is_busy() {
                     self.set_notice("wait for the active turn to finish before compacting".into());
+                } else if self.opening == Opening::Asked {
+                    // It would drop the answer that the opening waits for.
+                    self.set_notice("wait for the chat to open before compacting".into());
                 } else if self.compacting_session.is_some() {
                     self.set_notice("session compaction already in progress".into());
                 } else if let Some(session_id) = self.session_id {
@@ -4889,6 +4891,7 @@ impl App {
                     if let Some(request_id) = env.request_id {
                         self.skip_all_requests.remove(&request_id);
                         self.decision_tokens.remove(&request_id);
+                        self.chat.turn_folders.remove(&request_id);
                         self.pending_permissions
                             .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
@@ -8392,6 +8395,7 @@ impl App {
         {
             if let Some(submit) = self.pending_permission_submit.take() {
                 slot.insert(submit.token);
+                self.chat.turn_folders.insert(request_id, submit.folder);
                 for (permission_id, decision) in submit.decisions {
                     if self
                         .pending_permissions
@@ -8438,11 +8442,6 @@ impl App {
         if self.active_request_id == Some(request_id) {
             self.claim_permission_token(request_id);
         }
-        let here = self.started_here(request_id);
-        self.chat.turn_folder = here.then(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            super::sessions::short_cwd(Path::new(&self.turn_folder), home.as_deref())
-        });
         if !is_new {
             return;
         }
@@ -8483,7 +8482,6 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         let workspace = self.workspace_root.clone();
-        self.turn_folder.clone_from(&workspace);
         // Hold the exact submitted attachments until admission certainty is
         // known: restore on definite rejection, discard on accept/unknown.
         let images = self.stage_pending_images_for_submit();
@@ -8495,8 +8493,10 @@ impl App {
         // OCEAN-185: mint the per-turn permission secret before admission
         // assigns the daemon request id.
         let decision_token = ocean_core::mint_decision_token();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         self.pending_permission_submit = Some(PendingPermissionSubmit {
             token: decision_token.clone(),
+            folder: super::sessions::short_cwd(Path::new(&workspace), home.as_deref()),
             decisions: HashMap::new(),
         });
         // Offshore mode (flag file ~/.config/offshore/mode, shared with the
@@ -12940,6 +12940,7 @@ mod tests {
         let session = AgentSessionId::new_v4();
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
         let request = |event_session, request_id, permission_id| {
@@ -13167,6 +13168,7 @@ mod tests {
         app.chat.seed_pending_submission_for_test(1);
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
 

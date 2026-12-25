@@ -72,6 +72,18 @@ async fn nothing_is_sent_into_a_chat_before_it_is_shown() {
 }
 
 #[tokio::test]
+async fn a_chat_is_not_compacted_before_it_is_shown() {
+    let mut app = offline_app();
+    opening(&mut app);
+    app.dispatch(Action::CompactSession);
+    assert_eq!(app.status, "wait for the chat to open before compacting");
+    answer(&mut app, Ok(sync_success(CHAT, "the whole story", 9)));
+    assert_eq!(app.opening, Opening::Done);
+    app.dispatch(Action::CompactSession);
+    assert_eq!(app.compacting_session, Some(CHAT));
+}
+
+#[tokio::test]
 async fn a_running_chat_shows_what_it_has_and_waits_for_the_rest() {
     let mut app = offline_app();
     opening(&mut app);

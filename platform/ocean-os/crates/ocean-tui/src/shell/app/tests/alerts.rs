@@ -146,20 +146,53 @@ async fn the_hook_speaks_in_place_of_the_terminal_on_the_same_computer() {
     }
 }
 
+/// Chats work in different folders, and a question waits while another is open.
 #[tokio::test]
-async fn a_card_names_the_folder_only_of_a_turn_that_started_here() {
-    let config = tempfile::tempdir().unwrap();
-    let (client, _daemon) = prepared_daemon(Vec::new()).await;
-    let mut app = app(client, &config);
-    app.turn_folder = "/w/coast".into();
-    let question = asked(&app, 1, json!({"command": "make"}));
-    app.dispatch(live(&question));
-    let screen = render_app_to_string(&mut app, 110, 24);
-    assert!(screen.contains("Run in /w/coast"), "{screen}");
+async fn a_card_names_the_folder_of_the_turn_that_asks() {
+    let mut app = offline_app();
+    let open = |app: &mut App, chat: u128, folder: &str| {
+        let id = AgentSessionId(uuid::Uuid::from_u128(chat));
+        let cwd = folder.into();
+        app.dispatch(Action::ResumeSession { id, cwd });
+        app.opening = Opening::Done;
+    };
+    let send = |app: &mut App, submission_id: u64, turn: RequestId| {
+        app.chat.seed_pending_submission_for_test(submission_id);
+        app.dispatch(Action::SubmitPrompt {
+            submission_id,
+            prompt: "go".into(),
+        });
+        app.dispatch(Action::TurnAccepted {
+            submission_id,
+            turn_id: ocean_agent_sdk::AgentTurnId(turn),
+        });
+    };
+    let shows = |app: &mut App, title: &str| {
+        let screen = render_app_to_string(app, 110, 24);
+        assert!(screen.contains(title), "{title}: {screen}");
+        screen
+    };
 
-    app.decision_tokens.clear();
-    let question = asked(&app, 2, json!({"command": "make"}));
-    app.dispatch(live(&question));
-    let screen = render_app_to_string(&mut app, 110, 24);
+    open(&mut app, 1, "/w/coast");
+    send(&mut app, 1, TURN);
+    let waits = asked(&app, 1, json!({"command": "make"}));
+    app.dispatch(live(&waits));
+    shows(&mut app, "Run in /w/coast");
+
+    open(&mut app, 2, "/w/harbor");
+    let turn = uuid::Uuid::from_u128(10);
+    send(&mut app, 2, turn);
+    let mut other = asked(&app, 2, json!({"command": "make"}));
+    other.request_id = turn;
+    app.dispatch(live(&other));
+    shows(&mut app, "Run in /w/harbor");
+
+    // Another screen started the second turn that waits in the first chat.
+    open(&mut app, 1, "/w/coast");
+    let mut elsewhere = asked(&app, 3, json!({"command": "make"}));
+    elsewhere.request_id = uuid::Uuid::from_u128(11);
+    app.dispatch(Action::PendingPermissions(vec![elsewhere, waits]));
+    let screen = shows(&mut app, "Run in /w/coast");
     assert!(screen.contains("Run a command"), "{screen}");
+    assert!(!screen.contains("Run in /w/harbor"), "{screen}");
 }
