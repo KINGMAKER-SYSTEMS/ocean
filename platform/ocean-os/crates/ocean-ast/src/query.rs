@@ -255,7 +255,8 @@ mod tests {
                 "fn a() {}\nfn b() {\n    let = 1;\n}\n",
                 Some(3),
             ),
-            (Lang::Json, "{\n  \"a\": 1,\n  \"b\" 2\n}\n", Some(3)),
+            // It begins at the comma.
+            (Lang::Json, "{\n  \"a\": 1,\n  \"b\" 2\n}\n", Some(2)),
         ] {
             assert_eq!(syntax_error(lang, source, || Ok(())), Ok(line), "{source}");
         }

@@ -308,7 +308,7 @@ fn a_save_needs_no_right_that_the_file_does_not_need() {
     let id = |name| project.path(name).metadata().unwrap().ino();
     let before = id("a.txt");
     for (mode, stays_the_same_file) in [(0o555, true), (0o111, true), (0o333, false)] {
-        for name in ["a.txt", "b.txt"] {
+        for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(project.path(name), OLD).unwrap();
         }
         set_mode(&src, mode);
@@ -397,6 +397,29 @@ async fn an_edit_is_tried_again_on_the_text_of_somebody_else() {
     drop(alone);
     edit.await.unwrap().unwrap();
     assert_eq!(project.read("a.txt"), "theirs\nmy old text\n");
+}
+
+#[test]
+fn a_file_that_cannot_be_put_back_leaves_its_old_text_and_says_where() {
+    if is_root() {
+        return;
+    }
+    let project = Project::new();
+    let found = project.found("a.txt");
+    let mut place = Place::prepare(&found, NEW).unwrap();
+    place.put().unwrap();
+    set_mode(&project.root.join("src"), 0o555);
+    place.put_back();
+    set_mode(&project.root.join("src"), 0o755);
+    assert!(place.is_written);
+    let left = place.left.clone().unwrap();
+    assert!(left.starts_with("a.txt could not be put back: "), "{left}");
+    let (_, copy) = left.split_once("; its old text is in ").unwrap();
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), OLD);
+    std::fs::remove_file(copy).unwrap();
+    drop(place);
+    assert_eq!(project.read("a.txt"), NEW);
+    project.assert_no_traces();
 }
 
 /// Some disks cannot exchange two files.

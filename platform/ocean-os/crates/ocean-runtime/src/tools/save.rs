@@ -177,7 +177,7 @@ fn save(
     is_over: &Mutex<bool>,
     before: &mut dyn FnMut(Step),
 ) -> Result<Vec<String>, SaveError> {
-    let _alone = alone_with(files);
+    let alone = alone_with(files);
     let mut places = Vec::new();
     let mut ready = || {
         for (found, text) in files {
@@ -228,6 +228,7 @@ fn save(
         .collect();
     // The old files go before anything else takes time.
     drop(places);
+    drop(alone);
     let until = Instant::now() + SYNTAX_TIME;
     notes.extend(files.iter().flat_map(|(found, text)| {
         let before = found.text().unwrap_or_default();
@@ -440,7 +441,7 @@ impl<'a> Place<'a> {
         let mut file = self.folder.open_file(self.name, true)?;
         let written = fill(&mut file, new);
         if written.is_err() && fill(&mut file, old).is_err() {
-            let old = copy.into_temp_path().keep()?;
+            let old = keep(copy)?;
             self.left = Some(format!(
                 "{} may hold a part of the new text; its old text is in {}",
                 self.found.shown,
@@ -462,10 +463,14 @@ impl<'a> Place<'a> {
         self.is_written = back.is_err();
         if let Err(error) = back {
             let mut left = format!("{} could not be put back: {error}", self.found.shown);
-            // This is now the only place of the old text, so it stays.
-            if let Some(old) = self.beside.take() {
-                let old = self.found.path.with_file_name(old);
-                left += &format!("; its old text is in {}", old.display());
+            if let Some(before) = &self.found.bytes {
+                // Rather not beside the target, where it is removed one day.
+                let copy = copy_of(before).and_then(keep).ok();
+                let old =
+                    copy.or_else(|| Some(self.found.path.with_file_name(self.beside.take()?)));
+                if let Some(old) = old {
+                    left += &format!("; its old text is in {}", old.display());
+                }
             }
             self.left = Some(left);
         }
@@ -511,6 +516,10 @@ fn copy_of(text: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     copy.write_all(text)?;
     folder::sync(copy.as_file())?;
     Ok(copy)
+}
+
+fn keep(copy: tempfile::NamedTempFile) -> io::Result<PathBuf> {
+    Ok(copy.into_temp_path().keep()?)
 }
 
 fn fill(file: &mut File, bytes: &[u8]) -> io::Result<()> {

@@ -63,7 +63,7 @@ pub(super) fn is_gone(error: &Error) -> bool {
 pub(super) fn sync(file: &File) -> Result<()> {
     let synced = file.sync_all();
     #[cfg(target_vendor = "apple")]
-    let synced = synced.or_else(|_| Ok(rustix::fs::fsync(file)?));
+    let synced = synced.or_else(|_| rustix::fs::fsync(file).map_err(Error::from));
     match synced {
         Err(error)
             if matches!(
