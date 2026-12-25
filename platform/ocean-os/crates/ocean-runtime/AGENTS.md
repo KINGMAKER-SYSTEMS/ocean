@@ -34,7 +34,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   result; the undo record of the call is still open then. A new tool that runs commands or
   changes files needs its name and its fields in `claude_code_inputs`, or a hook for `Bash`
   or `Edit` misses it. The repeat guard counts neither the time that hooks take nor what
-  they say (`turn_notes::is_hook_context`). Verify with `cargo test --locked -p ocean-runtime --test tool_hooks`
+  they say (`turn_notes::is_hook_context`). After a move to another provider it reads the
+  time of the earlier rounds from their rows, and that has the hooks in it. Verify with `cargo test --locked -p ocean-runtime --test tool_hooks`
   and `cargo test --locked -p ocean-runtime --lib tool_hooks`.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit

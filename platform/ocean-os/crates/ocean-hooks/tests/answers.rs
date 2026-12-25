@@ -305,11 +305,12 @@ async fn a_stop_hook_without_its_script_fails_and_one_that_names_a_missing_file_
         assert_eq!(verdict.block, None, "{message}");
         assert_eq!(verdict.runs[0].result, RunResult::Failed, "{message}");
     }
-    let line = "echo 'sh: 0: cannot open /gone/check.sh: No such file' >&2; exit 2; sh check.sh";
+    // A line for a shell can use the same words for what it wants done.
+    let line = "echo 'cannot open report.md: write it first' >&2; exit 2";
     let verdict = ask(line, stop()).await;
     assert_eq!(
-        (verdict.block, verdict.runs[0].result),
-        (None, RunResult::Failed)
+        verdict.block.as_deref(),
+        Some("cannot open report.md: write it first")
     );
 
     for message in [

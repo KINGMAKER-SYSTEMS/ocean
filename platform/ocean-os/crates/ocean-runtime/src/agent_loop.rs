@@ -2302,7 +2302,7 @@ pub async fn run_agent_with_history(
                 record_mutations(config, &outcome);
                 if let Some(goes_on) = &outcome.goes_on {
                     cut_off |= goes_on.cut_off;
-                    // The record of the call ends here, and the command does not.
+                    // The record of the call ends after its hooks, and the command does not.
                     let running = config.undo.as_ref().and_then(|undo| undo.still_running());
                     let ended = goes_on.ended.clone();
                     tokio::spawn(async move {

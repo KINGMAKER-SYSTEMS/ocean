@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use ocean_agent_sdk::turn_notes::is_hook_context;
+
 use super::*;
 
 /// How often the edit tools wrote each file, by its whole path.
@@ -109,19 +111,30 @@ fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Each call in `rows` that succeeded, with the text of its result.
+/// Each call in `rows` that succeeded, with what its tool said.
 pub(crate) fn successful_calls(rows: &[Message]) -> Vec<(SessionToolContext, String)> {
     let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
     let mut answered = Vec::new();
-    for row in with_targets(rows).iter().flat_map(tool_context_entries) {
-        let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
-        if row.kind == "call" {
-            calls.push_back(row);
-        } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
-            answered.push((call, row.text));
+    for message in with_targets(rows).iter() {
+        for row in tool_context_entries(message) {
+            let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
+            if row.kind == "call" {
+                calls.push_back(row);
+            } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
+                answered.push((call, said_by_tool(message)));
+            }
         }
     }
     answered
+}
+
+/// The text of a result without what hooks added to it.
+fn said_by_tool(message: &Message) -> String {
+    let Message::ToolResult(result) = message else {
+        return String::new();
+    };
+    let texts = result.content.iter().filter_map(Content::as_text);
+    texts.filter(|text| !is_hook_context(text)).collect()
 }
 
 /// The files a successful call wrote, each with the change as lines of a diff.
@@ -179,6 +192,7 @@ fn signed(sigil: char, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_agent_sdk::turn_notes::hook_context;
     use serde_json::json;
 
     fn call(id: &str, tool: &str, arguments: Value) -> Message {
@@ -260,7 +274,12 @@ mod tests {
                 "rename preview → old\n/w/no.rs: 2 edit(s) applied\n",
             ),
         ] {
-            rows.extend([call("c", tool, arguments), result("c", false, text)]);
+            let mut result = result("c", false, text);
+            if let Message::ToolResult(result) = &mut result {
+                let hook = hook_context(&["hook `check`: not formatted".into()]);
+                result.content.push(Content::text(hook));
+            }
+            rows.extend([call("c", tool, arguments), result]);
         }
         let expected = [
             ("a.rs", " SWAP 2.=3:\n+new\n+\n"),

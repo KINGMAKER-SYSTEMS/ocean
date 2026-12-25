@@ -767,7 +767,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
-  `editor` (which reveals files), or `open graph`. Startup never auto-resumes;
+  `editor` (which reveals files), or `open graph`. A letter or a paste closes it and
+  goes into the message box. Startup never auto-resumes;
   explicit `--session` remains direct opt-in. Resume is a nested picker
   (interactive sessions by default, `Ctrl+a` for every client, type-to-filter
   on title, cwd, and id prefix, global
