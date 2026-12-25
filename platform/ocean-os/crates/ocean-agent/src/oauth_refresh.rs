@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{
@@ -141,10 +142,14 @@ fn start(login: (PathBuf, String), work: impl Future<Output = bool> + Send + 'st
             return latest.clone();
         }
     }
-    let renewal = tokio::spawn(work)
+    let renewal = AssertUnwindSafe(work)
+        .catch_unwind()
         .map(|fine| (!fine.unwrap_or(false)).then(Instant::now))
         .boxed()
         .shared();
+    // The task ends the renewal also when nobody waits for it any more. Without it
+    // `peek` would call the renewal unfinished for ever.
+    tokio::spawn(renewal.clone());
     renewals.insert(login, renewal.clone());
     renewal
 }

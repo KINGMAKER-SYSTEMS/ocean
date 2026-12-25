@@ -36,10 +36,11 @@ impl Account {
         }
     }
 
-    /// A login that does not name its member counts as the same one.
-    fn is(&self, other: &Self) -> bool {
-        let known = self.member.as_ref().zip(other.member.as_ref());
-        self.id == other.id && known.is_none_or(|(a, b)| a == b)
+    /// Whether this new login is of the same account as `saved`. One that does not name
+    /// its member counts as the same. A saved Claude login of an earlier Ocean does not
+    /// name its organization, which must not keep another one out.
+    fn is(&self, saved: &Self) -> bool {
+        self.id == saved.id && (self.member.is_none() || self.member == saved.member)
     }
 }
 
@@ -83,7 +84,7 @@ pub(crate) fn check_backup(
         let other = Account::new(it.account_id.as_deref(), member).filter(|_| from_cli)?;
         Some((it.label, other))
     });
-    match in_the_file.chain(borrowed).find(|(_, it)| it.is(&account)) {
+    match in_the_file.chain(borrowed).find(|(_, it)| account.is(it)) {
         Some((label, _)) => bail!(
             "this account is already signed in as `{label}`; a backup must be another account"
         ),
@@ -166,6 +167,17 @@ mod tests {
             "claude-code#2",
             json!({"access": "unnamed"})
         ));
+        // An earlier Ocean saved no organization.
+        let old = json!({"claude-code": {"access": "a", "accountId": "ann"}});
+        let backup = claude("ann", "team");
+        check_backup(
+            &ProviderEnv::default(),
+            OAuthProvider::Claude,
+            &old,
+            "claude-code#2",
+            &backup,
+        )
+        .unwrap();
         let subject = |subject: &str| json!({ "subject": subject });
         assert!(!check(
             OAuthProvider::ChatGptPlan,

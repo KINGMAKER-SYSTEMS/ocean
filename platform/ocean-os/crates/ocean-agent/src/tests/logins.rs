@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::account_pool::AccountPoolProvider;
-use crate::oauth_refresh::ensure_login_fresh;
+use crate::oauth_refresh::{begin_all, ensure_login_fresh};
 use ocean_protocol::Provider as _;
 use serde_json::json;
 use std::path::Path;
@@ -337,6 +337,36 @@ async fn a_turn_waits_for_the_renewal_of_its_login_and_not_for_another() {
         ["renew claude-refresh", "ask codex"],
         "one renewal for all callers"
     );
+}
+
+/// The login of a stand-in is mostly renewed in the background, for turns that never
+/// need it. The next renewal must not take that one for its own.
+#[tokio::test]
+async fn a_renewal_that_nobody_waited_for_does_not_stand_in_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, log) = codex(|_| Ok(text("served")), open_issuer()).await;
+    let env = machine(dir.path(), &url, json!({}));
+    let expire = |refresh: &str| {
+        let logins = json!({"openai-codex": login("codex", refresh, -1)});
+        std::fs::write(env.auth_file.as_ref().unwrap(), logins.to_string()).unwrap();
+    };
+    let token = || saved(&env)["openai-codex"]["access"].clone();
+    expire("one");
+    begin_all(&env).await;
+    let limit = std::time::Duration::from_secs(10);
+    let renewed = async {
+        while token() != "new-one" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(limit, renewed).await.unwrap();
+    // The task that saved the token ends after it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    expire("two");
+    ensure_login_fresh(&env, &ProviderId::OpenAiCodex).await;
+    assert_eq!(token(), "new-two");
+    assert_eq!(*log.lock().unwrap(), ["renew one", "renew two"]);
 }
 
 #[tokio::test]
