@@ -1221,8 +1221,9 @@ all of them or in none. The new text waits in a file beside the old one, whose n
 with `.ocean-save-`, and takes its place in one step. When somebody else changed the file
 meanwhile, their text stays and the agent is told to read it again.
 
-If Ocean or the computer stops in the middle, such a file can stay behind. It is not part
-of your project. After ten minutes Ocean removes it: when it saves something in that
+If Ocean or the computer stops in the middle, each file is still whole, but of several
+that belong together some can have the new text and others the old one. A file that waited
+can stay behind. It is not part of your project. After ten minutes Ocean removes it: when it saves something in that
 folder again, or, in a Git project with an [undo record](#undo-record), at the next change
 or ten minutes after its next start. You can delete it too.
 
