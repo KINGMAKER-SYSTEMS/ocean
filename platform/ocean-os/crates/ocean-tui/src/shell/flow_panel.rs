@@ -84,27 +84,18 @@ fn gib(kb: u64) -> String {
 
 /// Host card: load against cores, memory in use, swap in use. Each part is
 /// coloured on its own, and parts wrap onto further lines when the rail is
-/// too narrow for one.
+/// too narrow for one. No card for a daemon that cannot tell, as on a Mac.
 fn host_lines(host: Option<&HostStatus>, width: usize) -> Vec<Line<'static>> {
-    let title = match host.and_then(|host| host.hostname.as_deref()) {
+    let Some(host) = host.filter(|host| host.available) else {
+        return Vec::new();
+    };
+    let title = match host.hostname.as_deref() {
         Some(name) if !name.trim().is_empty() => {
             panel::fit_cells(&format!("HOST {}", sanitize_line(name.trim())), width)
         }
         _ => "HOST".to_string(),
     };
     let mut lines = vec![heading(&title)];
-    let Some(host) = host.filter(|host| host.available) else {
-        let text = if host.is_some() {
-            "no /proc on the daemon box"
-        } else {
-            "not reported by daemon"
-        };
-        lines.push(Line::from(Span::styled(
-            panel::fit_cells(text, width),
-            dim(),
-        )));
-        return lines;
-    };
 
     let mut parts: Vec<(String, Style)> = Vec::new();
     if let Some(load) = host.load1 {
@@ -252,6 +243,13 @@ mod tests {
         let drawn = host_lines(Some(&calm), 40);
         assert_eq!(drawn[1].spans[0].style.fg, Some(theme::FG));
         assert_eq!(drawn[1].spans[2].style.fg, Some(theme::FG));
+
+        let silent = HostStatus {
+            available: false,
+            ..calm
+        };
+        assert!(cards(Some(&silent), None, 40).is_empty());
+        assert!(cards(None, None, 40).is_empty());
     }
 
     #[test]

@@ -592,7 +592,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
 undo record, the log and the reports of the watchdog stay where they are after a
@@ -727,6 +727,9 @@ code disappears after the next round that works. A mistake in `[copies]` is in
 finds a higher one than it knows names the file and does not start, because it
 could damage the data. Start the newer daemon again, or put back a copy from
 before the update.
+
+A newer Ocean can also put something into a copy that an older one does not know.
+`ocean restore` names it and leaves it in the copy.
 
 ## Search engine
 
