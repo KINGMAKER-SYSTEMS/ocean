@@ -235,13 +235,13 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         json!([
             {
                 "id": format!("question::{}:{}", asked.request_id, asked.permission_id),
-                "kind": "question", "chat": null, "title": "",
+                "kind": "question", "chat": null, "title": "", "folder": null,
                 "since_ms": asked.created_at.timestamp_millis(),
                 "text": "It asks to use `bash`."
             },
             {
                 "id": "plan_empty:claude-code:work:1000", "kind": "plan_empty", "chat": null,
-                "title": "claude-code", "since_ms": 1_000,
+                "title": "claude-code", "folder": null, "since_ms": 1_000,
                 "text": "The plan of the login `work` is used up.", "until_ms": 61_000
             }
         ])
