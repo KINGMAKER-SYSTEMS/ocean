@@ -15434,6 +15434,21 @@ mod tests {
         assert_eq!(RoomWriter::open_in_memory().unwrap().path(), None);
     }
 
+    /// See `.cargo/config.toml`: with it, readers wait for each other at every page.
+    #[test]
+    fn connections_do_not_share_the_lock_of_their_page_caches() {
+        let store = RoomWriter::open_in_memory().unwrap();
+        let shared: bool = store
+            .conn
+            .query_row(
+                "SELECT sqlite_compileoption_used('ENABLE_MEMORY_MANAGEMENT')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!shared);
+    }
+
     #[test]
     fn the_log_is_emptied_unless_somebody_reads() {
         let dir = tempfile::tempdir().unwrap();

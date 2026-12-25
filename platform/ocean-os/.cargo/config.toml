@@ -9,3 +9,9 @@
 #   cargo xtask help
 [alias]
 xtask = "run -p xtask --"
+
+# The SQLite that rusqlite brings is built to give memory back on request, which
+# nothing here asks for. It pays for that with one lock around the page caches of
+# all connections, so several readers of one file were slower than a single one.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
