@@ -18427,17 +18427,34 @@ mod tests {
         LifecycleDispatcher::new(Uuid::new_v4(), HashSet::new())
     }
 
+    /// A runtime on the fake model, with `dir` as its config folder. The folder
+    /// names the model too: another test may take the variable away again
+    /// before the runtime reads it.
+    fn fake_runtime(dir: &std::path::Path) -> Arc<AgentRuntime> {
+        std::env::set_var("OCEAN_MODEL", "fake-ok");
+        std::fs::write(dir.join("last_model"), "fake-ok").expect("name the fake model");
+        Arc::new(AgentRuntime::with_config_dir(dir.to_path_buf()).expect("fake runtime"))
+    }
+
+    #[tokio::test]
+    async fn a_fake_runtime_keeps_its_model_without_the_environment() {
+        let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let model = fake_runtime(tmp.path()).current_model();
+        std::env::remove_var("OCEAN_MODEL");
+        let rebuilt = AgentRuntime::with_config_dir(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(rebuilt.current_model(), model);
+    }
+
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
     pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
         // config-dir variable made unrelated parallel policy tests read this
         // helper's transient directory despite their own environment locks.
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -22983,23 +23000,20 @@ esac
 
     pub(super) fn fake_convene_state(tmp: &tempfile::TempDir) -> AppState {
         // OCEAN_MODEL / OCEAN_YOLO stay as process-env writes: they are the same
-        // constant for every caller (idempotent under parallel runs), and other
-        // daemon subsystems that read them at request time (yolo_settings) rely on
-        // the process env being set. OCEAN_CONFIG_DIR is also still exported for
-        // subsystems that resolve it live (rooms.db / titles.db / browser_stream),
-        // but the RUNTIME's config dir — which owns the on-disk project/session
-        // store — is injected directly below so parallel tests never build a
-        // runtime pointing at another test's (or a clobbered) config dir. That
-        // process-global read was the source of the github::tests rename races and
-        // cross-test 404s (TASK-58).
+        // constant for every caller, and other daemon subsystems that read them
+        // at request time (yolo_settings) rely on the process env being set.
+        // OCEAN_CONFIG_DIR is also still exported for subsystems that resolve it
+        // live (rooms.db / titles.db / browser_stream), but the RUNTIME's config
+        // dir — which owns the on-disk project/session store — is injected
+        // directly below so parallel tests never build a runtime pointing at
+        // another test's (or a clobbered) config dir. That process-global read was
+        // the source of the github::tests rename races and cross-test 404s
+        // (TASK-58).
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // YOLO so the fake turn never blocks on a permission prompt (the fake
         // provider does no tool calls, but keep the gate out of the path).
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -24359,9 +24373,8 @@ esac
         tmp: &tempfile::TempDir,
     ) -> (AppState, std::path::PathBuf) {
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(tmp.path());
         let db_path = tmp.path().join("rooms.db");
         let store = ocean_store::SqliteRoomStore::open(&db_path).expect("file-backed store");
         let rooms = Arc::new(Mutex::new(store));
@@ -26630,8 +26643,7 @@ esac
     /// `titles.db` under `dir` (so a reopen test can prove durability), with an
     /// in-memory rooms store and fake runtime. Returns the state.
     fn escrow_state_with_titles_db(dir: &std::path::Path) -> AppState {
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(dir);
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
