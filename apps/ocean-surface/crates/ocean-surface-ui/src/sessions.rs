@@ -19,12 +19,17 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::{
     is_path_prefix, Daemon, ProjectInfo, SessionListState, SessionRunState, SessionSummary,
+    CHATS_AT_A_TIME,
 };
+use crate::device::Feature;
+use crate::rooms::Rooms;
+use crate::waiting::{AskedIn, WaitingForYou};
 use futures_util::future::{abortable, AbortHandle};
 
 // ---------------------------------------------------------------------------
@@ -806,7 +811,14 @@ fn poll_release_in_flight(current_gen: u64, my_gen: u64, in_flight: bool) -> boo
 
 /// Sessions modal — a centered overlay for chat, project creation, and resuming sessions.
 #[component]
-pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
+pub fn SessionsPanel(
+    daemon: Daemon,
+    rooms: Rooms,
+    open: RwSignal<bool>,
+    /// Go to where a question was asked.
+    on_question: Callback<AskedIn>,
+) -> impl IntoView {
+    let device = daemon.device;
     let session_list = daemon.session_list;
     let list_state = daemon.session_list_state;
     let projects = daemon.projects;
@@ -855,22 +867,24 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     // Just assign; no clone needed.
     let stop_for_effect = stop_polling;
 
-    // One poll of the complete list. Only the fetch itself is wrapped in
+    // One poll of the list. Only the fetch itself is wrapped in
     // abortable(); an aborted one belongs to a cycle that has ended.
     let poll = move |my_gen: u64| {
         // Skip if a prior poll is still running or gen changed.
-        if poll_should_skip(
-            poll_gen.get_untracked(),
-            my_gen,
-            poll_in_flight.get_untracked(),
-        ) {
+        if !device.may_ask()
+            || poll_should_skip(
+                poll_gen.get_untracked(),
+                my_gen,
+                poll_in_flight.get_untracked(),
+            )
+        {
             return;
         }
         poll_in_flight.set(true);
         let d = daemon.get_value();
         let fetch_ticket = d.claim_session_fetch_ticket();
         let d_fetch = d.clone();
-        let (fetch, handle) = abortable(async move { d_fetch.fetch_all_sessions().await });
+        let (fetch, handle) = abortable(async move { d_fetch.load_sessions().await });
         poll_fetch_abort.set(Some(handle));
         spawn_local(async move {
             if let Ok(outcome) = fetch.await {
@@ -903,7 +917,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
             let my_gen = poll_gen.get_untracked();
             poll(my_gen);
 
-            // ── 2-second Interval tick rail ──
+            // ── Interval tick rail ──
             // Uses leptos::helpers::set_interval_with_handle. IntervalHandle
             // is a Copy i32 wrapper — store directly in RwSignal. No raw
             // Closure/i32/forget.
@@ -915,13 +929,16 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                     }
                     poll(my_gen);
                 },
-                std::time::Duration::from_secs(2),
+                device
+                    .news_every(Duration::from_secs(10))
+                    .unwrap_or(Duration::from_secs(2)),
             ) {
                 Ok(handle) => poll_interval.set(Some(handle)),
                 Err(e) => log::error!("sessions poll interval creation failed: {:?}", e),
             }
         } else {
             stop_for_effect();
+            daemon.get_value().chats_wanted.set(CHATS_AT_A_TIME);
         }
     });
 
@@ -1163,6 +1180,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
 
 
                 <div class="sessions-panel__list">
+                    <WaitingForYou daemon=daemon.get_value() rooms=rooms on_open=on_question />
                     {move || {
                         let count = sections.with(|secs| expanded.with(|keys| hidden_count(secs, keys)));
                         (count > 0).then(|| view! {
@@ -1201,6 +1219,9 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                             let new_session_cwd = sec.new_session_cwd.clone();
                             let can_start_project_session =
                                 s_is_project && new_session_cwd.is_some();
+                            let can_start_project_session = move || {
+                                can_start_project_session && device.offers(Feature::Sending)
+                            };
 
                             let body_id = format!("sessions-group-body-{}", skey);
                             let aria_key = glyph_key.clone();
@@ -1244,7 +1265,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                         </button>
 
                                         // ── Per-project new session (real projects only) ──
-                                        <Show when=move || can_start_project_session>
+                                        <Show when=can_start_project_session>
                                             <button
                                                 class="sessions-group__new-btn"
                                                 type="button"
@@ -1301,6 +1322,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                             }
                         }
                     />
+                    <MoreChats daemon=daemon.get_value() />
                 </div>
 
                 <Show when=is_empty>
@@ -1316,11 +1338,16 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </Show>
 
                 <div class="sessions-panel__actions">
-                    <button class="sessions-panel__new-btn" type="button" on:click=start_chat>
-                        "New chat"
-                    </button>
+                    <Show when=move || device.offers(Feature::Sending)>
+                        <button class="sessions-panel__new-btn" type="button" on:click=start_chat>
+                            "New chat"
+                        </button>
+                    </Show>
 
-                    <Show when=move || action_mode.get() == ProjectAction::None>
+                    <Show when=move || {
+                        device.offers(Feature::ManageProjects)
+                            && action_mode.get() == ProjectAction::None
+                    }>
                         <button
                             class="sessions-create__reveal"
                             type="button"
@@ -1518,6 +1545,23 @@ fn session_rows(
         </Show>
     }
     .into_any()
+}
+
+/// The way to the next chats of a connected device.
+#[component]
+pub fn MoreChats(daemon: Daemon) -> impl IntoView {
+    let daemon = StoredValue::new(daemon);
+    view! {
+        <Show when=move || daemon.with_value(Daemon::has_more_chats)>
+            <button
+                class="sessions-group__more"
+                type="button"
+                on:click=move |_| daemon.with_value(Daemon::load_more_chats)
+            >
+                "More"
+            </button>
+        </Show>
+    }
 }
 
 /// One session row rendered in the panel. Extracted to avoid closure-in-view

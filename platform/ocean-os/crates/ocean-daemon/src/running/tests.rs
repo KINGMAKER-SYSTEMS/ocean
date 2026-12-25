@@ -212,6 +212,8 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         args: json!({ "command": "curl -H 'x-key: hunter2'" }),
         created_at: Utc::now(),
         person_required: true,
+        can_always_allow: false,
+        room: None,
     };
     let login = |plan_spent| CoolingAccount {
         provider: "claude-code".into(),

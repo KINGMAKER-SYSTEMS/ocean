@@ -442,6 +442,7 @@ async fn permission_bridge(
                     reason,
                     args,
                     person_required,
+                    ..
                 },
                 Some(permission_id),
             ) => match resolve_permission(mode, is_tty, person_required) {
