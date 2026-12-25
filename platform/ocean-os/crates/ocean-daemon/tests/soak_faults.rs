@@ -490,7 +490,6 @@ async fn message_id_of_a_turn_that_is_shut_down_between_model_rounds_is_resumed(
     }
 }
 
-/// The table of messages, as another program of the same user could open it.
 /// Three senders post into a room until the daemon is killed under them. What was
 /// answered is there once, at the number that the answer named, and the file is whole.
 #[tokio::test]
@@ -579,6 +578,7 @@ async fn every_answered_room_post_survives_a_kill_once() {
     assert_eq!(whole, "ok");
 }
 
+/// The table of messages, as another program of the same user could open it.
 fn message_table(harness: &Harness) -> ocean_store::SessionMessageStore {
     ocean_store::SessionMessageStore::open(harness.root.join("config/rooms.db")).unwrap()
 }

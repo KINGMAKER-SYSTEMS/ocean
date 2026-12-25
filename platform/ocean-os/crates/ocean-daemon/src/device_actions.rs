@@ -593,9 +593,9 @@ impl DeviceToolBinding {
             .state
             .rooms
             .read(|store| {
-                // Checked again under the store guard: a cancel that landed while
-                // this call waited for the room-store mutex must not slip through
-                // to a binding that still reads as current.
+                // Checked again here: a cancel that landed while this call waited
+                // for the database must not slip through to a binding that still
+                // reads as current.
                 if admission.operation_cancel.is_cancelled() {
                     return None;
                 }

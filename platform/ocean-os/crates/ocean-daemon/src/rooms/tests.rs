@@ -238,18 +238,13 @@ fn the_caller_of_a_slow_call_is_the_code_that_reads_or_writes() {
     fn here() -> &'static Location<'static> {
         Location::caller()
     }
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(Mutex::new(log.reopen().unwrap()))
-        .finish();
     let rooms = Rooms::new(RoomWriter::open_in_memory().unwrap());
-    let line = tracing::subscriber::with_default(subscriber, || {
+    let mut line = 0;
+    let log = crate::turn_log::logged_by(|| {
         rooms.read(|_| ());
         rooms.write(|_| std::thread::sleep(SLOW * 2));
-        here().line() - 1
+        line = here().line() - 1;
     });
-    let log = std::fs::read_to_string(log.path()).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.contains("call=\"write\""), "{log}");
     assert!(log.contains(&format!("{}:{line}:", file!())), "{log}");
