@@ -23,7 +23,7 @@ use crate::{
     cors::BrowserOrigins,
     host_guard::AllowedHosts,
     message_dispatcher,
-    session_messages::SessionMessages,
+    session_messages::{SessionMessages, READING_SHELL},
     tests::{
         canonical_test_workspace, isolated_room_fixture_state, process_env_guard_async,
         write_agent_fixture, TestEnvRestore,
@@ -212,6 +212,7 @@ impl Fixture {
     /// The next daemon on the same files. The turns of this one stop where they are.
     pub(crate) async fn restart(&mut self, yolo: &str) {
         self.dispatcher.abort();
+        let _ = (&mut self.dispatcher).await;
         *self.model.go.lock().unwrap() = Arc::new(Semaphore::new(0));
         let (state, owed) = daemon(&self.dir, &self.model, yolo).await;
         self.state = state;
@@ -300,9 +301,21 @@ impl Fixture {
         self.tasks_of(self.chat).await
     }
 
+    pub(crate) async fn becomes(
+        &self,
+        id: RequestId,
+        state: SessionMessageState,
+    ) -> SessionMessage {
+        wait_for(&format!("a {} message", state.as_str()), async || {
+            let row = self.row(id).await;
+            (row.state == state).then_some(row)
+        })
+        .await
+    }
+
+    /// The same, but no wake that is planned waits for others that could share it.
     pub(crate) async fn is(&self, id: RequestId, state: SessionMessageState) -> SessionMessage {
         wait_for(&format!("a {} message", state.as_str()), async || {
-            // A wake need not wait for others that could share it.
             self.sql("UPDATE session_messages SET reply_after_ms = 0 WHERE reply_tries = 0 AND reply_after_ms > 0");
             self.state.session_messages.continued(self.chat);
             let row = self.row(id).await;
@@ -538,7 +551,10 @@ async fn a_helper_never_has_a_tool_that_its_sender_lacks() {
         let turn = fixture.say(agent).await;
         fixture.asks(|asked| asked.begins("inner")).await;
         let outer = fixture.tasks().await.remove(0);
-        fixture.is(outer.id, Waiting).await;
+        let saved = fixture.is(outer.id, Waiting).await.settings.unwrap();
+        // The version before does not know that this shell only reads, and finds none.
+        assert_eq!(saved.contains(READING_SHELL), yolo == "1", "{saved}");
+        assert!(!saved.contains("\"bash\""), "{saved}");
         // The inner helper is cut off at work, and its sender waits for it.
         fixture.restart(yolo).await;
         wait_for("the inner helper again", async || {
@@ -978,4 +994,25 @@ async fn a_result_that_was_not_saved_is_read_from_the_session() {
     let task = fixture.row(task.id).await;
     assert_ne!(task.state, Interrupted);
     assert!(task.result.unwrap().contains("the answer"));
+}
+
+/// The end says what came out, so it stays, and nobody is told that nothing is missing.
+#[test]
+fn a_report_that_is_cut_says_so_and_gets_the_room_that_others_leave() {
+    let report = |text: &str| SessionMessage {
+        state: Done,
+        result: Some(json!({ "text": text }).to_string()),
+        ..SessionMessage::new(RequestId::new_v4(), Some(SessionId::new_v4()), 0)
+    };
+    let long = format!("{}the conclusion", "x".repeat(100_000));
+    let mut ended = vec![report("ok"); 7];
+    ended.insert(3, report(&long));
+    let text = note(&TaskNews { ended, open: 0 });
+    let hidden = long.len() - (NEWS_BYTES - 7 * "ok".len());
+    let hidden = format!("[... {hidden} bytes not shown ...]");
+    assert!(text.contains(&hidden), "{}", &text[text.len() - 2_000..]);
+    assert!(text.contains("the conclusion\n</session_message>"));
+    assert_eq!(text.matches("\nok\n").count(), 7);
+    assert_eq!(text.matches("Part of it is not shown").count(), 1);
+    assert!(text.len() < NEWS_BYTES + 4_000);
 }

@@ -332,8 +332,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     taking what the job writes for theirs.
   - The loop asks `JobHost::news` between two rounds and adds the answer as a runtime
     note, before steering. The daemon adds the results of helpers there, and a turn
-    without jobs (`are_there`) gets those alone. No text may promise that Ocean calls the
-    model back.
+    without jobs (`are_there`) gets those alone. The text of a job names a turn that
+    starts by itself as one way in which the result comes, and tells the model not to
+    wait. It must not promise that turn: chats in Zed, and those that were stopped or
+    woken too often in a row, get the result with the next message.
   - Tests start their own program as the runner (`the_runner`), and stop every job in a
     `Drop`, so that nothing is left when they fail.
 - `src/progress.rs` shows what a tool prints while it runs. The loop calls

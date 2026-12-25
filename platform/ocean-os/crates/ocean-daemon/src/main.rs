@@ -19,7 +19,9 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease, SessionWindow};
+use ocean_agent::{
+    AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
+};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -6811,19 +6813,14 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
-        Self::admit_with_provenance(runtime, lease, req, None, None, false, None, None)
+        Self::admit_with_provenance(runtime, lease, req, TurnProvenance::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit_with_provenance(
         runtime: &Arc<AgentRuntime>,
         lease: &SessionOperationLease,
         req: &PromptRequest,
-        origin: Option<String>,
-        agent_name: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -6832,16 +6829,12 @@ impl DurableTurnGuard {
         let result = if req.create_if_missing {
             runtime.session_exists_with_lease(lease).and_then(|exists| {
                 if exists {
-                    runtime.record_strict_provenanced_turn_started_with_lease(
+                    runtime.record_provenanced_turn_started_with_lease(
                         lease,
                         request_id,
                         &req.prompt,
                         cwd,
-                        agent_name,
-                        agent_strict,
-                        exact_model,
-                        origin,
-                        device,
+                        provenance,
                     )
                 } else {
                     runtime.record_new_provenanced_turn_started_with_lease(
@@ -6850,25 +6843,17 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
-                        agent_name,
-                        agent_strict,
-                        exact_model,
-                        origin,
-                        device,
+                        provenance,
                     )
                 }
             })
         } else {
-            runtime.record_strict_provenanced_turn_started_with_lease(
+            runtime.record_provenanced_turn_started_with_lease(
                 lease,
                 request_id,
                 &req.prompt,
                 cwd,
-                agent_name,
-                agent_strict,
-                exact_model,
-                origin,
-                device,
+                provenance,
             )
         };
         result.map_err(|error| {
@@ -7347,11 +7332,8 @@ pub(crate) async fn agent_turn_admission(
     message: Option<MessageClaim>,
     device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
-    // What a restart goes on with if the turn gets a message only later.
-    let own_request = message
-        .is_none()
-        .then(|| session_messages::resumable(&req))
-        .flatten();
+    // What later turns go on with if this one sends a task or asks something.
+    let own_request = session_messages::kept(&req);
     let AgentTurnRequest {
         project_command,
         session_id,
@@ -7525,7 +7507,7 @@ pub(crate) async fn agent_turn_admission(
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
     let ocean_starts_it = held_lease.is_some();
-    let is_wake = wakes::is_wake(ocean_starts_it, client_type.as_deref());
+    let is_wake = wakes::is_wake(ocean_starts_it, client_type.as_deref(), message.as_ref());
     let agent = named_agent(agent);
     let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
@@ -7711,11 +7693,14 @@ pub(crate) async fn agent_turn_admission(
         &state.runtime,
         &session_lease,
         &prompt_req,
-        turn_origin,
-        agent.clone(),
-        require_named_agent,
-        exact_route,
-        device_id.clone(),
+        TurnProvenance {
+            origin: turn_origin,
+            agent: agent.clone(),
+            agent_strict: require_named_agent,
+            exact_model: exact_route.clone(),
+            thinking_level,
+            device: device_id.clone(),
+        },
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -8473,19 +8458,17 @@ pub(crate) async fn agent_turn_admission(
                 message: turn_message,
                 is_wake,
                 client,
-                request: own_request.map(|request| AgentTurnRequest {
+                request: AgentTurnRequest {
                     session_id: Some(session_id),
                     create_if_missing: false,
                     prompt: prompt.clone(),
                     project_command: None,
                     cwd: cwd.clone(),
-                    ..*request
-                }),
+                    ..own_request
+                },
                 device: device_id,
                 cwd: cwd.clone(),
-                agent: agent.clone(),
-                require_named_agent,
-                model: model_resolution.announced_model.clone(),
+                model: exact_route.unwrap_or(model_resolution.announced_model),
                 sends: client.helpers || is_helper,
                 asks,
                 tools: own_tools,
@@ -15360,7 +15343,9 @@ mod tests {
             agent: None,
             agent_strict: false,
             exact_model: None,
+            thinking_level: None,
             device: None,
+            wakes: 0,
         });
         detail
     }
@@ -15646,16 +15631,17 @@ mod tests {
         let request_id = RequestId::new_v4();
         state
             .runtime
-            .record_strict_provenanced_turn_started_with_lease(
+            .record_provenanced_turn_started_with_lease(
                 &lease,
                 request_id,
                 prompt,
                 Some(marker_cwd.to_string()),
-                agent.map(|(name, _)| name.to_string()),
-                agent.is_some_and(|(_, strict)| strict),
-                None,
-                origin.map(str::to_string),
-                None,
+                TurnProvenance {
+                    agent: agent.map(|(name, _)| name.to_string()),
+                    agent_strict: agent.is_some_and(|(_, strict)| strict),
+                    origin: origin.map(str::to_string),
+                    ..Default::default()
+                },
             )
             .unwrap();
         (id, request_id)
@@ -15965,16 +15951,15 @@ mod tests {
             let lease = first.runtime.try_session_operation(id).unwrap();
             first
                 .runtime
-                .record_strict_provenanced_turn_started_with_lease(
+                .record_provenanced_turn_started_with_lease(
                     &lease,
                     RequestId::new_v4(),
                     "exact work",
                     Some(cwd.clone()),
-                    None,
-                    false,
-                    Some(model.to_string()),
-                    None,
-                    None,
+                    TurnProvenance {
+                        exact_model: Some(model.to_string()),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             id
@@ -16086,16 +16071,15 @@ mod tests {
         let lease = state.runtime.try_session_operation(id).unwrap();
         state
             .runtime
-            .record_strict_provenanced_turn_started_with_lease(
+            .record_provenanced_turn_started_with_lease(
                 &lease,
                 RequestId::new_v4(),
                 "room trigger",
                 Some(tmp.path().to_string_lossy().into_owned()),
-                None,
-                false,
-                None,
-                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
-                None,
+                TurnProvenance {
+                    origin: Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
         drop(lease);

@@ -63,6 +63,7 @@ use ocean_core::{
     PendingContinuation, PermissionStatus, PromptRequest, PromptResponse, RequestId, SessionDetail,
     SessionId,
 };
+use ocean_runtime::reading;
 use ocean_store::{
     DueMessages, Enqueued, RoomStoreError, SessionMessage, SessionMessageState,
     SessionMessageStore, StopMessages,
@@ -303,6 +304,10 @@ impl Outcome {
     }
 }
 
+/// What the shell of a helper is called in a saved list. An Ocean that does not know
+/// `helper` knows no such tool either, and gives the session no shell instead of a free one.
+pub(crate) const READING_SHELL: &str = "bash:reads";
+
 /// What a row keeps so that its turn can start later, or once more after a restart.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SavedRequest {
@@ -345,11 +350,22 @@ impl SavedRequest {
     }
 
     pub(crate) fn read(saved: Option<&str>) -> Option<Self> {
-        serde_json::from_str(saved?).ok()
+        let mut saved: Self = serde_json::from_str(saved?).ok()?;
+        saved.rename_shell(READING_SHELL, reading::SHELL);
+        Some(saved)
     }
 
     pub(crate) fn json(&self) -> String {
-        serde_json::to_string(self).expect("turn request serializes")
+        let mut saved = self.clone();
+        saved.rename_shell(reading::SHELL, READING_SHELL);
+        serde_json::to_string(&saved).expect("turn request serializes")
+    }
+
+    fn rename_shell(&mut self, from: &str, to: &str) {
+        let tools = self.tools.iter_mut().flatten().filter(|_| self.helper);
+        for tool in tools.filter(|tool| *tool == from) {
+            *tool = to.into();
+        }
     }
 }
 
@@ -437,10 +453,9 @@ fn after_restart(row: &SessionMessage, runtime: &AgentRuntime) -> Result<SavedRe
     if let Some((state, reason)) = row.stopped() {
         return Err(Outcome::ended(state, reason));
     }
-    let body = row.body.as_deref().unwrap_or_default();
-    let mut saved: SavedRequest =
-        serde_json::from_str(body).map_err(|_| Outcome::interrupted(DAEMON_RESTARTED))?;
-    if saved.config_dir != config_dir(runtime) {
+    let mut saved = SavedRequest::read(row.body.as_deref())
+        .ok_or_else(|| Outcome::interrupted(DAEMON_RESTARTED))?;
+    if !saved.is_of(runtime) {
         return Err(Outcome::interrupted(UNKNOWN_OUTCOME));
     }
     let request = saved.request;
@@ -592,6 +607,10 @@ impl SessionMessages {
             messages: Vec::new(),
             continuations: Vec::new(),
         };
+        // No turn runs yet, so a wake that had begun is over.
+        let now = Utc::now().timestamp_millis();
+        let again = messages.with_store(move |store| store.cut_off_wakes(now));
+        again.await.context("planning to wake chats again")?;
         // A turn with a row continues by its row or not at all. After a wake comes
         // another one.
         for (session_id, continuation) in runtime.pending_continuations() {
@@ -1256,7 +1275,7 @@ impl Claim {
 /// Whether a restart resumes this turn. A program that says nothing may continue
 /// the work itself, so it gets no second turn. What a person wrote goes on, as it
 /// does without a `message_id`.
-fn goes_on(request: &AgentTurnRequest) -> bool {
+pub(crate) fn goes_on(request: &AgentTurnRequest) -> bool {
     match request.on_restart {
         Some(OnRestart::Resume) => true,
         Some(OnRestart::Stop) => false,
@@ -1264,17 +1283,19 @@ fn goes_on(request: &AgentTurnRequest) -> bool {
     }
 }
 
-/// What is saved of a request that [`goes_on`]. Leaves out the caller's pictures:
-/// an empty list tells that there were some.
+/// What is saved of a request that [`goes_on`].
 pub(crate) fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
-    if !goes_on(request) {
-        return None;
-    }
+    goes_on(request).then(|| Box::new(kept(request)))
+}
+
+/// What later turns may know of a request. Leaves out the caller's pictures: an empty
+/// list tells that there were some.
+pub(crate) fn kept(request: &AgentTurnRequest) -> AgentTurnRequest {
     let images = request.images.as_deref().unwrap_or_default();
-    Some(Box::new(AgentTurnRequest {
+    AgentTurnRequest {
         images: (!images.is_empty()).then(Vec::new),
         ..without_secrets(request)
-    }))
+    }
 }
 
 /// The request without the caller's id, secret and client state.
@@ -1342,6 +1363,11 @@ impl MessageClaim {
     /// Whether this is the first turn of a queued message.
     pub(crate) fn is_queued(&self) -> bool {
         matches!(self.start, Start::Queued { .. })
+    }
+
+    /// Whether the turn is a wake that goes on with the message.
+    pub(crate) fn is_wake(&self) -> bool {
+        matches!(self.start, Start::Woken)
     }
 
     /// All the tools that the turn may use, if that was saved with the message:

@@ -47,6 +47,7 @@ struct Model {
     next: Mutex<VecDeque<Answer>>,
     /// The tools that came with each request.
     asked: Mutex<Vec<Vec<String>>>,
+    thought: Mutex<Vec<Option<ThinkingLevel>>>,
 }
 
 #[async_trait::async_trait]
@@ -55,11 +56,12 @@ impl ocean_protocol::Provider for Model {
         &self,
         _: &ocean_protocol::Model,
         context: &ocean_protocol::Context,
-        _: &ocean_protocol::StreamOptions,
+        options: &ocean_protocol::StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
         let mut tools: Vec<_> = context.tools.iter().map(|tool| tool.name.clone()).collect();
         tools.sort();
         self.asked.lock().unwrap().push(tools);
+        self.thought.lock().unwrap().push(options.reasoning);
         let next = self.next.lock().unwrap().pop_front();
         let (content, reason) = match next {
             None => (Content::text("done"), StopReason::Stop),
@@ -524,6 +526,29 @@ async fn a_wake_that_a_crash_cut_off_is_followed_by_another_one() {
     }
 }
 
+/// Ocean ended after it had planned the next try and before the turn began.
+#[tokio::test]
+async fn a_wake_that_never_began_does_not_wait_for_the_next_try() {
+    let mut fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    fixture.dispatcher.abort();
+    let job = fixture.job().await;
+    fixture.end(job).await;
+    let (chat, now) = (fixture.chat, Utc::now().timestamp_millis());
+    let turn = WakeTurn {
+        id: RequestId::new_v4(),
+        task: None,
+        hears_jobs: true,
+    };
+    let begun = fixture.store(move |store| store.begin_wake(chat, turn, now));
+    assert!(begun.await.is_some());
+
+    fixture.restart().await;
+    fixture.asked_again(1).await;
+    fixture.rests().await;
+    assert_eq!(fixture.row(job).await.reply.as_deref(), Some("seen"));
+}
+
 /// Shutdown ends its last turns like a Stop, but nobody asked for it.
 #[tokio::test]
 async fn a_wake_that_a_shutdown_cut_off_is_followed_by_another_one() {
@@ -547,6 +572,22 @@ async fn a_wake_that_a_shutdown_cut_off_is_followed_by_another_one() {
     fixture.rests().await;
     let saved = fixture.saved();
     assert_eq!(saved.matches("kind=\\\"job\\\"").count(), 2, "{saved}");
+}
+
+#[tokio::test]
+async fn a_wake_thinks_as_much_as_the_turn_before() {
+    let fixture = Fixture::new().await;
+    let high = json!({ "thinking_level": "high" });
+    for fields in [high, json!({})] {
+        fixture.say(fields).await;
+        fixture.wake().await;
+        fixture.wake().await;
+    }
+    let thought = fixture.model.thought.lock().unwrap();
+    let (asked, others) = thought.split_at(3);
+    assert_eq!(asked, [Some(ThinkingLevel::High); 3]);
+    assert_ne!(others[0], Some(ThinkingLevel::High));
+    assert_eq!(others, [others[0]; 3]);
 }
 
 /// It has the tools of the agent, and no others. When that is gone, or has no jobs, the

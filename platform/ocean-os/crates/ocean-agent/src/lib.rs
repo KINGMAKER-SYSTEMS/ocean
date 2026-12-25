@@ -13,6 +13,7 @@ use ocean_core::{
     PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
     SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
     SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    TURN_ORIGIN_WAKE,
 };
 use ocean_protocol::{
     AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
@@ -68,6 +69,8 @@ mod failover;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
+mod provenance;
+pub use provenance::TurnProvenance;
 pub mod settings_file;
 mod turn_hooks;
 mod wakes;
@@ -2500,62 +2503,28 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.record_provenanced_turn_started_with_lease(lease, request_id, prompt, None, None, None)
+        let provenance = TurnProvenance::default();
+        self.record_provenanced_turn_started_with_lease(lease, request_id, prompt, None, provenance)
     }
 
-    /// [`Self::record_turn_started_with_lease`] with the admission's durable
-    /// provenance: the resolved working directory, the folder-as-agent name
-    /// (when the turn was admitted under one) and the marker origin
-    /// ([`ocean_core::TURN_ORIGIN_ROOM`] /
-    /// [`ocean_core::TURN_ORIGIN_CONTINUATION`]). Restart continuation reads
-    /// all three back from the marker; see `turn_continuation.rs`.
+    /// [`Self::record_turn_started_with_lease`] with the resolved working
+    /// directory and what else a turn that goes on with this one reads back.
     pub fn record_provenanced_turn_started_with_lease(
         &self,
         lease: &SessionOperationLease,
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        origin: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_strict_provenanced_turn_started_with_lease(
-            lease, request_id, prompt, cwd, agent, false, None, origin, None,
-        )
-    }
-
-    /// [`Self::record_provenanced_turn_started_with_lease`] for a turn admitted
-    /// under the strict named-agent contract or for exactly one model.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_strict_provenanced_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
-        self.admit_provenanced_turn(
-            session,
-            request_id,
-            prompt,
-            cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
-        )?;
+        self.admit_provenanced_turn(session, request_id, prompt, cwd, provenance)?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
 
-    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// [`Self::record_provenanced_turn_started_with_lease`] for the first
     /// turn of a session, which it creates under the caller's reserved id. The
     /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
@@ -2566,11 +2535,7 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.session_exists_with_lease(lease)?,
@@ -2584,11 +2549,7 @@ impl AgentRuntime {
             request_id,
             prompt,
             Some(cwd.to_owned()),
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
+            provenance,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
@@ -2600,9 +2561,7 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(
-            session, request_id, prompt, None, None, false, None, None, None,
-        )
+        self.admit_provenanced_turn(session, request_id, prompt, None, TurnProvenance::default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2612,11 +2571,7 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             session.durable_turn.as_ref().is_none_or(|turn| {
@@ -2636,17 +2591,7 @@ impl AgentRuntime {
             .durable_turn
             .as_ref()
             .is_some_and(|turn| turn.request_id != request_id);
-        Self::mark_turn_started(
-            &mut session,
-            request_id,
-            prompt,
-            cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
-        );
+        Self::mark_turn_started(&mut session, request_id, prompt, cwd, provenance);
         if superseded {
             // Any successor turn — the user's own, or the daemon's
             // continuation — consumes the restart continuation the startup
@@ -2663,11 +2608,7 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) {
         if session
             .durable_turn
@@ -2676,6 +2617,12 @@ impl AgentRuntime {
         {
             return;
         }
+        let before = session.durable_turn.as_ref().map_or(0, |turn| turn.wakes);
+        let wakes = match provenance.origin.as_deref() {
+            Some(TURN_ORIGIN_WAKE) => before + 1,
+            Some(TURN_ORIGIN_CONTINUATION) => before,
+            _ => 0,
+        };
         let now = ocean_protocol::now_ms();
         session.durable_turn = Some(ocean_core::DurableSessionTurn {
             request_id,
@@ -2683,12 +2630,14 @@ impl AgentRuntime {
             finished_ms: None,
             prompt: prompt.to_owned(),
             accepted_user_boundary: None,
-            origin,
+            origin: provenance.origin,
             cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            device,
+            agent: provenance.agent,
+            agent_strict: provenance.agent_strict,
+            exact_model: provenance.exact_model,
+            thinking_level: provenance.thinking_level.map(|level| level.as_str().into()),
+            device: provenance.device,
+            wakes,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
@@ -2764,6 +2713,7 @@ impl AgentRuntime {
             agent: turn.agent.clone(),
             agent_strict: turn.agent_strict,
             exact_model: turn.exact_model.clone(),
+            thinking_level: turn.thinking_level.clone(),
             device: turn.device.clone(),
             context,
             full_request,
@@ -3352,11 +3302,7 @@ impl AgentRuntime {
                 request_id,
                 &req.prompt,
                 Some(req.cwd.clone()),
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3553,11 +3499,7 @@ impl AgentRuntime {
                 request_id,
                 &req.prompt,
                 Some(req.cwd.clone()),
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -4293,6 +4235,12 @@ impl AgentRuntime {
                     if let Some(jobs) = &jobs {
                         jobs.saved(&session.messages[session.messages.len() - rows..])
                             .await;
+                    }
+                }
+                // Somebody is there. Saved with the checkpoint that has the message.
+                AgentEvent::SteeringDelivered { .. } => {
+                    if let Some(turn) = session.durable_turn.as_mut() {
+                        turn.wakes = 0;
                     }
                 }
                 _ => {}
@@ -6548,6 +6496,8 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    #[cfg(unix)]
+    mod wakes;
     #[cfg(unix)]
     mod web_search;
 
@@ -8992,11 +8942,14 @@ mod tests {
             "read it",
             cwd,
             Some("test".into()),
-            Some("reader".into()),
-            true,
-            Some("fake/fake-ok".into()),
-            None,
-            Some("phone".into()),
+            TurnProvenance {
+                agent: Some("reader".into()),
+                agent_strict: true,
+                exact_model: Some("fake/fake-ok".into()),
+                thinking_level: Some(ocean_protocol::ThinkingLevel::High),
+                device: Some("phone".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         drop(lease);
@@ -9007,6 +8960,7 @@ mod tests {
             agent: Some("reader".into()),
             agent_strict: true,
             exact_model: Some("fake/fake-ok".into()),
+            thinking_level: Some("high".into()),
             device: Some("phone".into()),
             context: "read it".into(),
             full_request: true,
@@ -9048,11 +9002,7 @@ mod tests {
                 RequestId::new_v4(),
                 "prompt",
                 None,
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
@@ -9160,11 +9110,7 @@ mod tests {
             RequestId::new_v4(),
             "prompt",
             None,
-            None,
-            false,
-            None,
-            None,
-            None,
+            TurnProvenance::default(),
         );
         // A loose pre-bucket file: recovery only sees it once migration moves it.
         let root = session::sessions_dir(&config_dir);

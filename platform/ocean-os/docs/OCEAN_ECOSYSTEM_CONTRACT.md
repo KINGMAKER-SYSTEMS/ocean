@@ -327,7 +327,8 @@ POST /v1/messages/7be2.../answer    { "text": "The second one." }
   counts. Whoever sends another one, or the same one again after a lost reply, gets
   `200` with the first one.
 - Ocean then goes on with the message in a new turn of the same session. It runs as
-  the same agent on the same model, and nobody can approve anything in it. `result`
+  the same agent on the same model, with the same `exact_model`, `thinking_level`,
+  `max_turns` and `guidance`, and nobody can approve anything in it. `result`
   has the text of the last turn only.
 - Nobody has to answer. After `until_ms`, which is 24 hours later, the agent is told
   that no answer came, and goes on without. An answer after that gets `409`

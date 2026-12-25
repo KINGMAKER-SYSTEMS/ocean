@@ -1114,19 +1114,6 @@ pub(crate) fn is_request(message: &Message) -> bool {
         && !asked.starts_with(wake::MARKER)
 }
 
-/// How often Ocean woke a session by itself since somebody last wrote to it.
-pub(crate) fn wakes_in_a_row(messages: &[Message]) -> usize {
-    let is_wake = |message: &&Message| {
-        let Message::User { content, .. } = message else {
-            return false;
-        };
-        let text = content.first().and_then(Content::as_text);
-        strip_injected_turn_prep(text.unwrap_or_default()).starts_with(wake::MARKER)
-    };
-    let since = messages.iter().rev().take_while(|row| !is_request(row));
-    since.filter(is_wake).count()
-}
-
 /// How many messages carry what a person or a program typed. Feeds the message
 /// rule of `ocean_core::is_interactive_session`.
 pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {

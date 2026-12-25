@@ -44,7 +44,8 @@ async fn asked(fixture: &Fixture, chat: Value) -> (RequestId, RequestId, Session
     });
     let turn = fixture.say(chat).await;
     let task = fixture.tasks().await.pop().unwrap().id;
-    fixture.is(task, Waiting).await;
+    // The wake of the chat is left to the test, which can restart Ocean before it.
+    fixture.becomes(task, Waiting).await;
     let question = open(fixture, task).await.expect("a question");
     (turn, task, question)
 }
@@ -218,6 +219,77 @@ async fn a_program_answers_what_its_message_asks() {
     ] {
         assert_eq!(post(&fixture, path, body).await.0, status);
     }
+}
+
+/// The turn after the answer keeps what the program asked of the first one, also an agent
+/// that only `require_named_agent` refuses.
+#[tokio::test]
+async fn an_answered_message_goes_on_as_it_began() {
+    let fixture = fixture().await;
+    fixture.agent(
+        "asker",
+        "tools = ['read', 'session_ask']\n[[subprocess_capability]]\ncommand = 'unused'\n",
+    );
+    fixture.plays(helper);
+    let id = RequestId::new_v4();
+    let program = json!({
+        "client_type": "a-program", "message_id": id, "agent": "asker",
+        "model_id": ocean_runtime::FAKE_TOOL_MODEL, "exact_model": true, "max_turns": 7,
+        "thinking_level": "high", "guidance": ["be brief"], "decision_token": "secret",
+    });
+    fixture.say(program).await;
+    let row = fixture.is(id, Waiting).await;
+    let turn = |fixture: &Fixture| {
+        let detail = fixture.state.runtime.session_detail(fixture.chat).unwrap();
+        detail.durable_turn.unwrap()
+    };
+    let first = turn(&fixture);
+    let settings = SavedRequest::read(row.settings.as_deref()).unwrap().request;
+    assert_eq!(
+        (settings.prompt.as_str(), settings.max_turns),
+        ("", Some(7))
+    );
+    assert_eq!(settings.client_type.as_deref(), Some("a-program"));
+    assert_eq!(settings.decision_token, None);
+
+    let question = open(&fixture, id).await.unwrap().id;
+    let path = format!("/v1/messages/{question}/answer");
+    post(&fixture, path, json!({ "text": "this one" })).await;
+    let row = fixture.is(id, Done).await;
+    assert!(row.woken && row.result.unwrap().contains("reported"));
+    let second = turn(&fixture);
+    assert_eq!(second.origin.as_deref(), Some(ocean_core::TURN_ORIGIN_WAKE));
+    assert!(first.exact_model.is_some() && !first.agent_strict);
+    assert_eq!(second.exact_model, first.exact_model);
+    assert_eq!(second.thinking_level.as_deref(), Some("high"));
+    assert_eq!(second.agent_strict, first.agent_strict);
+    let saved = fixture.saved(fixture.chat);
+    assert_eq!(saved.matches("be brief").count(), 2, "{saved}");
+}
+
+/// The chat becomes his, but the task goes on as that of a helper.
+#[tokio::test]
+async fn a_person_who_writes_to_a_helper_takes_nothing_from_its_task() {
+    let fixture = fixture().await;
+    let (turn, task, question) = asked(&fixture, json!({})).await;
+    let session = fixture.row(task).await.to_session.unwrap();
+    fixture
+        .start(json!({ "session_id": session, "prompt": "hello" }))
+        .await;
+    fixture.is_free(session).await;
+    let client = || {
+        let detail = fixture.state.runtime.session_detail(session).unwrap();
+        detail.client_type
+    };
+    assert_eq!(client().as_deref(), Some("tui"));
+
+    let path = format!("/v1/messages/{}/answer", question.id);
+    post(&fixture, path, json!({ "text": "this one" })).await;
+    let after = fixture.is(task, Done).await;
+    assert!(after.result.unwrap().contains("reported"));
+    assert_eq!(fixture.helped_with(), [["read", "session_ask"]; 2]);
+    assert_eq!(client().as_deref(), Some("tui"));
+    fixture.is(turn, Done).await;
 }
 
 /// Neither a person nor nobody is asked this way.

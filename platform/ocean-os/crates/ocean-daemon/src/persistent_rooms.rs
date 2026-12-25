@@ -4285,11 +4285,10 @@ pub(super) async fn spawn_room_agent_turn(
                 &state.runtime,
                 &session_lease,
                 &admission_prompt,
-                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
-                None,
-                false,
-                None,
-                None,
+                ocean_agent::TurnProvenance {
+                    origin: Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                    ..Default::default()
+                },
             ) {
                 Ok(guard) => {
                     durable = Some(guard);

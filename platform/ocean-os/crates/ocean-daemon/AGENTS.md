@@ -533,7 +533,9 @@ target.
     progress, so no task is saved that a stop does not find.
   - `tools_for` is the only place that makes the list of a helper. `MessageClaim::helper`
     makes `agent_turn_admission` call `PromptControl::reading_only` for its first turn, a
-    resume and a wake alike.
+    resume and a wake alike. A saved list names the shell `READING_SHELL`, which an Ocean
+    without that rule does not know, so it gives none.
+  - A note shares `NEWS_BYTES` by `fair_limit`, and `shortened` says how much is missing.
   - Everything that another session wrote goes through `block`.
   Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
 - `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
@@ -545,7 +547,8 @@ target.
   - The answer is the result of the question, so tries, wakes and restarts are those of
     `wakes.rs`. Add no second way to reach a session.
   - Asking saves the settings of a program's message, which has none before, so that the
-    wake with the answer can go on with it (`begin_task`).
+    wake with the answer can go on with it (`begin_task`): all of `SendingTurn::request`
+    but its text and pictures, on the model that the turn ran on.
   Verify with `--bin ocean-daemon questions::`.
 - `wakes.rs` starts a turn in an idle chat when a job or a helper of it has ended.
   `ocean-store/src/wakes.rs` plans the wakes, and
@@ -556,13 +559,15 @@ target.
     results to the next turn. A refused admission leaves the planned tries alone.
   - Only a saved stop counts as the person's (`stopped_chats`): the session file says
     `cancelled` for a shutdown as well.
-  - A turn is a wake when Ocean started it (`held_lease`) under the name `ocean-wake`.
-    If a message of its session waits, the turn goes on with that (`Start::Woken`), and a
-    refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
+  - If a message of its session waits, a wake goes on with that (`Start::Woken`). Else it
+    is one because Ocean started it (`held_lease`) under the name `ocean-wake`. A refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
     Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
     about what a person typed tells it by that.
   - A session with a waiting message that has settings of its own wakes by `begin_task`, on
-    those and unattended. What stands in its way ends the task.
+    those, as the client that they name, and unattended. What stands in its way ends the
+    task. A wake of the chat itself leaves such a message alone.
+  - The session file counts the wakes in a row (`DurableSessionTurn::wakes`), at admission.
+    Never count them by the text of messages: a `Stop` hook writes some too.
   - It has no decision token, like a continuation: its questions wait for the person,
     and `check_explicit` denies.
   Verify with `--bin ocean-daemon wakes::`.

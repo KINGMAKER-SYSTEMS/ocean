@@ -7,8 +7,8 @@
 //! module only says why it runs. It goes on with the message that waits for them, so
 //! what it sends counts in the same chain and a stop finds it.
 //!
-//! - Only the chat of a person is woken who sees it (`Client::woken`), on the settings of its last turn: folder,
-//!   agent, model and connected device. Nothing is approved with it. A call that needs
+//! - Only the chat of a person is woken who sees it (`Client::woken`), on the settings of
+//!   its last turn: folder, agent, model, thinking level and connected device. Nothing is approved with it. A call that needs
 //!   a permission waits for the person, as in the turns that he sends.
 //! - A chat that somebody stopped rests until somebody writes to it. So does one that
 //!   Ocean woke [`MOST_IN_A_ROW`] times without a word from anybody.
@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ocean_agent::{RestingChat, SessionOperationLease};
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, ThinkingLevel,
+};
 use ocean_core::{clients, wake, PromptResponse, RequestId, SessionId, TURN_ORIGIN_ROOM};
 use ocean_store::{SessionMessage, Wake, WakeTurn};
 use serde_json::json;
@@ -44,16 +46,21 @@ use super::{
 #[cfg(all(test, unix))]
 mod tests;
 
-/// `client_type` of a wake. The turn runs as the chat that it arrives in.
+/// `client_type` of a wake without settings of its own. It runs as the chat that it
+/// arrives in.
 const CLIENT: &str = "ocean-wake";
 /// How often a chat goes on by itself before somebody has to write to it.
-pub(crate) const MOST_IN_A_ROW: usize = 20;
+pub(crate) const MOST_IN_A_ROW: u32 = 20;
 /// How many results are named to people.
 const NAMED: usize = 3;
 
 /// Whether a turn that is being admitted is a wake. A name alone does not make one.
-pub(crate) fn is_wake(ocean_starts_it: bool, client_type: Option<&str>) -> bool {
-    ocean_starts_it && client_type == Some(CLIENT)
+pub(crate) fn is_wake(
+    ocean_starts_it: bool,
+    client_type: Option<&str>,
+    message: Option<&MessageClaim>,
+) -> bool {
+    message.is_some_and(MessageClaim::is_wake) || ocean_starts_it && client_type == Some(CLIENT)
 }
 
 /// Wake the chat that this lease is for, unless it is to rest. False when the table
@@ -140,16 +147,16 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
         return Ok(None);
     };
     let claim = claim(messages, &wake, turn, None).await;
-    let RestingChat {
-        turn, cwd, wakes, ..
-    } = chat;
+    let RestingChat { turn, cwd, .. } = chat;
+    let thinking_level = turn.thinking_level.as_deref();
     let request = AgentTurnRequest {
         session_id: Some(AgentSessionId(session)),
-        prompt: message(&wake, wakes + 1 == MOST_IN_A_ROW),
+        prompt: message(&wake, turn.wakes + 1 == MOST_IN_A_ROW),
         cwd,
         client_type: Some(CLIENT.into()),
         exact_model: turn.exact_model.is_some(),
         model_id: turn.exact_model,
+        thinking_level: thinking_level.and_then(ThinkingLevel::from_name),
         agent: turn.agent,
         require_named_agent: turn.agent_strict,
         ..Default::default()
@@ -179,7 +186,8 @@ async fn begin_task(
         return Ok(None);
     };
     let is_gone = |device: &str| !state.devices.is_connected(device);
-    let gone = match resolve_turn_agent(settings.request.agent.as_deref(), true) {
+    let request = &settings.request;
+    let gone = match resolve_turn_agent(request.agent.as_deref(), request.require_named_agent) {
         Err(reason) => Some(reason),
         Ok(_) if settings.device.as_deref().is_some_and(is_gone) => {
             Some("device_not_connected".into())
@@ -202,7 +210,6 @@ async fn begin_task(
     let claim = claim(messages, &wake, turn, Some(&settings)).await;
     let request = AgentTurnRequest {
         prompt: message(&wake, false),
-        client_type: Some(CLIENT.into()),
         create_if_missing: false,
         title: None,
         ..settings.request
@@ -239,7 +246,7 @@ fn may_wake(chat: &RestingChat, stopped: Option<i64>) -> Result<bool, &'static s
     if stopped.is_some_and(|stopped| stopped >= turn.started_ms) {
         return Err("somebody stopped it");
     }
-    if chat.wakes >= MOST_IN_A_ROW {
+    if turn.wakes >= MOST_IN_A_ROW {
         return Err("it was woken too often in a row");
     }
     let agent = resolve_turn_agent(turn.agent.as_deref(), turn.agent_strict);

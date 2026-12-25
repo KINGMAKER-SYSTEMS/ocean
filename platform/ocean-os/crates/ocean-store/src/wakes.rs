@@ -29,7 +29,8 @@ pub(super) const DDL: &str = "
 #[derive(Debug, Clone, Copy)]
 pub struct WakeTurn {
     pub id: RequestId,
-    /// The task of another session that it goes on with, if the session has one.
+    /// The message with settings of its own that it goes on with, if the session has
+    /// one that can go on. Without it, the turn is one of the chat itself.
     pub task: Option<RequestId>,
     /// Whether it may hear of jobs. If not, their results wait for another turn.
     pub hears_jobs: bool,
@@ -179,6 +180,7 @@ impl SessionMessageStore {
                 .query_row(
                     "SELECT id FROM session_messages
                      WHERE finished_ms IS NULL AND to_session = ?1 AND state = 'waiting'
+                       AND settings IS NULL
                      ORDER BY created_ms DESC, rowid DESC LIMIT 1",
                     [&session],
                     |row| row.get(0),
@@ -220,6 +222,18 @@ impl SessionMessageStore {
             "UPDATE session_messages SET reply_after_ms = NULL
              WHERE from_session = ?1 AND reply = 'owed'",
             [session.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Wakes that had begun when an earlier Ocean ended, and whose turns never got the
+    /// results, are due at once.
+    pub fn cut_off_wakes(&self, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session_messages SET reply_after_ms = ?1
+             WHERE reply = 'owed' AND reply_turn IS NULL AND reply_tries > 0
+               AND reply_after_ms > ?1",
+            [now],
         )?;
         Ok(())
     }
@@ -376,6 +390,44 @@ mod tests {
         assert_eq!(reply(&store, 1), "owed", "the next turn still reads it");
         store.answered(CHAT, id(72)).unwrap();
         assert_eq!(reply(&store, 1), "seen");
+    }
+
+    #[test]
+    fn a_wake_that_never_began_is_due_at_the_next_start() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        job(&store, 1);
+        end(&store, 1, 0);
+        assert!(begin(&store, 3_000).is_some());
+        assert_eq!(due(&store, 4_000), (0, Some(3_000 + MINUTE)));
+        store.cut_off_wakes(4_000).unwrap();
+        assert_eq!(begin(&store, 4_000), Some((vec![1], true, 0)));
+        // This one got as far as its model, which did not answer.
+        store.told_about_jobs(id(71), &[id(1)], &[], 4_000).unwrap();
+        store.cut_off_wakes(5_000).unwrap();
+        assert_eq!(due(&store, 5_000), (0, Some(4_000 + 5 * MINUTE)));
+    }
+
+    /// The person wrote into the session of a helper, whose task waits for something else.
+    #[test]
+    fn a_wake_of_the_chat_leaves_a_task_of_its_session_alone() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let waits = |number, settings: Option<&str>| SessionMessage {
+            state: SessionMessageState::Waiting,
+            settings: settings.map(Into::into),
+            ..SessionMessage::new(id(number), Some(CHAT), number as i64)
+        };
+        store.insert(&waits(11, Some("{}"))).unwrap();
+        for (job_id, message) in [(1, None), (2, Some(id(10)))] {
+            if message.is_some() {
+                store.insert(&waits(10, None)).unwrap();
+            }
+            job(&store, job_id);
+            end(&store, job_id, 0);
+            let wake = store.begin_wake(CHAT, BY_ITSELF, MINUTE).unwrap().unwrap();
+            assert_eq!(wake.message, message);
+            let task = store.get(id(11)).unwrap().unwrap();
+            assert_eq!(task.state, SessionMessageState::Waiting);
+        }
     }
 
     /// Nothing is planned for a chat that has not read that its job goes on, nor for

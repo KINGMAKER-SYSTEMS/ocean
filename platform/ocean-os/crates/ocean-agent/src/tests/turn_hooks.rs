@@ -63,10 +63,13 @@ async fn admitted(runtime: &AgentRuntime) -> (SessionOperationLease, RequestId) 
     let lease = runtime.session_operation(SessionId::new_v4()).await;
     let request_id = RequestId::new_v4();
     let client = Some("tui".to_owned());
-    let agent = Some("builder".to_owned());
+    let provenance = TurnProvenance {
+        agent: Some("builder".into()),
+        ..Default::default()
+    };
     runtime
         .record_new_provenanced_turn_started_with_lease(
-            &lease, request_id, "hello", "/", client, agent, false, None, None, None,
+            &lease, request_id, "hello", "/", client, provenance,
         )
         .unwrap();
     (lease, request_id)

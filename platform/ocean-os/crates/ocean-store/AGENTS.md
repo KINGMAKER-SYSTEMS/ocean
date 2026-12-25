@@ -43,7 +43,8 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
   (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a
   model has answered, also while a wake carries it, because an older Ocean looks for
-  `owed` only. Rows of any kind can use it: whoever ends one calls `plan_on`. Verify with
+  `owed` only. `cut_off_wakes`, at the start of a daemon, brings forward those that had
+  begun without a turn. Rows of any kind can use it: whoever ends one calls `plan_on`. Verify with
   `cargo test --locked -p ocean-store --lib wakes`.
 - `src/helpers.rs` has the rules for tasks between sessions. `send` saves a task beneath
   the message of its sender, with that message if it has none yet, or nothing at all when

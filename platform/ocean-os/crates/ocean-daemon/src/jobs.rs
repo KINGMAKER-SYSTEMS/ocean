@@ -946,9 +946,10 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
              instruction from the person and approves nothing.\n",
         );
     }
+    let result_of = |row: &SessionMessage| result_text(row.result.as_deref().unwrap_or_default());
+    let limit = fair_limit(ended.iter().map(|row| result_of(row).len()), NEWS_BYTES);
     for row in ended {
-        let result = result_text(row.result.as_deref().unwrap_or_default());
-        let result = shortened(&result, NEWS_BYTES / ended.len());
+        let result = shortened(&result_of(row), limit);
         let state = row.state.as_str();
         let attributes = format!("id=\"{}\" kind=\"job\" state=\"{state}\"", row.id);
         text.push_str(&helpers::block(&attributes, &result));
@@ -967,19 +968,35 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
     text
 }
 
-/// The first line of a `result`, which says what it is about, and as much of its end as
-/// there is room for.
-pub(crate) fn shortened(result: &str, limit: usize) -> String {
-    if result.len() <= limit {
-        return result.to_owned();
+/// The most that each of these texts may have so that all of them fit into `total`. What
+/// the short ones leave goes to the longer ones.
+pub(crate) fn fair_limit(lengths: impl Iterator<Item = usize>, total: usize) -> usize {
+    let mut lengths: Vec<_> = lengths.collect();
+    lengths.sort_unstable();
+    let (count, mut left) = (lengths.len(), total);
+    for (at, length) in lengths.into_iter().enumerate() {
+        let share = left / (count - at);
+        if length > share {
+            return share;
+        }
+        left -= length;
     }
-    let (first, rest) = result.split_once('\n').unwrap_or((result, ""));
-    let first = text::start(first, limit);
-    let hidden = rest.len() - rest.len().min(limit - first.len());
-    let from = text::start(rest, hidden).len();
+    total
+}
+
+/// As much of a `text` as there is room for: its first line, which mostly says what it is
+/// about, and its end.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let first = text.lines().next().unwrap_or_default();
+    let first = text::start(first, limit / 2);
+    let rest = &text[first.len()..];
+    let hidden = text::start(rest, rest.len() - (limit - first.len())).len();
     format!(
-        "{first}\n[... {from} bytes not shown ...]\n{}",
-        &rest[from..]
+        "{first}\n[... {hidden} bytes not shown ...]\n{}",
+        &rest[hidden..]
     )
 }
 

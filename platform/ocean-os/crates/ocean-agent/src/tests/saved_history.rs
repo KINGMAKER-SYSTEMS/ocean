@@ -663,11 +663,7 @@ fn a_restart_keeps_a_second_copy_with_rows_of_its_own() {
             RequestId::new_v4(),
             "here",
             None,
-            None,
-            false,
-            None,
-            None,
-            None,
+            Default::default(),
         );
     });
     // The sweep saves the newest copy without opening the session by its id.

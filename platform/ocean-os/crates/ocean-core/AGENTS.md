@@ -65,6 +65,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `allow_session` would cover later calls of the tool. Offer that answer only then:
   otherwise it counts for the one call. `PermissionStatus.room` is the key of the
   room whose agent asks. Both are additive and absent when they say nothing.
+- `DurableSessionTurn` keeps what a turn that goes on with it runs with, such as
+  `thinking_level`, and in `wakes` how many wakes in a row came before.
 - `clients.rs`: `helpers` says whose agents may send helpers, and `HELPER` is the name
   under which Ocean runs one. The name alone gives a sender nothing.
 - `wake.rs` has the first words of the message with which Ocean wakes a chat, and

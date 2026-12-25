@@ -11,8 +11,6 @@ pub struct RestingChat {
     pub turn: DurableSessionTurn,
     /// Where that turn worked.
     pub cwd: String,
-    /// How often Ocean woke the chat by itself since somebody last wrote to it.
-    pub wakes: usize,
 }
 
 impl AgentRuntime {
@@ -42,35 +40,7 @@ impl AgentRuntime {
                 client_type: session.client_type,
                 cwd: cwd?,
                 turn,
-                wakes: session::wakes_in_a_row(&session.messages),
             })
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ocean_core::wake::MARKER;
-    use ocean_protocol::Message;
-
-    use super::*;
-
-    #[test]
-    fn a_word_from_the_person_starts_the_count_of_wakes_again() {
-        let user = |text: String| Message::user_text(text);
-        let wake = || user(format!("[TUI] {MARKER} Job 1 has ended.\n\nGo on."));
-        let mut rows = vec![user("[TUI] build it".into())];
-        assert_eq!(session::wakes_in_a_row(&rows), 0);
-        for _ in 0..3 {
-            rows.extend([Message::runtime_note("Job 1 ended."), wake()]);
-        }
-        assert_eq!(session::wakes_in_a_row(&rows), 3);
-        assert_eq!(session::count_real_user_messages(&rows), 1);
-        assert!(!session::is_request(&wake()));
-        // Words for the running turn count as well.
-        rows.push(user("how is it going?".into()));
-        assert_eq!(session::wakes_in_a_row(&rows), 0);
-        rows.push(wake());
-        assert_eq!(session::wakes_in_a_row(&rows), 1);
     }
 }

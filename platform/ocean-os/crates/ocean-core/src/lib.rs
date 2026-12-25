@@ -680,10 +680,22 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The thinking level that the turn asked for, by its name. A turn that goes on
+    /// with this one asks for the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     /// The id of the connected device that sent the turn. A continuation is the
     /// device's work too, and removing the device stops both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// How many wakes in a row the session has had up to this turn, without a word
+    /// from anybody.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wakes: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl DurableSessionTurn {
@@ -766,6 +778,9 @@ pub struct PendingContinuation {
     /// [`DurableSessionTurn::exact_model`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// See [`DurableSessionTurn::thinking_level`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     /// The connected device whose turn it was (see
     /// [`DurableSessionTurn::device`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

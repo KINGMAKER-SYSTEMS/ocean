@@ -482,7 +482,7 @@ transcripts by session id.
     `ocean-runtime`). `compact_history` blanks old tool output instead, only where
     `context_budget` is `None` and the route is not a native CLI: small windows.
   - `session::is_request` tells a person's request from Ocean's own user rows, a wake
-    among them, and `wakes.rs` counts the wakes since the last one by it. The
+    among them. The
     handover, `/compact` and a hide step repeat the latest request by it; a hide step in a turn that
     moved repeats all of that turn's requests.
   - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
