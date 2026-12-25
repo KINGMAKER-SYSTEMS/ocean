@@ -840,7 +840,8 @@ esac"#,
         assert!(!status.is_ready());
 
         // That was no answer to go by.
-        fs::write(bin.path().join("grok"), "#!/no/such/shell").unwrap();
+        // Without the line end, macOS would hand the file to `sh`.
+        fs::write(bin.path().join("grok"), "#!/no/such/shell\n").unwrap();
         let status =
             native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE);
         assert_eq!(status, NativeCliStatus::Unavailable);
