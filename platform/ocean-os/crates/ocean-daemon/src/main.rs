@@ -35400,18 +35400,18 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 190 = 158 (through local background Ollama preloading, #1026) plus
+        // 193 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
         // devices, the four routes of session_inspect, the tool server list,
         // GET /v1/host-sessions, the list of running turns with the route that
-        // takes an entry off it, the two message reads, the two message cancels
-        // and the two undo routes.
+        // takes an entry off it, the two message reads, the two message cancels,
+        // the three routes of jobs and the two undo routes.
         assert_eq!(
             banner.len(),
-            190,
+            193,
             "route baseline changed; review the manifest"
         );
 

@@ -446,8 +446,10 @@ async fn a_message_is_read_while_the_command_goes_on_and_the_rest_of_the_step_wa
     assert!(took < Duration::from_secs(5), "the message waited {took:?}");
     assert!(!touched.exists());
 
-    let asked = script.asked.lock().unwrap();
-    let last: Vec<_> = asked[1].iter().map(shown).collect();
+    let last: Vec<_> = {
+        let asked = script.asked.lock().unwrap();
+        asked[1].iter().map(shown).collect()
+    };
     let [_, _, long, next, note, message] = &last[..] else {
         panic!("{last:?}");
     };
@@ -458,7 +460,6 @@ async fn a_message_is_read_while_the_command_goes_on_and_the_rest_of_the_step_wa
     assert!(next.starts_with("not started: "), "{next}");
     assert_eq!(note, "[Ocean runtime: job 7 is done]");
     assert_eq!(message, "what are you doing?");
-    drop(asked);
     host.end(1).await;
 }
 
