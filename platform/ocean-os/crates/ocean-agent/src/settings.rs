@@ -27,7 +27,7 @@ use toml_edit::{
 
 use crate::{
     config::{
-        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
+        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, GithubSection, McpSection,
         OffshoreSection, ProjectCompatibility, ProjectMcpApproval, TitlesSection, VoiceSection,
         VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
     },
@@ -37,10 +37,11 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 14] = [
+const SECTIONS: [&str; 15] = [
     "browser",
     "copies",
     "delete_guard",
+    "github",
     "hooks",
     "mcp",
     "offshore",
@@ -342,6 +343,9 @@ impl<'d> Reader<'d> {
                 keep_children: self.list("delete_guard.keep_children", guarded),
             },
             copies: self.table("copies", |_: &CopiesSection| Ok(())),
+            github: self
+                .table("github", |_: &GithubSection| Ok(()))
+                .unwrap_or_default(),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
             mcp,
             project_compatibility: grants,
@@ -806,6 +810,7 @@ match = ["silent"]
                 "project_compatibility",
             ),
             ("[copies]\nsecond_disc = '/backup'", "copies"),
+            ("[github]\nuse_gh = 'yes'", "github"),
             ("[titles]\nautomatic = 'no'", "titles"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
@@ -823,6 +828,8 @@ match = ["silent"]
     fn a_broken_table_is_not_replaced_by_its_default() {
         let off = parsed("[titles]\nautomatic = false\n");
         assert!(!off.config.titles.unwrap().automatic);
+        assert!(!off.config.github.use_gh);
+        assert!(parsed("[github]\nuse_gh = true\n").config.github.use_gh);
         assert!(parsed("[titles]\nautomatc = false\n")
             .config
             .titles

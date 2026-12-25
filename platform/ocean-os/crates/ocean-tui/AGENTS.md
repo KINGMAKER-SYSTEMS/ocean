@@ -365,7 +365,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
-  panel is dropped. A number that the provider did not count carries `~`. Long
+  panel is dropped. `/rules` is the one that can change something: `y` trusts the
+  project whose skills it counts, with the owner's key. A number that the provider
+  did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,

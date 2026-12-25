@@ -1,0 +1,8 @@
+time:      [08:55] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/rules-and-skills
+type:      [feature-request]
+area:      [backend]
+
+The Git repository of a chat is a project without being registered. Until now an owner who had registered nothing had no project at all: every chat stood under "Other" and the GitHub views had no id to ask for. Ocean now reads the few files in which Git says where the main checkout is and what `origin` is called, never starting Git for it, and gives the repository an id that is the same for a worktree, a second clone and every way to write the address. Such projects live in memory only. `GET /v1/projects` lists them after the registered ones with `implicit: true`, the chat list and a chat name them as the owning project, and a turn or a new chat may name their id. A list looks at each folder once and keeps the answer; opening one chat looks again. A registered project wins, also for its worktrees, which the chat list now shows under it. Memories, extension scopes and the folder of a voice conversation still count registered projects only, so no note changes its place. The GitHub views accept the new ids, and with `[github] use_gh = true` they ask the GitHub CLI with the owner's login, reading only and with a time limit, so private repositories show while Ocean holds no token. Removed: the `git` that ran to find a worktree's project and the second reader of `.git` files. Checked with the tests of ocean-core, ocean-agent, ocean-spawn and ocean-daemon, Clippy and docs-check.
+_________________________________________________________________________________

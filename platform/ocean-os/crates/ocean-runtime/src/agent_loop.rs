@@ -26,6 +26,7 @@ use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::request_measure::RequestMeasure;
+use crate::round_listener;
 use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
 use crate::tool_hooks::{BeforeTool, HookedCall, HookedResult};
@@ -1142,8 +1143,9 @@ pub async fn run_agent_with_history(
                 ]
                 .into_iter()
                 .flatten()
+                .chain(round_listener::notes(config, &context_history, &messages).await)
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join("\n")
             };
             if !note.is_empty() {
                 messages.push(Message::runtime_note(&note));
@@ -3865,7 +3867,7 @@ fn is_cancelled(config: &AgentConfig) -> bool {
 /// in-flight tool execution against a cancel (OCEAN-116). When no token is wired
 /// (ad-hoc/embedded runs), it never resolves — so a `tokio::select!` against it
 /// reduces to just awaiting the tool, preserving the non-cancelled path exactly.
-async fn cancelled(config: &AgentConfig) {
+pub(crate) async fn cancelled(config: &AgentConfig) {
     match config.stream_options.cancel.as_ref() {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,

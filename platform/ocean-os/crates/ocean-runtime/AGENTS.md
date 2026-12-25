@@ -170,6 +170,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due
   last_round synthesis`, `--test steering runtime_note` and
   `--test trim_invariants`.
+- `src/round_listener.rs` asks `AgentConfig::listeners` for more advice before each
+  round after a tool result, except the last: all at once, two seconds each, and
+  their answers join the same runtime note. A listener is given what the model
+  still sees, earlier notes included, and should work out from that what it has
+  said, because a turn can go on in another process. Verify with
+  `cargo test --locked -p ocean-runtime --test round_listener`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -626,7 +632,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
   token validation errors, per-kind path limits, and exact byte recovery for
-  valid UTF-8, invalid UTF-8, and empty resources.
+  valid UTF-8, invalid UTF-8, and empty resources. A turn brings further
+  resolvers in `SessionContext::resources`; `read` runs them on the blocking pool.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte

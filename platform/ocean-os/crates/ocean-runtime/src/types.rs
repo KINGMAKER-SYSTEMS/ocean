@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::artifacts::SharedArtifacts;
 use crate::progress::ToolProgress;
+use crate::round_listener::RoundListener;
 use crate::tool_files::ToolFile;
 
 /// Process-wide monotonic id for committed file mutations. Every
@@ -624,6 +625,9 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// Asked after each round for what the model should know about the files it
+    /// used. What they say joins the round's runtime note.
+    pub listeners: Vec<Arc<dyn RoundListener>>,
     /// The commands of this session that outlive their calls. The loop hands their
     /// results to the model between two rounds.
     pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
@@ -666,6 +670,7 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            listeners: Vec::new(),
             jobs: None,
             undo: None,
             artifacts: None,

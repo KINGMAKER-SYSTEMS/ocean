@@ -1050,7 +1050,9 @@ PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (c
                                           (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
                                           403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
-GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>)
+GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>), and
+                                          `untrusted_skills` { root, count, sources } when the project has skills that do not count yet
+POST   /v1/agent/rules/trust              owner key: let the skills of a project count { root, sources }; writes `[[project_compatibility]]`
 GET    /v1/agent/handoff                  newest handover in the workspace of ?cwd=<folder>, checked against its files (null when none)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
@@ -1220,22 +1222,24 @@ PATCH  /v1/devices/{device}               change { send?, name? }
 DELETE /v1/devices/{device}               remove a device
 
 # Projects (named directory-bound workspaces)
-GET    /v1/projects                       list registered projects
+GET    /v1/projects                       list registered projects, then the Git repositories of the chats (implicit: true)
 POST   /v1/projects                       create a project bound to a directory
 GET    /v1/projects/{id}                  project detail
-PATCH  /v1/projects/{id}                  update name and/or config (partial)
+PATCH  /v1/projects/{id}                  update name and/or config (partial); 409 for an implicit project
 DELETE /v1/projects/{id}                  delete a project (sessions become project-less)
 
-# GitHub repository projection (public repositories only; read-only, no PAT or Authorization header)
+# GitHub repository projection (read-only; private repositories only with [github] use_gh = true)
 GET    /v1/repo/github/{project_id}/pulls                         list pull requests (?state=open|closed|all&page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/pulls/{number}                pull request detail
 GET    /v1/repo/github/{project_id}/head-sha/{sha}/checks         checks for one admitted full 40-hex head SHA
 GET    /v1/repo/github/{project_id}/pulls/{number}/reviews        list pull reviews (?page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/commits                       list commits (?sha=main&page=1&per_page=10; max 25)
 
-These routes resolve only a registered project's workspace-root `origin` and
-accept only exact public GitHub remote forms. They never accept or forward a PAT,
-never send an `Authorization` header, and expose no aggregate or write route.
+These routes resolve only a project's workspace-root `origin` and accept only
+exact GitHub remote forms. They never accept or forward a PAT, never send an
+`Authorization` header, and expose no aggregate or write route. With
+`use_gh`, the GitHub CLI asks instead, with its own login; see
+[Projects](OPERATIONS.md#projects).
 
 # Filesystem and browser surface support
 GET    /v1/fs/dirs                        list home-sandboxed directories
@@ -1285,7 +1289,7 @@ POST   /v1/component/event                surface component interaction event
 POST   /v1/longhouse/demo                 scripted demo harness (fake events)
 POST   /v1/longhouse/convene              convene a real council; events on /v1/agent/events
 POST   /v1/council/convene                alias of /v1/longhouse/convene (same handler)
-POST   /v1/longhouse/prepare              read-only pre-turn prep: compact skill briefs (advisory, no gate bypass)
+POST   /v1/longhouse/prepare              compact briefs of the skills and workflows a prompt names (advisory, no gate bypass)
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)

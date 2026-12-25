@@ -17,7 +17,7 @@ use crate::{
     AppState,
 };
 
-pub(super) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
+pub(crate) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
 pub(super) type Reply = Result<Json<Value>, ApiError>;
 
 #[derive(Deserialize)]
@@ -185,7 +185,7 @@ pub(crate) async fn remove(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub(super) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
+pub(crate) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
     match body {
         Ok(Json(body)) => Ok(body.into_inner()),
         Err(_) => Err(ApiError::bad_request("invalid_request")),

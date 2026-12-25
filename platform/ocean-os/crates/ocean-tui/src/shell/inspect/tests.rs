@@ -12,6 +12,13 @@ fn panel(topic: Topic, answer: Answer) -> Panel {
     panel
 }
 
+fn rules(files: Vec<RulesFile>, untrusted_skills: Option<UntrustedSkills>) -> FolderRules {
+    FolderRules {
+        files,
+        untrusted_skills,
+    }
+}
+
 fn draw(panel: &mut Panel, width: u16, height: u16) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| panel.draw(frame)).unwrap();
@@ -303,7 +310,7 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ),
         file("/srv/private", 0, 0, Some("permission denied")),
     ];
-    let mut open = panel(Topic::Rules, Answer::Rules(files));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(files, None)));
     let rows = screen(&mut open, 100, 40);
     assert_eq!(
         rows[1..rows.len() - 1],
@@ -318,9 +325,35 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ]
     );
 
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     let shown = screen(&mut open, 100, 40).join("\n");
     assert!(shown.contains("No instruction files apply"), "{shown}");
+}
+
+#[test]
+fn rules_say_which_skills_wait_for_trust() {
+    let skills = UntrustedSkills {
+        root: "/home/ada/repo".into(),
+        count: 1,
+        sources: vec!["codex".into(), "opencode".into()],
+    };
+    let answer = Answer::Rules(rules(Vec::new(), Some(skills.clone())));
+    let mut open = panel(Topic::Rules, answer);
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " No instruction files apply to this folder.",
+            "",
+            " Trust this project's 1 skill? y",
+            " Then its instructions and commands for Codex and OpenCode count too.",
+        ]
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(open.trusted_by(&key(KeyCode::Enter)), None);
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), Some(skills));
+    assert_eq!(screen(&mut open, 100, 40)[1], " loading…");
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), None);
 }
 
 #[test]
@@ -494,7 +527,7 @@ fn a_failed_request_takes_the_place_of_the_loading_line() {
 
 #[test]
 fn it_closes_on_escape_and_on_a_click_beside_it() {
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     draw(&mut open, 100, 40);
     for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
         assert!(press(&mut open, code), "{code:?}");

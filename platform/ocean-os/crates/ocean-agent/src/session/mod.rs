@@ -14,7 +14,7 @@ mod search;
 mod undone;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
-pub(crate) use edits::EditRecord;
+pub(crate) use edits::{successful_calls, written_by, EditRecord};
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
@@ -1307,10 +1307,10 @@ fn strip_surface_switch_notice(text: &str) -> &str {
 /// the daemon prepended plus the user's words — but a product transcript must
 /// render the user's own words, not the injected preamble. Reuses the same
 /// marker-anchored primitives the session-label derivation uses
-/// ([`strip_surface_flag`], [`turn_notes::strip`], [`strip_browser_context_block`],
-/// [`strip_longhouse_block`], [`strip_folder_agent_block`],
+/// ([`strip_surface_flag`], [`turn_notes::strip`], [`strip_longhouse_block`],
+/// [`strip_browser_context_block`], [`strip_folder_agent_block`],
 /// [`strip_operator_guidance_block`]) so each marker has a single source of
-/// truth. The daemon STACKS layers (`[FLAG] {notes}{browser}\n\n{longhouse}\n\n
+/// truth. The daemon STACKS layers (`[FLAG] {notes}{longhouse}\n\n{browser}\n\n
 /// {folder-agent}\n\n{guidance}\n\n{prompt}`), so this peels in a loop: each pass
 /// removes at most one leading layer and repeats until the front no longer
 /// matches a known marker. The loop is order-tolerant — every optional layer may
@@ -1336,7 +1336,7 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(turn_notes::strip(
+            strip_browser_context_block(strip_longhouse_block(turn_notes::strip(
                 strip_surface_flag(strip_surface_switch_notice(cur)),
             ))),
         ));
@@ -2079,9 +2079,9 @@ mod history_search_tests {
 mod title_tests {
     use super::*;
 
-    /// The first byte-for-byte prefix of the daemon's real Longhouse advisory
-    /// block (see `render_longhouse_prep` in ocean-daemon). The strip fallback
-    /// anchors on this marker, so the test uses the real text.
+    /// The header of the advisory block as saved chats of earlier versions have
+    /// it. The strip fallback anchors on how it starts, like today's
+    /// (`ocean_skills::hints`).
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \
@@ -2489,8 +2489,8 @@ mod title_tests {
 mod body_strip_tests {
     use super::*;
 
-    /// The real daemon Longhouse advisory header (see `render_longhouse_prep`);
-    /// the body strip anchors on its `Longhouse consult (advisory` prefix.
+    /// The advisory header in saved chats of earlier versions; the body strip
+    /// anchors on its `Longhouse consult (advisory` prefix.
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \
