@@ -23,9 +23,22 @@ impl AgentRuntime {
         chat_route: Option<&str>,
     ) -> Result<RuntimeState, String> {
         // The overwhelmingly common path: only a readiness check.
-        let Some(primary_detail) = Self::preflight_error_for(&requested) else {
+        let readiness = requested.provider_config.readiness();
+        if readiness.ok {
             return Ok(requested);
-        };
+        }
+        Self::stand_in_for(requested, &readiness, env, control, chat_route)
+    }
+
+    /// [`Self::resolve_turn_state_with_failover`] for a route that is not ready.
+    pub(crate) fn stand_in_for(
+        requested: RuntimeState,
+        readiness: &ProviderReadiness,
+        env: &ProviderEnv,
+        control: &PromptControl,
+        chat_route: Option<&str>,
+    ) -> Result<RuntimeState, String> {
+        let primary_detail = Self::unready_detail(readiness);
         let primary = &requested.provider_config.selection;
         let tried = std::slice::from_ref(&requested.provider_config);
         if let Some(next) = next_route(env, tried, control, chat_route) {
@@ -38,6 +51,13 @@ impl AgentRuntime {
                 "provider degraded at selection; routing turn to ready fallback provider"
             );
             return Ok(next);
+        }
+        if let Some(ocean_providers::ProviderConfigError::NativeCliNoAnswer { .. }) =
+            &readiness.error
+        {
+            // Perhaps this machine is only busy, and nothing else can answer.
+            tracing::warn!(detail = %primary_detail, "no other route is ready; trying it all the same");
+            return Ok(requested);
         }
         if control.exact_model {
             return Err(primary_detail);

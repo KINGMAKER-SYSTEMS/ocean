@@ -1856,12 +1856,13 @@ async fn main() -> anyhow::Result<()> {
         );
         plugins
     };
-    let (plugins, (), (), ()) = tokio::join!(
+    let (plugins, (), ()) = tokio::join!(
         release,
         plugin_shutdown.finish_turn_hooks(),
-        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT),
-        ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    // Last, because the connections to tool servers go on until now.
+    ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
     Ok(())
 }
@@ -18645,10 +18646,11 @@ mod tests {
         let status = native["antigravity"]
             .as_str()
             .expect("Antigravity CLI status");
-        // A busy machine may get no answer in time, and a turn may try it then.
-        let can_be_tried = matches!(status, "signed in" | "no answer");
-        assert!(can_be_tried || matches!(status, "not signed in" | "CLI unavailable"));
-        assert_eq!(antigravity["ready"], can_be_tried);
+        assert!(matches!(
+            status,
+            "signed in" | "not signed in" | "no answer" | "CLI unavailable"
+        ));
+        assert_eq!(antigravity["ready"], status == "signed in");
         let Json(selected) = model_set(
             State(state.clone()),
             Json(ModelSetRequest {
@@ -18657,15 +18659,15 @@ mod tests {
         )
         .await;
         match status {
-            _ if can_be_tried => assert_eq!(
+            "signed in" => assert_eq!(
                 selected,
                 json!({"ok": true, "provider": "antigravity", "model": "auto"})
             ),
             _ => {
-                let message = if status == "not signed in" {
-                    "native antigravity CLI is not signed in"
-                } else {
-                    "native antigravity CLI executable is unavailable"
+                let message = match status {
+                    "not signed in" => "native antigravity CLI is not signed in",
+                    "no answer" => "native antigravity CLI did not say in time who is signed in",
+                    _ => "native antigravity CLI executable is unavailable",
                 };
                 assert_eq!(selected, json!({"ok": false, "error": message}));
                 assert_eq!(state.runtime.current_model(), (provider, model));

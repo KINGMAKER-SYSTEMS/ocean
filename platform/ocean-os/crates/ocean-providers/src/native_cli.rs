@@ -46,15 +46,20 @@ pub enum NativeCliStatus {
     /// Signed in, but the provider reports its usage balance is spent (HTTP 402).
     /// Top-up is required; re-signing in does not help.
     OutOfCredit,
-    /// The program did not say in time. A busy machine is one reason, so a turn may
-    /// try it.
+    /// The program did not say in time. A busy machine is one reason, so a turn
+    /// tries it if nothing else can answer.
     NoAnswer,
     Unavailable,
 }
 
 impl NativeCliStatus {
     pub fn is_ready(self) -> bool {
-        matches!(self, Self::Ready | Self::NoAnswer)
+        self == Self::Ready
+    }
+
+    /// Whether the program itself said so.
+    fn is_an_answer(self) -> bool {
+        !matches!(self, Self::NoAnswer | Self::Unavailable)
     }
 }
 
@@ -223,17 +228,13 @@ fn native_cli_status_within(
     if let Some((_, status)) = last.filter(|(probed_at, _)| probed_at.elapsed() < fresh_for) {
         return status;
     }
-    let status = match bounded_cli_output(&key.1, args, deadline) {
-        Ok(output) => read_status(provider, output),
+    let status = match (bounded_cli_output(&key.1, args, deadline), last) {
+        (Ok(output), _) => read_status(provider, output),
         // A missed deadline says that this machine is busy, not that the login
-        // is gone.
-        Err(silence) => last.map_or(
-            match silence {
-                Silence::CannotStart => NativeCliStatus::Unavailable,
-                Silence::TookTooLong => NativeCliStatus::NoAnswer,
-            },
-            |(_, status)| status,
-        ),
+        // is gone: what the program said before still holds.
+        (Err(_), Some((_, said))) if said.is_an_answer() => said,
+        (Err(Silence::CannotStart), _) => NativeCliStatus::Unavailable,
+        (Err(Silence::TookTooLong), _) => NativeCliStatus::NoAnswer,
     };
     status_cache()
         .lock()
@@ -550,7 +551,9 @@ mod tests {
             assert_eq!(
                 error.as_deref(),
                 match expected {
-                    NativeCliStatus::Ready | NativeCliStatus::NoAnswer => None,
+                    NativeCliStatus::Ready => None,
+                    NativeCliStatus::NoAnswer =>
+                        Some("native antigravity CLI did not say in time who is signed in"),
                     NativeCliStatus::Unauthenticated =>
                         Some("native antigravity CLI is not signed in"),
                     NativeCliStatus::Unavailable | NativeCliStatus::OutOfCredit =>
@@ -825,7 +828,7 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
-    fn a_program_that_is_slow_to_say_who_is_signed_in_can_be_tried() {
+    fn a_program_that_is_slow_to_say_who_is_signed_in_is_not_missing() {
         let _spawn = spawn_lock();
         let bin = tempfile::tempdir().unwrap();
         script(&bin.path().join("grok"), "sleep 30");
@@ -833,7 +836,13 @@ esac"#,
         let deadline = Duration::from_millis(50);
         let status = native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, deadline);
         assert_eq!(status, NativeCliStatus::NoAnswer);
-        assert!(status.is_ready());
+        assert!(!status.is_ready());
+
+        // That was no answer to go by.
+        fs::write(bin.path().join("grok"), "#!/no/such/shell").unwrap();
+        let status =
+            native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE);
+        assert_eq!(status, NativeCliStatus::Unavailable);
     }
 
     #[cfg(unix)]

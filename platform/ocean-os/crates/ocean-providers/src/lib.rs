@@ -1340,6 +1340,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit {
             provider: config.selection.provider.as_str().to_string(),
         })
+    } else if native_status == NativeCliStatus::NoAnswer {
+        Some(ProviderConfigError::NativeCliNoAnswer {
+            provider: config.selection.provider.as_str().to_string(),
+        })
     } else if native {
         Some(ProviderConfigError::NativeCliUnavailable {
             provider: config.selection.provider.as_str().to_string(),
@@ -1357,9 +1361,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit { .. }) => {
             UnreadyReason::QuotaExhausted.into()
         }
-        Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
-            UnreadyReason::CliUnavailable.into()
-        }
+        Some(
+            ProviderConfigError::NativeCliUnavailable { .. }
+            | ProviderConfigError::NativeCliNoAnswer { .. },
+        ) => UnreadyReason::CliUnavailable.into(),
         Some(ProviderConfigError::LoginHubUnavailable { .. }) => {
             UnreadyReason::LoginHubUnavailable.into()
         }
@@ -1424,6 +1429,10 @@ pub enum ProviderConfigError {
     NativeCliUnavailable {
         provider: String,
     },
+    /// Its program did not say in time who is signed in, so a turn may try it.
+    NativeCliNoAnswer {
+        provider: String,
+    },
     NativeCliUnauthenticated {
         provider: String,
     },
@@ -1461,6 +1470,12 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::NativeCliUnavailable { provider } => {
                 write!(f, "native {provider} CLI executable is unavailable")
+            }
+            Self::NativeCliNoAnswer { provider } => {
+                write!(
+                    f,
+                    "native {provider} CLI did not say in time who is signed in"
+                )
             }
             Self::NativeCliUnauthenticated { provider } => {
                 write!(f, "native {provider} CLI is not signed in")
