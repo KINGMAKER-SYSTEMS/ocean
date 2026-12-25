@@ -18,6 +18,9 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 - Written blocks (`claude-code`, `openai-codex`, `openai-chatgpt`) must stay consumable by `ocean-providers` credential resolution AND `ocean-agent::oauth_refresh` (`type:"oauth"`, `access`, `refresh`, `expires` in epoch ms; `accountId` for Codex; issued registration/account metadata for ChatGPT plan).
 - Persist the ChatGPT host identity under auth-file custody before exposing the first authorization URL, including cancelled/failed attempts. Logout retains only host/client/issuer/subject/email registration metadata. It first detaches local credential usability to fence in-flight refresh publication, then retains the detached refresh token only in the bounded in-memory revocation task. Discover the trusted OpenAI revocation endpoint, send the issued client id and refresh token without redirects, retry transport/5xx failures at most three times with backoff and three-second request timeouts, and report confirmed versus unconfirmed remote revocation. Never retain access, refresh, or ID tokens in the signed-out registration.
 - This crate performs fresh logins and sign-out. Token refresh lives in `ocean-agent::oauth_refresh` / `ocean-protocol::oauth` — never duplicate it here.
+- `CallbackServer`, `BindSpec`, `PastedCallback` and `pkce` are public for the
+  sign-in to tool servers in `ocean-mcp::login`, which keeps its own logins. A
+  pasted callback passes the same check of `state` as one from the browser.
 - Token endpoints honor the same env overrides as the refresh pass: `OCEAN_OAUTH_ANTHROPIC_TOKEN_URL`, `OCEAN_OAUTH_OPENAI_TOKEN_URL`, `OCEAN_OAUTH_CHATGPT_TOKEN_URL`.
 - Auth-file writers fresh-read/merge under `ocean-providers::lock_auth_file` and
   use its guard-bound unique create-new publisher, Unix0600 or protected

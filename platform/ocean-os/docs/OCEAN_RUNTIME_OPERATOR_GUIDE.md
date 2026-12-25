@@ -417,18 +417,39 @@ name = "tracker"                                  # ASCII letters, digits and "-
 url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
 headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 # env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# client_id = "1234.5678"                         # instead of `headers`, for a sign-in in the browser:
+# callback_port = 3118                            #   http://localhost:3118/callback is registered with the id
+# scopes = ["search:read"]                        #   ask for these rights, not for those the server suggests
 # timeout_secs = 1800                             # one call; default 600
 # tools = ["get_*"]                               # offer only these
 # deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
 # enabled = false
 ```
 
+Most entries need no editor. `ocean mcp` changes `ocean.toml` and keeps the rest of the file, and `/mcp` in the terminal takes the same words:
+
+```bash
+ocean mcp add tracker https://tools.example.com/mcp --header 'Authorization: Bearer ${TRACKER_TOKEN}'
+ocean mcp add notes --env NOTES_KEY -- npx -y notes-server
+ocean mcp list                # how each one is doing
+ocean mcp login tracker       # sign in with a browser
+ocean mcp logout tracker      # forget that login
+ocean mcp test tracker        # connect now and show the tools
+ocean mcp remove tracker      # take the entry and its login out
+ocean mcp import              # take over the servers of Claude Code
+```
+
+- `add` and `import` say which variables have no value in `tools.env` yet. `import` reads `~/.claude.json`, or the file you name: the servers for all folders and those of the folder you are in. It leaves out the values of `env` and `headers`. Arguments and addresses are copied as they are; it names the entries where one may hold a key, so look at those in `ocean.toml`. A header becomes a variable such as `TRACKER_AUTHORIZATION` that has to hold the whole value. What it cannot take over is listed with the reason.
+- If the browser runs on another machine, it ends at an address on `localhost` that shows nothing. Paste that address where `login` waits, or run `ocean mcp login NAME 'ADDRESS'`.
+- The commands need the daemon on the same machine for everything but the entries: they send it the owner's key, `<config_dir>/operator.key`. Without a daemon, `add`, `remove` and `import` still change the file. For a daemon on another machine they refuse, since it has a file of its own.
 - Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- A server without `headers` that wants a login is `needs_sign_in`, also if it lists its tools for everybody and refuses only a call. A sign-in in the browser gives Ocean a login for exactly this address, with the sign-in server that the tool server names. Most sign-in servers take up Ocean by themselves; `client_id` and `callback_port` are for the others. The logins are in `<config_dir>/mcp-logins.json`, readable only by the daemon's user. A login goes only to its own server, over HTTPS (HTTP only on this machine) and never along a redirect. Ocean renews it when it expires. If the sign-in server refuses that, the login is removed and the server needs a sign-in again; if it only fails, the login stays. An entry whose `url` changes needs its own.
 - An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run. `settings_problems` in `/health` and in the list of servers says what is wrong and in which line, and a refused server with a usable name is listed as `down`.
 - Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
 - A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
 - A changed `ocean.toml` counts from the next turn. A changed entry for the same server keeps its tools until the server lists them anew. While the file is not TOML, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
 - `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_problems":[{"section","line","reason","refuses_turns"}]}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`. A `reason` never holds a command or the path of an address.
+- The other routes need `X-Ocean-Operator`. `POST /v1/mcp/servers/{name}/login` answers `{"ok":true,"authorize_url","host"}`; show the host, since the tool server chose it. Ask `GET` on the same path until `state` is `succeeded` or `failed` (with a `message`); `succeeded` comes when the server was connected to with the login, or after 10 seconds; nobody agreeing within 5 minutes is a failure, and a new sign-in ends the one before. `PUT` takes `{"address"}` from a browser elsewhere. `POST /v1/mcp/servers/{name}/test` answers `{"ok":true,"server":{..}}` in the form of the list, `POST /v1/mcp/reload` the list itself. Errors are `{"ok":false,"error","message"}`: 404 `unknown_tool_server` or `no_sign_in`, 409 `sign_in_unavailable` or `sign_out_failed`, 400 `address_refused` or `invalid_request`.
 
 ### Session/config directory
 
@@ -1178,6 +1199,12 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
+POST   /v1/mcp/reload                     read ocean.toml, try the servers that are not ready, answer the list (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/test        have a tool server list its tools now (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/login       begin a sign-in in the browser (X-Ocean-Operator)
+GET    /v1/mcp/servers/{name}/login       how the last sign-in goes (X-Ocean-Operator)
+PUT    /v1/mcp/servers/{name}/login       hand over the address the browser ended at { address } (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/logout      forget the login of a tool server (X-Ocean-Operator)
 
 # Debug adapter snapshots
 POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required

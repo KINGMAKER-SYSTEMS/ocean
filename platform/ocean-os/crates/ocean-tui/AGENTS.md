@@ -352,6 +352,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   panel is dropped. A number that the provider did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
+  and shows its text in the same panel. A command goes on when the panel is
+  closed, and its last line is also a notice. Add a command there, not here.
 - `/handoff [what is next]` has the daemon write a handover of the open session.
   In a chat without a session it puts a first message into the composer that
   continues from the workspace's newest handover, and does not send it. Verify
