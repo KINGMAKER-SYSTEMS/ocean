@@ -60,7 +60,7 @@ fn settings(root: &Path, after: &str) -> String {
         .map(|event| {
             format!(
                 "[[hooks.{event}]]\ncommand = \"/bin/sh\"\n\
-                 args = ['-c', '{after}(cat; echo) >> \"$0\"', {log:?}]\n"
+                 args = ['-c', '{after}printf \"%s\\n\" \"$(cat)\" >> \"$0\"', {log:?}]\n"
             )
         })
         .concat()

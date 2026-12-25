@@ -77,6 +77,11 @@ impl AgentTool for Tool {
             _ => Concurrency::Exclusive,
         }
     }
+    fn permission_for(&self, args: &Value) -> Option<String> {
+        args["starts"]
+            .as_str()
+            .map(|what| format!("act start {what}"))
+    }
     fn explicit_permission_preview(&self, _: &Value) -> Result<Option<Value>, String> {
         Ok((self.name == "land").then(|| json!({"path": "a.rs"})))
     }
@@ -131,8 +136,11 @@ impl PermissionPolicy for Person {
     async fn check(&self, _: &str, _: &Value) -> PermissionDecision {
         panic!("nothing needs an ordinary approval")
     }
-    async fn check_explicit(&self, _: &str, action: &Value) -> PermissionDecision {
-        self.0.lock().unwrap().push(format!("asked {action}"));
+    async fn check_explicit(&self, tool: &str, action: &Value) -> PermissionDecision {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("asked {tool} {action}"));
         self.1.clone()
     }
 }
@@ -228,6 +236,8 @@ async fn a_person_is_asked_once_about_exactly_what_will_happen() {
             call("1", "act", json!({"ask": "sure?"})),
             // An allowance for one call says nothing about the next.
             call("2", "act", json!({"ask": "sure?", "hook": "mine"})),
+            // The person hears what a call does that its arguments do not say.
+            call("4", "act", json!({"ask": "sure?", "starts": "gopls"})),
             call("3", "land", json!({"ask": "sure?"})),
         ]
     };
@@ -240,11 +250,12 @@ async fn a_person_is_asked_once_about_exactly_what_will_happen() {
     assert_eq!(
         asked,
         [
-            "asked {\"ask\":\"sure?\",\"hook\":\"sure?\"}",
-            "asked {\"ask\":\"sure?\",\"hook\":\"mine\",\"hook_\":\"sure?\"}",
+            "asked act {\"ask\":\"sure?\",\"hook\":\"sure?\"}",
+            "asked act {\"ask\":\"sure?\",\"hook\":\"mine\",\"hook_\":\"sure?\"}",
+            "asked act start gopls {\"ask\":\"sure?\",\"hook\":\"sure?\",\"starts\":\"gopls\"}",
             // The tool shows more than its arguments, and so the hook sees it too.
             "before 3 {\"ask\":\"sure?\",\"path\":\"a.rs\"}",
-            "asked {\"hook\":\"sure?\",\"path\":\"a.rs\"}",
+            "asked land {\"hook\":\"sure?\",\"path\":\"a.rs\"}",
         ]
     );
     assert!(allowed.log.contains(&"run 3".to_owned()));

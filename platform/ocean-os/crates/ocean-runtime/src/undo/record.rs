@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
@@ -16,13 +15,21 @@ use uuid::Uuid;
 use super::folder::{name_in, Copy, Folder, Shared};
 use super::repository::Repository;
 use super::{lock, Change, LeftOut, Snapshot, UndoError, UndoStore, Why};
-use crate::types::{MutationSink, ToolSideEffect};
+use crate::private_files::resolve_lossy;
+use crate::round_listener::RoundListener;
 
 /// How long a tool waits for the copy before it.
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 
-/// Tools that report each file they write through [`MutationSink`], and the undo.
-const EDIT_TOOLS: [&str; 4] = ["write", "edit", "hashline_edit", UNDO];
+/// Tools that report each file they write, and the undo.
+const EDIT_TOOLS: [&str; 6] = [
+    "write",
+    "edit",
+    "hashline_edit",
+    "ast_edit_apply",
+    "lsp",
+    UNDO,
+];
 /// Stands for a tool in the record of an undo. No tool can have this name.
 pub(super) const UNDO: &str = "ocean undo";
 /// A longer first line of a prompt is cut.
@@ -252,15 +259,12 @@ impl Recorder {
     }
 }
 
-#[async_trait]
-impl MutationSink for Recorder {
-    fn record(&self, mutation: &ToolSideEffect) {
-        let ToolSideEffect::FileMutation { path, .. } = mutation else {
-            return;
-        };
-        let Ok(path) = path.canonicalize() else {
-            return;
-        };
+impl RoundListener for Recorder {
+    fn wrote(&self, path: &Path) {
+        // One that got another name is no longer there.
+        let path = path
+            .canonicalize()
+            .unwrap_or_else(|_| resolve_lossy(path, |_| {}));
         let own = self.folder.get().map(|folder| &folder.root);
         self.report(own.and_then(|root| name_in(root, &path)));
         // Calls that run in another project folder must not take the file for theirs.
@@ -278,10 +282,6 @@ impl MutationSink for Recorder {
                 drop(Entry::add(shared, edit));
             }
         }
-    }
-
-    async fn drain(&self) -> Option<String> {
-        None
     }
 }
 
@@ -454,7 +454,8 @@ impl Shared {
     }
 
     /// Returns the calls with these numbers, once it is known what the edit tools
-    /// among them wrote. Those take only a moment.
+    /// among them wrote. Those take only a moment, so a tool that can take long says of
+    /// each call whether it writes.
     async fn with_their_edits(&self, numbers: Vec<u64>) -> Vec<Running> {
         let asked = |call: &&Running| numbers.contains(&call.n);
         self.wait_for(|call| call.edits && asked(&call)).await;

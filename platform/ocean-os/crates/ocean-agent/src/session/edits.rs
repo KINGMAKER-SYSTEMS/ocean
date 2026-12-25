@@ -132,6 +132,7 @@ pub(crate) fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String
     };
     match call.tool_name.as_str() {
         "write" => vec![(argument("path"), signed('+', &argument("content")))],
+        "edit" if result.starts_with("nothing to change") => Vec::new(),
         "edit" => vec![(
             argument("path"),
             signed('-', &argument("old_string")) + &signed('+', &argument("new_string")),
@@ -159,13 +160,23 @@ pub(crate) fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String
             .map(|path| (path, " rewritten by ast_edit\n".to_string()))
             .into_iter()
             .collect(),
-        // A rename may touch files the call does not name.
-        "lsp" if result.starts_with("renamed ") => result
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.rsplit_once(": "))
-            .map(|(path, edits)| (path.to_string(), format!(" lsp rename, {edits}\n")))
-            .collect(),
+        // Its changes may touch files the call does not name.
+        "lsp" if result.starts_with("renamed ") || result.starts_with("applied ") => {
+            let lines = result.lines().skip(1);
+            let lines = lines.filter_map(|line| line.rsplit_once(": "));
+            let said = |what: &str| format!(" lsp {}, {what}\n", argument("action"));
+            let files = lines.flat_map(|(path, what)| match what.strip_prefix("moved from ") {
+                Some(old) => vec![
+                    (old.to_string(), said("moved away")),
+                    (path.to_string(), said(what)),
+                ],
+                None if what.ends_with(" edit(s) applied") => {
+                    vec![(path.to_string(), said(what))]
+                }
+                None => Vec::new(),
+            });
+            files.collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -241,7 +252,12 @@ mod tests {
             (
                 "edit",
                 json!({"path": "c.rs", "old_string": "a\nb", "new_string": "c"}),
-                "",
+                "edited c.rs: 1 replacement(s)",
+            ),
+            (
+                "edit",
+                json!({"path": "no.rs", "old_string": "x", "new_string": "x"}),
+                "nothing to change in no.rs: the new text is the same as the old one",
             ),
             ("ast_edit", json!({"path": "no.rs"}), "{}"),
             (
@@ -253,7 +269,17 @@ mod tests {
             (
                 "lsp",
                 json!({"action": "rename"}),
-                "renamed → new\n/w/f.rs: 2 edit(s) applied\n",
+                "renamed → new\n/w/f.rs: 2 edit(s) applied\nWarning: f.rs has: other names\n",
+            ),
+            (
+                "lsp",
+                json!({"action": "rename_file"}),
+                "renamed /w/g.rs → /w/h.rs\n/w/h.rs: moved from /w/g.rs\n/w/f.rs: 1 edit(s) applied",
+            ),
+            (
+                "lsp",
+                json!({"action": "apply"}),
+                "applied 2. Fix it\n/w/f.rs: 1 edit(s) applied",
             ),
             (
                 "lsp",
@@ -274,6 +300,10 @@ mod tests {
             ("c.rs", "-a\n-b\n+c\n"),
             ("d.rs", " rewritten by ast_edit\n"),
             ("/w/f.rs", " lsp rename, 2 edit(s) applied\n"),
+            ("/w/g.rs", " lsp rename_file, moved away\n"),
+            ("/w/h.rs", " lsp rename_file, moved from /w/g.rs\n"),
+            ("/w/f.rs", " lsp rename_file, 1 edit(s) applied\n"),
+            ("/w/f.rs", " lsp apply, 1 edit(s) applied\n"),
         ];
         assert_eq!(
             edits_in(&rows),

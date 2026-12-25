@@ -1,5 +1,6 @@
 //! What round listeners say joins the runtime note of the round.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,8 +10,10 @@ use ocean_protocol::{
     Message, Model, Provider, StopReason, StreamOptions, Usage,
 };
 use ocean_runtime::round_listener::RoundListener;
-use ocean_runtime::{run_agent, AgentConfig, AgentTool, AgentToolResult};
+use ocean_runtime::types::ToolExecutionResult;
+use ocean_runtime::{run_agent, AgentConfig, AgentError, AgentTool, AgentToolResult, ToolProgress};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 struct Echo;
 
@@ -162,4 +165,83 @@ async fn a_listener_sees_what_the_model_sees() {
         _ => unreachable!(),
     };
     assert_eq!(note.map(content), Some(content(&expected)));
+}
+
+/// Writes `1.rs` and fails, then writes `2.rs` and never ends.
+struct Writer;
+
+#[async_trait]
+impl AgentTool for Writer {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "fixture"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+        unreachable!("the loop calls `execute_reporting`")
+    }
+    async fn execute_reporting(
+        &self,
+        _: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        progress.wrote(Path::new(&format!("{}.rs", args["round"])));
+        if args["round"] == 1 {
+            return Err("no room for the next file".into());
+        }
+        std::future::pending().await
+    }
+}
+
+/// Stops the turn when it hears of `2.rs`.
+#[derive(Default)]
+struct Written {
+    files: Mutex<Vec<PathBuf>>,
+    stop: CancellationToken,
+}
+
+#[async_trait]
+impl RoundListener for Written {
+    fn wrote(&self, path: &Path) {
+        self.files.lock().unwrap().push(path.to_owned());
+        if path == Path::new("2.rs") {
+            self.stop.cancel();
+        }
+    }
+    async fn note(&self, _: &[Message]) -> Option<String> {
+        Some(format!("written: {:?}", self.files.lock().unwrap()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listeners_hear_of_a_file_when_it_is_written_whatever_becomes_of_the_call() {
+    let provider = Arc::<Script>::default();
+    let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "system")
+        .with_tools(vec![Arc::new(Writer)])
+        .with_max_turns(4)
+        .with_provider(provider.clone());
+    let listeners = [Arc::<Written>::default(), Arc::<Written>::default()];
+    config.stream_options.cancel = Some(listeners[0].stop.clone());
+    config
+        .listeners
+        .extend(listeners.iter().map(|listener| listener.clone() as _));
+    let run = run_agent(&config, Message::user_text("go"), None).await;
+    assert!(matches!(run, Err(AgentError::Cancelled)));
+    for listener in &listeners {
+        let files = listener.files.lock().unwrap();
+        assert_eq!(*files, [Path::new("1.rs"), Path::new("2.rs")]);
+    }
+    let requests = provider.0.lock().unwrap();
+    let Some(Message::User { content, .. }) = requests[1].messages.last() else {
+        panic!("a note was expected");
+    };
+    assert_eq!(
+        content[0].as_text(),
+        Some("[Ocean runtime: written: [\"1.rs\"]\nwritten: [\"1.rs\"]]")
+    );
 }

@@ -68,9 +68,11 @@ const RANGE_ENCODING: &str = "base64";
 
 pub struct ReadTool {
     cwd: Option<PathBuf>,
-    /// When set (hashline harness profile), `read` emits a `[path#HASH]` tag and
-    /// records a snapshot. `None` → the classic plain read, unchanged.
+    /// Where a complete read records what the file holds, for `hashline_edit` and
+    /// for `write`, which does not replace a file that changed since.
     snapshots: Option<SharedSnapshots>,
+    /// Hashline harness profile: `read` emits a `[path#HASH]` tag.
+    is_tagged: bool,
     /// Typed resource resolvers (RS01). When set, a `path` of the form
     /// `scheme://…` is classified here before any I/O: a declared resource
     /// type resolves through its registered resolver, an unknown scheme or a
@@ -96,6 +98,7 @@ impl ReadTool {
         Self {
             cwd: None,
             snapshots: None,
+            is_tagged: false,
             resources: None,
             artifacts: None,
             max_bytes: MAX_READ_BYTES,
@@ -106,6 +109,7 @@ impl ReadTool {
         Self {
             cwd: Some(cwd),
             snapshots: None,
+            is_tagged: false,
             resources: None,
             artifacts: None,
             max_bytes: MAX_READ_BYTES,
@@ -118,10 +122,17 @@ impl ReadTool {
         Self {
             cwd: Some(cwd),
             snapshots: Some(snapshots),
+            is_tagged: true,
             resources: None,
             artifacts: None,
             max_bytes: MAX_READ_BYTES,
         }
+    }
+
+    /// Records snapshots, but leaves the tag out.
+    pub(crate) fn without_tag(mut self) -> Self {
+        self.is_tagged = false;
+        self
     }
 
     /// Bind the session artifact store so `read artifact://<id>` resolves spilled
@@ -421,13 +432,19 @@ impl AgentTool for ReadTool {
         // become a snapshot: its hash and provenance then describe the exact
         // source version and actual displayed lines. The text of a document is not
         // what its file holds, so nothing can be edited by it.
-        if read.unchanged && document.is_none() {
-            if let (Some(store), Some(capture)) = (&self.snapshots, read.capture.as_deref()) {
-                if let (Ok(text), Ok(mut store)) = (std::str::from_utf8(capture), store.lock()) {
+        let snapshots = self.snapshots.as_ref().filter(|_| read.unchanged);
+        if let Some(mut store) = snapshots.and_then(|store| store.lock().ok()) {
+            let capture = read.capture.as_deref().filter(|_| document.is_none());
+            match capture.and_then(|capture| std::str::from_utf8(capture).ok()) {
+                Some(text) => {
                     let seen = (end > start).then_some((start + 1, end));
                     let hash = store.record(&display_path, text, seen);
-                    buf.push_str(&format!("[{display_path}#{hash}]\n"));
+                    if self.is_tagged {
+                        buf.push_str(&format!("[{display_path}#{hash}]\n"));
+                    }
                 }
+                // The file is no longer what an earlier snapshot says.
+                None => store.invalidate(&display_path),
             }
         }
         for (i, line) in read.lines.iter().enumerate() {

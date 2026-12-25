@@ -1,6 +1,4 @@
 use std::any::Any;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,87 +9,6 @@ use crate::artifacts::SharedArtifacts;
 use crate::progress::ToolProgress;
 use crate::round_listener::RoundListener;
 use crate::tool_files::ToolFile;
-
-/// Process-wide monotonic id for committed file mutations. Every
-/// [`ToolSideEffect::FileMutation`] carries the value it minted, so a consumer
-/// can tell whether a result it computed for a path still describes the newest
-/// write to that path.
-static NEXT_MUTATION_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Mint the next mutation id. Public so a test can build a fence explicitly.
-pub fn next_mutation_id() -> u64 {
-    NEXT_MUTATION_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The committed-write side effect of a built-in code tool (IDE01).
-///
-/// Tools call this only after `fs::write` succeeded; the returned effect goes
-/// into [`AgentToolResult::side_effects`] and the agent loop hands it to the
-/// turn's [`MutationSink`], if one was attached.
-pub fn file_mutated(path: &Path) -> ToolSideEffect {
-    ToolSideEffect::FileMutation {
-        path: path.to_path_buf(),
-        mutation_id: next_mutation_id(),
-    }
-}
-
-/// A per-turn consumer of committed code-tool mutations.
-///
-/// The agent loop calls `record` for every [`ToolSideEffect::FileMutation`] a
-/// tool produced, in tool completion order, and `drain` once after the batch's
-/// results are in the transcript — the "next yield" point where deferred work
-/// may run. Nothing in the runtime inspects the paths; the consumer (deferred
-/// LSP diagnostics) owns that. `drain` runs on the loop's critical path, so an
-/// implementation must bound its own waits; the loop races it against
-/// cancellation and checkpoints the finished batch before it starts.
-///
-/// One exception to "only the loop forwards": a tool whose failure path can
-/// only return a plain error string (`hashline_edit`, when a later write of a
-/// multi-file patch fails) records the writes it already committed itself
-/// before returning the error, so they are never dropped with the error.
-#[async_trait]
-pub trait MutationSink: Send + Sync {
-    /// One committed write. Called once per successful `write`/`edit`/
-    /// `hashline_edit` target.
-    fn record(&self, mutation: &ToolSideEffect);
-    /// The batch is complete; return any deferred note for the model. The text
-    /// becomes a user-role message placed after the batch's tool results, so it
-    /// is delivered to the provider on the next round. `None` adds nothing.
-    async fn drain(&self) -> Option<String>;
-}
-
-/// An [`Arc<dyn MutationSink>`] shared between a turn's config and its tools.
-pub type SharedMutationSink = Arc<dyn MutationSink>;
-
-/// Build the side effect for a committed write when a sink is bound, so the
-/// path and its fence id always come from one place. `None` without a sink:
-/// an unbound run must not mint ids or carry effects it will never consume.
-pub fn mutation_effect(sink: Option<&SharedMutationSink>, path: &Path) -> Option<ToolSideEffect> {
-    sink.map(|_| file_mutated(path))
-}
-
-/// Pass each committed mutation in `effects` to `sink`. No-op without a sink.
-pub fn forward_mutations(sink: Option<&SharedMutationSink>, effects: &[ToolSideEffect]) {
-    let Some(sink) = sink else {
-        return;
-    };
-    for effect in effects {
-        if let mutation @ ToolSideEffect::FileMutation { .. } = effect {
-            sink.record(mutation);
-        }
-    }
-}
-
-/// A no-op sink for runs that have no deferred diagnostics consumer.
-pub struct NoopMutationSink;
-
-#[async_trait]
-impl MutationSink for NoopMutationSink {
-    fn record(&self, _mutation: &ToolSideEffect) {}
-    async fn drain(&self) -> Option<String> {
-        None
-    }
-}
 
 /// Side-effect events a tool may emit during execution. The agent loop forwards
 /// these onto the event bus after the tool returns. This avoids threading a
@@ -125,17 +42,6 @@ pub enum ToolSideEffect {
     SurfacePatch {
         canvas_id: String,
         patches: Vec<ocean_agent_sdk::surface::SurfacePatch>,
-    },
-    /// A built-in code tool committed a file write (IDE01). Emitted only after
-    /// the bytes reached the filesystem — a failed, refused or permission-denied
-    /// edit never produces one. The loop hands each to the run's
-    /// [`MutationSink`](crate::types::MutationSink) when the turn attached one;
-    /// it is never placed on the live event bus. `mutation_id` is unique for
-    /// the process, so a consumer can fence stale work by comparing it with
-    /// the latest id it has seen for the path.
-    FileMutation {
-        path: PathBuf,
-        mutation_id: u64,
     },
     /// A validated `slack_canvas` operation the agent emitted (OCEAN-214 ph2).
     /// The agent loop forwards this onto the event bus; the Slack canvas bridge
@@ -330,8 +236,10 @@ pub enum PermissionDecision {
 /// consult a static allow-list.
 #[async_trait]
 pub trait PermissionPolicy: Send + Sync {
-    /// Decide whether this call should enter the approval path. The runtime
-    /// supplies the tool's conservative `requires_permission` classification;
+    /// Decide whether this call should enter the approval path. `tool_name` is what the
+    /// tool's [`permission_for`](AgentTool::permission_for) says, here and in `check`, and
+    /// the name of the tool for a call that needs no permission. The runtime
+    /// supplies the tool's conservative classification;
     /// interactive policies may broaden it (manual/always-ask) or narrow it
     /// only under an explicit operator bypass. Keeping this on the policy makes
     /// approval mode daemon-owned instead of a client-side event race.
@@ -346,8 +254,9 @@ pub trait PermissionPolicy: Send + Sync {
 
     async fn check(&self, tool_name: &str, args: &Value) -> PermissionDecision;
 
-    /// Ask the operator for this exact action. Static or bypass policies must
-    /// fail closed unless they implement a real explicit decision path.
+    /// Ask the operator for this exact action, with `tool_name` as in `check`. Static or
+    /// bypass policies must fail closed unless they implement a real explicit decision
+    /// path.
     async fn check_explicit(&self, _tool_name: &str, _preview: &Value) -> PermissionDecision {
         PermissionDecision::Deny {
             reason: "this action requires explicit operator approval".into(),
@@ -396,6 +305,13 @@ pub trait AgentTool: Send + Sync + Any {
     fn requires_permission(&self) -> bool {
         false
     }
+    /// What this call needs permission for, in the words that a person is asked with,
+    /// or `None` if it needs none. A yes for the rest of the run covers the later calls
+    /// that answer the same, so a tool whose calls can do different things says here
+    /// which one it is.
+    fn permission_for(&self, _args: &Value) -> Option<String> {
+        self.requires_permission().then(|| self.name().to_owned())
+    }
     /// Supply a one-use, tool-owned preview for explicit approval. It replaces
     /// model arguments in the permission prompt only.
     fn explicit_permission_preview(&self, _args: &Value) -> Result<Option<Value>, String> {
@@ -420,6 +336,10 @@ pub trait AgentTool: Send + Sync + Any {
     fn writes_files(&self) -> bool {
         self.concurrency() == Concurrency::Exclusive
     }
+    /// The same for one call, for a tool whose arguments decide it.
+    fn writes_files_for(&self, _args: &Value) -> bool {
+        self.writes_files()
+    }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         default_tool_timeout()
@@ -441,8 +361,9 @@ pub trait AgentTool: Send + Sync + Any {
     }
 
     /// The agent loop's single execution entry point. A tool that takes a while and
-    /// prints something overrides this to report it to `progress` as well. Reports
-    /// are only shown while the call runs; the result must have everything.
+    /// prints something overrides this to report it to `progress` as well. That is
+    /// only shown while the call runs; the result must have everything. A tool that
+    /// knows which files it writes names each one there too, right after it is written.
     async fn execute_reporting(
         &self,
         tool_call_id: &str,
@@ -621,24 +542,15 @@ pub struct AgentConfig {
     /// round instead of ending while anything is waiting. `None` (the default,
     /// and every non-interactive run) means the run cannot be steered.
     pub steering: Option<Arc<SteeringInbox>>,
-    /// Per-turn consumer of committed code-tool writes (IDE01). When attached,
-    /// every [`ToolSideEffect::FileMutation`] a tool produced is handed to it
-    /// and, once the batch's results are in the transcript, its deferred note
-    /// (if any) is appended as a user message after them, so the model reads it
-    /// on the next round. `None` (the default) changes nothing: the tools emit
-    /// no mutation effect and the loop adds no message.
-    pub mutation_sink: Option<SharedMutationSink>,
-    /// Asked after each round for what the model should know about the files it
-    /// used. What they say joins the round's runtime note.
+    /// Told which files the tools write, and asked after each round for what the
+    /// model should know. What they say joins the round's runtime note.
     pub listeners: Vec<Arc<dyn RoundListener>>,
     /// The commands of this session that outlive their calls. The loop hands their
     /// results to the model between two rounds.
     pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
     /// Records what each tool that may write files, and each launch of an outside
-    /// program, changes in the project. The edit tools name their files
-    /// only when it is also their [`SessionContext::mutation_sink`].
-    ///
-    /// [`SessionContext::mutation_sink`]: crate::SessionContext::mutation_sink
+    /// program, changes in the project. It hears of written files like one of the
+    /// `listeners`.
     pub undo: Option<Arc<crate::undo::Recorder>>,
     /// Keeps what a tool result loses when it is cut to fit the transcript, and
     /// the files a tool returned beside it. Set it only when the run's `read`
@@ -673,7 +585,6 @@ impl AgentConfig {
             session_id: None,
             provider: None,
             steering: None,
-            mutation_sink: None,
             listeners: Vec::new(),
             jobs: None,
             undo: None,
@@ -686,13 +597,6 @@ impl AgentConfig {
     /// [`AgentConfig::steering`]).
     pub fn with_steering(mut self, inbox: Arc<SteeringInbox>) -> Self {
         self.steering = Some(inbox);
-        self
-    }
-
-    /// Attach the deferred consumer of committed code-tool writes (IDE01). See
-    /// [`AgentConfig::mutation_sink`].
-    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
-        self.mutation_sink = Some(sink);
         self
     }
 
@@ -1207,63 +1111,6 @@ mod tests {
             c.turn_timeout_secs(),
             AgentConfig::DEFAULT_TURN_TIMEOUT_SECS
         );
-    }
-
-    /// The counter is process-wide and shared with other tests, so every check
-    /// below is relative (ordering, distinctness, equality) — never an absolute
-    /// id value.
-    #[test]
-    fn next_mutation_id_strictly_increases() {
-        let first = next_mutation_id();
-        let second = next_mutation_id();
-        assert!(
-            second > first,
-            "second mint {second} must exceed first {first}"
-        );
-    }
-
-    #[test]
-    fn file_mutation_effect_copies_path_and_mints_distinct_ids() {
-        let path = Path::new("/tmp/ocean/file_mutated_probe.rs");
-        let ToolSideEffect::FileMutation {
-            path: first_path,
-            mutation_id: first_id,
-        } = file_mutated(path)
-        else {
-            panic!("file_mutated must return a FileMutation");
-        };
-        let ToolSideEffect::FileMutation {
-            path: second_path,
-            mutation_id: second_id,
-        } = file_mutated(path)
-        else {
-            panic!("file_mutated must return a FileMutation");
-        };
-        assert_eq!(first_path, path, "effect must carry the given path");
-        assert_eq!(second_path, path, "each call copies the path again");
-        assert_ne!(first_id, second_id, "two calls must mint distinct ids");
-    }
-
-    #[test]
-    fn mutation_ids_minted_across_threads_are_all_distinct() {
-        const THREADS: usize = 4;
-        const PER_THREAD: usize = 64;
-        let mut handles = Vec::with_capacity(THREADS);
-        for _ in 0..THREADS {
-            handles.push(std::thread::spawn(|| {
-                (0..PER_THREAD)
-                    .map(|_| next_mutation_id())
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut ids = Vec::with_capacity(THREADS * PER_THREAD);
-        for handle in handles {
-            ids.extend(handle.join().expect("minting thread must not panic"));
-        }
-        let total = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), total, "concurrent mints must never share an id");
     }
 
     /// `plain` is the only constructor an external [`AgentTool`] can reach, so

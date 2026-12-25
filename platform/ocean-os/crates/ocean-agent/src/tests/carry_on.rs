@@ -857,7 +857,7 @@ async fn a_turn_that_waited_tells_its_hooks_nothing_twice() {
     let file = turn.home.path().join("told");
     let settings = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"].map(|event| {
         format!(
-            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
+            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', 'printf \"%s\\n\" \"$(cat)\" >> {}']\n",
             file.display()
         )
     });
@@ -917,7 +917,7 @@ async fn a_turn_that_moves_tells_its_hooks_nothing_twice() {
     ]
     .map(|event| {
         format!(
-            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
+            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', 'printf \"%s\\n\" \"$(cat)\" >> {}']\n",
             told.display()
         )
     });

@@ -14,11 +14,12 @@ use super::*;
 use crate::artifacts::new_shared;
 use crate::capability::SpillingTool;
 use crate::tools::component::{ComponentWaitTool, COMPONENT_WAIT_REGISTRY};
+use crate::tools::save::{save_all_and_move, Move};
 use crate::tools::{
     bash::BashTool, default_tools, edit::EditTool, read::ReadTool, write::WriteTool,
 };
-use crate::types::{file_mutated, AgentConfig, AgentTool, AgentToolResult};
-use crate::{run_agent, AgentError};
+use crate::types::{AgentConfig, AgentTool, AgentToolResult, ToolExecutionResult};
+use crate::{run_agent, AgentError, ToolProgress};
 
 /// Gives one reply per round. A reply without a tool call ends the turn.
 struct Script(Mutex<VecDeque<Vec<Content>>>);
@@ -89,14 +90,13 @@ impl World {
     /// A turn in the project, in which the model gives these replies.
     fn config(&self, undo: Option<Arc<Recorder>>, replies: Vec<Vec<Content>>) -> AgentConfig {
         let cwd = || self.project.clone();
-        let sink = || undo.clone().map(|undo| undo as SharedMutationSink);
         let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "")
             .with_provider(Arc::new(Script(Mutex::new(replies.into()))))
             .with_tools(vec![
                 Arc::new(BashTool::for_cwd(cwd())),
                 Arc::new(ReadTool::for_cwd(cwd())),
-                Arc::new(WriteTool::for_cwd(cwd()).with_opt_mutation_sink(sink())),
-                Arc::new(EditTool::for_cwd(cwd()).with_opt_mutation_sink(sink())),
+                Arc::new(WriteTool::for_cwd(cwd())),
+                Arc::new(EditTool::for_cwd(cwd())),
             ]);
         config.undo = undo;
         config
@@ -271,12 +271,15 @@ async fn what_changes_while_a_tool_only_waits_is_not_the_turns() {
 }
 
 /// Names the file that it writes, while a person writes another one.
-struct WatchedWrite(PathBuf);
+struct WatchedWrite {
+    tool: &'static str,
+    project: PathBuf,
+}
 
 #[async_trait]
 impl AgentTool for WatchedWrite {
     fn name(&self) -> &str {
-        "write"
+        self.tool
     }
 
     fn description(&self) -> &str {
@@ -288,32 +291,158 @@ impl AgentTool for WatchedWrite {
     }
 
     async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
-        let named = self.0.join("named.txt");
-        std::fs::write(&named, "by the tool").unwrap();
-        std::fs::write(self.0.join("other.txt"), "by hand").unwrap();
-        Ok(AgentToolResult {
-            side_effects: vec![file_mutated(&named)],
-            ..AgentToolResult::text("ok")
-        })
+        unreachable!("the loop calls `execute_reporting`")
+    }
+
+    async fn execute_reporting(
+        &self,
+        _: &str,
+        _: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        let named = self.project.join("named.txt");
+        std::fs::write(&named, self.tool).unwrap();
+        progress.wrote(&named);
+        std::fs::write(self.project.join("other.txt"), "by hand").unwrap();
+        Err("the next file could not be written".into())
     }
 }
 
 #[tokio::test]
-async fn the_loop_passes_on_which_files_an_edit_tool_wrote() {
-    let world = World::new(&[]);
+async fn the_loop_passes_on_which_files_an_edit_tool_wrote_even_if_it_then_fails() {
+    for tool in ["write", "edit", "hashline_edit", "ast_edit_apply", "lsp"] {
+        let world = World::new(&[]);
+        let chat = Uuid::new_v4();
+        let replies = vec![
+            vec![call("1", tool, json!({}))],
+            vec![Content::text("done")],
+        ];
+        let project = world.project.clone();
+        let config = world
+            .config(Some(world.turn(chat)), replies)
+            .with_tools(vec![Arc::new(WatchedWrite { tool, project })]);
+        run_agent(&config, Message::user_text("go"), None)
+            .await
+            .unwrap();
+        let expected = recorded(&[("1", tool, &["named.txt"])]);
+        assert_eq!(world.recorded(chat).await, expected);
+    }
+}
+
+/// Gives `a.txt` the name `sub/b.txt` as the language server's tool does.
+struct Mover(PathBuf);
+
+#[async_trait]
+impl AgentTool for Mover {
+    fn name(&self) -> &str {
+        "lsp"
+    }
+
+    fn description(&self) -> &str {
+        ""
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+        unreachable!("the loop calls `execute_reporting`")
+    }
+
+    async fn execute_reporting(
+        &self,
+        _: &str,
+        _: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        let [from, to] = ["a.txt", "sub/b.txt"].map(|name| self.0.join(name));
+        let moved = Move::new(&from, &to).await?;
+        save_all_and_move(Vec::new(), Some(moved), &progress).await?;
+        Ok(ToolExecutionResult::plain(AgentToolResult::text("moved")))
+    }
+}
+
+/// Without its old name in the record, taking the turn back would lose the file.
+#[tokio::test]
+async fn a_file_that_got_another_name_gets_the_old_one_back() {
+    let world = World::new(&[("a.txt", "one\n")]);
     let chat = Uuid::new_v4();
     let replies = vec![
-        vec![call("1", "write", json!({}))],
+        vec![call("1", "lsp", json!({}))],
         vec![Content::text("done")],
     ];
     let config = world
         .config(Some(world.turn(chat)), replies)
-        .with_tools(vec![Arc::new(WatchedWrite(world.project.clone()))]);
+        .with_tools(vec![Arc::new(Mover(world.project.clone()))]);
     run_agent(&config, Message::user_text("go"), None)
         .await
         .unwrap();
-    let expected = recorded(&[("1", "write", &["named.txt"])]);
+    let expected = recorded(&[("1", "lsp", &["a.txt", "sub/b.txt"])]);
     assert_eq!(world.recorded(chat).await, expected);
+    assert!(!world.project.join("a.txt").exists());
+
+    let calls = world.store.calls(chat).await.unwrap();
+    world.undo(&calls.iter().collect::<Vec<_>>()).await;
+    let text = std::fs::read_to_string(world.project.join("a.txt")).unwrap();
+    assert_eq!(text, "one\n");
+    assert!(!world.project.join("sub/b.txt").exists());
+}
+
+/// Asks a language server until it is dropped. Only a call that applies would write.
+struct Question(tokio::sync::Notify);
+
+#[async_trait]
+impl AgentTool for Question {
+    fn name(&self) -> &str {
+        "lsp"
+    }
+
+    fn description(&self) -> &str {
+        ""
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn writes_files_for(&self, args: &Value) -> bool {
+        args["apply"] == true
+    }
+
+    async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Otherwise the call of another chat could not end before the server has answered.
+#[tokio::test]
+async fn a_question_that_takes_long_holds_up_no_other_chat() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let (asking, chat) = (Uuid::new_v4(), Uuid::new_v4());
+    let question = Arc::new(Question(Default::default()));
+    let replies = vec![vec![call("1", "lsp", json!({"action": "hover"}))]];
+    let config = world
+        .config(Some(world.turn(asking)), replies)
+        .with_tools(vec![Arc::new(SpillingTool::new(
+            question.clone(),
+            new_shared(),
+        ))]);
+    let run = run_agent(&config, Message::user_text("go"), None);
+    let work = async {
+        question.0.notified().await;
+        let command = || world.write("a.txt", "two\n");
+        world.call(chat, "bash", command).await.unwrap()
+    };
+    let work = tokio::time::timeout(Duration::from_secs(20), work);
+    let done = tokio::select! {
+        _ = run => unreachable!("the question has no answer"),
+        done = work => done.expect("the command has ended"),
+    };
+    assert_eq!(changed(&done).await, ["a.txt"]);
+    assert_eq!(done.record.shared, BTreeMap::new());
+    assert_eq!(world.recorded(asking).await, []);
 }
 
 #[tokio::test]

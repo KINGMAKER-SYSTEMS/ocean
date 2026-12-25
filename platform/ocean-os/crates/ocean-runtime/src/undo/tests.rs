@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 use super::*;
-use crate::types::{mutation_effect, MutationSink, SharedMutationSink};
+use crate::round_listener::RoundListener;
 
 mod in_the_loop;
 mod taking_back;
@@ -115,9 +115,7 @@ impl World {
     /// Writes a file and reports it, as an edit tool does.
     fn edit(&self, recorder: &Arc<Recorder>, path: &str, text: &str) {
         self.write(path, text);
-        let sink: SharedMutationSink = recorder.clone();
-        let edit = mutation_effect(Some(&sink), &self.project.join(path));
-        recorder.record(&edit.unwrap());
+        recorder.wrote(&self.project.join(path));
     }
 
     /// The only repository in the store.
@@ -1132,6 +1130,38 @@ async fn a_call_that_a_stopped_process_left_open_is_unsure() {
     let call = next.calls(chat).await.unwrap().remove(0);
     assert_eq!(call.record.unsure, None);
     assert_eq!(changed(&call).await, ["a.txt"]);
+}
+
+/// A save puts a file beside its target. A copy that is made meanwhile, or after a
+/// crash, neither has it nor names it, and it goes once no save can still need it.
+#[tokio::test]
+async fn an_unfinished_save_is_no_change_and_does_not_stay() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    let beside = |minutes: u64| {
+        let made = now() / 1000 - minutes * 60;
+        let name = format!("src/.ocean-save-{made}-{minutes}");
+        world.write(&name, "part");
+        world.project.join(name)
+    };
+    let call = world.turn(chat).before("bash", "1").await.unwrap();
+    let (young, old) = (beside(1), beside(11));
+    world.write("a.txt", "two\n");
+    drop(call);
+    world.store.settle().await;
+    let call = world.store.calls(chat).await.unwrap().remove(0);
+    assert_eq!(changed(&call).await, ["a.txt"]);
+    assert_eq!(call.record.left_out, LeftOut::new());
+    assert!(young.exists() && !old.exists());
+
+    // After a crash the file is too young at first, and nobody works here again.
+    std::mem::forget(world.turn(chat).before("write", "2").await.unwrap());
+    let next = open(&world.home);
+    next.recover().await.unwrap();
+    assert!(young.exists());
+    let old = beside(11);
+    next.recover().await.unwrap();
+    assert!(young.exists() && !old.exists());
 }
 
 #[tokio::test]
