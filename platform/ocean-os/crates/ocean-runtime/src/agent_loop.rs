@@ -2035,8 +2035,10 @@ pub async fn run_agent_with_history(
 
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
-        // Time spent running tools; a slow round is waiting, not looping.
+        // Time spent running tools; a slow round is waiting, not looping. A slow hook
+        // says nothing about that.
         let tools_started = tokio::time::Instant::now();
+        let mut hooks_took = Duration::ZERO;
         let mut any_terminate = false;
         let mut context_change = None;
         let mut i = 0usize;
@@ -2116,7 +2118,9 @@ pub async fn run_agent_with_history(
                     emit_outcome_events(&events, &sid, id, name, &outcome);
                     record_mutations(config, &outcome);
                     let call = HookedCall { id, name, args };
+                    let hooks_started = tokio::time::Instant::now();
                     hear_hooks(config, call, hooked, &mut outcome, Duration::ZERO).await;
+                    hooks_took += hooks_started.elapsed();
                     finalize_outcome(
                         &mut messages,
                         &mut provider_overrides,
@@ -2286,7 +2290,9 @@ pub async fn run_agent_with_history(
                 let call = HookedCall { id, name, args };
                 Some(hear_hooks(config, call, hooked, outcome.as_mut()?, *took))
             });
+            let hooks_started = tokio::time::Instant::now();
             futures::future::join_all(hooks).await;
+            hooks_took += hooks_started.elapsed();
             drop(finished);
 
             if segment_cancelled {
@@ -2408,7 +2414,8 @@ pub async fn run_agent_with_history(
             context_history.record_rewind(rewind.clone());
         }
         round_message_end = messages.len();
-        let waited = tools_started.elapsed() >= crate::repeat_guard::WAITING_ROUND;
+        let tools_took = tools_started.elapsed().saturating_sub(hooks_took);
+        let waited = tools_took >= crate::repeat_guard::WAITING_ROUND;
         if !forced_synthesis
             && repeat_guard.observe(&messages[..round_message_end], waited)
                 >= crate::repeat_guard::SYNTHESIZE_AFTER

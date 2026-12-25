@@ -54,8 +54,9 @@ transcripts by session id.
   not get in. `Verdict::reports` can quote that, and goes only to whoever sent the prompt.
 - `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd`, `Notification` and
   `SessionEnd` hooks, always in a task of their own. A chat ends when no turn has started in
-  it for `CHAT_IDLE`; the waiting chats are only in memory, and `step_hooks` tells from the
-  last message whether a chat starts again. A turn's ending is noted where it is saved
+  it for `CHAT_IDLE`; the waiting chats are only in memory, and without one the last
+  message tells whether a chat starts again. A chat that has ended stays so (`is_over`)
+  until `prompt_inner` has opened a turn in it, also when turns before that fail. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
   `interrupt_unfinished_turns` tells the turns that a restart cut off. These

@@ -120,9 +120,9 @@ works here and not there, compare the `PATH`: an absolute path as `command` alwa
 
 ## See what ran
 
-In the terminal and in editors, a line in the chat says when a hook stopped something or
-failed. It names the hook, not what the hook printed. The same failure is told once per
-turn.
+In the terminal, in the web app and in editors, a line in the chat says when a hook
+stopped something or failed. It names the hook, not what the hook printed. The same failure
+is told once per turn. A `PreCompact` hook has its line below the finished summary.
 
 `ocean hooks log` shows the last 200 runs since the daemon started, the newest at the end:
 
@@ -179,7 +179,9 @@ summaries and the advisor call a model without any hook.
 
 Chats in Ocean never close, so `SessionEnd` stands for a chat that was left alone. If the
 daemon stops during the 30 minutes, it is not told, and the next message starts the chat
-again if 30 minutes have passed by then.
+again if 30 minutes have passed by then. A message that goes to no model, because a hook
+stopped it or no model is ready, does not start the chat: `SessionStart` runs again with the
+next one.
 
 `outcome` is one of
 
@@ -336,7 +338,9 @@ gives the reason.
 ### When a hook fails
 
 A hook fails when it does not start, runs out of time, ends with another exit code, or
-prints JSON that cannot be read. The action goes on, and the chat [says so](#see-what-ran).
+prints JSON that cannot be read. Output that starts with `{` counts as JSON, so an answer
+that is cut off or has text after it is a failure. For `PreToolUse`, so is one with text
+before it. The action goes on, and the chat [says so](#see-what-ran).
 
 `on_failure = "block"` turns this around for `UserPromptSubmit`, `PreToolUse` and
 `PreCompact`: then only a hook that ends well lets the action go on. If such an entry has a
@@ -379,5 +383,7 @@ that it started is stopped. A daemon that has to end at once stops its hooks as 
 - `agent` has the name that Claude Code calls `agent_type`. There is no `transcript_path`.
 - `Notification` has other types, and `TurnEnd` exists only here. It also takes the place of
   `StopFailure` and `Interrupt`.
+- Output that starts with `{` and does not end with `}` is a failure here, and plain text
+  there.
 - Ocean hides the oldest messages from a model whose window is full, without a summary and
   without `PreCompact`.

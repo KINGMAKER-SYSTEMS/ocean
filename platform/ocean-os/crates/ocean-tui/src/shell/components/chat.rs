@@ -3081,9 +3081,22 @@ impl ChatComponent {
         matches.into_iter().map(|(command, _)| command).collect()
     }
 
+    /// Show one line that nobody in the chat has said.
+    pub(crate) fn push_line(&mut self, line: &str) {
+        self.turns.push(Turn::Notice(sanitize_line(line)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_line_for_test(&self) -> Option<&str> {
+        match self.turns.last() {
+            Some(Turn::Notice(line)) => Some(line),
+            _ => None,
+        }
+    }
+
     pub fn set_project_commands(&mut self, catalog: ocean_agent_sdk::ProjectCommandCatalog) {
         for diagnostic in &catalog.diagnostics {
-            self.turns.push(Turn::Notice(sanitize_line(diagnostic)));
+            self.push_line(diagnostic);
         }
         self.project_commands = catalog;
     }
@@ -5404,7 +5417,7 @@ impl Component for ChatComponent {
                     });
                 }
                 AgentTurnEvent::HookRan { message, .. } => {
-                    self.turns.push(Turn::Notice(sanitize_line(message)));
+                    self.push_line(message);
                 }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a

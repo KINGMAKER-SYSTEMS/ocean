@@ -289,6 +289,8 @@ pub struct CompactResponse {
     /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
+    /// Why it failed or did nothing. After a summary, a line about each hook that
+    /// failed.
     pub stderr: String,
     /// Authoritative visible transcript captured by the successful/no-op
     /// compaction while the per-session operation lease was still held.

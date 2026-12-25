@@ -153,6 +153,43 @@ fn a_test_that_fails_says_why() {
     assert!(error.contains("the hook failed"), "{error}");
 }
 
+/// `match` takes Ocean's names of the tools as well.
+#[test]
+fn a_test_knows_both_names_of_a_tool() {
+    let elsewhere = "In a chat it would not run";
+    let with = |name: &str| format!(r#"{{"tool_name": "{name}"}}"#);
+    for (own, shared) in [
+        ("bash", "Bash"),
+        ("read", "Read"),
+        ("write", "Write"),
+        ("edit", "Edit"),
+        ("hashline_edit", "Edit"),
+        ("ast_edit_apply", "Edit"),
+        ("glob", "Glob"),
+        ("grep", "Grep"),
+        ("web_fetch", "WebFetch"),
+        ("web_search", "WebSearch"),
+    ] {
+        let home = Home::new(&format!(
+            "[[hooks.PreToolUse]]\nname = 'own'\ncommand = 'true'\nmatch = ['{own}']\n"
+        ));
+        for args in [
+            &["test", "own"][..],
+            &["test", "own", "--with", &with(shared)],
+        ] {
+            let shown = home.says(args);
+            let tool = format!(r#""tool_name": "{shared}""#);
+            assert!(shown.contains(&tool), "{own}: {shown}");
+            assert!(!shown.contains(elsewhere), "{own}: {shown}");
+        }
+        let other = home.says(&["test", "own", "--with", &with("mcp__notes__write")]);
+        assert!(other.contains(elsewhere), "{own}: {other}");
+    }
+    let served = "[[hooks.PreToolUse]]\nname = 'own'\ncommand = 'true'\nmatch = ['mcp__.*']\n";
+    let served = Home::new(served).says(&["test", "own", "--with", &with("mcp__notes__write")]);
+    assert!(!served.contains(elsewhere), "{served}");
+}
+
 /// Every event has something made up that its hooks can read.
 #[test]
 fn a_hook_of_every_event_can_be_tested() {

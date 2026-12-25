@@ -8,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{stream, Stream};
+use ocean_agent_sdk::turn_notes::hook_context;
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, Provider,
     StopReason, StreamOptions, Usage,
@@ -286,4 +287,40 @@ async fn a_result_is_kept_when_the_run_is_stopped_during_the_hook() {
     };
     assert_eq!(result.content[0].as_text(), Some("result"));
     assert!(!result.is_error);
+}
+
+/// Takes its time after every call and never says the same twice.
+#[derive(Default)]
+struct SlowHooks(Mutex<u32>);
+
+#[async_trait]
+impl ToolHooks for SlowHooks {
+    async fn before(&self, _: HookedCall<'_>) -> BeforeTool {
+        BeforeTool::default()
+    }
+
+    async fn after(&self, _: HookedCall<'_>, _: HookedResult<'_>) -> Option<String> {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let mut heard = self.0.lock().unwrap();
+        *heard += 1;
+        Some(hook_context(&[format!("check {heard}")]))
+    }
+}
+
+/// Otherwise a model that repeats itself would go on up to the limit of its rounds.
+#[tokio::test(start_paused = true)]
+async fn a_slow_hook_does_not_hide_that_a_model_repeats_itself() {
+    let tool = Tool {
+        name: "act",
+        log: Log::default(),
+    };
+    let calls = vec![vec![call("1", "act", json!({}))]; 20];
+    let hooks = Arc::new(SlowHooks::default());
+    let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+        .with_provider(Arc::new(Script(Mutex::new(calls))))
+        .with_tools(vec![Arc::new(tool)]);
+    config.tool_hooks = Some(hooks.clone());
+    let run = run_agent(&config, Message::user_text("go"), None);
+    assert_eq!(run.await.unwrap().stop_reason, "repeat");
+    assert_eq!(*hooks.0.lock().unwrap(), 6);
 }

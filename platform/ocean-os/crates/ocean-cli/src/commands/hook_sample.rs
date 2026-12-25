@@ -36,14 +36,23 @@ pub(super) fn payload(
     let samples: Vec<_> = samples
         .map(|news| Payload::new(news, about.clone()))
         .collect();
-    let fitting = samples.iter().find(|sample| hook.wants(sample));
-    let sample = fitting.unwrap_or(&samples[0]);
+    let tool = changes.get("tool_name").and_then(Value::as_str);
+    let is_of_tool = |sample: &&Payload| {
+        let call = sample.news.call();
+        tool.is_none_or(|tool| call.is_some_and(|call| call.tool_name == tool))
+    };
+    let mut named: Vec<_> = samples.iter().filter(is_of_tool).collect();
+    if named.is_empty() {
+        named.extend(&samples);
+    }
+    let fitting = named.iter().find(|sample| hook.wants(sample));
+    let sample = fitting.unwrap_or(&named[0]);
 
     let mut fields = serde_json::to_value(sample)?;
     for (name, value) in changes {
         fields[name] = value.clone();
     }
-    let changed: Payload = serde_json::from_value(fields)
+    let mut changed: Payload = serde_json::from_value(fields)
         .with_context(|| format!("`--with` does not fit {}", event.as_str()))?;
     let written = serde_json::to_value(&changed)?;
     for (name, value) in changes {
@@ -52,6 +61,13 @@ pub(super) fn payload(
             "{} has no field `{name}`",
             event.as_str()
         );
+    }
+    // What is written does not have Ocean's own name for the tool.
+    if let (Some(call), Some(of_sample)) = (changed.news.call_mut(), sample.news.call()) {
+        call.own_name = match call.tool_name == of_sample.tool_name {
+            true => of_sample.own_name.clone(),
+            false => call.tool_name.clone(),
+        };
     }
     Ok(changed)
 }
@@ -154,6 +170,18 @@ fn calls(cwd: &Path) -> Vec<ToolUse> {
             "Edit",
             "edit",
             json!({"path": "example.txt", "file_path": file, "old_string": "a", "new_string": "b"}),
+        ),
+        (
+            "Edit",
+            "hashline_edit",
+            json!({"patch": "[example.txt#1A2B]\nDEL 1\n", "file_path": file}),
+        ),
+        (
+            "Edit",
+            "ast_edit_apply",
+            json!({
+                "preview_id": "test", "path": "example.txt", "file_path": file,
+            }),
         ),
         (
             "Read",

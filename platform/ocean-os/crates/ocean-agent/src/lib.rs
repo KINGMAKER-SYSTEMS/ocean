@@ -1759,6 +1759,9 @@ impl AgentRuntime {
             }
             None => Ok(()),
         };
+        if opened.is_ok() {
+            self.turn_hooks.started(lease.id);
+        }
         control.hooks = hooks.clone();
         let mut failure = FailedTurnOutput::default();
         let result = match opened {
@@ -2980,8 +2983,8 @@ impl AgentRuntime {
                 replaced_tokens,
             ))
         };
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let limit = std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let mut deadline = tokio::time::Instant::now() + limit;
         let mut plan = plan_for(snapshot.model.context_window);
         if plan.is_some() {
             // The summary needs the model anyway, and its window is known for
@@ -3015,10 +3018,13 @@ impl AgentRuntime {
         if let Some(reason) = Self::preflight_error_for(&snapshot) {
             return Ok(fail(reason, &start));
         }
-        let wishes = match self.before_summary(&session).await {
-            Ok(wishes) => wishes,
+        let hooks_started = tokio::time::Instant::now();
+        let (wishes, notices) = match self.before_summary(&session).await {
+            Ok(said) => said,
             Err(reason) => return Ok(fail(format!("compact: {reason}"), &start)),
         };
+        // The hooks have limits of their own.
+        deadline += hooks_started.elapsed();
 
         // Shape the transcript for the one-shot summarize call exactly like a
         // real turn would: strip stored assistant thinking on routes that must
@@ -3165,7 +3171,7 @@ impl AgentRuntime {
             session_id: id,
             wall_ms: start.elapsed().as_millis() as u64,
             elided_messages: elided_messages as u64,
-            stderr: String::new(),
+            stderr: notices,
             sync: Some(sync),
             fence: None,
         })

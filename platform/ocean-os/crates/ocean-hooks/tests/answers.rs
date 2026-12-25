@@ -132,6 +132,28 @@ async fn a_failure_lets_the_action_go_on_unless_the_owner_says_otherwise() {
         ),
         ("echo '{\"decision\": 5}'", "no answer", ": "),
         ("echo '{\"decision\": \"maybe\"}'", "no answer", ": "),
+        // More than one object, or less than one.
+        (
+            "echo '{\"decision\": \"block\"}'; echo checked",
+            "no answer",
+            ": ",
+        ),
+        ("echo '{\"decision\": \"block\"},'", "no answer", ": "),
+        (
+            "echo '{\"decision\": \"block\", \"reason\": \"no\"'",
+            "no answer",
+            ": ",
+        ),
+        (
+            "echo checking; echo '{\"decision\": \"block\"}'",
+            "no answer",
+            ": ",
+        ),
+        (
+            "printf '{\"decision\": \"block\", \"reason\": \"%01100000d\"}' 0",
+            "no answer",
+            ": ",
+        ),
         ("sleep 60", "timed out after 1s", ""),
         ("kill -9 $$", "ended by a signal: 9", ""),
     ] {
@@ -222,6 +244,11 @@ async fn what_the_model_should_know_comes_from_json_or_from_plain_text() {
         let context = ask("echo on main", news).await.context;
         assert_eq!(context.len(), usize::from(taken));
     }
+    let lines = ask("echo on main; echo '{x}'", prompt()).await;
+    assert_eq!(
+        (lines.context, lines.reports),
+        (vec!["on main\n{x}".into()], NOTHING)
+    );
     let long = ask("printf 'ü%.0s' $(seq 9000)", prompt()).await;
     let context = &long.context[0];
     assert!(context.len() < 8200 && context.ends_with("ü [cut]"));

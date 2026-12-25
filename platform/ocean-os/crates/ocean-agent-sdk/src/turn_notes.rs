@@ -53,6 +53,12 @@ pub fn hook_context(says: &[String]) -> String {
     format!("{HOOKS_HEADER}{says}{HOOKS_FOOTER}")
 }
 
+/// Whether all of `text` is from the hooks, as [`hook_context`] wrote it.
+pub fn is_hook_context(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(HOOKS_HEADER) && text.ends_with(HOOKS_END)
+}
+
 /// `text`, which follows the surface flag, without the notes it starts with.
 pub fn strip(text: &str) -> &str {
     let text = strip_hooks(strip_undone(strip_goal(text)));
@@ -109,6 +115,17 @@ fn after_frame<'a>(text: &'a str, header: &str, footer: &str) -> Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_hooks_say_is_known_by_its_frame() {
+        let says = hook_context(&["a".into(), "[end hook context] b".into()]);
+        for text in [&*says, says.trim_end(), &format!("\n{says}")] {
+            assert!(is_hook_context(text), "{text}");
+        }
+        for text in ["", "a", &format!("{says}a"), &format!("a\n{says}")] {
+            assert!(!is_hook_context(text), "{text}");
+        }
+    }
 
     #[test]
     fn the_line_names_only_what_is_known() {

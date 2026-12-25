@@ -3,7 +3,7 @@
 //! one. It also reads the hooks for a turn, see `step_hooks`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -89,6 +89,8 @@ pub(crate) struct TurnHooks {
     turns: Arc<Mutex<HashMap<RequestId, Weak<NoticedTurn>>>>,
     /// The chats that will end if nobody uses them.
     idle: Arc<Mutex<HashMap<String, IdleChat>>>,
+    /// The chats that have ended, until a turn has started them again.
+    over: Arc<Mutex<HashSet<String>>>,
     pub(crate) chat_idle: Duration,
 }
 
@@ -124,6 +126,7 @@ impl TurnHooks {
                 .map_or(SILENCE, Duration::from_secs),
             turns: Arc::default(),
             idle: Arc::default(),
+            over: Arc::default(),
             chat_idle: CHAT_IDLE,
         }
     }
@@ -261,23 +264,44 @@ impl TurnHooks {
                 waited.then(|| idle.remove(&id)).flatten()
             };
             if let Some(chat) = ended {
-                hooks.tell(HookEvent::SessionEnd, |_| Ok(chat.end));
+                hooks.end(chat);
             }
         });
     }
 
-    /// Somebody uses this chat again. Says whether it had ended, if that is known.
-    pub(crate) fn goes_on(&self, id: SessionId) -> Option<bool> {
-        let chat = lock(&self.idle).remove(&id.to_string())?;
-        let ended = chat.ends_ms <= ocean_protocol::now_ms();
-        if ended {
-            self.tell(HookEvent::SessionEnd, |_| Ok(chat.end));
-        }
-        Some(ended)
+    fn end(&self, chat: IdleChat) {
+        lock(&self.over).insert(chat.end.about.session_id.clone());
+        self.tell(HookEvent::SessionEnd, |_| Ok(chat.end));
     }
 
-    pub(crate) fn is_idle_since(&self, last_ms: i64) -> bool {
-        ocean_protocol::now_ms() - last_ms >= millis(self.chat_idle)
+    /// Somebody uses this chat again. Says whether its end was still to come or to be
+    /// told.
+    pub(crate) fn goes_on(&self, id: SessionId) -> bool {
+        let Some(chat) = lock(&self.idle).remove(&id.to_string()) else {
+            return false;
+        };
+        if chat.ends_ms <= ocean_protocol::now_ms() {
+            self.end(chat);
+        }
+        true
+    }
+
+    /// Whether a chat has to start again. Without `known`, it can have ended before the
+    /// daemon started or without a hook to tell, and `last_ms`, when something was last
+    /// said in it, decides. It has to until [`Self::started`]: a turn can fail before a
+    /// model gets to know what the hooks say.
+    pub(crate) fn is_over(&self, id: SessionId, known: bool, last_ms: i64) -> bool {
+        let id = id.to_string();
+        let mut over = lock(&self.over);
+        if !known && ocean_protocol::now_ms() - last_ms >= millis(self.chat_idle) {
+            over.insert(id.clone());
+        }
+        over.contains(&id)
+    }
+
+    /// A turn starts in this chat, and its hooks have been told.
+    pub(crate) fn started(&self, id: SessionId) {
+        lock(&self.over).remove(&id.to_string());
     }
 
     pub(crate) fn notices(

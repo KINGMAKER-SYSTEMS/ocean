@@ -95,8 +95,10 @@ pub(crate) fn read(
         };
     }
 
-    let printed = (stdout.starts_with('{') && stdout.ends_with('}'))
-        .then(|| serde_json::from_str::<Output>(stdout));
+    // An answer that is cut off or has something beside it must not pass for silence.
+    let beside_text = event == HookEvent::PreToolUse && stdout.contains("\n{");
+    let printed =
+        (stdout.starts_with('{') || beside_text).then(|| serde_json::from_str::<Output>(stdout));
     match (status.code(), printed) {
         (Some(0), None) => Ok(Said {
             context: event

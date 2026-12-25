@@ -162,6 +162,24 @@ impl News {
         }
     }
 
+    pub fn call(&self) -> Option<&ToolUse> {
+        match self {
+            Self::PreToolUse { call }
+            | Self::PostToolUse { call, .. }
+            | Self::PostToolUseFailure { call, .. } => Some(call),
+            _ => None,
+        }
+    }
+
+    pub fn call_mut(&mut self) -> Option<&mut ToolUse> {
+        match self {
+            Self::PreToolUse { call }
+            | Self::PostToolUse { call, .. }
+            | Self::PostToolUseFailure { call, .. } => Some(call),
+            _ => None,
+        }
+    }
+
     /// What `match` compares. It fits when one of these does.
     pub(crate) fn subjects(&self) -> [&str; 2] {
         match self {

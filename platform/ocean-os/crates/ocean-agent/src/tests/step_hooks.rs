@@ -363,22 +363,66 @@ async fn a_chat_ends_when_nobody_uses_it_and_starts_again() {
     assert_eq!(field(started.unwrap(), "source"), "resume");
 }
 
+/// Otherwise the model would never get what `SessionStart` says.
 #[tokio::test]
-async fn a_hook_can_keep_the_older_messages_or_say_what_matters_in_them() {
-    let (mut runtime, _) = compact_runtime("hooks-before-a-summary", Vec::new());
+async fn a_chat_starts_again_with_the_first_turn_that_reaches_a_model() {
+    let refuse = hook(
+        "UserPromptSubmit",
+        "grep -q secret && echo no secrets >&2 && exit 2; exit 0",
+    );
+    let start = hook("SessionStart", "echo on main");
+    let known = "[hook context]\non main\n[end hook context]";
+    // Whether a hook is there to be told of the end must not matter.
+    for end in [String::new(), hook("SessionEnd", "exit 0")] {
+        let mut fixture = Fixture::new("", vec![vec![Content::text("Done.")]]);
+        fixture.settings(&[&*start, &refuse, &end].concat());
+        let id = fixture.prompt("one", None).await.session_id;
+
+        fixture.runtime.turn_hooks.chat_idle = Duration::ZERO;
+        assert!(fixture.prompt("two", id).await.ok);
+        // From here on, only the turns that fail are recent.
+        fixture.runtime.turn_hooks.chat_idle = Duration::from_millis(300);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let refused = fixture.prompt("the secret", id).await;
+        assert_eq!(refused.stop_reason, "hook_blocked");
+        let mut request = fixture.request("three", id);
+        request.request_id = Some(RequestId::new_v4());
+        let no_model = PromptControl::yolo(true).with_agent_model(Some("no-such-model".into()));
+        let failed = fixture.runtime.prompt(request, no_model).await;
+        assert_eq!(failed.stop_reason, "provider_unavailable");
+
+        fixture.runtime.turn_hooks.chat_idle = Duration::from_secs(60);
+        assert!(fixture.prompt("four", id).await.ok);
+        let message = fixture.last_message();
+        assert!(message.contains(known), "{end}: {message}");
+        assert!(fixture.prompt("five", id).await.ok);
+        let message = fixture.last_message();
+        assert!(!message.contains(known), "{end}: {message}");
+    }
+}
+
+/// A runtime and a chat with enough in it for a summary.
+fn long_chat(name: &str, provider: Arc<dyn ocean_protocol::Provider>) -> (AgentRuntime, SessionId) {
+    let (mut runtime, _) = compact_runtime(name, Vec::new());
     {
         let mut state = runtime.state.write().unwrap();
         state.model.context_window = 2_000;
         state.model.max_tokens = 800;
     }
-    let provider = Arc::new(CapturingCompactProvider::default());
-    runtime.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+    runtime.test_compact_provider = Some(TestCompactProvider(provider));
     let mut history = vec![
         Message::user_text("old ask"),
         Message::Assistant(scripted_assistant(&"old answer ".repeat(20))),
     ];
     history.extend((0..4).map(|_| big_user(600)));
     let (id, _) = seeded_session(&runtime, history);
+    (runtime, id)
+}
+
+#[tokio::test]
+async fn a_hook_can_keep_the_older_messages_or_say_what_matters_in_them() {
+    let provider = Arc::new(CapturingCompactProvider::default());
+    let (runtime, id) = long_chat("hooks-before-a-summary", provider.clone());
     let asked = || provider.request.lock().unwrap().take();
     let settings = |text: String| {
         std::fs::write(runtime.config_dir.join("ocean.toml"), text).unwrap();
@@ -398,15 +442,76 @@ async fn a_hook_can_keep_the_older_messages_or_say_what_matters_in_them() {
         refused.stderr
     );
 
-    settings(hook("PreCompact", "echo the ticket numbers"));
+    let failing = "[[hooks.PreCompact]]\ncommand = '/bin/sh'\n\
+                   args = ['-c', 'echo canary >&2; exit 3']\n";
+    settings(hook("PreCompact", "echo the ticket numbers") + failing);
     let done = runtime.compact_session(id).await.unwrap();
     assert!(done.ok, "{}", done.stderr);
+    assert_eq!(
+        done.stderr,
+        "Hook `PreCompact#2` for PreCompact failed: it exited with status 3"
+    );
     let (_, context, _) = asked().unwrap();
     let instructions = context.system_prompt.unwrap();
     assert!(
         instructions.ends_with("from the summary:\nthe ticket numbers"),
         "{instructions}"
     );
+    let _ = std::fs::remove_dir_all(&runtime.config_dir);
+}
+
+/// Needs a minute for a summary.
+struct SlowSummary(CapturingCompactProvider);
+
+#[async_trait]
+impl ocean_protocol::Provider for SlowSummary {
+    async fn stream(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        self.0.stream(model, context, options).await
+    }
+}
+
+/// The clock only moves while the hook waits for the file `go`: it stands still as long
+/// as a blocking task runs.
+#[tokio::test(start_paused = true)]
+async fn a_slow_hook_takes_no_time_from_the_model_that_writes_the_summary() {
+    let provider = SlowSummary(CapturingCompactProvider::default());
+    let (runtime, id) = long_chat("slow-hook-before-a-summary", Arc::new(provider));
+    let file = |name: &str| runtime.config_dir.join(name);
+    let script = format!(
+        "touch {}; until [ -e {} ]; do sleep 0.01; done; touch {}",
+        file("started").display(),
+        file("go").display(),
+        file("done").display()
+    );
+    let settings = hook("PreCompact", &script) + "timeout_secs = 600\n";
+    std::fs::write(file("ocean.toml"), settings).unwrap();
+    let wait_for = |path: PathBuf| {
+        let wait = move || {
+            for _ in 0..3000 {
+                if path.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {}", path.display());
+        };
+        tokio::task::spawn_blocking(wait)
+    };
+    let owner = async {
+        wait_for(file("started")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(310)).await;
+        std::fs::write(file("go"), "").unwrap();
+        wait_for(file("done")).await.unwrap();
+    };
+    let (summary, ()) = tokio::join!(runtime.compact_session(id), owner);
+    let summary = summary.unwrap();
+    assert!(summary.ok, "{}", summary.stderr);
     let _ = std::fs::remove_dir_all(&runtime.config_dir);
 }
 

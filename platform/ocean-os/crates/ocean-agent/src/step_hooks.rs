@@ -360,8 +360,8 @@ impl AgentRuntime {
         id: SessionId,
         control: &PromptControl,
     ) -> Result<Option<(StepHooks, Option<Source>)>, String> {
+        let known = self.turn_hooks.goes_on(id);
         let config = self.turn_hooks.for_turn().await?;
-        let ended = self.turn_hooks.goes_on(id);
         let waits =
             |event: &HookEvent| !event.only_tells() && !config.commands_for(*event).is_empty();
         if !HookEvent::ALL.iter().any(waits) {
@@ -371,13 +371,12 @@ impl AgentRuntime {
         let session = session::load_resumable(&self.config_dir, id).ok().flatten();
         let session = session.as_ref();
         let last_said = session.and_then(last_said_ms);
-        let source = match (last_said, ended) {
-            (None, _) => Some(Source::Startup),
-            (_, Some(ended)) => ended.then_some(Source::Resume),
-            (Some(last), None) => self
-                .turn_hooks
-                .is_idle_since(last)
-                .then_some(Source::Resume),
+        let source = match last_said {
+            None => Some(Source::Startup),
+            Some(last) => {
+                let over = self.turn_hooks.is_over(id, known, last);
+                over.then_some(Source::Resume)
+            }
         };
 
         let client_type = req.client_type.clone();
@@ -415,11 +414,15 @@ impl AgentRuntime {
     }
 
     /// Ask the hooks about a summary of the older messages, which takes the place of
-    /// them for the model. `Ok` has what they want from it, `Err` why there is none.
-    pub(crate) async fn before_summary(&self, session: &Session) -> Result<String, String> {
+    /// them for the model. `Ok` has what they want from it and a line about each that
+    /// failed, `Err` why there is none.
+    pub(crate) async fn before_summary(
+        &self,
+        session: &Session,
+    ) -> Result<(String, String), String> {
         let config = self.turn_hooks.for_turn().await?;
         if config.commands_for(HookEvent::PreCompact).is_empty() {
-            return Ok(String::new());
+            return Ok(Default::default());
         }
         let about = crate::turn_hooks::about(session);
         let log = self.turn_hooks.log.clone();
@@ -427,10 +430,11 @@ impl AgentRuntime {
         let trigger = Trigger::Manual;
         let verdict = hooks.tell(News::PreCompact { trigger }).await;
         let verdict = verdict.unwrap_or_default();
-        match verdict.block {
-            Some(reason) => Err(reason),
-            None => Ok(verdict.context.join("\n\n")),
+        if let Some(reason) = verdict.block {
+            return Err(reason);
         }
+        let notices: Vec<_> = verdict.runs.iter().filter_map(HookRun::notice).collect();
+        Ok((verdict.context.join("\n\n"), notices.join("\n")))
     }
 
     /// The last thing the model said in a chat.

@@ -759,6 +759,9 @@ pub struct App {
     /// A replay reset or session-changed event arrived while compact held the
     /// daemon lease; follow the compact response with refresh-only sync.
     compact_invalidation_pending: bool,
+    /// What the hooks have to say about the summary, a line each. The chat shows it
+    /// once no further sync replaces what is there.
+    compact_notices: String,
     /// Binding generation captured by the active compact/sync operation.
     compact_binding_generation: u64,
     /// Monotonic identity for compact/sync completions within one binding.
@@ -1080,6 +1083,7 @@ impl App {
             compact_refresh_required: false,
             compact_request_in_flight: false,
             compact_invalidation_pending: false,
+            compact_notices: String::new(),
             compact_binding_generation: 0,
             compact_operation_generation: 0,
             sessions_requiring_sync: HashSet::new(),
@@ -3382,6 +3386,10 @@ impl App {
                 self.compact_request_in_flight = false;
                 match result {
                     Ok(response) => {
+                        // Without a summary this only says that there was nothing to do.
+                        if response.elided_messages > 0 {
+                            self.compact_notices.clone_from(&response.stderr);
+                        }
                         let (installed, model_follow_up) =
                             match response.sync.as_ref().zip(response.fence.as_ref()) {
                                 Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3400,7 +3408,7 @@ impl App {
                                 "compact committed · reconciling post-fence invalidation…",
                             );
                         } else if installed {
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             if response.elided_messages == 0 {
@@ -3484,7 +3492,7 @@ impl App {
                             };
                         if installed {
                             settle_interrupt_send_after_update = true;
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             self.set_notice("synchronized session context reloaded".into());
@@ -8164,6 +8172,15 @@ impl App {
         self.compact_refresh_required = false;
         self.compact_request_in_flight = false;
         self.compact_invalidation_pending = false;
+        self.compact_notices.clear();
+    }
+
+    /// The chat shows what the daemon has now.
+    fn end_compact(&mut self) {
+        for line in self.compact_notices.lines() {
+            self.chat.push_line(line);
+        }
+        self.clear_compact_hold();
     }
 
     fn compact_completion_matches(
@@ -16138,12 +16155,10 @@ mod tests {
             session_id,
             binding_generation,
             operation_generation,
-            result: Ok(compact_success(
-                session_id,
-                "compacted before follow-up sync",
-                4,
-                5007,
-            )),
+            result: Ok(ocean_core::CompactResponse {
+                stderr: "Hook `keep` for PreCompact failed: it did not start".into(),
+                ..compact_success(session_id, "compacted before follow-up sync", 4, 5007)
+            }),
         });
 
         assert_eq!(
@@ -16163,6 +16178,11 @@ mod tests {
             result: Ok(sync_success(session_id, "post-compact authority", 5008)),
         });
         assert_eq!(app.compacting_session, None);
+        // The follow-up sync does not take it away.
+        assert_eq!(
+            app.chat.last_line_for_test(),
+            Some("Hook `keep` for PreCompact failed: it did not start")
+        );
         assert!(!app.sessions_requiring_sync.contains(&session_id));
         assert_eq!(
             app.chat.last_reply_for_test().as_deref(),
