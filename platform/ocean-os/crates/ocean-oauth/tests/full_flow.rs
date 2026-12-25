@@ -203,16 +203,17 @@ async fn claude_full_flow_end_to_end() {
         "access_token": "at_FULLFLOW",
         "refresh_token": "rt_FULLFLOW",
         "expires_in": 3600,
-        "account": { "uuid": "acct-fullflow" }
+        "account": { "uuid": "acct-fullflow" },
+        "organization": { "uuid": "org-fullflow" }
     })
     .to_string();
-    let (token_url, captured) = spawn_mock_token(reply).await;
+    let (token_url, captured) = spawn_mock_token(reply.clone()).await;
 
     // The override is read once in begin(); set it before starting the flow.
     // This is the only env-mutating test for this variable -> no cross-test race.
     std::env::set_var("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL", &token_url);
 
-    let session = begin(OAuthProvider::Claude, Some(auth_path.clone()))
+    let session = begin(OAuthProvider::Claude, None, Some(auth_path.clone()))
         .await
         .expect("begin");
 
@@ -267,6 +268,7 @@ async fn claude_full_flow_end_to_end() {
     assert_eq!(block["access"], "at_FULLFLOW");
     assert_eq!(block["refresh"], "rt_FULLFLOW");
     assert_eq!(block["accountId"], "acct-fullflow");
+    assert_eq!(block["organizationId"], "org-fullflow");
     assert_eq!(block["expires"], json!(outcome.expires_ms));
 
     // The mock token endpoint received a well-formed authorization_code grant.
@@ -296,6 +298,23 @@ async fn claude_full_flow_end_to_end() {
         "posted verifier's S256 must match the authorize-url challenge"
     );
 
+    // The browser is still signed in to the same account when a backup is added.
+    let (token_url, _) = spawn_mock_token(reply).await;
+    std::env::set_var("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL", &token_url);
+    let backup = begin(OAuthProvider::Claude, Some("2"), Some(auth_path.clone()))
+        .await
+        .expect("begin");
+    let query = backup.authorize_url.split_once('?').unwrap().1;
+    let state = query_get(query, "state").expect("state param");
+    let port = port_of_launch(&backup.launch_url);
+    let finish_task = tokio::spawn(backup.finish());
+    let callback = format!("/callback?code=AUTHCODE_2&state={state}");
+    raw_get(&format!("127.0.0.1:{port}"), &callback).await;
+    let error = finish_task.await.expect("join").unwrap_err().to_string();
+    assert!(error.contains("already signed in as `main`"), "{error}");
+    let after = std::fs::read_to_string(&auth_path).unwrap();
+    assert_eq!(after, written, "nothing is saved for a refused backup");
+
     std::env::remove_var("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL");
     let _ = std::fs::remove_dir_all(&auth_dir);
 }
@@ -311,7 +330,7 @@ async fn callback_error_resolves_finish_to_authorization_failed() {
 
     // No token endpoint is needed: finish() bails at the callback, before any
     // exchange — so this test performs zero network egress.
-    let session = begin(OAuthProvider::Claude, Some(auth_path.clone()))
+    let session = begin(OAuthProvider::Claude, None, Some(auth_path.clone()))
         .await
         .expect("begin");
     let port = port_of_launch(&session.launch_url);

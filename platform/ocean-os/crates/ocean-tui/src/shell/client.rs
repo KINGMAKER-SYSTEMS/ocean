@@ -11,6 +11,8 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod owner;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,7 +40,8 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
-use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
+pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
+use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
@@ -47,6 +50,10 @@ pub(super) struct DaemonHealth {
     _health: HealthResponse,
     pub revision: Option<String>,
     pub release: Option<String>,
+    /// Whether it has the web app that a connected device opens. None if it is
+    /// too old to say.
+    #[serde(default)]
+    pub web_app: Option<bool>,
 }
 
 /// Submission certainty matters because a turn may contain side-effecting
@@ -80,6 +87,9 @@ pub struct DaemonClient {
     /// a wedged daemon, but normal turns return as soon as they are accepted and
     /// continue over SSE.
     turn_http: reqwest::Client,
+    /// Follows no proxy and no redirect, for what carries the owner's key.
+    pub(super) direct: reqwest::Client,
+    pub(super) owner_key: PathBuf,
     base: String,
     /// Asks the global event stream for the permissions that wait now.
     permissions_wanted: Arc<Notify>,
@@ -103,9 +113,18 @@ impl DaemonClient {
             .timeout(Duration::from_secs(1800))
             .pool_max_idle_per_host(0)
             .build()?;
+        let direct = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .build()?;
+        let config =
+            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
+            direct,
+            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
             permissions_wanted: Arc::default(),
         })
@@ -1714,43 +1733,18 @@ impl DaemonClient {
             .map_err(|_| "The daemon returned invalid download progress.".to_owned())
     }
 
-    /// Preloading uses the local daemon's operator key, kept off proxies and redirects.
+    /// Preloading uses the owner's key.
     pub async fn load_model(&self, route: &str) -> Result<(), String> {
-        let dir = ocean_providers::default_config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from(".ocean-rs"));
-        self.load_model_with_key_file(route, dir.join(ocean_providers::OPERATOR_KEY_FILE))
+        let body = serde_json::json!({ "route": route });
+        let limit = Duration::from_secs(20);
+        let response = self
+            .owner(Method::POST, "/v1/models/load", Some(&body), limit)
             .await
-    }
-
-    async fn load_model_with_key_file(
-        &self,
-        route: &str,
-        key_file: std::path::PathBuf,
-    ) -> Result<(), String> {
-        let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
-            .map_err(|_| "Invalid daemon address.".to_owned())?;
-        if !ocean_providers::is_loopback_url(&url) {
-            return Err("Loading requires a local Ocean daemon.".into());
-        }
-        let key =
-            tokio::task::spawn_blocking(move || ocean_providers::read_operator_key(&key_file))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or("Could not read the local Ocean operator key.")?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| "Could not create the model load request.")?;
-        let response = client
-            .post(url)
-            .header("x-ocean-operator", key)
-            .json(&serde_json::json!({ "route": route }))
-            .send()
-            .await
-            .map_err(|_| "Could not reach the daemon to load the model.")?;
+            .map_err(|error| match error {
+                OwnerError::Elsewhere => "Loading requires a local Ocean daemon.",
+                OwnerError::NoKey => "Could not read the local Ocean operator key.",
+                _ => "Could not reach the daemon to load the model.",
+            })?;
 
         use reqwest::StatusCode;
         // The conflict body can include endpoint-controlled names. Map status
@@ -1884,6 +1878,44 @@ impl DaemonClient {
     pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
         let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
         self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
+    pub async fn jobs(&self, session_id: AgentSessionId) -> Result<Vec<Job>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/jobs", self.base))
+            .query(&[("session_id", session_id.to_string())]);
+        self.ask("/jobs", request, "/jobs").await
+    }
+
+    /// Stop one job, or everything that a chat without a running turn still has.
+    /// Returns what to tell the person.
+    pub async fn stop_jobs(
+        &self,
+        session_id: AgentSessionId,
+        number: Option<i64>,
+    ) -> Result<String, String> {
+        if let Some(number) = number {
+            let request = self
+                .http
+                .post(format!("{}/v1/jobs/{number}/stop", self.base));
+            let state: String = self.ask("/jobs", request, "/job/state").await?;
+            return Ok(match state.as_str() {
+                "running" => format!("job {number} has been told to stop"),
+                state => format!("job {number}: {state}"),
+            });
+        }
+        let request = self
+            .http
+            .post(format!("{}/v1/messages/cancel", self.base))
+            .json(&serde_json::json!({ "session_id": session_id }));
+        let stopped: Vec<serde_json::Value> = self.ask("/stop", request, "/messages").await?;
+        Ok(match stopped.len() {
+            0 => "nothing is running".into(),
+            1 => "stopped 1 command in the background".into(),
+            many => format!("stopped {many} commands in the background"),
+        })
     }
 
     /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
@@ -2118,10 +2150,10 @@ impl DaemonClient {
     // ── persistent rooms (board projection surface) ──────────────────────
     //
     // The board view is a projection over a room transcript. These are the
-    // only room endpoints the TUI consumes: hydrate reads (`snapshot` +
-    // `transcript` paging), the live tail (`events` SSE), and the single
-    // existing write path (`messages` POST). There is no board-specific write
-    // authority anywhere in this lane.
+    // only room endpoints the TUI consumes: the roster (`snapshot`), the board
+    // that the daemon folds (`board`), the live tail (`events` SSE), and the
+    // single existing write path (`messages` POST). There is no board-specific
+    // write authority anywhere in this lane.
 
     pub async fn room_owner(&self) -> Result<RoomOwner, String> {
         self.http
@@ -2147,39 +2179,46 @@ impl DaemonClient {
         Ok(url)
     }
 
-    /// `GET /v1/rooms/persistent/{key}/snapshot` — roster + first bounded
-    /// transcript page + cursors, the board hydrate's first read.
-    pub async fn room_snapshot(&self, room_key: &str) -> Result<RoomSnapshot, String> {
-        let payload = self
-            .http
-            .get(self.room_url(room_key, "snapshot")?)
-            .send()
-            .await
-            .map_err(|e| format!("room snapshot could not reach the daemon: {e}"))?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("room snapshot response was not valid JSON: {e}"))?;
-        RoomSnapshot::from_payload(&payload)
+    /// What `/board` opens with. The daemon classifies post authors by exact
+    /// id+kind roster match, so the operator joins an open room before any card
+    /// op can land; the board comes last and names the message it reaches.
+    pub async fn open_room_board(&self, room_key: &str) -> Result<RoomBoard, String> {
+        let roster: RoomRoster = self
+            .read_room(room_key, "snapshot", &[("tail", "true"), ("limit", "1")])
+            .await?;
+        if !roster.closed {
+            let owner = self.room_owner().await?;
+            let joined = roster.participants.iter().any(|participant| {
+                participant.id == owner.participant_id
+                    && participant.kind == ocean_core::RoomParticipantKind::Human
+            });
+            if !joined {
+                self.join_room(room_key, &owner.participant_id, &owner.display_name)
+                    .await?;
+            }
+        }
+        self.read_room(room_key, "board", &[]).await
     }
 
-    /// `GET /v1/rooms/persistent/{key}/transcript?after_seq=` — one bounded
-    /// page of the transcript for the hydrate page walk.
-    pub async fn room_transcript_page(
+    /// `GET /v1/rooms/persistent/{key}/{endpoint}`.
+    async fn read_room<T: serde::de::DeserializeOwned>(
         &self,
         room_key: &str,
-        after_seq: u64,
-    ) -> Result<TranscriptPage, String> {
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, String> {
         let payload = self
             .http
-            .get(self.room_url(room_key, "transcript")?)
-            .query(&[("after_seq", after_seq)])
+            .get(self.room_url(room_key, endpoint)?)
+            .query(query)
             .send()
             .await
-            .map_err(|e| format!("room transcript could not reach the daemon: {e}"))?
+            .map_err(|e| format!("room {endpoint} could not reach the daemon: {e}"))?
             .json::<serde_json::Value>()
             .await
-            .map_err(|e| format!("room transcript response was not valid JSON: {e}"))?;
-        TranscriptPage::from_payload(&payload)
+            .map_err(|e| format!("room {endpoint} response was not valid JSON: {e}"))?;
+        ok_or_payload_error(&payload)?;
+        serde_json::from_value(payload).map_err(|e| format!("invalid room {endpoint}: {e}"))
     }
 
     /// `POST /v1/rooms/persistent/{key}/participants` — join the roster. The
@@ -2235,23 +2274,53 @@ impl DaemonClient {
         ok_or_payload_error(&payload)
     }
 
+    /// `POST /v1/rooms/persistent/{key}/outbox/{retry,discard}`. The change of the
+    /// outbox arrives over the events tail.
+    pub async fn settle_unsent(
+        &self,
+        room_key: &str,
+        client_event_id: &str,
+        settle: Settle,
+    ) -> Result<(), String> {
+        let mut url = self.room_url(room_key, "outbox")?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(match settle {
+                Settle::Retry => "retry",
+                Settle::Discard => "discard",
+            });
+        }
+        let payload = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "client_event_id": client_event_id }))
+            .send()
+            .await
+            .map_err(|e| format!("the message could not reach the daemon: {e}"))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("the answer about the message was not valid JSON: {e}"))?;
+        ok_or_payload_error(&payload)
+    }
+
     /// `GET /v1/rooms/persistent/{key}/events?after_seq=` — the room's live
     /// tail. Mirrors [`Self::spawn_event_stream`]: the default total timeout
     /// would silently kill a long-lived SSE body, so the request overrides it;
     /// reconnects resume from `Last-Event-ID` (the daemon replays strictly
-    /// after it — no gaps, no duplicates). `room_access` frames are roster
-    /// projections the board view does not consume.
+    /// after it — no gaps, no duplicates). A `room_access` frame has the messages
+    /// that are not sent.
     pub fn spawn_room_event_stream(
         &self,
         room_key: String,
-        after_seq: u64,
+        after_seq: Option<u64>,
         generation: u64,
         actions: mpsc::UnboundedSender<Action>,
     ) -> tokio::task::JoinHandle<()> {
         let http = self.http.clone();
         let url = self.room_url(&room_key, "events").map(|mut url| {
-            url.query_pairs_mut()
-                .append_pair("after_seq", &after_seq.to_string());
+            if let Some(after_seq) = after_seq {
+                url.query_pairs_mut()
+                    .append_pair("after_seq", &after_seq.to_string());
+            }
             url
         });
         tokio::spawn(async move {
@@ -2285,15 +2354,8 @@ impl DaemonClient {
                             if let Some(id) = parse_sse_id(&frame) {
                                 last_event_id = Some(id);
                             }
-                            if parse_sse_event(&frame) != Some("room_message") {
-                                continue;
-                            }
-                            if let Some(message) = parse_sse_data::<ocean_core::RoomMessage>(&frame)
-                            {
-                                let _ = actions.send(Action::BoardRoomMessage {
-                                    generation,
-                                    message: Box::new(message),
-                                });
+                            if let Some(action) = board_action(&frame, generation) {
+                                let _ = actions.send(action);
                             }
                         }
                         if buf.len() > 1024 * 1024 || actions.is_closed() {
@@ -2310,59 +2372,41 @@ impl DaemonClient {
     }
 }
 
+/// What one frame of a room's events means for its board.
+fn board_action(frame: &str, generation: u64) -> Option<Action> {
+    match parse_sse_event(frame)? {
+        "room_message" => Some(Action::BoardRoomMessage {
+            generation,
+            message: Box::new(parse_sse_data(frame)?),
+        }),
+        "room_access" => Some(Action::BoardUnsent {
+            generation,
+            items: parse_sse_data::<ocean_core::RoomAccessProjection>(frame)?.outbox,
+        }),
+        _ => None,
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct RoomOwner {
     pub participant_id: String,
     pub display_name: String,
 }
 
-/// The pieces of `GET .../snapshot` the board hydrate needs.
-#[derive(Debug, Clone)]
-pub struct RoomSnapshot {
-    pub closed: bool,
-    pub participants: Vec<ocean_core::RoomParticipant>,
-    pub transcript: Vec<ocean_core::RoomMessage>,
-    pub next_seq: Option<u64>,
-    pub has_more: bool,
-    /// Highest transcript seq in this snapshot (0 for an empty room) — the
-    /// resume point for both paging and the events tail.
-    pub last_seq: u64,
+/// The pieces of `GET .../snapshot` that say who is in the room.
+#[derive(serde::Deserialize)]
+struct RoomRoster {
+    closed: bool,
+    participants: Vec<ocean_core::RoomParticipant>,
 }
 
-impl RoomSnapshot {
-    fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        ok_or_payload_error(payload)?;
-        Ok(Self {
-            closed: payload["closed"].as_bool().unwrap_or(false),
-            participants: serde_json::from_value(payload["participants"].clone())
-                .map_err(|e| format!("invalid room roster in snapshot: {e}"))?,
-            transcript: serde_json::from_value(payload["transcript"].clone())
-                .map_err(|e| format!("invalid room transcript in snapshot: {e}"))?,
-            next_seq: payload["next_seq"].as_u64(),
-            has_more: payload["has_more"].as_bool().unwrap_or(false),
-            last_seq: payload["last_seq"].as_u64().unwrap_or(0),
-        })
-    }
-}
-
-/// One bounded page of `GET .../transcript`.
-#[derive(Debug, Clone)]
-pub struct TranscriptPage {
-    pub messages: Vec<ocean_core::RoomMessage>,
-    pub next_seq: Option<u64>,
-    pub has_more: bool,
-}
-
-impl TranscriptPage {
-    fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        ok_or_payload_error(payload)?;
-        Ok(Self {
-            messages: serde_json::from_value(payload["transcript"].clone())
-                .map_err(|e| format!("invalid room transcript page: {e}"))?,
-            next_seq: payload["next_seq"].as_u64(),
-            has_more: payload["has_more"].as_bool().unwrap_or(false),
-        })
-    }
+/// `GET .../board`.
+#[derive(serde::Deserialize)]
+pub struct RoomBoard {
+    pub board: ocean_board::Board,
+    /// The room's newest message in this board, where the events tail resumes.
+    /// `None` reads the room from its start, as an empty one is read.
+    pub last_seq: Option<u64>,
 }
 
 /// Room endpoints answer errors as `{ "ok": false, "error": ... }` with a
@@ -2376,6 +2420,19 @@ fn ok_or_payload_error(payload: &serde_json::Value) -> Result<(), String> {
             .unwrap_or("the daemon rejected the room request")
             .to_string())
     }
+}
+
+/// One command from `GET /v1/jobs`, for the `/jobs` panel.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Job {
+    pub job: i64,
+    pub command: String,
+    pub state: String,
+    pub exit: Option<i32>,
+    /// Whether it goes on, or went on, after its call.
+    pub background: bool,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
 }
 
 /// One language server from `GET /v1/lsp`, for the `/lsp` panel.
@@ -2634,6 +2691,22 @@ pub(crate) mod tests {
             client.steer_session("session-1", "use tabs", None).await,
             Err(SteerError::Transport)
         );
+    }
+
+    #[test]
+    fn a_board_hears_of_messages_and_of_what_is_not_sent() {
+        let access = r#"{"state":"live","outbox":[{"client_event_id":"a","source_id":"s",
+            "source_sequence":1,"author_member_id":"ann","event_type":"message",
+            "payload":{"body":"hi"},"mention_member_ids":[],"state":"failed"}]}"#
+            .replace('\n', "");
+        let action = board_action(&format!("event: room_access\ndata: {access}"), 7);
+        assert!(matches!(
+            action,
+            Some(Action::BoardUnsent { generation: 7, items }) if items[0].client_event_id == "a"
+        ));
+        let sent = board_action("event: room_access\ndata: {\"state\":\"live\"}", 7);
+        assert!(matches!(sent, Some(Action::BoardUnsent { items, .. }) if items.is_empty()));
+        assert!(board_action("event: room_agent_run\ndata: {}", 7).is_none());
     }
 
     #[test]
@@ -2986,8 +3059,9 @@ pub(crate) mod tests {
         let key = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key.path(), "test-operator-key").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
+        let mut client =
             DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        client.owner_key = key.path().to_owned();
         let route = "mesh/glm-4.7-flash@studio";
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -3026,10 +3100,7 @@ pub(crate) mod tests {
                 .unwrap();
         });
 
-        client
-            .load_model_with_key_file(route, key.path().to_owned())
-            .await
-            .unwrap();
+        client.load_model(route).await.unwrap();
         server.await.unwrap();
     }
 

@@ -28,6 +28,9 @@
 # another limit for that server. When the time is up, or you stop the turn, the
 # server is told to stop working.
 
+# `ocean mcp add`, `import` and `remove` change these entries for you, and
+# keep your comments. `ocean mcp` alone lists the commands.
+
 # A server that is reached over HTTP has a `url`. A header takes its value from a
 # variable; a value written out here is refused. `tools` and `deny_tools` choose
 # what the agent sees; `*` stands for any text, and `deny_tools` wins.
@@ -37,6 +40,18 @@
 # headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }
 # tools = ["get_*", "list_*", "search_*"]
 # deny_tools = ["*_secret_*"]
+
+# A server with a `url` and no `headers` may want you to sign in with a browser.
+# `ocean mcp list` then says so, and `ocean mcp login NAME` signs in. The login is kept in
+# mcp-logins.json next to this file and renewed by itself. Some servers know Ocean
+# only by an id and an address that you register there. Leave the three settings
+# out for the others.
+# [[mcp.server]]
+# name = "chat"
+# url = "https://tools.example.com/mcp"
+# client_id = "1234.5678"
+# callback_port = 3118        # register http://localhost:3118/callback
+# scopes = ["search:read"]    # ask for less than the server suggests
 
 [[mcp.server]]
 name = "brave"

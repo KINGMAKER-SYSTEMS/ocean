@@ -19,6 +19,9 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
+mod card;
+pub(in crate::shell) mod connect;
+pub(in crate::shell) mod devices;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -391,6 +394,7 @@ fn native_cli_status_label(status: ocean_providers::NativeCliStatus) -> String {
         S::Ready => "cli signed in",
         S::Unauthenticated => "cli not signed in",
         S::OutOfCredit => "cli out of credit",
+        S::NoAnswer => "cli gave no answer",
         S::Unavailable => "cli not installed",
     }
     .into()
@@ -544,15 +548,19 @@ fn surface_handoff_url(target: SurfaceTarget, id: AgentSessionId) -> String {
 
 /// Base URL of the ocean-surface web proxy for `/web`. Defaults to the
 /// proxy's documented loopback port (`OCEAN_SURFACE_BIND` defaults to
-/// `0.0.0.0:8790`); set `OCEAN_SURFACE_URL` when it is served elsewhere
+/// `0.0.0.0:8790`).
+fn surface_web_base() -> String {
+    published_surface().unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
+}
+
+/// `OCEAN_SURFACE_URL`: where the web proxy is served for other devices
 /// (LAN/tailnet host, tunnel). Trailing slashes are trimmed so the query
 /// joins cleanly.
-fn surface_web_base() -> String {
+fn published_surface() -> Option<String> {
     std::env::var("OCEAN_SURFACE_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
 }
 
 struct SpaceHold {
@@ -855,6 +863,8 @@ pub struct App {
     /// (typed into the overlay), the selection cursor, and hit-testing rects.
     memory_open: bool,
     rewind: Option<rewind::Rewind>,
+    connect: Option<connect::Connect>,
+    devices: Option<devices::DevicesView>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
@@ -1136,6 +1146,8 @@ impl App {
             advisor_ctl: None,
             memory_open: false,
             rewind: None,
+            connect: None,
+            devices: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1783,6 +1795,14 @@ impl App {
             self.rewind_event(&evt);
             return;
         }
+        if self.connect.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.connect_event(&evt);
+            return;
+        }
+        if self.devices.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.devices_event(&evt);
+            return;
+        }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
             match evt {
@@ -2313,6 +2333,8 @@ impl App {
     /// core on a 4-core host with a long transcript).
     fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
         let mut dirty = self.models_poll_loads(now);
+        dirty |= self.card_tick();
+        self.connect_tick(now);
         if let Some(id) = self
             .space_hold
             .as_ref()
@@ -2536,10 +2558,9 @@ impl App {
         }
     }
 
-    /// `/board <room-key>` — hydrate the room's transcript, fold it into a
-    /// board, and start the live tail. The app owns the async boundary; the
-    /// component owns rows + fold. Hydrate paging finishes at `last_seq`, then
-    /// the events SSE replays strictly after it — snapshot+tail with no seam.
+    /// `/board <room-key>` — ask the daemon for the room's board, then start the
+    /// live tail strictly after the message that board reaches. The app owns the
+    /// async boundary; the component goes on folding from there.
     fn open_board(&mut self, room_key: String) {
         self.board_generation = self.board_generation.wrapping_add(1);
         let generation = self.board_generation;
@@ -2552,61 +2573,12 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         tokio::spawn(async move {
-            let result = async {
-                let snapshot = client.room_snapshot(&room_key).await?;
-                // Join-if-absent: the daemon classifies post authors by exact
-                // id+kind roster match, so the operator must be on the roster
-                // before any card op can land.
-                if !snapshot.closed {
-                    let owner = client.room_owner().await?;
-                    let joined = snapshot.participants.iter().any(|participant| {
-                        participant.id == owner.participant_id
-                            && participant.kind == ocean_core::RoomParticipantKind::Human
-                    });
-                    if !joined {
-                        client
-                            .join_room(&room_key, &owner.participant_id, &owner.display_name)
-                            .await?;
-                    }
-                }
-                let mut rows: Vec<crate::shell::components::board::BoardRow> = snapshot
-                    .transcript
-                    .iter()
-                    .map(crate::shell::components::board::BoardRow::from_message)
-                    .collect();
-                let mut last_seq = snapshot.last_seq;
-                let mut has_more = snapshot.has_more;
-                let mut next_seq = snapshot.next_seq;
-                while has_more {
-                    let after =
-                        next_seq.ok_or_else(|| "missing room transcript cursor".to_string())?;
-                    let page = client.room_transcript_page(&room_key, after).await?;
-                    last_seq = page
-                        .messages
-                        .last()
-                        .map(|m| m.seq)
-                        .unwrap_or(last_seq)
-                        .max(last_seq);
-                    rows.extend(
-                        page.messages
-                            .iter()
-                            .map(crate::shell::components::board::BoardRow::from_message),
-                    );
-                    has_more = page.has_more;
-                    next_seq = page.next_seq;
-                    if has_more && next_seq.is_none_or(|next| next <= after) {
-                        return Err("room transcript cursor did not advance".into());
-                    }
-                }
-                Ok::<_, String>((rows, last_seq))
-            }
-            .await;
-            let action = match result {
-                Ok((rows, last_seq)) => Action::BoardHydrated {
+            let action = match client.open_room_board(&room_key).await {
+                Ok(opened) => Action::BoardHydrated {
                     generation,
                     room_key,
-                    rows,
-                    last_seq,
+                    board: Box::new(opened.board),
+                    last_seq: opened.last_seq,
                 },
                 Err(message) => Action::BoardOpFailed {
                     generation,
@@ -4076,8 +4048,8 @@ impl App {
                     None => self.set_notice("usage: /board <room-key>".to_string()),
                 }
             }
-            // Hydrate finished: start the live tail strictly after the last
-            // hydrated seq. The component folds the rows via its own update.
+            // The board arrived: start the live tail strictly after the message
+            // it reaches. The component takes the board via its own update.
             Action::BoardHydrated {
                 generation,
                 room_key,
@@ -4098,6 +4070,7 @@ impl App {
             // Stale-generation board traffic (A→B→A room switch) is dropped at
             // the app boundary; current traffic falls through to the component.
             Action::BoardRoomMessage { generation, .. }
+            | Action::BoardUnsent { generation, .. }
             | Action::BoardStreamGap { generation }
             | Action::BoardPostFinished { generation, .. } => {
                 if *generation != self.board_generation {
@@ -4125,6 +4098,22 @@ impl App {
                     }
                     .await;
                     let _ = tx.send(Action::BoardPostFinished { generation, result });
+                });
+            }
+            Action::BoardSettleUnsent {
+                client_event_id,
+                settle,
+            } => {
+                let Some(room_key) = self.board.room_key().map(str::to_string) else {
+                    return;
+                };
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                let (id, settle) = (client_event_id.clone(), *settle);
+                tokio::spawn(async move {
+                    if let Err(error) = client.settle_unsent(&room_key, &id, settle).await {
+                        let _ = tx.send(Action::Status(error));
+                    }
                 });
             }
             Action::BoardOpFailed {
@@ -4198,25 +4187,7 @@ impl App {
                 }
                 None => self.set_notice("no session yet — send a message first".into()),
             },
-            // `/beam`: hand the bound session to ANOTHER device. The app
-            // resolves the same session-addressed web URL `/web` opens
-            // (loopback by default; `OCEAN_SURFACE_URL` points it at the
-            // public surface), copies it for pasting anywhere, and chat
-            // renders the scannable QR on the BeamReady follow-up.
-            Action::BeamSession => match self.session_id {
-                Some(id) => {
-                    let url = surface_handoff_url(SurfaceTarget::Web, id);
-                    let text = url.clone();
-                    let tx = self.actions_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = copy_to_clipboard(&text) {
-                            let _ = tx.send(Action::Status(format!("copy failed: {e}")));
-                        }
-                    });
-                    follow_up = Some(Action::BeamReady { url });
-                }
-                None => self.set_notice("no session yet — send a message first".into()),
-            },
+            Action::BeamSession => follow_up = self.beam(published_surface()),
             // `/model <id>`: update immediately, then pin the selection through
             // daemon session-config authority. An active turn owns the session
             // lease, so the latest generation waits through that expected 409
@@ -4590,6 +4561,8 @@ impl App {
             // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
             Action::Rewind(action) => self.rewind_action(action),
+            Action::Connect(action) => self.connect_action(action),
+            Action::Devices(action) => self.devices_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -4616,6 +4589,18 @@ impl App {
                 self.memory_sel = 0;
             }
             Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::StopJobs(number) => match self.session_id {
+                None => self.set_notice("nothing is running".into()),
+                Some(session_id) => {
+                    let (client, tx) = (self.client.clone(), self.actions_tx.clone());
+                    let number = *number;
+                    tokio::spawn(async move {
+                        let said = client.stop_jobs(session_id, number).await;
+                        let _ = tx.send(Action::Status(said.unwrap_or_else(|error| error)));
+                    });
+                }
+            },
+            Action::Mcp(line) => self.run_mcp(line.clone()),
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
                     panel.answered(*request, answer);
@@ -4689,29 +4674,20 @@ impl App {
                         LoginTarget::Codex(account) => {
                             (ocean_oauth::OAuthProvider::Codex, account.clone())
                         }
-                        LoginTarget::ChatGptPlan => (ocean_oauth::OAuthProvider::ChatGptPlan, None),
+                        LoginTarget::ChatGptPlan(account) => {
+                            (ocean_oauth::OAuthProvider::ChatGptPlan, account.clone())
+                        }
                     };
                     tokio::spawn(async move {
                         let label = provider.label();
-                        let session = match ocean_oauth::begin(provider, None).await {
+                        let session = ocean_oauth::begin(provider, account.as_deref(), None);
+                        let session = match session.await {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = tx
                                     .send(Action::LoginDone(format!("{label} login failed: {e}")));
                                 return;
                             }
-                        };
-                        let session = match account.as_deref() {
-                            Some(account) => match session.as_backup_account(account) {
-                                Ok(session) => session,
-                                Err(e) => {
-                                    let _ = tx.send(Action::LoginDone(format!(
-                                        "{label} login failed: {e}"
-                                    )));
-                                    return;
-                                }
-                            },
-                            None => session,
                         };
                         let _ = tx.send(Action::Status(format!(
                             "{label} login: complete auth in your browser (or open {})",
@@ -4884,6 +4860,10 @@ impl App {
                             .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
                     }
+                }
+                ocean_core::OceanEvent::DeviceChange { .. } => {
+                    self.connect_look_now();
+                    self.devices_look_now();
                 }
                 _ => {}
             },
@@ -6710,16 +6690,36 @@ impl App {
         }
     }
 
+    /// `/beam`: hand the bound session to another device. A published web surface
+    /// has an address for the session: copy it, and let the chat draw its QR code.
+    /// Without one, connecting the device is the way there.
+    fn beam(&mut self, surface: Option<String>) -> Option<Action> {
+        let Some(surface) = surface else {
+            return Some(Action::Connect(connect::ConnectAction::Open));
+        };
+        let Some(id) = self.session_id else {
+            self.set_notice("no session yet — send a message first".into());
+            return None;
+        };
+        let url = format!("{surface}/?session={id}");
+        let text = url.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = copy_to_clipboard(&text) {
+                let _ = tx.send(Action::Status(format!("copy failed: {e}")));
+            }
+        });
+        Some(Action::BeamReady { url })
+    }
+
     /// Open the panel on `topic` and ask the daemon for what it shows.
     fn open_inspect(&mut self, topic: Topic) {
         let session_id = self.session_id;
-        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes) {
+        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes | Topic::Jobs) {
             self.set_notice("no session yet — send a message first".into());
             return;
         }
-        self.inspect_request += 1;
-        let request = self.inspect_request;
-        self.inspect = Some(inspect::Panel::new(topic, request, Self::home_dir()));
+        let request = self.open_panel(topic);
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
@@ -6733,10 +6733,51 @@ impl App {
                     .session_diff(id)
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
-                (Topic::Context | Topic::Changes, None) => return,
+                (Topic::Jobs, Some(id)) => client.jobs(id).await.map(Answer::Jobs),
+                (Topic::Context | Topic::Changes | Topic::Jobs, None) | (Topic::ToolServers, _) => {
+                    return
+                }
             };
             let answer = answer.map(Arc::new);
             let _ = tx.send(Action::InspectLoaded { request, answer });
+        });
+    }
+
+    /// Open an empty panel. Its answers carry the number that this gives back.
+    fn open_panel(&mut self, topic: Topic) -> u64 {
+        self.inspect_request += 1;
+        self.inspect = Some(inspect::Panel::new(
+            topic,
+            self.inspect_request,
+            Self::home_dir(),
+        ));
+        self.inspect_request
+    }
+
+    /// Run what was typed after `/mcp`. The panel shows all that it said so far. A
+    /// sign-in goes on when the panel is closed, so the end is a notice as well.
+    fn run_mcp(&mut self, line: String) {
+        let request = self.open_panel(Topic::ToolServers);
+        let url = self.client.base_url().to_owned();
+        let cwd = self.workspace_root.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            let said = std::sync::Mutex::new(String::new());
+            let say = |text: String| {
+                let mut said = said.lock().unwrap();
+                said.push_str(&text);
+                said.push('\n');
+                let answer = Ok(Arc::new(Answer::ToolServers(said.clone())));
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
+            if let Err(error) = ocean_cli::typed_mcp(&line, &url, &cwd, &say).await {
+                say(format!("{error:#}"));
+            }
+            let said = said.into_inner().unwrap();
+            let end = said.trim_end().lines().last().unwrap_or_default();
+            if !line.trim().is_empty() {
+                let _ = tx.send(Action::Status(end.to_owned()));
+            }
         });
     }
 
@@ -7487,7 +7528,7 @@ impl App {
                             // exactly as a `/login <target>` would.
                             let target = match row.block_key {
                                 "claude-code" => LoginTarget::Claude(None),
-                                "openai-chatgpt" => LoginTarget::ChatGptPlan,
+                                "openai-chatgpt" => LoginTarget::ChatGptPlan(None),
                                 _ => LoginTarget::Codex(None),
                             };
                             self.providers_open = false;
@@ -8544,6 +8585,9 @@ impl App {
         self.dragging_tree = false;
         self.dragging_term = false;
         self.chat.forget_shown_approvals();
+        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
+        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        connect.chain(devices).for_each(|card| card.shown = false);
     }
 
     fn modal_open(&self) -> bool {
@@ -8555,6 +8599,8 @@ impl App {
             || self.advisor_open
             || self.memory_open
             || self.rewind.is_some()
+            || self.connect.is_some()
+            || self.devices.is_some()
             || self.inspect.is_some()
             || self.providers_open
     }
@@ -8803,6 +8849,12 @@ impl App {
             self.draw_memory(frame);
         }
         if let Some(view) = &mut self.rewind {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.connect {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.devices {
             view.draw(frame);
         }
         if let Some(panel) = &mut self.inspect {
@@ -11007,6 +11059,8 @@ mod tests {
         ));
     }
 
+    mod connect;
+    mod devices;
     mod flow;
     mod goal;
     mod inspect;
@@ -12805,6 +12859,7 @@ mod tests {
                 reason: "permission required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
@@ -12834,6 +12889,7 @@ mod tests {
                 reason: "approval required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
             env.session_id = event_session;
             env.request_id = Some(request_id);
@@ -12915,6 +12971,8 @@ mod tests {
                     args: serde_json::json!({"number": 7}),
                     created_at: chrono::Utc::now(),
                     person_required,
+                    can_always_allow: false,
+                    room: None,
                 };
                 let id = status.permission_id;
                 if live {
@@ -12923,6 +12981,7 @@ mod tests {
                         reason: status.reason,
                         args: status.args,
                         person_required,
+                        can_always_allow: false,
                     });
                     env.session_id = status.session_id;
                     env.request_id = Some(request_id);
@@ -12994,6 +13053,7 @@ mod tests {
             reason: "permission required for land_pr".into(),
             args: serde_json::json!({"number": 7}),
             person_required: false,
+            can_always_allow: false,
         });
         env.session_id = Some(session.0);
         env.request_id = Some(RequestId::new_v4());
@@ -13052,6 +13112,8 @@ mod tests {
             args: serde_json::json!({}),
             created_at: chrono::Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         };
         let envelope = |permission: &PermissionStatus, event| {
             let mut env = EventEnvelope::new(event);
@@ -13068,6 +13130,7 @@ mod tests {
                     reason: permission.reason.clone(),
                     args: permission.args.clone(),
                     person_required: permission.person_required,
+                    can_always_allow: false,
                 },
             )
         };
@@ -13682,18 +13745,6 @@ mod tests {
             expected
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beam_without_a_session_sets_an_honest_notice() {
-        // `/beam` with nothing bound must not copy, spawn, or render a QR —
-        // just say why.
-        let mut app = offline_app();
-        assert!(app.session_id.is_none());
-
-        app.dispatch(Action::BeamSession);
-
-        assert_eq!(app.status, "no session yet — send a message first");
     }
 
     #[test]
@@ -16581,11 +16632,129 @@ mod tests {
 
     use crate::shell::action::ComponentAnswer;
 
-    async fn recv_confirm(app: &mut App) -> Action {
+    async fn next_action(app: &mut App) -> Action {
         tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
             .await
-            .expect("timed out waiting for ComponentAnswerResult")
+            .expect("timed out waiting for the app's next action")
             .expect("actions channel open")
+    }
+
+    /// The board's key for a refused message asks the daemon for that one message.
+    #[tokio::test]
+    async fn a_message_that_was_not_sent_is_settled_by_its_id() {
+        use crate::shell::action::Settle;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = offline_app();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        app.client = DaemonClient::new(&base).unwrap();
+        app.board.begin("a room".into(), 1);
+        for (settle, path) in [(Settle::Retry, "retry"), (Settle::Discard, "discard")] {
+            app.dispatch(Action::BoardSettleUnsent {
+                client_event_id: "client-1".into(),
+                settle,
+            });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the daemon is asked")
+                .unwrap();
+            let (line, body) = read_json_request(&mut socket).await;
+            assert_eq!(
+                line,
+                format!("POST /v1/rooms/persistent/a%20room/outbox/{path} HTTP/1.1")
+            );
+            assert_eq!(body, serde_json::json!({ "client_event_id": "client-1" }));
+            let refusal = r#"{"ok": false, "error": "it was sent"}"#;
+            socket
+                .write_all(http_json("409 Conflict", refusal).as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_action(&mut app).await,
+                Action::Status(message) if message == "it was sent"
+            ));
+        }
+    }
+
+    /// Whatever the length of the room, `/board` asks three times and then follows
+    /// it from the message that the board reaches.
+    #[tokio::test]
+    async fn a_board_opens_with_three_requests_and_follows_from_its_newest_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut board = ocean_board::Board::default();
+        let card = ocean_board::CardEnvelope::new(
+            "c1",
+            ocean_board::CardOp::Create {
+                title: "Ship it".into(),
+                column: "next".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        board.apply(ocean_board::BoardEvent {
+            clock: ocean_board::EventClock::Pending(4),
+            author_id: "ann",
+            body: &card,
+        });
+        let answers = [
+            serde_json::json!({
+                "ok": true,
+                "closed": false,
+                "participants": [{ "id": "ann", "kind": "human", "display_name": "Ann" }],
+                "transcript": [],
+                "has_more": true,
+            }),
+            serde_json::json!({ "participant_id": "ann", "display_name": "Ann" }),
+            serde_json::json!({ "ok": true, "board": board, "last_seq": 100_000 }),
+        ];
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            let mut answers = answers.iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                asked.push(head.lines().next().unwrap().to_string());
+                let Some(answer) = answers.next() else {
+                    return asked;
+                };
+                socket
+                    .write_all(http_json("200 OK", &answer.to_string()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut app = offline_app();
+        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.dispatch(Action::OpenBoard {
+            room_key: Some("factory".into()),
+        });
+        let opened = next_action(&mut app).await;
+        app.dispatch(opened);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("Ship it"), "{screen}");
+        let asked = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the board follows its room")
+            .unwrap();
+        assert_eq!(
+            asked,
+            [
+                "GET /v1/rooms/persistent/factory/snapshot?tail=true&limit=1 HTTP/1.1",
+                "GET /v1/me HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/board HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/events?after_seq=100000 HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -16630,7 +16799,7 @@ mod tests {
             )
         );
 
-        match recv_confirm(&mut app).await {
+        match next_action(&mut app).await {
             Action::ComponentAnswerResult {
                 component_id: id,
                 answer: got,
@@ -16673,7 +16842,7 @@ mod tests {
         });
         server.await.expect("confirm error server finished");
 
-        let action = recv_confirm(&mut app).await;
+        let action = next_action(&mut app).await;
         match &action {
             Action::ComponentAnswerResult {
                 result: Err(err), ..
@@ -16753,7 +16922,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,
@@ -16872,7 +17041,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,

@@ -6,6 +6,7 @@
 //! through byte-for-byte.
 
 mod filters;
+mod general;
 
 /// Maximum capture accepted by [`minimize`]: 4 MiB.
 pub const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
@@ -129,6 +130,26 @@ pub fn minimize(invocation: &Invocation, capture: &str, exit_code: i32) -> Minim
         filters::FilterResult::Passthrough(reason) => return passthrough(capture, reason),
     };
 
+    finish(capture, text)
+}
+
+/// Minimize a capture of any program: without terminal colours, with the last state
+/// of a line that was written over, and with one marker for many neighbouring lines
+/// that differ only in digits.
+///
+/// Such lines can also be data, so this is not for a command that shows a file.
+#[must_use]
+pub fn general(capture: &str) -> Minimization {
+    if capture.len() > MAX_CAPTURE_BYTES {
+        return passthrough(capture, PassthroughReason::CaptureTooLarge);
+    }
+    if capture.contains('\0') {
+        return passthrough(capture, PassthroughReason::MachineReadableMode);
+    }
+    finish(capture, general::minimize(capture))
+}
+
+fn finish(capture: &str, text: String) -> Minimization {
     if text == capture {
         return passthrough(capture, PassthroughReason::NoChange);
     }

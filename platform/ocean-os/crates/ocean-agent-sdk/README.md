@@ -246,13 +246,15 @@ gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
 
 - The `PermissionRequest` arrives on the **legacy `OceanEvent` stream**
   (`GET /v1/events`), as
-  `OceanEvent::PermissionRequest { tool, reason, args, person_required }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
+  `OceanEvent::PermissionRequest { tool, reason, args, person_required,
+  can_always_allow }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
   on `/v1/agent/events`. To answer permission prompts you subscribe to
   `/v1/events` in addition to `/v1/agent/events`.
 - You answer it with `POST /v1/permissions/{id}/decision`, body
   [`ocean_core::PermissionDecisionRequest`]
   `{ permission_id, decision, decision_token, by_person }`. `decision` is one of
-  `allow`, `allow_session` (remember the choice for this run), or
+  `allow`, `allow_session` (remember the choice for this run, if the request has
+  `can_always_allow`), or
   `deny { reason? }`. `decision_token` is the secret the client sent with the
   turn; without it the daemon answers 403.
 - When `person_required` is true, show the whole call

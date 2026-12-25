@@ -15,31 +15,40 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
+use crate::jobs::{folder::STAGES, Job, JobHost, LONGEST};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
-use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
+use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
+
+mod job;
+mod login_path;
+mod readers;
+mod script;
 
 /// Retention bound for unbound commands and the separately capped login-PATH
 /// probes. Artifact-enabled executions instead use the durable entry quota.
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
-/// How much of a long stream a result shows.
-const SHOWN_BYTES: usize = 10_000;
-/// The same for the text of a command that did not simply succeed, whose end
-/// usually says why.
-const SHOWN_HEAD_BYTES: usize = 3_000;
-const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
+/// How much of a long stream a result shows. Of a text that is the first and the
+/// last part, because the end usually says how it went.
+pub(crate) const SHOWN_BYTES: usize = 10_000;
+pub(crate) const SHOWN_HEAD_BYTES: usize = 3_000;
+pub(crate) const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
+
+/// The time limit of a call that names none. Some models fill it in, so a call
+/// with exactly this one counts as a call without.
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// How the error of a command that reached its time limit starts.
 pub(crate) const TIMED_OUT: &str = "command timed out after";
 
 /// How long the last output of a stopped command may take to be read.
-const KILL_LIMIT: Duration = Duration::from_millis(200);
+pub(crate) const KILL_LIMIT: Duration = Duration::from_millis(200);
 
 /// How long the output of a command may stay open after the command itself has
 /// ended. What has it open after that is a background process.
-const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
 
 /// The log of a background process starts over when it is longer than this.
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -59,16 +68,15 @@ pub struct BashTool {
     session: Option<String>,
     /// Used instead of the guard installed for the whole process.
     guard: Option<Arc<DeleteGuard>>,
+    /// Set when commands can outlive their call.
+    jobs: Option<Arc<dyn JobHost>>,
 }
 
 /// Description offered when argv mode is enabled.
 const ARGV_MODE_DESCRIPTION: &str =
     "Run a command. Provide exactly one of `command` (shell source run via \
 `bash -lc <cmd>`) or `argv` (a program and its arguments executed directly, \
-with no shell; the program must be cargo, git, gh, npm, npx, or pytest). \
-Returns combined stdout/stderr and exit code.";
-
-const ARGV_MODE_ELIGIBLE: &str = "cargo, git, gh, npm, npx, pytest";
+with no shell). Returns combined stdout/stderr and exit code.";
 
 /// The provider-portable plain-object schema offered in argv mode: optional
 /// `command`, optional string-array `argv`, optional `timeout_ms`, no
@@ -87,15 +95,43 @@ pub fn argv_mode_parameters() -> Value {
                 "items": {"type": "string"},
                 "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
             },
-            "timeout_ms": {"type": "integer", "default": 120000}
+            "timeout_ms": {
+                "type": "integer",
+                "default": 120000,
+                "description": "The command is killed when it takes longer than this. Give long work, such as a build, more."
+            }
         }
     })
+}
+
+/// The schema of a tool with jobs: `parameters` with what a job changes.
+fn with_job_parameters(mut parameters: Value) -> Value {
+    let properties = &mut parameters["properties"];
+    properties["timeout_ms"] = json!({
+        "type": "integer",
+        "description": "The command is killed when it takes longer than this. Give it only when you need the result in this call. Without it, a command that still runs after two minutes goes on in the background as a job, and its result comes to you later."
+    });
+    properties["background"] = json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Return at once and let the command run as a job, for example a server."
+    });
+    parameters
 }
 
 /// Which execution mode a validated argv-mode call selected.
 enum Invocation<'a> {
     Command(&'a str),
     Argv(Vec<&'a str>),
+}
+
+impl Invocation<'_> {
+    fn only_reads(&self) -> bool {
+        match self {
+            Self::Command(command) => readers::script_only_reads(command),
+            Self::Argv(argv) => readers::argv_only_reads(argv),
+        }
+    }
 }
 
 /// Validate the argv-mode XOR contract before anything is spawned.
@@ -128,12 +164,7 @@ fn parse_argv_mode_args(args: &Value) -> Result<Invocation<'_>, String> {
             match tokens.first() {
                 None => Err("'argv' must not be empty".into()),
                 Some(&"") => Err("'argv' executable must not be empty".into()),
-                Some(&program) => {
-                    if !matches!(program, "cargo" | "git" | "gh" | "npm" | "npx" | "pytest") {
-                        return Err(format!("'argv' executable must be one of: {ARGV_MODE_ELIGIBLE} (use 'command' otherwise)"));
-                    }
-                    Ok(Invocation::Argv(tokens))
-                }
+                Some(_) => Ok(Invocation::Argv(tokens)),
             }
         }
     }
@@ -151,46 +182,10 @@ pub(crate) fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
         return None;
     }
 
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-
-    for ch in command.chars() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                ' ' | '\t' => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_token = true;
-                }
-                _ => {
-                    current.push(ch);
-                    in_token = true;
-                }
-            },
-        }
-    }
-
-    if quote.is_some() {
+    let [words] = &script::commands(command)?[..] else {
         return None;
-    }
-    if in_token {
-        tokens.push(current);
-    }
-
+    };
+    let tokens: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
     let first = tokens.first()?;
     if first.is_empty() || first.contains('=') {
         return None;
@@ -235,6 +230,11 @@ pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// Whether an argv-mode call only shows what is already there.
+pub(crate) fn only_reads(args: &Value) -> bool {
+    parse_argv_mode_args(args).is_ok_and(|invocation| invocation.only_reads())
+}
+
 impl Default for BashTool {
     fn default() -> Self {
         Self::new()
@@ -249,6 +249,7 @@ impl BashTool {
             artifacts: None,
             session: None,
             guard: None,
+            jobs: None,
         }
     }
 
@@ -277,6 +278,13 @@ impl BashTool {
         self
     }
 
+    /// Run every command as a job of `host`, so that it can go on after its call.
+    #[must_use]
+    pub fn with_jobs(mut self, host: Arc<dyn JobHost>) -> Self {
+        self.jobs = Some(host);
+        self
+    }
+
     fn guard(&self) -> Option<Arc<DeleteGuard>> {
         self.guard.clone().or_else(delete_guard::installed)
     }
@@ -291,6 +299,14 @@ impl BashTool {
     /// Whether the additive `argv` mode is enabled for this instance.
     pub fn argv_mode(&self) -> bool {
         self.argv_mode
+    }
+
+    fn invocation<'a>(&self, args: &'a Value) -> Result<Invocation<'a>, String> {
+        if self.argv_mode {
+            return parse_argv_mode_args(args);
+        }
+        let command = args.get("command").and_then(Value::as_str);
+        Ok(Invocation::Command(command.ok_or("missing 'command'")?))
     }
 }
 
@@ -447,7 +463,7 @@ impl AgentTool for BashTool {
         Duration::from_millis(
             args.get("timeout_ms")
                 .and_then(Value::as_u64)
-                .unwrap_or(120_000),
+                .unwrap_or(DEFAULT_TIMEOUT_MS),
         )
         .saturating_add(Duration::from_secs(30 + guard_wait))
     }
@@ -458,6 +474,12 @@ impl AgentTool for BashTool {
     fn requires_permission(&self) -> bool {
         true
     }
+    fn concurrency_for(&self, args: &Value) -> Concurrency {
+        match self.invocation(args) {
+            Ok(invocation) if invocation.only_reads() => Concurrency::Shared,
+            _ => Concurrency::Exclusive,
+        }
+    }
     fn description(&self) -> &str {
         if self.argv_mode {
             ARGV_MODE_DESCRIPTION
@@ -466,17 +488,22 @@ impl AgentTool for BashTool {
         }
     }
     fn parameters(&self) -> Value {
-        if self.argv_mode {
-            return argv_mode_parameters();
+        let parameters = if self.argv_mode {
+            argv_mode_parameters()
+        } else {
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_ms": {"type": "integer", "default": DEFAULT_TIMEOUT_MS}
+                },
+                "required": ["command"]
+            })
+        };
+        match self.jobs {
+            Some(_) => with_job_parameters(parameters),
+            None => parameters,
         }
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "timeout_ms": {"type": "integer", "default": 120000}
-            },
-            "required": ["command"]
-        })
     }
     async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
         self.execute_reporting(id, args, ToolProgress::default())
@@ -510,40 +537,58 @@ impl BashTool {
             }
             None => None,
         };
-        let result = self.run(launch.as_ref(), args, progress).await;
+        let result = self.run(launch.as_ref(), id, args, progress).await;
         match launch {
             Some(launch) => launch.finish(result),
             None => result,
         }
     }
 
+    /// Save what the call is about to start, if this tool has jobs.
+    async fn new_job(&self, id: &str, command: &str) -> Result<Option<Box<dyn Job>>, String> {
+        let Some(host) = &self.jobs else {
+            return Ok(None);
+        };
+        let cwd = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        host.create(id, command, &cwd).await
+    }
+
     async fn run(
         &self,
         launch: Option<&Launch>,
+        id: &str,
         args: &Value,
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
-            .unwrap_or(120_000);
-        let invocation = if self.argv_mode {
-            parse_argv_mode_args(args)?
-        } else {
-            let cmd = args.get("command").and_then(|v| v.as_str());
-            Invocation::Command(cmd.ok_or("missing 'command'")?)
-        };
-        let (command, stages, execution_timeout_ms) = match invocation {
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        // Removed when this returns. A job has its own.
+        let temporary_stages;
+        let mut stages = None;
+        let (mut command, job, execution_timeout_ms) = match self.invocation(args)? {
             Invocation::Command(cmd) => {
-                let (command, stages) = pipeline_shell(cmd).unzip();
+                let job = self.new_job(id, cmd).await?;
+                stages = match &job {
+                    Some(job) => Some(job.folder().path().join(STAGES)),
+                    None => {
+                        temporary_stages = stages_file(cmd);
+                        temporary_stages.as_deref().map(Into::into)
+                    }
+                };
+                let command = stages.as_deref().and_then(|file| pipeline_shell(cmd, file));
                 let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
-                (guarded(command, launch), stages, timeout_ms)
+                (guarded(command, launch), job, timeout_ms)
             }
             Invocation::Argv(tokens) => {
                 // Direct execution: no shell, alias, function, expansion,
                 // redirection, pipeline, or re-tokenization.
                 let started = tokio::time::Instant::now();
-                let program = resolve_login_path(
+                let program = login_path::resolve(
                     tokens[0],
                     self.cwd.as_deref(),
                     launch,
@@ -564,22 +609,51 @@ impl BashTool {
                 // The executable was selected from the login shell's
                 // post-profile PATH. Preserve that environment for
                 // shebangs such as `#!/usr/bin/env node` as well.
-                command.env(
-                    "PATH",
-                    launch.map_or(path.clone(), |l| l.search_path(&path)),
-                );
-                (command, None, remaining_ms)
+                command.env("PATH", path);
+                let job = self.new_job(id, &shell_words::join(&tokens)).await?;
+                (command, job, remaining_ms)
             }
         };
-        self.run_captured(
+        let mut not_started = None;
+        if let (Some(host), Some(mut job)) = (&self.jobs, job) {
+            if let Some(cwd) = &self.cwd {
+                command.current_dir(cwd);
+            }
+            if let Some(launch) = launch {
+                launch.follow(job.folder());
+            }
+            let own_limit = timeout_ms != DEFAULT_TIMEOUT_MS;
+            let terms = job::Terms {
+                limit: own_limit.then(|| Duration::from_millis(execution_timeout_ms)),
+                reported_limit_ms: timeout_ms,
+                background: args.get("background").and_then(Value::as_bool) == Some(true),
+            };
+            let limit = terms.limit.unwrap_or(LONGEST);
+            match job.start(command.into_std(), limit).await? {
+                None => {
+                    let folder = job.folder().clone();
+                    let result = self.run_job(host.as_ref(), job, terms, progress).await;
+                    if let Some(launch) = launch {
+                        launch.started(folder.group());
+                    }
+                    return result;
+                }
+                Some(same) => command = same.into(),
+            }
+            not_started = Some(job);
+        }
+        let result = self.run_captured(
             command,
             launch,
             stages.as_deref(),
             execution_timeout_ms,
             timeout_ms,
             progress,
-        )
-        .await
+        );
+        let result = result.await;
+        // Not before: the folder of a job has the `stages`.
+        drop(not_started);
+        result
     }
 }
 
@@ -601,12 +675,10 @@ pub(super) fn shell_command(cmd: impl AsRef<OsStr>, purpose: Purpose) -> Command
 /// Bash before 5.2 gets no trap. When the shell itself fails there, as `set -u`
 /// makes it do for an unset variable, a trap can turn its exit code into 0, and
 /// the script around a failed pipeline stage goes on.
-fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
+fn pipeline_shell(cmd: &str, stages: &std::path::Path) -> Option<Command> {
     if !cfg!(unix) || !cmd.contains('|') {
         return None;
     }
-    let file = tempfile::Builder::new().prefix("ocean-stages-").tempfile();
-    let stages = file.ok()?.into_temp_path();
     let path = shell_words::quote(stages.to_str()?);
     let action =
         format!(r#"{{ builtin echo "${{PIPESTATUS[@]}}" >|{path}; }} >/dev/null 2>&1 || :"#);
@@ -619,13 +691,22 @@ fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
         "OCEAN_EXIT_TRAP",
         format!("unset OCEAN_EXIT_TRAP; {is_old} || {has_trap} || trap {action} EXIT"),
     );
-    Some((command, stages))
+    Some(command)
+}
+
+/// Where the shell of a `cmd` with a pipeline can write the exit codes.
+fn stages_file(cmd: &str) -> Option<tempfile::TempPath> {
+    if !cfg!(unix) || !cmd.contains('|') {
+        return None;
+    }
+    let file = tempfile::Builder::new().prefix("ocean-stages-").tempfile();
+    Some(file.ok()?.into_temp_path())
 }
 
 /// What to say after the exit code if a stage before the last one failed. 141 is
 /// no failure: that program was stopped because the next one had read enough, as
 /// in `yes | head`.
-fn hidden_failure(stages: &std::path::Path) -> Option<String> {
+pub(crate) fn hidden_failure(stages: &std::path::Path) -> Option<String> {
     let codes = std::fs::read_to_string(stages).ok()?;
     let codes = codes.trim_end();
     let (earlier, _last) = codes.rsplit_once(' ')?;
@@ -640,152 +721,6 @@ fn guarded(mut command: Command, launch: Option<&Launch>) -> Command {
         launch.apply(&mut command);
     }
     command
-}
-
-/// Resolve an allowlisted bare name through the login-shell PATH in the turn cwd.
-/// Independent complete probes must agree, preventing ordinary startup output
-/// or function/command shadowing from forging the final framed path.
-async fn resolve_login_path(
-    program: &str,
-    cwd: Option<&std::path::Path>,
-    launch: Option<&Launch>,
-    timeout: Duration,
-) -> Result<Option<(PathBuf, String)>, ()> {
-    let started = tokio::time::Instant::now();
-    let Some(builtin_probe) =
-        resolve_login_path_probe(program, cwd, launch, false, started, timeout).await?
-    else {
-        return Ok(None);
-    };
-    let Some(command_probe) =
-        resolve_login_path_probe(program, cwd, launch, true, started, timeout).await?
-    else {
-        return Ok(None);
-    };
-    Ok((builtin_probe == command_probe).then_some(builtin_probe))
-}
-
-async fn resolve_login_path_probe(
-    program: &str,
-    cwd: Option<&std::path::Path>,
-    launch: Option<&Launch>,
-    command_dispatch: bool,
-    started: tokio::time::Instant,
-    timeout: Duration,
-) -> Result<Option<(PathBuf, String)>, ()> {
-    let dispatch = if command_dispatch {
-        "command builtin"
-    } else {
-        "\\builtin"
-    };
-    let script = format!(
-        "login_cwd=$({dispatch} pwd -P) || exit 1; resolved=$({dispatch} type -P -- {program}) || exit 1; case \"$resolved\" in /*) absolute=\"$resolved\" ;; *) absolute=\"$login_cwd/$resolved\" ;; esac; {dispatch} printf '\\000%s\\000%s\\000%s\\000' \"$absolute\" \"$PATH\" \"$login_cwd\""
-    );
-    let mut command = guarded(shell_command(script, Purpose::Probe), launch);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::null());
-
-    let Ok((mut child, mut process_tree)) = Group::start(&mut command) else {
-        return Ok(None);
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Ok(None);
-    };
-    let probe = async {
-        let capture = read_capped(stdout, MAX_CAPTURE_BYTES).await;
-        let truncated = !capture.complete();
-        let stdout = capture.bytes;
-        let status = child.wait().await;
-        (stdout, truncated, status)
-    };
-    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-        return Err(());
-    };
-    let (stdout, truncated, status) = match tokio::time::timeout(remaining, probe).await {
-        Ok((stdout, truncated, Ok(status))) => {
-            process_tree.disarm();
-            (stdout, truncated, status)
-        }
-        Ok((_stdout, _truncated, Err(_))) => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    if truncated || !status.success() {
-        return Ok(None);
-    }
-    let cwd_end = stdout.iter().rposition(|byte| *byte == 0);
-    let Some(cwd_end) = cwd_end else {
-        return Ok(None);
-    };
-    let cwd_start = stdout[..cwd_end].iter().rposition(|byte| *byte == 0);
-    let Some(cwd_start) = cwd_start else {
-        return Ok(None);
-    };
-    let path_end = cwd_start;
-    let path_start = stdout[..path_end].iter().rposition(|byte| *byte == 0);
-    let Some(path_start) = path_start else {
-        return Ok(None);
-    };
-    let executable_end = path_start;
-    let executable_start = stdout[..executable_end].iter().rposition(|byte| *byte == 0);
-    let Some(executable_start) = executable_start else {
-        return Ok(None);
-    };
-    let resolved = std::str::from_utf8(&stdout[executable_start + 1..executable_end]).ok();
-    let Some(resolved) = resolved else {
-        return Ok(None);
-    };
-    let raw_path = std::str::from_utf8(&stdout[path_start + 1..path_end]).ok();
-    let Some(raw_path) = raw_path else {
-        return Ok(None);
-    };
-    let login_cwd = std::str::from_utf8(&stdout[cwd_start + 1..cwd_end]).ok();
-    let Some(login_cwd) = login_cwd else {
-        return Ok(None);
-    };
-    let login_cwd = PathBuf::from(login_cwd);
-    if !login_cwd.is_absolute() {
-        return Ok(None);
-    }
-    let needs_login_cwd = raw_path.is_empty()
-        || raw_path
-            .split(':')
-            .any(|entry| !PathBuf::from(entry).is_absolute());
-    if needs_login_cwd && login_cwd.to_string_lossy().contains(':') {
-        // A colon cannot be represented inside a PATH component, so passing
-        // an absolute rewrite would change which helper the login PATH names.
-        return Ok(None);
-    }
-    // The direct child runs in the turn cwd, which may differ from the login
-    // profile's cwd. Make PATH entries retain the directory they denoted in
-    // that profile, including empty entries (the shell's current directory).
-    let search_path = if raw_path.is_empty() {
-        // Bash treats an empty PATH as the current directory for command
-        // lookup; preserve that meaning after the direct child returns to the
-        // turn cwd.
-        login_cwd.to_string_lossy().into_owned()
-    } else {
-        raw_path
-            .split(':')
-            .map(|entry| {
-                let entry = PathBuf::from(if entry.is_empty() { "." } else { entry });
-                if entry.is_absolute() {
-                    entry
-                } else {
-                    login_cwd.join(entry)
-                }
-            })
-            .map(|entry| entry.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":")
-    };
-    let executable = PathBuf::from(resolved);
-    Ok(executable
-        .is_absolute()
-        .then_some((executable, search_path)))
 }
 
 impl BashTool {
@@ -900,16 +835,20 @@ impl BashTool {
         if let Ok(Ok(_)) = reaped {
             process_tree.disarm();
         }
-        let mut error = format!("{TIMED_OUT} {reported_timeout_ms}ms");
         let [stdout, stderr] = captured();
+        Err(self.timed_out(stdout, stderr, reported_timeout_ms))
+    }
+
+    fn timed_out(&self, stdout: Capture, stderr: Capture, limit_ms: u64) -> String {
+        let mut error = format!("{TIMED_OUT} {limit_ms}ms");
         if stdout.total > 0 || stderr.total > 0 {
             error.push('\n');
             // Said again at the end, which is all that some clients show.
-            let note = format!("timed out after {reported_timeout_ms}ms");
+            let note = format!("timed out after {limit_ms}ms");
             let result = self.render(stdout, stderr, None, &note);
             error.extend(result.content.iter().filter_map(|part| part.as_text()));
         }
-        Err(error)
+        error
     }
 
     /// The result of a command that ended with the exit code `exit`, or that
@@ -945,7 +884,6 @@ impl BashTool {
         let mut combined = String::new();
         let mut streams = serde_json::Map::new();
         let mut capture_failed = false;
-        let simply_succeeded = exit == Some(0) && note.is_empty();
         let mut store = self.artifacts.as_ref().and_then(|store| store.lock().ok());
         // Keep the two previews below the transcript cap together. Only show
         // a valid UTF-8 prefix; invalid bytes are recoverable via byte reads.
@@ -966,7 +904,7 @@ impl BashTool {
             capture_failed |= !complete;
             let ends = capture
                 .text_so_far()
-                .filter(|text| !simply_succeeded && text.len() > SHOWN_BYTES)
+                .filter(|text| text.len() > SHOWN_BYTES)
                 .map(|text| (head_and_tail(text), text.len()));
             let shown = ends.map_or(shown, |((head, _), _)| head);
             let tail = ends.map(|((_, start), end)| (start, end));
@@ -1176,7 +1114,8 @@ mod tests {
     async fn a_trap_of_the_login_files_stays() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join(".bash_profile"), "trap 'echo bye' EXIT").unwrap();
-        let (mut command, stages) = pipeline_shell("false | true").unwrap();
+        let stages = stages_file("false | true").unwrap();
+        let mut command = pipeline_shell("false | true", &stages).unwrap();
         command.env("HOME", home.path());
         let result = BashTool::new()
             .run_captured(
@@ -1360,7 +1299,7 @@ mod tests {
 
     #[test]
     fn parse_argv_mode_args_accepts_valid_argv_and_command_with_empty_placeholders() {
-        for program in ["cargo", "git", "gh", "npm", "npx", "pytest"] {
+        for program in ["git", "python3", "bash", "/usr/bin/git", "./run.sh", "Git"] {
             assert!(matches!(
                 parse_argv_mode_args(&json!({"argv": [program, "--version"]})),
                 Ok(Invocation::Argv(tokens)) if tokens == [program, "--version"]
@@ -1391,10 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_argv_mode_args_rejects_missing_conflicting_wrong_type_and_ineligible() {
-        let ineligible_err = format!(
-            "'argv' executable must be one of: {ARGV_MODE_ELIGIBLE} (use 'command' otherwise)"
-        );
+    fn parse_argv_mode_args_rejects_missing_conflicting_and_wrong_type() {
         let cases = [
             (json!({}), "provide exactly one of 'command' or 'argv'"),
             (
@@ -1442,15 +1378,6 @@ mod tests {
                 json!({"argv": ["", "status"]}),
                 "'argv' executable must not be empty",
             ),
-            (
-                json!({"argv": ["bash", "-lc", "echo hi"]}),
-                ineligible_err.as_str(),
-            ),
-            (
-                json!({"argv": ["/usr/bin/git", "status"]}),
-                ineligible_err.as_str(),
-            ),
-            (json!({"argv": ["Git", "status"]}), ineligible_err.as_str()),
         ];
         for (payload, expected) in cases {
             assert_eq!(
@@ -1459,6 +1386,27 @@ mod tests {
                 "payload {payload}"
             );
         }
+    }
+
+    #[test]
+    fn a_call_runs_beside_others_only_when_all_of_it_reads() {
+        let (plain, argv) = (BashTool::new(), BashTool::new().with_argv_mode());
+        let read = json!({"command": "cat a | head"});
+        let write = json!({"command": "cat a; rm b"});
+        for tool in [&plain, &argv] {
+            assert_eq!(tool.concurrency_for(&read), Concurrency::Shared);
+            assert_eq!(tool.concurrency_for(&write), Concurrency::Exclusive);
+            assert_eq!(tool.concurrency_for(&json!({})), Concurrency::Exclusive);
+        }
+        let read = json!({"argv": ["ls"], "command": ""});
+        assert_eq!(argv.concurrency_for(&read), Concurrency::Shared);
+        assert_eq!(plain.concurrency_for(&read), Concurrency::Exclusive);
+        // Only one of the two runs, so the other one must not count.
+        let mixed = json!({"argv": ["ls"], "command": "rm a"});
+        assert_eq!(argv.concurrency_for(&mixed), Concurrency::Exclusive);
+        assert_eq!(plain.concurrency_for(&mixed), Concurrency::Exclusive);
+        let write = json!({"argv": ["rm", "a"]});
+        assert_eq!(argv.concurrency_for(&write), Concurrency::Exclusive);
     }
 
     #[test]

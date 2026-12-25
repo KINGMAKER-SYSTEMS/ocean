@@ -11,7 +11,8 @@
 //! 2. an `Exclusive` tool never runs concurrently with any peer (barrier),
 //! 3. the persisted transcript keeps the ORIGINAL batch order regardless of
 //!    which tool finished first,
-//! 4. the default is `Exclusive` — a tool that doesn't opt in never parallelizes.
+//! 4. the default is `Exclusive` — a tool that doesn't opt in never parallelizes,
+//! 5. a tool can decide it for each call, as bash does for commands that only read.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -524,4 +525,64 @@ async fn shared_batch_emits_each_end_as_it_completes() {
         result_texts(&run.messages),
         vec!["result-slow", "result-fast"]
     );
+}
+
+// ===========================================================================
+// 6 — A tool can decide per call: bash commands that only read run side by side,
+// also behind the wrapper that keeps long output. Each `cat` here gets its text only
+// after both have opened their pipe.
+// ===========================================================================
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_commands_that_only_read_run_side_by_side() {
+    use ocean_runtime::capability::SpillingTool;
+    use ocean_runtime::tools::bash::BashTool;
+
+    let folder = tempfile::tempdir().unwrap();
+    let pipes = ["a", "b"].map(|name| folder.path().join(name));
+    let made = std::process::Command::new("mkfifo").args(&pipes).status();
+    assert!(made.unwrap().success());
+    let writer = std::thread::spawn(move || {
+        let open = |pipe| std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+        let files = pipes.map(open);
+        for mut file in files {
+            std::io::Write::write_all(&mut file, b"text\n").unwrap();
+        }
+    });
+
+    let bash = |id: &str, command: &str| {
+        let args = serde_json::json!({ "command": command, "timeout_ms": 60_000 });
+        tool_call(id, "bash", args)
+    };
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                bash("c0", "cat a"),
+                bash("c1", "cat b | head -n 5"),
+                // A barrier: it must not remove the file under a reader.
+                bash("c2", "echo new > c; sleep 0.3; cat c; rm c"),
+                bash("c3", "ls"),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let tool = SpillingTool::new(
+        Arc::new(BashTool::for_cwd(folder.path().to_path_buf())),
+        ocean_runtime::artifacts::new_shared(),
+    );
+    let cfg = base_config(provider).with_tools(vec![Arc::new(tool)]);
+    let run = ocean_runtime::run_agent(&cfg, user("go"), None)
+        .await
+        .expect("run completes");
+    assert_eq!(
+        result_texts(&run.messages),
+        [
+            "text\n\n[exit 0]",
+            "text\n\n[exit 0]",
+            "new\n\n[exit 0]",
+            "a\nb\n\n[exit 0]"
+        ]
+    );
+    writer.join().unwrap();
 }

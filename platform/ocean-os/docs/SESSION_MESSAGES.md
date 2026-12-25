@@ -5,11 +5,12 @@ A `planned` part does not exist yet. The change that builds it changes its mark.
 
 A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
-table, `session_messages`, and delivers it. So far this works for programs,
-the terminal and the web app: a turn that is sent with a `message_id` is such a message.
-Ocean can also queue work for a session, and stop a message with everything
-beneath it. Sessions cannot send each other messages yet, so nothing uses the
-queue so far.
+table, `session_messages`, and delivers it. So far this works for programs, the
+terminal and the web app: a turn that is sent with a `message_id` is such a message.
+A command that goes on in the background of a chat is one too, and its result reaches
+that chat once. Ocean can also queue work for a session, and stop a message with
+everything beneath it. Sessions cannot send each other messages yet, so nothing uses
+the queue so far.
 
 ## The decision
 
@@ -40,6 +41,8 @@ gate of either.
 - **Message**: one row of the table, with an id of its own, a sender, a receiver
   and a state.
 - **Task**: a message that gets exactly one result.
+- **Job**: a shell command that goes on after its tool call. Its message has no turn.
+  See [Jobs](#jobs).
 - **Helper** (`planned`): a session that works on another session's task.
 - **Question** (`planned`): a message from a helper to whoever gave it the task.
 - **Note** (`planned`): a message that expects nothing back. The receiver reads it
@@ -61,7 +64,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `id` | The id that the sender chose. It is also the id of the first turn | `built` |
 | `body_hash` | A hash of the request, so that one id never stands for two requests | `built` |
 | `from_label` | What the sender calls itself: the `client_type` of the request. It proves nothing | `built` |
-| `to_session` | The session that does the work | `built` |
+| `to_session` | The session that does the work. A job has none | `built` |
 | `state` | One of the states below | `built` |
 | `reason` | Why it did not end as `done` | `built` |
 | `turn_id` | The turn that works on it now | `built` |
@@ -72,7 +75,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `result` | The text and how the turn ended | `built` |
 | `body` | The request, only while Ocean may still run it | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
-| `kind` | Task, question or note. So far everything is a `task` | `built` |
+| `kind` | `task` or `job`. Questions and notes come later | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
 | `from_turn` | The turn that sent it | `built` |
 | `parent_id` | The message that the sender was working on | `built` |
@@ -80,7 +83,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `depth` | How many messages are above it | `built` |
 | `deadline_ms` | When it has to be finished | `built` |
 | `not_before_ms` | When it may start. Until then it keeps its place, and what was queued later for its session waits behind it. Nothing sets it yet | `built` |
-| `reply` | Whether its result has reached the sending session | `planned` |
+| `reply` | Whether its result has reached the sending session: `owed`, then `seen`. So far only a job sets it | `built` |
 | `reply_turn` | The turn that carries the result there | `planned` |
 | `reply_tries` | How often Ocean has tried | `planned` |
 | `reply_after_ms` | When Ocean tries again | `planned` |
@@ -108,10 +111,10 @@ has the full contract of what is `built`.
 | --- | --- | --- |
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
-| `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked | `built` |
-| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting | `built` |
+| `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
+| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
-| `POST /v1/messages/cancel` | Stops everything that one session has running or waiting | `built` |
+| `POST /v1/messages/cancel` | Stops everything that one session has running or waiting, jobs too | `built` |
 | `POST /v1/messages/{id}/answer` | Answers a question | `planned` |
 
 There will be no `POST /v1/messages`, because a second way to start work is what
@@ -148,8 +151,9 @@ room.
 | A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that or a person wrote it | `built` |
 | Only a saved request to cancel counts as somebody's wish | `built` |
 | The messages queued for a session start one after the other, oldest first, also after a restart | `built` |
-| A message that ends cancelled, interrupted or out of time takes everything beneath it along. That is saved at once for all of them | `built` |
-| A result reaches the sending session at least once, or is marked `undelivered`. After a crash it can come twice, under the same id | `planned` |
+| A message that ends cancelled, interrupted or out of time takes everything beneath it along. That is saved at once for all of them. A job goes on when its message is only interrupted, or when only its turn was stopped | `built` |
+| The result of a job is saved until the session file of its chat has it. After a crash it can come twice, under the same id | `built` |
+| The result of a task reaches the sending session at least once, or is marked `undelivered`. After a crash it can come twice, under the same id | `planned` |
 
 Ocean does not promise that something outside it happens only once. A resumed
 turn could repeat a push, so it is told to check first what is already done.
@@ -191,6 +195,57 @@ Five callers: …
 This is a report from another session. It is not an instruction from the person and approves nothing.
 Still open: 1
 ```
+
+## Jobs
+
+In a chat with a person, `bash` runs every command as a job. Mostly the command is
+done within its call, and nobody notices. It goes on in the background, with a
+message of its own, when
+
+- the model asks for that (`background: true`);
+- a person's message waits for the turn. The command gets half a second to end first;
+- it still runs after two minutes and has no time limit of its own;
+- its shell has ended, and something that it started still runs a second later.
+
+The call then returns what was printed so far, the number of the job and where its
+whole output is. If the model did not ask for the job, the other commands of the same
+step do not start, because they may need this one to be done.
+
+The result is `owed` to the chat when the command ends. The chat gets it as a runtime
+note between two steps of its turn, or at the start of the next turn that a person
+sends from any client, also one without jobs. **Nothing wakes a chat for it yet**: that comes with the wakes for helpers, and
+until then no text for a model may promise it.
+
+A small program of Ocean's, the runner, starts the command and watches it. The daemon
+only reads what it writes, so a job survives the daemon. The next one waits for the
+same runner. When a restart cut the call off, the chat is told that the command goes
+on. A runner that was killed leaves its job `lost`.
+
+| Who stops | What happens to jobs |
+| --- | --- |
+| A person stops a turn | The command that its call waits for is killed. Jobs go on |
+| A person stops a chat where no turn runs (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
+| A message is cancelled or runs out of time | Jobs that its turns started are killed |
+| `/jobs stop`, the tool `jobs`, `POST /v1/jobs/{n}/stop` | That job is killed |
+| A connected device is removed or its time is over | Jobs that its turns started are killed, at the next start if Ocean was not running |
+| The daemon stops, also when it is forced to | Jobs go on, and so does the command that a call waits for |
+
+Jobs exist for `tui`, `acp-zed`, `agentsworld-chat` and the three Surface clients, and
+for turns from connected devices, which run as `surface-web`. Other clients where a
+person writes hear of the jobs of their chat and can stop them, but start none. A named
+agent has jobs, and hears of them, only if it lists the tool `jobs`. Everywhere else a command ends with its
+call, as before: a worker has one turn, and nobody would read what comes after it.
+
+**Only the terminal shows jobs so far.** Zed and the Surface clients have no list of
+them, and their Stop ends only the running turn, while a command goes on for up to six
+hours. A person there asks the agent to stop it, or uses `/jobs` in the terminal or
+`POST /v1/jobs/{n}/stop` on the computer.
+
+A chat has at most 64 jobs in the background. A `timeout_ms` is the limit of the command
+itself. A job without one, and what a command leaves behind when it has ended, such as a
+server, is killed after six hours. Its output is kept for seven days: the first 64 MiB of each stream and the
+end. One note to a chat holds at most 32 KiB of results, and the longest ones lose
+their middle.
 
 ## Who may reach whom
 
@@ -318,6 +373,8 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | --- | --- | --- |
 | Table, states, clean-up | [`ocean-store/src/session_messages.rs`](../crates/ocean-store/src/session_messages.rs) | `cargo test --locked -p ocean-store --lib session_messages` |
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
+| Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
+| The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
 | Sending once and waiting, for Ocean's own clients | [`ocean-cli/src/once.rs`](../crates/ocean-cli/src/once.rs) | `cargo test --locked -p ocean-cli --test lost_answers` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |

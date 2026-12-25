@@ -212,21 +212,20 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         args: json!({ "command": "curl -H 'x-key: hunter2'" }),
         created_at: Utc::now(),
         person_required: true,
+        can_always_allow: false,
+        room: None,
     };
-    let login = |plan_spent| CoolingAccount {
+    let login = SpentLogin {
         provider: "claude-code".into(),
         account: "work".into(),
-        resets_in_secs: 60,
         since_ms: 1_000,
         until_ms: 61_000,
-        plan_spent,
     };
     let facts = Facts {
         requests: Vec::new(),
         permissions: vec![asked.clone()],
         sessions: SessionOverview::default(),
-        // One plan is used up, and one login was only asked too often.
-        logins: vec![login(true), login(false)],
+        logins: vec![login],
         now_ms: Utc::now().timestamp_millis(),
     };
     let needs_you = json!(facts.joined(&state.runtime).needs_you);

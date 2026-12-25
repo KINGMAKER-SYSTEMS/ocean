@@ -793,6 +793,11 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // outside `/v1/rooms/persistent/{key}` so it never shadows a room
         // keyed `inbox`; same buffered forwarder.
         .route("/v1/rooms/inbox", get(proxy_rooms_persistent))
+        // What changed in an agent folder. Read only: the native shell approves it.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(proxy_rooms_persistent),
+        )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
             post(proxy_livekit_token),
@@ -1418,12 +1423,26 @@ fn is_hashed_asset(path: &str) -> bool {
 
 /// Health check. STT/TTS routes are always available — per-request errors
 /// carry the daemon's credential state (the proxy no longer holds the xAI key).
-async fn health() -> Json<Value> {
+///
+/// `session_messages` is the daemon's own: the web app sends a message again only
+/// to an Ocean that starts it once. It is 0 for a daemon that does not know the
+/// field, and null as long as no daemon answers.
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let daemon = async {
+        let url = format!("{}/health", state.daemon_url.trim_end_matches('/'));
+        let answer = state.http_json.get(url).send().await.ok()?;
+        let health = answer.error_for_status().ok()?.json::<Value>().await.ok()?;
+        let known = health.as_object()?.get("session_messages");
+        Some(known.cloned().unwrap_or(json!(0)))
+    };
+    // Whoever looks after this proxy waits only two seconds.
+    let session_messages = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
     Json(json!({
         "ok": true,
         "service": "ocean-surface-proxy",
         "stt": true,
         "tts": true,
+        "session_messages": session_messages.ok().flatten(),
         "release_revision": std::env::var("OCEAN_SURFACE_RELEASE_REVISION").ok(),
         "proxy_sha256": std::env::var("OCEAN_SURFACE_RELEASE_PROXY_SHA256").ok(),
     }))
@@ -2409,8 +2428,8 @@ async fn proxy_rooms_persistent(
         };
     }
 
-    // The path is always under /v1/rooms/persistent or exactly /v1/rooms/inbox
-    // (the only routes wired to this handler); it is forwarded unchanged, with
+    // The path is always under /v1/rooms/persistent, /v1/rooms/inbox or an
+    // agent's renewal (the only routes wired to this handler); it is forwarded unchanged, with
     // the query string preserved so the transcript tail's ?after_seq= and an
     // attachment upload's metadata reach the daemon.
     // An attachment upload declares its own type; every other forward in this
@@ -2865,6 +2884,9 @@ mod tests {
     // direct unit tests over built HeaderMaps, no router.
     mod session_cookie_headers;
 
+    // What `/health` passes on from the daemon.
+    mod health;
+
     // The tag that spares an open sessions panel an unchanged list.
     mod session_list;
 
@@ -3118,6 +3140,10 @@ mod tests {
         // Paths the surface builds that deliberately bypass this proxy. Each
         // needs a reason; an entry without one is a hole, not an exemption.
         const NOT_PROXIED: &[(&str, &str)] = &[
+            (
+                "/v1/devices/self",
+                "only the daemon's door for connected devices has it, and the app asks only there",
+            ),
             (
                 "/v1/voice/stt",
                 "no-proxy route: with a proxy present the surface calls /api/stt",

@@ -20,12 +20,13 @@ fn the_header_menu_opens_it() {
 #[test]
 fn a_connected_device_does_not_offer_it() {
     let app = code("app.rs");
-    let row = "<Showwhen=move||!daemon.on_device.get()><buttonclass=\"ocean-more__item\"\
+    let row =
+        "<Showwhen=move||device.offers(Feature::Extensions)><buttonclass=\"ocean-more__item\"\
                type=\"button\"role=\"menuitem\"on:click=move|_|{ifletSome(d)=more_ref.get()\
                {let_=d.remove_attribute(\"open\");}extensions.show();}";
     assert!(app.contains(row));
     let command = "slash:Some(\"/extensions\"),\
-                   enabled:Signal::derive(move||!daemon.on_device.get()),";
+                   enabled:Signal::derive(move||device.offers(Feature::Extensions)),";
     assert!(app.contains(command));
 }
 

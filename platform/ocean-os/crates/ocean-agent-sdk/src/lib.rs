@@ -734,10 +734,10 @@ pub enum AgentTurnEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
-    /// The daemon rerouted this turn to a different model than requested — the
-    /// pinned provider was degraded at selection, or its call failed before any
-    /// output streamed (OCEAN-275 failover). Surfaces should tell the operator:
-    /// "you asked for `requested`, this turn ran on `effective`".
+    /// The turn goes on with `effective`, not with the `requested` model: that
+    /// provider was not ready, or a model round failed before it showed anything.
+    /// It can come before any round, and more than once in a turn. The text and tool
+    /// results shown so far stay valid. Surfaces should tell the operator.
     ModelRerouted {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
@@ -2169,6 +2169,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/new",
     "/stop",
     "/abort",
+    "/jobs",
     "/restart",
     "/resume",
     "/sessions",
@@ -2176,6 +2177,8 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/web",
     "/desk",
     "/beam",
+    "/connect",
+    "/devices",
     "/models",
     "/rename",
     "/model",
@@ -2201,6 +2204,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/context",
     "/diff",
     "/lsp",
+    "/mcp",
     "/rules",
     "/memory",
     "/extensions",

@@ -324,6 +324,35 @@ fn rules_come_in_order_with_sizes_and_problems() {
 }
 
 #[test]
+fn jobs_show_what_they_run_and_how_they_ended() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let job = |job, state: &str, background, finished_ms: Option<i64>| Job {
+        job,
+        command: "make all".into(),
+        state: state.into(),
+        exit: finished_ms.map(|_| 2),
+        background,
+        started_ms: now - 5 * MINUTE_MS,
+        finished_ms,
+    };
+    let jobs = vec![
+        job(3, "running", false, None),
+        job(2, "running", true, None),
+        job(1, "ended", true, Some(now - 3 * MINUTE_MS)),
+    ];
+    let mut open = panel(Topic::Jobs, Answer::Jobs(jobs));
+    let rows = screen(&mut open, 130, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " ● 3  make all  started 5m ago, the turn waits for it",
+            " ● 2  make all  started 5m ago",
+            " ○ 1  make all  ended, exit 2, 3m ago",
+        ]
+    );
+}
+
+#[test]
 fn language_servers_show_whether_they_are_ready() {
     let server = |name: &str, ready| LspServer {
         name: name.into(),

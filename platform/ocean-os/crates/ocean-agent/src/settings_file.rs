@@ -9,8 +9,20 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{
     durable,
-    settings::{self, entries, FILE},
+    settings::{self, entries, SettingsProblem, FILE},
 };
+
+/// The entries of a list such as `mcp.server` as they stand in the file, also those
+/// that Ocean refuses.
+pub fn read(config_dir: &Path, list: &str) -> Result<Vec<serde_json::Value>> {
+    let (text, _) = checked(config_dir)?;
+    let document: DocumentMut = text.parse()?;
+    let list = list.split('.').try_fold(document.as_item(), |item, key| {
+        item.as_table_like()?.get(key)
+    });
+    let values = entries(list).filter_map(plain).map(serde_json::to_value);
+    Ok(values.collect::<Result<_, _>>()?)
+}
 
 /// Write `entry` into a list such as `mcp.server`, in place of the entry with
 /// the same `name` if there is one. An entry that Ocean could not use, or that
@@ -78,19 +90,12 @@ pub fn remove(config_dir: &Path, list: &str, name: &str) -> Result<bool> {
 
 fn edit<T>(config_dir: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<T>) -> Result<T> {
     let _lock = durable::lock(&config_dir.join(".ocean.toml.lock"))?;
-    let path = config_dir.join(FILE);
-    let text = settings::read(config_dir).with_context(|| format!("read {}", path.display()))?;
-    let mut known = settings::parse(&text)
-        .map_err(|line| match line {
-            Some(line) => anyhow!("{FILE}, line {line}: not valid TOML"),
-            None => anyhow!("{FILE} is not valid TOML"),
-        })?
-        .problems;
-    let mut document: DocumentMut = std::str::from_utf8(&text)?.parse()?;
+    let (text, mut known) = checked(config_dir)?;
+    let mut document: DocumentMut = text.parse()?;
     let changed = change(&mut document)?;
 
     let edited = document.to_string();
-    if edited.as_bytes() == text {
+    if edited == text {
         return Ok(changed);
     }
     let after = settings::parse(edited.as_bytes())
@@ -109,9 +114,22 @@ fn edit<T>(config_dir: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<T>
         };
     }
     // A link to the file stays a link.
+    let path = config_dir.join(FILE);
     let target = path.canonicalize().unwrap_or(path);
     durable::replace(&target, edited).with_context(|| format!("write {}", target.display()))?;
     Ok(changed)
+}
+
+/// The file, and what Ocean refuses in it. An error never quotes the file, because
+/// a line may hold a key.
+fn checked(config_dir: &Path) -> Result<(String, Vec<SettingsProblem>)> {
+    let path = config_dir.join(FILE);
+    let text = settings::read(config_dir).with_context(|| format!("read {}", path.display()))?;
+    let parsed = settings::parse(&text).map_err(|line| match line {
+        Some(line) => anyhow!("{FILE}, line {line}: not valid TOML"),
+        None => anyhow!("{FILE} is not valid TOML"),
+    })?;
+    Ok((String::from_utf8(text)?, parsed.problems))
 }
 
 fn name_of(entry: &dyn TableLike) -> Option<&str> {

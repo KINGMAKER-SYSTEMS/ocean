@@ -87,6 +87,7 @@ fn spill_ctx(session: &str) -> SessionContext {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        jobs: None,
     }
 }
 
@@ -500,6 +501,7 @@ async fn profile_off_is_byte_identical_and_no_artifact_scheme() {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        jobs: None,
     };
 
     let echo = tool_named(&registry, &ctx, "echo").await;
@@ -1009,14 +1011,14 @@ async fn bash_preview_split_and_quota_failure_are_explicit() {
     let registry = durable_registry(state.path(), "");
     let bash = tool_named(&registry, &spill_ctx("bash-quota"), "bash").await;
     let result = bash.execute("capture", json!({
-        "command": "head -c 8388609 /dev/zero; head -c 9999 /dev/zero | tr '\\0' x >&2; printf '\\342\\202\\254' >&2; head -c 15000 /dev/zero | tr '\\0' y >&2"
+        "command": "head -c 8388609 /dev/zero; head -c 2999 /dev/zero | tr '\\0' x >&2; printf '\\342\\202\\254' >&2; head -c 15000 /dev/zero | tr '\\0' y >&2"
     })).await.unwrap();
     let streams = &result.details["streams"];
     assert_eq!(streams["stdout"]["total_bytes"], 8388609);
     assert_eq!(streams["stdout"]["capture_complete"], false);
     assert_eq!(streams["stdout"]["recovery"]["status"], "unavailable");
-    assert_eq!(streams["stderr"]["shown"]["end"], 9999);
-    assert_eq!(streams["stderr"]["next_offset"], 9999);
+    assert_eq!(streams["stderr"]["shown"]["end"], 2999);
+    assert_eq!(streams["stderr"]["next_offset"], 2999);
     assert_eq!(streams["stderr"]["capture_complete"], true);
     assert!(result.output_meta().unwrap().capture_failure.is_some());
     assert!(!body(&result).contains('\u{fffd}'));
@@ -1029,9 +1031,9 @@ fn long_output(lines: std::ops::RangeInclusive<usize>) -> String {
     lines.map(|line| format!("line {line:026}\n")).collect()
 }
 
-/// The end of a failed command usually says why it failed.
+/// The end of an output usually says how the command went.
 #[tokio::test]
-async fn bash_shows_both_ends_of_a_long_failed_output() {
+async fn bash_shows_both_ends_of_a_long_output() {
     let state = tempfile::tempdir().unwrap();
     let registry = durable_registry(state.path(), "");
     let ctx = spill_ctx("bash-failed");
@@ -1064,15 +1066,38 @@ async fn bash_shows_both_ends_of_a_long_failed_output() {
     let exact = long_output(1..=1250).into_bytes();
     assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
 
-    // A command that worked shows its beginning, as before.
+    // A command that worked shows the same.
     let worked = run("exit 0").await.unwrap();
-    let text = body(&worked);
-    let head = &std::str::from_utf8(&exact).unwrap()[..10_000];
-    assert!(text.starts_with(&format!("[stdout]\n{head}\n[stderr]\n")));
-    assert!(text.contains("[stdout: bytes 0..10000 of 40000; read artifact://"));
-    assert!(worked.details["streams"]["stdout"]["shown_tail"].is_null());
+    let shown = |result: &AgentToolResult| {
+        body(result)
+            .split_once("read artifact://")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    assert_eq!(shown(&worked), shown(&failed));
+    let streams = &worked.details["streams"];
+    assert_eq!(streams["stdout"]["shown_tail"], stdout["shown_tail"]);
 
-    // So does the beginning of a stream that is not text.
+    // So does one long line, such as JSON.
+    let one_line = bash
+        .execute(
+            "c",
+            json!({"command": format!("{LONG_OUTPUT} | tr '\\n' ' '")}),
+        )
+        .await
+        .unwrap();
+    let line = long_output(1..=1250).replace('\n', " ");
+    let (head, tail) = (&line[..3_000], &line[33_000..]);
+    let text = body(&one_line);
+    assert!(
+        text.starts_with(&format!(
+            "[stdout]\n{head}\n[... 30000 bytes not shown ...]\n{tail}\n[stderr]\n"
+        )),
+        "{text}"
+    );
+
+    // A stream that is not text shows its beginning.
     let binary = run("printf '\\0'; exit 1").await.unwrap();
     assert!(body(&binary).contains("[stdout: bytes 0..10000 of 40001; "));
 }

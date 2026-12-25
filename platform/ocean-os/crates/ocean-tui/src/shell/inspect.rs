@@ -1,5 +1,6 @@
-//! The panel of `/context`, `/diff`, `/extensions`, `/rules` and `/lsp`: what the
-//! daemon knows about the session, its folder or itself, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/rules`, `/lsp` and
+//! `/mcp`: what the daemon knows about the session, its folder, the tool servers or
+//! itself, to read and scroll through.
 
 use std::{
     ops::Range,
@@ -20,7 +21,7 @@ use ratatui::{
 };
 
 use super::{
-    client::LspServer,
+    client::{Job, LspServer},
     components::{
         chat::{diff_line, sanitize_line},
         editor::wrap_ranges,
@@ -43,8 +44,10 @@ pub enum Topic {
     Context,
     Extensions,
     Changes,
+    Jobs,
     Rules,
     LanguageServers,
+    ToolServers,
 }
 
 impl Topic {
@@ -53,14 +56,16 @@ impl Topic {
             Self::Context => "CONTEXT",
             Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
+            Self::ToolServers => "TOOL SERVERS",
         }
     }
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes => 120,
+            Self::Changes | Self::Jobs | Self::ToolServers => 120,
             // The digest in a command stays on one line.
             Self::Extensions => 130,
             _ => 76,
@@ -73,8 +78,11 @@ pub enum Answer {
     Context(Option<ContextBreakdown>),
     Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Jobs(Vec<Job>),
     Rules(Vec<RulesFile>),
     LanguageServers(Vec<LspServer>),
+    /// What `ocean mcp` says.
+    ToolServers(String),
 }
 
 /// A session's changes, with the patch of each file read into rows.
@@ -253,8 +261,12 @@ impl Panel {
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Rules(files) => page.rules(files, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
+                Answer::ToolServers(said) => {
+                    said.lines().for_each(|line| page.say(line, theme::FG));
+                }
             },
         }
         page
@@ -564,6 +576,36 @@ impl Page {
                 let indent = Span::raw(" ".repeat(indent));
                 self.hang(vec![indent], vec![colored(problem, theme::YELLOW)]);
             }
+        }
+    }
+
+    fn jobs(&mut self, jobs: &[Job]) {
+        if jobs.is_empty() {
+            self.say("no command of this chat runs", theme::COMMENT);
+        }
+        for job in jobs {
+            let (mark, color, state) = match (job.finished_ms, job.exit) {
+                (None, _) => {
+                    let waits = if job.background {
+                        ""
+                    } else {
+                        ", the turn waits for it"
+                    };
+                    let state = format!("started {}{waits}", since(job.started_ms));
+                    (g("● ", "* "), theme::GREEN, state)
+                }
+                (Some(at), exit) => {
+                    let exit = exit.map_or(String::new(), |code| format!(", exit {code}"));
+                    let state = format!("{}{exit}, {}", job.state, since(at));
+                    (g("○ ", "o "), theme::COMMENT, state)
+                }
+            };
+            let text = vec![
+                bold(&format!("{}  ", job.job)),
+                colored(&job.command, theme::FG),
+                colored(&format!("  {state}"), color),
+            ];
+            self.hang(vec![colored(mark, color)], text);
         }
     }
 

@@ -71,7 +71,7 @@ pub enum LoginTarget {
     /// Codex / ChatGPT subscription OAuth.
     Codex(Option<String>),
     /// ChatGPT plan OAuth for the public Responses API.
-    ChatGptPlan,
+    ChatGptPlan(Option<String>),
 }
 
 /// Sibling surface targeted by `/web` or `/desk`. The handoff opens the
@@ -105,6 +105,13 @@ pub enum HealthSource {
 pub struct CompactFailure {
     pub message: String,
     pub transcript_may_have_changed: bool,
+}
+
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    Retry,
+    Discard,
 }
 
 #[derive(Debug, Clone)]
@@ -359,9 +366,10 @@ pub enum Action {
     /// `/web` / `/desk` — open the bound session's chat in a sibling surface.
     /// The app owns the session id and the OS handoff; chat emits the intent.
     OpenInSurface(SurfaceTarget),
-    /// `/beam` — hand the bound session to ANOTHER device: the app resolves
-    /// the session-addressed URL and copies it, then follows up with
-    /// [`Action::BeamReady`] so chat renders the scannable QR + link.
+    /// `/beam` — hand the bound session to ANOTHER device. With a published web
+    /// surface the app copies the session's URL there and follows up with
+    /// [`Action::BeamReady`] so chat renders the scannable QR + link. Without
+    /// one it opens `/connect`.
     BeamSession,
     /// Follow-up to [`Action::BeamSession`] carrying the resolved URL. Chat
     /// owns the QR rendering (pure half-block encoding) and transcript push.
@@ -441,15 +449,25 @@ pub enum Action {
     OpenMemory,
     /// `/rewind` — take back what a turn changed in the project.
     Rewind(super::app::rewind::RewindAction),
+    /// `/connect` — let a phone or laptop use Ocean.
+    Connect(super::app::connect::ConnectAction),
+    /// `/devices` — the connected phones and laptops.
+    Devices(super::app::devices::DevicesAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/context`, `/diff`, `/extensions`, `/rules` or `/lsp` — open the read-only
-    /// panel and ask the daemon what it shows.
+    /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
+    /// that the chat has, which is what `/stop` means where no turn runs.
+    StopJobs(Option<i64>),
+    /// `/context`, `/diff`, `/extensions`, `/jobs`, `/rules` or `/lsp` — open the
+    /// read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
+    /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
+    /// it says.
+    Mcp(String),
     /// The daemon's answer for the panel opened as number `request`.
     InspectLoaded {
         request: u64,
@@ -593,23 +611,30 @@ pub enum Action {
     OpenBoard {
         room_key: Option<String>,
     },
-    /// Async board hydrate completed: the full transcript page walk is done.
-    /// `generation` rejects A→B→A board switches; `last_seq` is where the app
-    /// starts the room events SSE tail (strictly after).
+    /// The daemon's board of a room. `generation` rejects A→B→A board switches;
+    /// `last_seq` is where the app starts the room events SSE tail (strictly after).
     BoardHydrated {
         generation: u64,
         room_key: String,
-        /// Retained `(clock, author_id, body)` rows — the component re-folds
-        /// them through `ocean_board::project` on every update so hydrate plus
-        /// live tail equals full replay by construction.
-        rows: Vec<crate::shell::components::board::BoardRow>,
-        last_seq: u64,
+        board: Box<ocean_board::Board>,
+        last_seq: Option<u64>,
     },
-    /// One live room message from the board's SSE tail. The component appends
-    /// it to its retained rows and re-folds — the fold is order-independent.
+    /// One live room message from the board's SSE tail. The component folds it
+    /// into its board — the fold is order-independent.
     BoardRoomMessage {
         generation: u64,
         message: Box<ocean_core::RoomMessage>,
+    },
+    /// The messages of the board's room that the other members do not have yet, or
+    /// will not get.
+    BoardUnsent {
+        generation: u64,
+        items: Vec<ocean_core::RoomOutboxItem>,
+    },
+    /// Send a failed message again, or delete it for good.
+    BoardSettleUnsent {
+        client_event_id: String,
+        settle: Settle,
     },
     /// The board's room SSE stream dropped. The client task reconnects from
     /// the last event id; the component shows a truthful "reconnecting" state

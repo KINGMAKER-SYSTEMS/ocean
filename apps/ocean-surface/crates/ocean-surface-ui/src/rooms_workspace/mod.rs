@@ -27,7 +27,9 @@ mod composer;
 mod format;
 mod members;
 mod mentions;
+mod notes;
 mod read_cursor;
+mod renewal;
 mod room_list;
 #[cfg(test)]
 mod test_support;
@@ -38,6 +40,7 @@ mod workspace_binding;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::device::Feature;
 use crate::older::ReadBack;
 use crate::room_messages;
 use crate::rooms::{author_display_name, local_speaker_id, RoomMessage, Rooms};
@@ -56,6 +59,7 @@ use composer::{
 use format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time, today_day_key};
 use members::MembersPanel;
 use mentions::{mention_roster, MentionState};
+use notes::NotesSection;
 use read_cursor::{
     applied_read_seq, first_unread_root_seq, read_advance_needs_queue, read_advance_request,
     ready_read_target, transcript_is_near_bottom, transcript_pass_action, transcript_read_hydrated,
@@ -958,7 +962,7 @@ pub fn RoomsWorkspace(
                                         </span>
                                     })}
                                     <div class="rooms-workspace__center-actions">
-                                        {(!joined).then(|| view! {
+                                        {move || (!joined && rooms.device.offers(Feature::ManageRooms)).then(|| view! {
                                             <button
                                                 class="rooms-workspace__join-btn"
                                                 type="button"
@@ -1190,7 +1194,11 @@ pub fn RoomsWorkspace(
                                                             {crate::room_markdown::body_view(room_messages::conversation_body(&m), member_ids)}
                                                         </div>
                                                         {move || {
-                                                            if should_show_thread_button(&m) {
+                                                            let has_replies = move || {
+                                                                reply_counts.with(|counts| counts.contains_key(&root_seq))
+                                                            };
+                                                            let can_open = rooms.device.offers(Feature::Sending) || has_replies();
+                                                            if should_show_thread_button(&m) && can_open {
                                                                 let reply_count = move || {
                                                                     reply_counts.with(|counts| counts.get(&root_seq).copied().unwrap_or(0))
                                                                 };
@@ -1316,6 +1324,9 @@ pub fn RoomsWorkspace(
                                 <OutboxPanel rooms=rooms />
 
                                 <crate::room_attention::WorkingIndicator rooms=rooms />
+                                {move || rooms.device.is_on().then(|| view! {
+                                    <crate::approvals::RoomApprovals daemon=daemon_sv.get_value() rooms=rooms />
+                                })}
                                 // Composer + status line
                                 // The attach control takes the local-store
                                 // gate, not the composer's: an upload lands
@@ -1426,13 +1437,14 @@ pub fn RoomsWorkspace(
                                 />
                             }.into_any()
                         } else {
-                            // Room details: the roster, then the room's
-                            // default folder (design §5.2) with its Bind /
+                            // Room details: the roster, what the room keeps
+                            // for its agents, then the room's default folder (design §5.2) with its Bind /
                             // Unbind through the daemon PATCH. Sections, not
                             // tabs, until `inspect` lands (S6/S7).
                             view! {
                                 <div class="rooms-workspace__right-section-title">"Members"</div>
                                 <MembersPanel rooms=rooms />
+                                <NotesSection rooms=rooms />
                                 <DefaultFolderSection rooms=rooms projects=projects />
                             }.into_any()
                         }

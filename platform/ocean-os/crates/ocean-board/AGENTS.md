@@ -28,7 +28,12 @@ and folds a room transcript into a board.
   display order and is identical on every seat; local `seq` is assigned
   per-daemon and diverges across seats, so it is a pending-only fallback.
 - Keep the fold order-independent: resolve last-writer-wins per field, not per
-  card, so a hydrate plus a live tail equals a full replay.
+  card, so a hydrate plus a live tail equals a full replay. The write clocks of
+  a card are serialized with it: a client that receives a `Board` goes on with
+  `Board::apply`.
+- `ENVELOPE_KIND` is also the condition of `ocean-store`'s card index
+  (`src/room_cards.rs`), which mirrors the first check of `decode`. Change both
+  together, and give the index a new name.
 - A tagged envelope this build cannot apply is counted as unsupported, never
   silently treated as chat. An untagged body is chat and is never promoted.
 - Validate on encode, not on decode: an event that already reached the

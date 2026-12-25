@@ -13,6 +13,7 @@ mod commands {
     pub(crate) mod extension;
     pub(crate) mod health;
     pub(crate) mod hooks;
+    pub(crate) mod mcp;
     pub(crate) mod notify;
     pub(crate) mod onboard;
     pub(crate) mod prompt;
@@ -20,8 +21,10 @@ mod commands {
     pub(crate) mod sessions;
 }
 use commands::{
-    agents, doctor, extension, health, hooks, notify, onboard, prompt, restore, sessions,
+    agents, doctor, extension, health, hooks, mcp, notify, onboard, prompt, restore, sessions,
 };
+
+mod owner;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
@@ -59,6 +62,11 @@ pub enum Command {
         #[command(subcommand)]
         command: hooks::HooksCommand,
     },
+    /// Connect tool servers (MCP), sign in to them, test them and take them out.
+    Mcp {
+        #[command(subcommand)]
+        command: mcp::McpCommand,
+    },
     /// Show a desktop alert for the hook payload on stdin. `ocean hooks add
     /// tell-me` sets this up.
     Notify,
@@ -72,6 +80,16 @@ struct Daemon<'a> {
     project: Option<&'a str>,
 }
 
+impl<'a> Daemon<'a> {
+    fn at(url: &'a str, project: Option<&'a str>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base: url.trim_end_matches('/'),
+            project,
+        }
+    }
+}
+
 /// Runs a command to its end. `revision` is the commit that this program was built
 /// from, if it knows.
 pub fn run(
@@ -80,11 +98,7 @@ pub fn run(
     project: Option<&str>,
     revision: Option<&'static str>,
 ) -> anyhow::Result<ExitCode> {
-    let daemon = Daemon {
-        client: reqwest::Client::new(),
-        base: url.trim_end_matches('/'),
-        project,
-    };
+    let daemon = Daemon::at(url, project);
     tokio::runtime::Runtime::new()?.block_on(async {
         match command {
             Command::Doctor(args) => return doctor::run(&daemon, revision, args).await,
@@ -92,6 +106,7 @@ pub fn run(
             Command::Extension { subcmd } => return extension::run(&daemon, subcmd).await,
             Command::Restore(args) => restore::run(args),
             Command::Hooks { command } => hooks::run(command),
+            Command::Mcp { command } => mcp::run(&daemon, command).await,
             Command::Notify => notify::run(),
             Command::Health => health::run(&daemon).await,
             Command::Prompt(args) => prompt::run(&daemon, args).await,
@@ -101,6 +116,18 @@ pub fn run(
         }
         .map(|()| ExitCode::SUCCESS)
     })
+}
+
+/// Runs what is typed after `/mcp` in the terminal, as `ocean mcp` would, and
+/// hands over what that would print, piece by piece. Without a command it lists
+/// the servers.
+pub async fn typed_mcp(
+    line: &str,
+    url: &str,
+    project: &str,
+    say: impl Fn(String) + Send + Sync,
+) -> anyhow::Result<()> {
+    mcp::run_typed(&Daemon::at(url, Some(project)), line, &say).await
 }
 
 fn resolve_cwd(project: Option<&str>) -> String {

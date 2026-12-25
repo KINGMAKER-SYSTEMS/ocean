@@ -12,7 +12,7 @@
 //!
 //! Nothing here logs, labels metrics with, or copies command/output content.
 
-use ocean_minimizer::{Disposition, Invocation, Program};
+use ocean_minimizer::{Disposition, Invocation, Minimization, PassthroughReason, Program};
 use ocean_protocol::Content;
 use serde_json::Value;
 
@@ -59,6 +59,33 @@ pub(crate) fn invocation_for_args(args: &Value) -> Option<Invocation> {
     invocation_for_argv(&crate::tools::bash::minimizer_argv(args)?)
 }
 
+/// How the output of one Bash call is made shorter.
+pub(crate) struct Filter {
+    /// A program that the minimizer knows.
+    invocation: Option<Invocation>,
+    /// Whether the rules for any other output apply. They leave out rows that look
+    /// alike, so not to what a call only reads: there the rows are the content.
+    general: bool,
+}
+
+impl Filter {
+    pub(crate) fn for_args(args: &Value) -> Self {
+        Self {
+            invocation: invocation_for_args(args),
+            general: !crate::tools::bash::only_reads(args),
+        }
+    }
+
+    fn minimize(&self, capture: &str, exit_code: i32) -> Option<Minimization> {
+        let unknown = Disposition::Passthrough(PassthroughReason::UnsupportedInvocation);
+        self.invocation
+            .as_ref()
+            .map(|invocation| invocation.minimize(capture, exit_code))
+            .filter(|minimized| minimized.disposition != unknown)
+            .or_else(|| self.general.then(|| ocean_minimizer::general(capture)))
+    }
+}
+
 /// Split an exact generated envelope into `(capture, exit_code, suffix)`.
 ///
 /// Only the final `\n[exit N]` suffix is parsed, and only when it round-trips
@@ -95,10 +122,9 @@ fn footer(
     )
 }
 
-/// Attempt the provider-only projection for one completed built-in Bash argv
-/// result. Returns `None` (and creates no artifact) on every uncertainty.
+/// Attempt the provider-only projection for one completed built-in Bash result. Returns `None` (and creates no artifact) on every uncertainty.
 pub(crate) fn project(
-    invocation: &Invocation,
+    filter: &Filter,
     result: &AgentToolResult,
     store: &SharedArtifacts,
     budget: &PinBudget,
@@ -114,7 +140,7 @@ pub(crate) fn project(
         return None;
     }
     let (capture, exit_code, suffix) = split_envelope(raw)?;
-    let minimized = invocation.minimize(capture, exit_code);
+    let minimized = filter.minimize(capture, exit_code)?;
     if minimized.disposition != Disposition::Minimized {
         return None;
     }
@@ -377,6 +403,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn any_other_output_loses_its_noise_but_not_what_was_read() {
+        let steps: String = (1..=40)
+            .map(|step| format!("\u{1b}[32mCopied file {step} of 40\u{1b}[0m\n"))
+            .collect();
+        let raw = format!("{steps}done\n\n[exit 0]");
+        for args in [
+            json!({"command": "make 2>&1 | tail -n 50"}),
+            json!({"argv": ["./copy.sh"]}),
+            json!({"argv": ["npm", "run", "copy"]}),
+        ] {
+            let (tool, store, _) = wrapper(raw.clone(), PinBudget::default());
+            let execution = run(&tool, args.clone()).await;
+            assert_eq!(execution.result().content, vec![Content::text(raw.clone())]);
+            let id = execution.recovery_artifact_id().expect("projection");
+            let [Content::Text { text }] = execution.provider_content().unwrap() else {
+                panic!("one text for {args}");
+            };
+            let start = "Copied file 1 of 40\n[…38 similar lines elided…]\n\
+                         Copied file 40 of 40\ndone\n\n[exit 0]\n[output minimized: 41→4 lines, ";
+            assert!(text.starts_with(start), "{args}: {text}");
+            let store = store.lock().unwrap();
+            assert_eq!(store.get(id).unwrap().text().unwrap(), raw);
+        }
+        for args in [
+            json!({"command": "cat log | head -n 50"}),
+            json!({"argv": ["git", "show", "HEAD:log"]}),
+            json!({"argv": ["gh", "api", "log"]}),
+        ] {
+            let (tool, store, _) = wrapper(raw.clone(), PinBudget::default());
+            assert!(
+                !run(&tool, args.clone()).await.has_provider_projection(),
+                "{args}"
+            );
+            assert!(store.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn direct_execute_never_exposes_a_projection_and_releases_the_pin() {
         let raw = format!("{}\n[exit 0]", fixture("git/status-long.raw"));
         let (tool, store, _) = wrapper(raw.clone(), PinBudget::default());
@@ -516,11 +580,11 @@ mod tests {
 
     #[test]
     fn incomplete_capture_cannot_be_projected() {
-        let invocation = invocation_for_args(&json!({"argv": ["git", "status"]})).unwrap();
+        let filter = Filter::for_args(&json!({"argv": ["git", "status"]}));
         let store = new_shared();
         let result = AgentToolResult::text(format!("{}\n[exit 0]", fixture("git/status-long.raw")))
             .with_output_meta(crate::output_meta::OutputMeta::capture_failed("pipe_io"));
-        assert!(project(&invocation, &result, &store, &PinBudget::default()).is_none());
+        assert!(project(&filter, &result, &store, &PinBudget::default()).is_none());
         assert!(store.lock().unwrap().is_empty());
     }
 

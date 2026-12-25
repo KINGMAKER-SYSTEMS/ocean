@@ -1791,6 +1791,9 @@
 .ocean-accounts__status { color: var(--fg-3); font-size: .8125rem; }
 .ocean-accounts__error { margin: 16px 0 8px; font-size: .875rem; }
 
+.ocean-disconnect__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.ocean-accounts .ocean-disconnect__leave { border-color: var(--err); color: var(--err); }
+
 /* Team settings share the existing native Accounts dialog vocabulary. */
 .ocean-team { box-shadow: none; }
 .ocean-team form { margin-top: 16px; }

@@ -3980,3 +3980,268 @@ async fn slow_identical_failures_still_trip_the_guard() {
     assert!(notes[1].starts_with(WRAP_UP_NOTE), "{}", notes[1]);
     assert!(last_assistant_text(&run.messages).starts_with("host is down"));
 }
+
+// ===========================================================================
+// A turn that goes on after its provider stopped.
+// ===========================================================================
+
+/// What a model answers in a round, counted from 1.
+type Script = fn(usize, &Context) -> AssistantMessageEvent;
+
+/// Answers as its script says, from `round` on. Refuses the round `refuses`.
+struct Worker {
+    script: Script,
+    round: AtomicUsize,
+    refuses: Option<usize>,
+    offered: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl Worker {
+    fn new(script: Script, round: usize, refuses: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            script,
+            round: AtomicUsize::new(round),
+            refuses,
+            offered: Default::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for Worker {
+    async fn stream(
+        &self,
+        _: &Model,
+        context: &Context,
+        _: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let round = self.round.fetch_add(1, Ordering::SeqCst);
+        if self.refuses == Some(round) {
+            return Err(Error::ProviderError {
+                status: 402,
+                body: "pay".into(),
+            });
+        }
+        let offered = context.tools.iter().map(|tool| tool.name.clone());
+        self.offered.lock().unwrap().push(offered.collect());
+        let mut reply = (self.script)(round, context);
+        if let AssistantMessageEvent::Done { message, .. } = &mut reply {
+            message.timestamp = ocean_protocol::now_ms();
+        }
+        Ok(Box::pin(stream::iter([Ok(reply)])))
+    }
+}
+
+const STEP_LIMIT: usize = 14;
+
+fn calls(round: usize, tool: &str, args: Value) -> AssistantMessageEvent {
+    let call = tool_call(&format!("call-{round}"), tool, args);
+    done(vec![call], StopReason::ToolUse)
+}
+
+/// A call of a tool that a search found, the way the route takes it.
+fn call_found(id: &str, context: &Context, tool: &str, args: Value) -> Content {
+    if context.tools.iter().any(|tool| tool.name == "call_tool") {
+        let args = serde_json::json!({"name": tool, "arguments": args});
+        return tool_call(id, "call_tool", args);
+    }
+    tool_call(id, tool, args)
+}
+
+/// Searches for a tool, calls it once a round and answers in the last one.
+fn uses_a_found_tool(round: usize, context: &Context) -> AssistantMessageEvent {
+    match round {
+        1 => calls(round, "search_tools", serde_json::json!({"query": "echo"})),
+        STEP_LIMIT => done(vec![Content::text("done")], StopReason::Stop),
+        _ => {
+            let args = serde_json::json!({"round": round});
+            let call = call_found(&format!("call-{round}"), context, "echo", args);
+            done(vec![call], StopReason::ToolUse)
+        }
+    }
+}
+
+/// Explores between a checkpoint and its rewind, and then repeats one call until the
+/// guard ends the turn, although it is told to answer.
+fn explores_and_repeats(round: usize, context: &Context) -> AssistantMessageEvent {
+    match round {
+        1 => calls(round, "checkpoint", serde_json::json!({"goal": "explore"})),
+        4 => {
+            let id = context.messages.iter().find_map(|row| match row {
+                Message::ToolResult(result) if result.tool_name == "checkpoint" => {
+                    result.content[0].as_text()
+                }
+                _ => None,
+            });
+            let args = serde_json::json!({"checkpoint_id": id, "report": "nothing there"});
+            calls(round, "rewind", args)
+        }
+        2 => calls(round, "search_tools", serde_json::json!({"query": "echo"})),
+        3 => calls(round, "echo", serde_json::json!({"round": round})),
+        _ => calls(round, "echo", serde_json::json!({"again": true})),
+    }
+}
+
+/// The rows of a run, without their times and with one name for its checkpoint.
+fn rows(messages: &[Message]) -> Vec<String> {
+    let id = messages.iter().find_map(|message| match message {
+        Message::ToolResult(result) if result.tool_name == "checkpoint" => {
+            result.content[0].as_text()
+        }
+        _ => None,
+    });
+    let rows = messages.iter().map(|message| {
+        let mut row = serde_json::to_value(message).unwrap();
+        row.as_object_mut().unwrap().remove("timestamp");
+        row.to_string().replace(id.unwrap_or("no checkpoint"), "ID")
+    });
+    rows.collect()
+}
+
+/// A route that lists what a search found in the next round.
+fn listed_model() -> Model {
+    Model::codex("gpt-6.2", 272_000, 128_000)
+}
+
+/// What a session has saved of a turn whose provider refuses a round.
+async fn saved_until_refused(config: &AgentConfig, request: Vec<Message>) -> Vec<Message> {
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent_with_history(config, request.clone(), Some(sink)).await;
+    assert!(run.is_err());
+    let mut saved = request;
+    for event in collect_events(&mut events) {
+        if let AgentEvent::TurnCheckpoint { messages, .. } = event {
+            saved.extend(messages);
+        }
+    }
+    saved
+}
+
+/// Whichever round is refused, the turn ends with the rows, the notes, the tools
+/// and the round count of one that nothing stopped, and no tool runs again.
+async fn assert_goes_on_as_if_nothing_stopped(
+    model: Model,
+    script: Script,
+    rounds: usize,
+    runs: usize,
+) {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let config = |worker: Arc<Worker>| {
+        let mut tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(EchoTool { ran: ran.clone() })];
+        for index in 0..12 {
+            tools.push(Arc::new(NamedTool(format!("other_{index}"))));
+        }
+        let mut config = AgentConfig::new(model.clone(), "test system")
+            .with_provider(worker)
+            .with_tools(tools)
+            .with_tool_discovery(true)
+            .with_max_turns(STEP_LIMIT as u32);
+        config.checkpoint_tools = true;
+        config
+    };
+    let request = || vec![user("work")];
+
+    let whole = Worker::new(script, 1, None);
+    let expected = ocean_runtime::run_agent_with_history(&config(whole.clone()), request(), None)
+        .await
+        .unwrap();
+    assert_eq!(expected.model_rounds as usize, rounds);
+    assert_eq!(ran.swap(0, Ordering::SeqCst), runs);
+    let notes = expected.messages.iter();
+    let notes = notes.filter(|message| message.is_runtime_note()).count();
+    assert_eq!(notes, 2, "one warning and the last call to answer");
+
+    for refused in 2..=rounds {
+        let first = config(Worker::new(script, 1, Some(refused)));
+        let saved = saved_until_refused(&first, request()).await;
+        let next = Worker::new(script, refused, None);
+        let mut goes_on = config(next.clone());
+        goes_on.rounds_done = refused as u32 - 1;
+        let run = ocean_runtime::run_agent_with_history(&goes_on, saved, None)
+            .await
+            .unwrap();
+        assert_eq!(rows(&run.messages), rows(&expected.messages), "{refused}");
+        assert_eq!(run.model_rounds, expected.model_rounds, "{refused}");
+        assert_eq!(run.stop_reason, expected.stop_reason, "{refused}");
+        assert_eq!(ran.swap(0, Ordering::SeqCst), runs, "{refused}");
+        let offered = next.offered.lock().unwrap();
+        let without_a_stop = whole.offered.lock().unwrap();
+        assert_eq!(offered[..], without_a_stop[refused - 1..], "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
+    let runs = STEP_LIMIT - 2;
+    for model in [listed_model(), Model::anthropic_claude_sonnet_4_6()] {
+        assert_goes_on_as_if_nothing_stopped(model, uses_a_found_tool, STEP_LIMIT, runs).await;
+    }
+}
+
+/// Rounds 5 to 10 are the same, and the two after them run no tool.
+#[tokio::test]
+async fn a_turn_that_goes_on_keeps_its_checkpoint_and_its_repeats() {
+    let model = listed_model();
+    assert_goes_on_as_if_nothing_stopped(model, explores_and_repeats, 12, 1 + 6).await;
+}
+
+/// The first route runs found tools through `call_tool`, without a limit, and the
+/// second one lists them, up to 16. It lists what the turn used, though an earlier
+/// turn found it, and what its last search found.
+#[tokio::test]
+async fn a_turn_that_goes_on_lists_what_was_found_for_call_tool() {
+    fn script(round: usize, context: &Context) -> AssistantMessageEvent {
+        let found = |id: &str, tool: &str| call_found(id, context, tool, serde_json::json!({}));
+        let content = match round {
+            1 => vec![search_call("a", "old")],
+            2 => return done(vec![Content::text("found it")], StopReason::Stop),
+            3 => vec![search_call("a", "alpha")],
+            4 => vec![search_call("a", "beta")],
+            5 => vec![found("a", "old_0"), found("b", "alpha_3")],
+            6 => vec![search_call("a", "gamma")],
+            7 => vec![found("a", "old_0"), found("b", "gamma_7")],
+            _ => return done(vec![Content::text("done")], StopReason::Stop),
+        };
+        done(content, StopReason::ToolUse)
+    }
+    let names = |group: &str| -> Vec<_> { (0..8).map(|i| format!("{group}_{i}")).collect() };
+    let config = |model: Model, worker: Arc<Worker>| {
+        let groups = ["alpha", "beta", "gamma"].into_iter().flat_map(names);
+        let tools = groups.chain(["old_0".to_string()]);
+        let tools = tools.map(|name| Arc::new(NamedTool(name)) as Arc<dyn AgentTool>);
+        AgentConfig::new(model, "test system")
+            .with_provider(worker)
+            .with_tools(tools.collect())
+            .with_tool_discovery(true)
+            .with_max_turns(STEP_LIMIT as u32)
+    };
+
+    let claude = Model::anthropic_claude_sonnet_4_6();
+    let first = config(claude, Worker::new(script, 1, Some(7)));
+    let earlier = ocean_runtime::run_agent(&first, user("find it"), None)
+        .await
+        .unwrap();
+    let mut history = earlier.messages;
+    history.push(user("work"));
+    let saved = saved_until_refused(&first, history).await;
+
+    let next = Worker::new(script, 7, None);
+    let mut goes_on = config(listed_model(), next.clone());
+    goes_on.rounds_done = 4;
+    let run = ocean_runtime::run_agent_with_history(&goes_on, saved, None)
+        .await
+        .unwrap();
+
+    let failed = run.messages.iter().find(|message| match message {
+        Message::ToolResult(result) => result.is_error,
+        _ => false,
+    });
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(last_assistant_text(&run.messages), "done");
+    let offered = next.offered.lock().unwrap();
+    assert_eq!(offered[0].len(), 1 + 16, "{:?}", offered[0]);
+    let kept = ["old_0", "alpha_3"].map(String::from);
+    for name in names("gamma").iter().chain(&kept) {
+        assert!(offered[0].contains(name), "{name}: {:?}", offered[0]);
+    }
+}
