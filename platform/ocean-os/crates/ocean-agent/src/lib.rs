@@ -67,6 +67,8 @@ mod durable;
 pub use durable::replace as replace_file;
 mod failover;
 mod handoff;
+mod lend;
+pub use lend::lend;
 mod local_only;
 mod local_window;
 pub use handoff::HandoffError;

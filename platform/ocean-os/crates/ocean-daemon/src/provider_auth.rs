@@ -96,12 +96,17 @@ pub(crate) struct ProviderLogins {
 impl ProviderLogins {
     #[cfg(test)]
     pub(crate) fn with_auth_file(auth_file: PathBuf) -> Self {
-        Self {
-            provider_env: ProviderEnv {
-                auth_file: Some(auth_file.clone()),
-                ..ProviderEnv::default()
-            },
+        Self::with_provider_env(ProviderEnv {
             auth_file: Some(auth_file),
+            ..ProviderEnv::default()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_provider_env(provider_env: ProviderEnv) -> Self {
+        Self {
+            auth_file: provider_env.auth_file.clone(),
+            provider_env,
             ..Self::default()
         }
     }

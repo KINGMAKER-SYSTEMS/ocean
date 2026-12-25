@@ -442,27 +442,33 @@ target.
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
-  supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
+  supervised launcher loads both hub settings, and `OCEAN_BIND` and
+  `OCEAN_ALLOWED_HOSTS` for a hub, from `~/.config/ocean-rs/mesh.env`
   with the shared loader; already-set values win, and the key loads only from
   an owner-only (not group/other-readable) file. Operator setup lives in
   `../../docs/OPERATIONS.md#login-hub`; verify the launcher with
   `python3 -m unittest ops/test_install_ocean_daemon.py -k LauncherEnvFileContract`
   from `platform/ocean-os`.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
-  `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
-  relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the
-  daemon's own credential (`resolve_credential_for_env` after the ordinary OAuth
-  refresh seam), never a caller-supplied key, and answers ndjson events;
-  401 for a missing/invalid operator bearer (503 when no operator key is
-  configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
-  `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
+  `hub_relay.rs` owns `POST /v1/hub/model-stream` (the login hub, #970): it
+  relays one `HubStreamRequest`. The caller names a provider and a model;
+  `ocean_providers::lent_selection` looks them up in the hub's own table, and
+  `ocean_agent::lend` sends the request with the hub's own logins. The caller's
+  `base_url` and `api` are never read. Another machine needs a key from
+  `ocean_providers::HubKeys` (`ocean hub key`), which opens this route alone; the
+  operator key counts only for a request made on this computer. Answers are ndjson
+  events; 401 `hub_key_required` with a message that says how to make a key, before the
+  body is read; 422 for a model that is not lent and 409 without a login, both as a
+  `HubRefusal` with a `message`, so that the borrower's turn can move on. A
   provider's refusal is a 502 `HubRefusal` (`ocean-protocol`), which says what it
-  means and whether waiting helps; a busy local model keeps its 503, and a hub
+  means and whether waiting helps; a hub
   that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
   the shutdown cuts off is cut off for the client too, so the round retry sees
   what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
   is logged. The route takes bodies up to 10 MiB (`MAX_BODY_BYTES`), since a chat
-  that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
+  that fills a 1,000,000-token window is larger than Axum's 2 MiB default. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon hub_relay` and
+  `cargo test --locked -p ocean-daemon --test login_hub`.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
   OAuth publication fence even when an HTTP future drops; revoke and settle it
@@ -476,7 +482,7 @@ target.
   identifiers; never log callback descriptions or arbitrary error chains.
 
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
-- Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
+- Startup resolves `OCEAN_BIND`, one address or several with commas, once to parsed socket addresses before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes them without re-reading or re-parsing the environment. `listeners.rs` takes them before any store opens and serves them, with `[::1]` beside `127.0.0.1`. Only the first has to be there; a later one that this computer does not have yet is looked for every five seconds. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon listeners` and `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code

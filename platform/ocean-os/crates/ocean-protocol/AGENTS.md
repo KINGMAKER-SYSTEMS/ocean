@@ -13,7 +13,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 ## Local Contracts
 
 - `providers/hub.rs` owns the credential-free hub relay wire DTOs and the
-  `ocean-hub` client. The client sends the operator key only as bearer auth,
+  `ocean-hub` client. The client sends its hub key only as bearer auth,
   keeps the destination separate from the upstream API and base URL,
   parses bounded NDJSON events without following redirects, and treats EOF
   before `Done`/`Error` as a dropped stream. When the provider behind the hub
@@ -21,7 +21,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   read, and how many requests it sent if it gave up repeating them.
   `failure::classify` and the client read that body, so a refusal means the same
   on both sides. The provider's text and status never cross. A refusal inside a
-  reply is the same `HubRefusal`, in the `error_message` of the `error` event.
+  reply is the same `HubRefusal`, in the `error_message` of the `error` event. One
+  with a `message` is the hub's own. `api` and `base_url` in the request are for hubs
+  that do not yet resolve the model themselves.
   `max_attempts` in the request can lower the hub's own number of attempts. Verify with
   `cargo test -p ocean-protocol hub`.
 
@@ -244,8 +246,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   message for `ollama` and `mesh` models named `mimo-v2*` when tools are sent.
 - `stream_simple` is the one exit of every model request, and `src/local_only.rs`
   refuses there what `StreamOptions::local_only` keeps on the owner's computers. Send
-  no request with the words of a chat around it. The client of local routes follows no
-  redirect, which could take those words elsewhere.
+  no request with the words of a chat around it. No client here follows a redirect
+  (`http.rs`), which could take those words or a login elsewhere.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
 - `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait, also at a mesh peer (default 300, `0` for no limit): past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
 - An idle Ollama model is loaded before `backend_serving` reads its window:

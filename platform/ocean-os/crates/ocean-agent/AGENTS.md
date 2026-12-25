@@ -228,7 +228,7 @@ transcripts by session id.
   auth file, its backups, or the borrowed file login of the Claude CLI. There are
   two reasons: the token ends within five minutes, or a provider refused it.
   - `ensure_login_fresh(env, provider)` is the only entry for the first reason: turns,
-    the advisor, compaction, the model list, the hub relay and `/ready` call it before
+    the advisor, compaction, the model list, `lend` and `/ready` call it before
     they resolve a credential. It waits for a renewal that another caller began, and
     never for the login of another provider. A turn begins the other renewals and
     waits for a stand-in's login only when it needs one (`failover::renew_stand_ins`).
@@ -496,7 +496,9 @@ transcripts by session id.
 - Hub-routed turns keep the agent loop and tools local. The relay receives
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
-  `cargo test -p ocean-agent hub_route`.
+  `cargo test -p ocean-agent hub_route`. The other side is `src/lend.rs`: one request
+  of another Ocean with the logins of this one, through the same account pool. Its
+  answers end a rest but do not make a route count as one that ran a turn here.
 - Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
   outage, a timeout, a spent quota or balance (HTTP 402), a rejected login and a

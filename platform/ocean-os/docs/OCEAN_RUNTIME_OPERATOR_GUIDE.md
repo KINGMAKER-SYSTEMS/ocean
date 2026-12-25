@@ -49,6 +49,9 @@ For a different bind address:
 (cd "$HOME" && OCEAN_BIND=127.0.0.1:4781 "$OCEAN_DAEMON_BIN")
 ```
 
+`OCEAN_BIND` takes several addresses, separated by commas. The first one has to be
+there; the daemon waits for the others and serves them when they come up.
+
 Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remote exposure and a security layer. CORS is now restricted to a localhost whitelist by default (see [Trust boundary](#trust-boundary-permissions--cors)); the daemon should still be treated as local-only.
 
 ## Configuration
@@ -830,7 +833,7 @@ The daemon cannot tell a front from a local terminal when it forwards plain TCP,
 such as `socat`, or when it sends a loopback `Host` and none of those headers, such
 as nginx without further settings. Behind one of these only the operator key keeps
 other machines out. Do not put one before a daemon whose operator key other
-machines have, such as a [login hub](OPERATIONS.md#login-hub).
+machines have. A [login hub](OPERATIONS.md#login-hub) gives them keys of their own.
 
 ```bash
 # Copy a folder and record it. This grants nothing and runs nothing.
@@ -1191,7 +1194,7 @@ POST   /v1/auth/providers/{provider}/login start a login: attempt id + authorize
 GET    /v1/auth/providers/{provider}/login/{attempt_id} poll login state
 DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block (?account=<label>: a backup login)
-POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
+POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider logins (bearer: a hub key, or on this machine the operator key; ndjson events)
 
 # Connected devices (X-Ocean-Operator)
 GET    /v1/devices                        list connected devices, the one that waits for a yes, and access

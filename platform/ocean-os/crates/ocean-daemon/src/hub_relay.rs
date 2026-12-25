@@ -1,14 +1,18 @@
-//! `POST /v1/hub/model-stream`: relay one model stream through this daemon's
-//! own provider login (login hub part 2, issue #970; the client is
-//! `ocean-protocol`'s `HubProvider`). The hub resolves the credential for
-//! `request.provider` itself — the caller never supplies one — after the same
-//! OAuth refresh seam ordinary turns run. Events return as
-//! `application/x-ndjson`, one JSON event per line, each flushed as produced,
-//! and a client disconnect cancels the upstream call. Nothing here logs the
+//! `POST /v1/hub/model-stream`: the login hub. It sends one model request of another
+//! Ocean with a login of this one (the client is `ocean-protocol`'s `HubProvider`).
+//!
+//! The request names a provider and a model. Where it goes, over which protocol and
+//! with which login is decided here, as for a turn of this Ocean
+//! ([`ocean_providers::lent_selection`], [`ocean_agent::lend`]). Another machine needs a
+//! key that `ocean hub key new` made and that opens this route alone; the operator key
+//! counts only on this computer.
+//!
+//! Events return as `application/x-ndjson`, one JSON event per line, each flushed as
+//! produced, and a client disconnect cancels the upstream call. Nothing here logs the
 //! request context or a credential.
 
 use axum::body::Body;
-use axum::extract::{rejection::JsonRejection, State};
+use axum::extract::{FromRequest as _, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,15 +20,15 @@ use ocean_protocol::pictures::HUB_PICTURE_BYTES;
 use ocean_protocol::providers::hub::{HubRefusal, HubStreamRequest};
 use ocean_protocol::retry::{retry_config, RetryConfig};
 use ocean_protocol::{
-    AssistantMessage, AssistantMessageEvent, AuthMethod, Context, Error, FailureClass, Model,
-    StopReason, StreamOptions, Usage,
+    AssistantMessage, AssistantMessageEvent, Context, Error, FailureClass, Model, StopReason,
+    StreamOptions, Usage,
 };
-use ocean_providers::{ProviderEnv, ProviderId, ResolvedCredential};
+use ocean_providers::{lent_selection, HubKeys, ModelSelection};
 use serde_json::json;
 use tokio_stream::StreamExt;
-use tokio_util::sync::CancellationToken;
 
-use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
+use crate::host_guard::asked_on_this_computer;
+use crate::room_operator::OPERATOR_HEADER;
 use crate::AppState;
 
 /// Room for the pictures of a request and for its text. A long turn can fill a
@@ -35,166 +39,64 @@ const _: () = assert!(MAX_BODY_BYTES > HUB_PICTURE_BYTES + 5_000_000);
 #[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 
-/// Every `ProviderId` a hub request may name, by wire name.
-const WIRE_PROVIDERS: [ProviderId; 20] = [
-    ProviderId::DeepSeek,
-    ProviderId::OpenAi,
-    ProviderId::OpenAiCodex,
-    ProviderId::OpenAiChatGpt,
-    ProviderId::Anthropic,
-    ProviderId::ClaudeCode,
-    ProviderId::MiniMax,
-    ProviderId::Kimi,
-    ProviderId::KimiCoding,
-    ProviderId::Glm,
-    ProviderId::Google,
-    ProviderId::Xai,
-    ProviderId::Grok,
-    ProviderId::Cursor,
-    ProviderId::Antigravity,
-    ProviderId::OpenAiCompatible,
-    ProviderId::Ollama,
-    ProviderId::LlamaCpp,
-    ProviderId::Mesh,
-    ProviderId::Fake,
-];
+/// A borrowing Ocean of any age shows this text to its person.
+const KEY_REQUIRED: &str = "this login hub does not know the key. On the hub, run \
+    `ocean hub key new <name>`; here, set OCEAN_LOGIN_HUB_KEY to the key that it prints \
+    and restart Ocean. The hub's operator key works only on the hub itself.";
 
-fn provider_from_wire(name: &str) -> Option<ProviderId> {
-    WIRE_PROVIDERS
-        .into_iter()
-        .find(|provider| provider.as_str() == name)
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let key = value.strip_prefix("Bearer ")?.trim();
+    (!key.is_empty()).then_some(key)
 }
 
-/// Fixed-shape refusal: a code and the requested provider, never a
-/// credential or request detail.
-fn refuse(status: StatusCode, code: &str, provider: &str) -> Response {
-    (status, Json(json!({ "error": code, "provider": provider }))).into_response()
+/// Whether the caller has a hub key, or on this computer the operator key: as
+/// `Authorization: Bearer`, or in the header that every other operator route reads.
+fn admitted(state: &AppState, request: &Request) -> bool {
+    let key = bearer(request.headers());
+    let keys = HubKeys::in_config_dir(state.runtime.config_dir());
+    match key.map(|key| keys.accept(key)) {
+        Some(Ok(true)) => return true,
+        Some(Err(error)) => tracing::warn!(%error, "no hub key works"),
+        _ => {}
+    }
+    if !asked_on_this_computer(request) {
+        return false;
+    }
+    let mut headers = request.headers().clone();
+    if let Some(key) = key.and_then(|key| HeaderValue::from_str(key).ok()) {
+        headers.entry(OPERATOR_HEADER).or_insert(key);
+    }
+    state.room_operator.authorize(&headers).is_ok()
 }
 
-fn not_ready(provider: &str) -> Response {
-    refuse(StatusCode::CONFLICT, "hub_provider_not_ready", provider)
-}
-
-/// The hub client presents the operator key as `Authorization: Bearer`; the
-/// surfaces present it as `x-ocean-operator`. One credential, one check: the
-/// bearer form is normalized onto the header the existing
-/// [`crate::room_operator::OperatorIdentity::authorize`] reads, so cookie
-/// refusal, the origin check and the constant-time compare are unchanged.
-fn operator_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut normalized = headers.clone();
-    if normalized.contains_key(OPERATOR_HEADER) {
-        return normalized;
-    }
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .and_then(|token| HeaderValue::from_str(token).ok());
-    if let Some(bearer) = bearer {
-        normalized.insert(OPERATOR_HEADER, bearer);
-    }
-    normalized
-}
-
-/// This route speaks bearer auth, so an operator refusal is 401 — except an
-/// unconfigured operator key, which stays the daemon-wide 503.
-fn operator_refusal(error: OperatorAuthError) -> Response {
-    let status = if matches!(error, OperatorAuthError::Unavailable) {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::UNAUTHORIZED
-    };
-    (status, Json(json!({ "error": error.code() }))).into_response()
-}
-
-/// Shape refusals that need no credential. A native CLI login is owned by the
-/// vendor CLI, so the hub has nothing to relay; `ocean-hub` would chain one
-/// relay into another.
-fn shape_refusal(provider: &str, api: &str) -> Option<Response> {
-    let unprocessable = |code: &str| refuse(StatusCode::UNPROCESSABLE_ENTITY, code, provider);
-    if api == "ocean-hub" {
-        return Some(unprocessable("hub_api_relay_chain"));
-    }
-    // A native CLI login is owned by the vendor CLI: nothing to relay.
-    if matches!(provider, "grok" | "cursor" | "antigravity" | "openai-codex") {
-        return Some(unprocessable("hub_provider_native_cli"));
-    }
-    if api == "native-cli" {
-        return Some(unprocessable("hub_api_native_cli"));
-    }
-    provider_from_wire(provider)
-        .is_none()
-        .then(|| unprocessable("hub_provider_unknown"))
-}
-
-/// The hub's own credential for `provider`, against the daemon's provider
-/// environment and through the chain `resolve_credential_from_env` runs. `Ok`
-/// with `None` means a keyless local provider (Ollama, llama.cpp, mesh) that is
-/// ready without a credential; a credentialed provider with no login is 409.
-async fn hub_credential(
-    env: ProviderEnv,
-    provider: ProviderId,
-) -> Result<Option<ResolvedCredential>, Response> {
-    let name = provider.as_str();
-    let requires_credential = provider.requires_credential();
-    ocean_agent::ensure_login_fresh(&env, &provider).await;
-    // Auth-file and keychain reads are blocking I/O.
-    let resolved = tokio::task::spawn_blocking(move || {
-        ocean_providers::resolve_credential_for_env(&env, &provider)
-    })
-    .await;
-    match resolved {
-        Ok(Ok(Some(credential))) => Ok(Some(credential)),
-        Ok(Ok(None)) if !requires_credential => Ok(None),
-        _ => Err(not_ready(name)),
-    }
+fn unserved(status: StatusCode, provider: &str, class: FailureClass, message: String) -> Response {
+    let refusal = HubRefusal::unserved(provider, class, message);
+    (status, Json(refusal)).into_response()
 }
 
 /// `POST /v1/hub/model-stream`.
-pub(crate) async fn model_stream(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    payload: Result<Json<HubStreamRequest>, JsonRejection>,
-) -> Response {
-    // Same operator credential as every other `/v1` operator route; an
-    // unauthenticated request is refused before anything is resolved.
-    if let Err(error) = state.room_operator.authorize(&operator_headers(&headers)) {
-        return operator_refusal(error);
+pub(crate) async fn model_stream(State(state): State<AppState>, request: Request) -> Response {
+    if !admitted(&state, &request) {
+        let body = json!({ "error": "hub_key_required", "message": KEY_REQUIRED });
+        return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
     }
-    let Ok(Json(request)) = payload else {
-        return refuse(StatusCode::BAD_REQUEST, "invalid_request", "");
+    let Ok(Json(request)) = Json::<HubStreamRequest>::from_request(request, &state).await else {
+        let body = json!({ "error": "invalid_request" });
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     };
-    if let Some(response) = shape_refusal(&request.provider, &request.api) {
-        return response;
-    }
-    let provider = provider_from_wire(&request.provider).expect("shape checked above");
     let env = state.provider_logins.models_provider_env();
-    let credential = match hub_credential(env, provider).await {
-        Ok(credential) => credential,
-        Err(response) => return response,
+    let Some(selection) = lent_selection(&env, &request.provider, &request.model_id) else {
+        return unserved(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &request.provider,
+            FailureClass::ModelUnavailable,
+            "this login hub does not lend this model. If it is a new one, update Ocean on the hub."
+                .into(),
+        );
     };
-    stream_response(request, credential, state.shutdown.child_token()).await
-}
-
-async fn stream_response(
-    request: HubStreamRequest,
-    credential: Option<ResolvedCredential>,
-    cancel: CancellationToken,
-) -> Response {
-    let provider_name = request.provider.clone();
-    let model = Model {
-        api: request.api,
-        supports_images: request.supports_images,
-        ..Model::openai_compat(
-            request.provider,
-            request.model_id,
-            request.base_url,
-            request.context_window,
-            request.max_tokens,
-        )
-    };
+    let provider = selection.provider.clone();
+    let model = lent_model(&selection, &request);
     let context = Context {
         system_prompt: request.context.system_prompt,
         messages: request.context.messages,
@@ -202,12 +104,8 @@ async fn stream_response(
         dynamic_tool_declarations: request.context.dynamic_tool_declarations,
         tool_choice: request.context.tool_choice,
     };
+    let cancel = state.shutdown.child_token();
     let options = StreamOptions {
-        // Auth always comes from the hub's credential, never from the caller.
-        api_key: credential
-            .as_ref()
-            .map(|credential| credential.secret.expose().to_owned()),
-        auth: AuthMethod::of(credential.as_ref()),
         temperature: request.options.temperature,
         max_tokens: request.options.max_tokens,
         reasoning: request.options.reasoning,
@@ -222,11 +120,21 @@ async fn stream_response(
         cancel: Some(cancel.clone()),
         ..StreamOptions::default()
     };
-    let stream = match ocean_protocol::stream_simple(&model, &context, &options).await {
-        Ok(stream) => stream,
-        Err(error) => return upstream_refusal(&error, &provider_name),
+    let config_dir = state.runtime.config_dir();
+    let reply = ocean_agent::lend(env, config_dir, provider, &model, &context, options).await;
+    let stream = match reply {
+        Some(Ok(stream)) => stream,
+        Some(Err(error)) => return upstream_refusal(&error, &model.provider),
+        None => {
+            return unserved(
+                StatusCode::CONFLICT,
+                &model.provider,
+                FailureClass::LoginRejected,
+                format!("this login hub has no login for {}.", model.provider),
+            )
+        }
     };
-    let tag = (model.provider.clone(), model.id.clone(), model.api.clone());
+    let tag = (model.provider, model.id, model.api);
     // Owned by the body stream: a client disconnect drops the body, which
     // drops this guard and cancels the token every provider stream selects
     // on, aborting the upstream request.
@@ -241,6 +149,18 @@ async fn stream_response(
         body,
     )
         .into_response()
+}
+
+/// The model as this Ocean would call it. Its name for the provider and its limits are
+/// the caller's, who has fitted the chat to them.
+fn lent_model(selection: &ModelSelection, request: &HubStreamRequest) -> Model {
+    Model {
+        provider: request.provider.clone(),
+        supports_images: request.supports_images,
+        context_window: request.context_window,
+        max_tokens: request.max_tokens,
+        ..Model::from_selection(selection)
+    }
 }
 
 /// One ndjson line per event. A reply that the provider or this hub's shutdown
@@ -282,29 +202,14 @@ fn wire_line(
 }
 
 fn upstream_refusal(error: &Error, provider: &str) -> Response {
-    match error {
-        Error::UnsupportedProvider(_) => refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "hub_api_unsupported",
-            provider,
-        ),
-        // Only this hub's shutdown cancels a call before the reply opens. The
-        // client reads a 503 as an overload, so it asks again.
-        Error::Cancelled => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "hub_shutting_down",
-            provider,
-        ),
-        // Ocean's own words, which the client's turn reads as a busy local model.
-        Error::ProviderError { body, .. } if error.is_local_unavailable() => {
-            (StatusCode::SERVICE_UNAVAILABLE, body.clone()).into_response()
-        }
-        _ => (
-            StatusCode::BAD_GATEWAY,
-            Json(HubRefusal::new(provider, error)),
-        )
-            .into_response(),
+    // Only this hub's shutdown cancels a call before the reply opens. The client
+    // reads a 503 as an overload, so it asks again.
+    if matches!(error, Error::Cancelled) {
+        let body = json!({ "error": "hub_shutting_down", "provider": provider });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     }
+    let refusal = HubRefusal::new(provider, error);
+    (StatusCode::BAD_GATEWAY, Json(refusal)).into_response()
 }
 
 #[cfg(test)]
@@ -314,15 +219,19 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use axum::http::Request;
+    use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
     use ocean_protocol::Message;
+    use ocean_providers::ProviderEnv;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
-    const KEY: &str = "test-hub-operator";
-    const DEEPSEEK_AUTH: &str = r#"{"deepseek":{"api_key":"hub-deepseek-key"}}"#;
+    const OPERATOR_KEY: &str = "test-hub-operator";
+    const GLM_AUTH: &str = r#"{"glm":{"api_key":"hub-glm-key"}}"#;
     const FIRST_EVENT: &str = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},",
         "\"finish_reason\":null}]}\n\n"
@@ -332,41 +241,50 @@ mod tests {
         "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     );
 
-    /// The real router with a pinned operator key and auth file. The auth
-    /// file is what `resolve_credential_for_env` reads: with `None` the hub
-    /// holds no credential at all.
-    fn app(auth_json: Option<&str>) -> axum::Router {
-        app_until(CancellationToken::new(), auth_json)
+    /// The real router of a hub, its config folder and a key for another machine.
+    struct Hub {
+        app: axum::Router,
+        dir: &'static std::path::Path,
+        key: String,
+    }
+
+    /// A hub whose GLM is at `upstream` and whose logins are `auth_json`.
+    fn hub(upstream: &str, auth_json: &str) -> Hub {
+        hub_until(CancellationToken::new(), upstream, auth_json)
     }
 
     /// The same, until `shutdown`.
-    fn app_until(shutdown: CancellationToken, auth_json: Option<&str>) -> axum::Router {
+    fn hub_until(shutdown: CancellationToken, upstream: &str, auth_json: &str) -> Hub {
         // The fixture must outlive the request it serves: leak the directory.
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        let dir: &tempfile::TempDir = dir;
+        let dir: &tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let auth_file = dir.path().join("auth.json");
-        if let Some(body) = auth_json {
-            std::fs::write(&auth_file, body).unwrap();
-        }
+        std::fs::write(&auth_file, auth_json).unwrap();
+        let vars = [("OCEAN_GLM_BASE_URL".to_string(), upstream.to_string())];
         let state = AppState {
             room_operator: Arc::new(crate::room_operator::OperatorIdentity::for_test(
-                Some(KEY),
+                Some(OPERATOR_KEY),
                 vec!["http://127.0.0.1:8790".into()],
             )),
-            provider_logins: Arc::new(crate::provider_auth::ProviderLogins::with_auth_file(
-                auth_file,
+            provider_logins: Arc::new(crate::provider_auth::ProviderLogins::with_provider_env(
+                ProviderEnv {
+                    vars: vars.into(),
+                    auth_file: Some(auth_file),
+                    ..ProviderEnv::default()
+                },
             )),
             shutdown,
             ..crate::tests::fake_convene_state(dir)
         };
-        crate::app_router(Default::default(), Default::default(), true).with_state(state)
+        Hub {
+            app: crate::app_router(Default::default(), Default::default(), true).with_state(state),
+            dir: dir.path(),
+            key: HubKeys::in_config_dir(dir.path()).add("studio").unwrap(),
+        }
     }
 
-    fn payload(provider: &str, api: &str, base_url: &str) -> Value {
-        let model = Model {
-            api: api.into(),
-            ..Model::openai_compat(provider, "hub-model", base_url, 8_192, 1_024)
-        };
+    fn payload(provider: &str, model: &str) -> Value {
+        let elsewhere = "http://127.0.0.1:9";
+        let model = Model::openai_compat(provider, model, elsewhere, 8_192, 1_024);
         let context = Context {
             messages: vec![Message::user_text("hello")],
             ..Context::default()
@@ -379,35 +297,18 @@ mod tests {
         .unwrap()
     }
 
-    fn request(key: Option<&str>, bearer: bool, body: &Value) -> Request<Body> {
+    fn request(key: Option<&str>, body: &Value) -> Request {
         let mut request = Request::post(HUB_STREAM_PATH)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        match (key, bearer) {
-            (Some(key), false) => {
-                request
-                    .headers_mut()
-                    .insert(OPERATOR_HEADER, key.parse().unwrap());
-            }
-            (Some(key), true) => {
-                request.headers_mut().insert(
-                    header::AUTHORIZATION,
-                    format!("Bearer {key}").parse().unwrap(),
-                );
-            }
-            _ => {}
+            .header(header::HOST, "127.0.0.1:4780")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = key {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
         }
-        request
+        request.body(Body::from(body.to_string())).unwrap()
     }
 
-    async fn send(
-        app: axum::Router,
-        key: Option<&str>,
-        bearer: bool,
-        body: &Value,
-    ) -> (StatusCode, HeaderMap, String) {
-        let response = app.oneshot(request(key, bearer, body)).await.unwrap();
+    async fn send(hub: &Hub, request: Request) -> (StatusCode, HeaderMap, String) {
+        let response = hub.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = BodyExt::collect(response.into_body())
@@ -495,74 +396,118 @@ mod tests {
         closed: oneshot::Receiver<bool>,
     }
 
-    #[tokio::test]
-    async fn hub_stream_refuses_an_unauthenticated_request_with_401() {
-        let app = app(Some(DEEPSEEK_AUTH));
-        let body = payload("deepseek", "openai-completions", "http://127.0.0.1:9");
-        let (status, _, text) = send(app.clone(), None, false, &body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(text, r#"{"error":"operator_credential_missing"}"#);
-        let (status, _, text) = send(app, Some("wrong-key"), true, &body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(text, r#"{"error":"operator_credential_invalid"}"#);
-    }
-
-    #[tokio::test]
-    async fn hub_stream_refuses_a_provider_without_a_hub_credential_with_409() {
-        let app = app(None);
-        let (status, _, text) = send(
-            app,
-            Some(KEY),
-            false,
-            &payload("deepseek", "openai-completions", "http://127.0.0.1:9"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(
-            text,
-            r#"{"error":"hub_provider_not_ready","provider":"deepseek"}"#
-        );
-    }
-
-    #[tokio::test]
-    async fn hub_stream_refuses_native_cli_and_relay_chains_with_422() {
-        for (provider, api, code) in [
-            ("grok", "native-cli", "hub_provider_native_cli"),
-            ("cursor", "native-cli", "hub_provider_native_cli"),
-            ("antigravity", "native-cli", "hub_provider_native_cli"),
-            ("openai-codex", "codex-responses", "hub_provider_native_cli"),
-            ("deepseek", "ocean-hub", "hub_api_relay_chain"),
-            ("deepseek", "native-cli", "hub_api_native_cli"),
-            (
-                "no-such-provider",
-                "openai-completions",
-                "hub_provider_unknown",
-            ),
-        ] {
-            let (status, _, text) = send(
-                app(Some(DEEPSEEK_AUTH)),
-                Some(KEY),
-                true,
-                &payload(provider, api, "http://127.0.0.1:9"),
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{provider}");
-            assert_eq!(
-                text,
-                format!(r#"{{"error":"{code}","provider":"{provider}"}}"#)
-            );
+    /// What the borrowing Ocean makes of a refusal.
+    fn read(status: StatusCode, body: &str) -> Error {
+        Error::ProviderError {
+            status: status.as_u16(),
+            body: body.into(),
         }
     }
 
     #[tokio::test]
-    async fn hub_stream_relays_ndjson_with_the_hubs_credential() {
-        let upstream = stub(&format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
-        let mut body = payload("deepseek", "openai-completions", &upstream.origin);
-        // The caller has no api_key field to use; anything it sends there is
-        // ignored, and only the hub's credential reaches the provider.
+    async fn another_machine_needs_a_hub_key() {
+        let hub = hub("http://127.0.0.1:9", "{}");
+        let body = payload("glm", "glm-5.4");
+        let from = |peer: &str, key: Option<&str>| {
+            let mut request = request(key, &body);
+            let peer: SocketAddr = format!("{peer}:50000").parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            request
+        };
+        let mut relayed = from("127.0.0.1", Some(OPERATOR_KEY));
+        relayed
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("192.0.2.7"));
+        let mut own_header = from("192.0.2.7", None);
+        own_header
+            .headers_mut()
+            .insert(OPERATOR_HEADER, HeaderValue::from_static(OPERATOR_KEY));
+        for (case, request) in [
+            ("no key", from("192.0.2.7", None)),
+            ("no key, on the hub", from("127.0.0.1", None)),
+            ("unknown key", from("192.0.2.7", Some("wrong"))),
+            ("operator key", from("192.0.2.7", Some(OPERATOR_KEY))),
+            ("operator key in its header", own_header),
+            ("operator key through a proxy", relayed),
+        ] {
+            let (status, _, text) = send(&hub, request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+            // An Ocean from before the hub keys shows this text.
+            assert!(text.contains("ocean hub key new <name>"), "{case}: {text}");
+            assert_eq!(
+                read(status, &text).failure().class,
+                FailureClass::LoginRejected
+            );
+        }
+        // These pass, and learn that the hub has no login.
+        for (case, request) in [
+            ("hub key", from("192.0.2.7", Some(&hub.key))),
+            (
+                "operator key, on the hub",
+                from("127.0.0.1", Some(OPERATOR_KEY)),
+            ),
+        ] {
+            let (status, _, text) = send(&hub, request).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {text}");
+            let error = read(status, &text);
+            assert_eq!(error.failure().class, FailureClass::LoginRejected, "{case}");
+            assert!(text.contains("has no login for glm"), "{case}: {text}");
+        }
+        HubKeys::in_config_dir(hub.dir).remove("studio").unwrap();
+        let (status, _, _) = send(&hub, from("192.0.2.7", Some(&hub.key))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_hub_key_opens_no_other_route() {
+        let hub = hub("http://127.0.0.1:9", "{}");
+        let ask = |key: &str| {
+            Request::get("/v1/devices")
+                .header(header::HOST, "127.0.0.1:4780")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(OPERATOR_HEADER, key)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(send(&hub, ask(OPERATOR_KEY)).await.0, StatusCode::OK);
+        assert_eq!(send(&hub, ask(&hub.key)).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_the_hub_does_not_lend_is_refused() {
+        let hub = hub("http://127.0.0.1:9", GLM_AUTH);
+        for (provider, model) in [
+            ("grok", "grok-4.7"),
+            ("openai-codex", "gpt-6-astra"),
+            ("ollama", "qwen4:35b"),
+            ("no-such-provider", "model"),
+            ("xai", "no-such-model"),
+        ] {
+            let request = request(Some(&hub.key), &payload(provider, model));
+            let (status, _, text) = send(&hub, request).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{provider}");
+            let failure = read(status, &text).failure();
+            assert_eq!(
+                failure.class,
+                FailureClass::ModelUnavailable,
+                "{provider}: {text}"
+            );
+        }
+    }
+
+    /// The caller's address, protocol and key are not used.
+    #[tokio::test]
+    async fn the_hub_decides_where_a_request_goes_and_with_which_login() {
+        let upstream = stub(format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
+        let (elsewhere, seen) = nobody_should_ask().await;
+        let hub = hub(&upstream.origin, GLM_AUTH);
+        let mut body = payload("glm", "glm-5.4");
+        body["base_url"] = json!(elsewhere);
+        body["api"] = json!("anthropic-messages");
+        body["options"]["base_url"] = json!(elsewhere);
         body["options"]["api_key"] = json!("caller-chosen-key");
-        let (status, headers, text) = send(app(Some(DEEPSEEK_AUTH)), Some(KEY), true, &body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, headers, text) = send(&hub, request(Some(&hub.key), &body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(headers[header::CONTENT_TYPE], "application/x-ndjson");
         let events: Vec<Value> = text
             .lines()
@@ -579,8 +524,84 @@ mod tests {
         assert_eq!(events.last().unwrap()["type"], "done");
         assert_eq!(
             upstream.authorization.await.unwrap().as_deref(),
-            Some("Bearer hub-deepseek-key")
+            Some("Bearer hub-glm-key")
         );
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+    }
+
+    /// A server that counts the requests it gets.
+    async fn nobody_should_ask() -> (String, Arc<AtomicUsize>) {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let router = axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(StatusCode::OK)
+        });
+        (serve(router).await, seen)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_of_the_provider_is_not_followed() {
+        let (elsewhere, seen) = nobody_should_ask().await;
+        for status in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::TEMPORARY_REDIRECT,
+        ] {
+            let location = [(header::LOCATION, elsewhere.clone())];
+            let upstream = serve(
+                axum::Router::new()
+                    .fallback(move || std::future::ready((status, location.clone()))),
+            )
+            .await;
+            let hub = hub(&upstream, GLM_AUTH);
+            let request = request(Some(&hub.key), &payload("glm", "glm-5.4"));
+            assert_eq!(send(&hub, request).await.0, StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+    }
+
+    /// The hub's own logins take each other's place, and its memory of their limits
+    /// holds from one borrowed request to the next.
+    #[tokio::test]
+    async fn a_spent_login_of_the_hub_hands_over_to_its_backup() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spent = Arc::new(std::sync::Mutex::new(vec!["Bearer main"]));
+        let (log, refused) = (asked.clone(), spent.clone());
+        let upstream = serve(axum::Router::new().fallback(move |headers: HeaderMap| {
+            let login = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
+            let reply = if refused.lock().unwrap().contains(&login.as_str()) {
+                let secs = if login == "Bearer main" { 7200 } else { 3600 };
+                let error = json!({ "code": "1308", "resets_in_seconds": secs });
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": error })),
+                )
+                    .into_response()
+            } else {
+                format!("{FIRST_EVENT}{SECOND_EVENT}").into_response()
+            };
+            log.lock().unwrap().push(login);
+            std::future::ready(reply)
+        }))
+        .await;
+        let auth = r#"{"glm":{"api_key":"main"},"glm#2":{"api_key":"backup"}}"#;
+        let hub = hub(&upstream, auth);
+        for _ in 0..2 {
+            let request = request(Some(&hub.key), &payload("glm", "glm-5.4"));
+            let (status, _, text) = send(&hub, request).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+        assert_eq!(
+            asked.lock().unwrap().split_off(0),
+            ["Bearer main", "Bearer backup", "Bearer backup"]
+        );
+        // With every login spent, the borrower learns when the first one is back.
+        spent.lock().unwrap().push("Bearer backup");
+        let request = request(Some(&hub.key), &payload("glm", "glm-5.4"));
+        let (status, _, text) = send(&hub, request).await;
+        let failure = read(status, &text).failure();
+        assert_eq!(failure.class, FailureClass::QuotaSpent, "{text}");
+        assert_eq!(failure.resets_in, Some(Duration::from_secs(3600)));
     }
 
     /// Axum's default limit is 2 MiB. A chat that fills a 1,000,000-token
@@ -588,25 +609,24 @@ mod tests {
     #[tokio::test]
     async fn hub_stream_accepts_a_chat_that_fills_a_large_context_window() {
         let upstream = stub(format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
-        let mut body = payload("deepseek", "openai-completions", &upstream.origin);
+        let hub = hub(&upstream.origin, GLM_AUTH);
+        let mut body = payload("glm", "glm-5.4");
         body["context"]["messages"] = json!([
             Message::user_text("x".repeat(4_000_000)),
             Message::user_text("hello"),
         ]);
-        let (status, _, text) = send(app(Some(DEEPSEEK_AUTH)), Some(KEY), true, &body).await;
+        let (status, _, text) = send(&hub, request(Some(&hub.key), &body)).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(text.contains(r#""type":"done""#), "{text}");
     }
 
     #[tokio::test]
     async fn hub_stream_aborts_the_upstream_call_when_the_client_disconnects() {
-        let upstream = stub(&format!("{FIRST_EVENT}{SECOND_EVENT}"), true).await;
-        let response = app(Some(DEEPSEEK_AUTH))
-            .oneshot(request(
-                Some(KEY),
-                false,
-                &payload("deepseek", "openai-completions", &upstream.origin),
-            ))
+        let upstream = stub(format!("{FIRST_EVENT}{SECOND_EVENT}"), true).await;
+        let hub = hub(&upstream.origin, GLM_AUTH);
+        let response = hub
+            .app
+            .oneshot(request(Some(&hub.key), &payload("glm", "glm-5.4")))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -622,8 +642,6 @@ mod tests {
     /// hub has already tried again, but not what the provider wrote.
     #[tokio::test]
     async fn hub_stream_says_what_the_providers_refusal_means() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let secs = Duration::from_secs;
         for (status, headers, body, max_attempts, class, resets_in, wait_helps, given_up) in [
             (
@@ -689,8 +707,7 @@ mod tests {
                 std::future::ready(response)
             }))
             .await;
-            let hub = serve(app(Some(DEEPSEEK_AUTH))).await;
-            let error = ask(hub, upstream, max_attempts)
+            let error = ask(hub(&upstream, GLM_AUTH), max_attempts)
                 .await
                 .err()
                 .expect("the provider refuses");
@@ -721,8 +738,8 @@ mod tests {
             std::future::ready((StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "30")]))
         }))
         .await;
-        let hub = serve(app_until(shutdown, Some(DEEPSEEK_AUTH))).await;
-        let asked = tokio::time::timeout(Duration::from_secs(10), ask(hub, upstream, None));
+        let hub = hub_until(shutdown, &upstream, GLM_AUTH);
+        let asked = tokio::time::timeout(Duration::from_secs(10), ask(hub, None));
         let error = asked
             .await
             .expect("the shutdown ends the wait")
@@ -757,8 +774,8 @@ mod tests {
                 std::future::ready(Body::from_stream(first.chain(rest)))
             }))
             .await;
-            let hub = serve(app_until(shutdown.clone(), Some(DEEPSEEK_AUTH))).await;
-            let mut reply = ask(hub, upstream, None).await.expect("the reply opens");
+            let hub = hub_until(shutdown.clone(), &upstream, GLM_AUTH);
+            let mut reply = ask(hub, None).await.expect("the reply opens");
             loop {
                 let next = tokio::time::timeout(Duration::from_secs(10), reply.next()).await;
                 match next.expect("the reply ends").expect("with an error") {
@@ -807,24 +824,20 @@ mod tests {
         );
     }
 
-    /// One request through `hub` to the provider at `upstream`, as a turn on
-    /// another host sends it.
+    /// One request through `hub`, as a turn on another host sends it.
     async fn ask(
-        hub: String,
-        upstream: String,
+        hub: Hub,
         max_attempts: Option<u32>,
     ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
         use ocean_protocol::{providers::hub::HubProvider, Provider};
 
         let model = Model {
             api: "ocean-hub".into(),
-            provider: "deepseek".into(),
-            base_url: hub,
-            ..Model::openai_gpt_4o_mini()
+            ..Model::openai_compat("glm", "glm-5.4", serve(hub.app).await, 8_192, 1_024)
         };
         let options = StreamOptions {
-            api_key: Some(KEY.into()),
-            base_url: Some(upstream),
+            api_key: Some(hub.key),
+            base_url: Some("http://127.0.0.1:9".into()),
             hub_upstream_api: Some("openai-completions".into()),
             retry_config: max_attempts.map(|max_attempts| RetryConfig {
                 max_attempts,
@@ -842,51 +855,5 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         origin
-    }
-
-    #[tokio::test]
-    async fn a_busy_local_model_stays_one_behind_the_hub() {
-        let busy = |status, body: String| Error::ProviderError { status, body };
-        let text = format!("{}m is busy", ocean_protocol::error::LOCAL_UNAVAILABLE);
-        let response = upstream_refusal(&busy(503, text), "ollama");
-        let status = response.status().as_u16();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let received = busy(status, String::from_utf8(body.to_vec()).unwrap());
-        assert!(received.is_local_unavailable(), "{received}");
-    }
-
-    #[test]
-    fn provider_from_wire_resolves_known_and_rejects_unknown_names() {
-        for provider in WIRE_PROVIDERS {
-            assert_eq!(
-                provider_from_wire(provider.as_str()),
-                Some(provider.clone()),
-                "wire provider {:?} must round-trip",
-                provider.as_str()
-            );
-        }
-        for (wire, expected) in [
-            ("deepseek", ProviderId::DeepSeek),
-            ("openai", ProviderId::OpenAi),
-            ("openai-codex", ProviderId::OpenAiCodex),
-            ("openai-chatgpt", ProviderId::OpenAiChatGpt),
-            ("anthropic", ProviderId::Anthropic),
-            ("claude-code", ProviderId::ClaudeCode),
-            ("grok", ProviderId::Grok),
-            ("cursor", ProviderId::Cursor),
-            ("antigravity", ProviderId::Antigravity),
-        ] {
-            assert_eq!(provider_from_wire(wire), Some(expected), "wire={wire:?}");
-        }
-        for unknown in [
-            "",
-            "no-such-provider",
-            "DeepSeek",
-            " deepseek ",
-            "ocean-hub",
-            "native-cli",
-        ] {
-            assert_eq!(provider_from_wire(unknown), None, "unknown={unknown:?}");
-        }
     }
 }

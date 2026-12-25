@@ -653,9 +653,20 @@ f=~/.config/ocean-rs/mesh.env; mkdir -p "${f%/*}"
 (umask 077; touch "$f"); chmod 600 "$f"
 (umask 077; { grep -Ev '^[[:space:]]*(export[[:space:]]+)?OCEAN_LOGIN_HUB_(URL|KEY)=' "$f"
   echo 'OCEAN_LOGIN_HUB_URL=http://mini:4780'
-  echo 'OCEAN_LOGIN_HUB_KEY=<hub operator key>'; } > "$f.new")
+  echo 'OCEAN_LOGIN_HUB_KEY=<the key that the hub made for this host>'; } > "$f.new")
 mv "$f.new" "$f"
 ```
+
+On the hub itself the same file says where the daemon listens. Keep the loopback
+address first, because the installer and the updater ask there:
+
+```sh
+OCEAN_BIND=127.0.0.1:4780,<private address>:4780
+OCEAN_ALLOWED_HOSTS=mini
+```
+
+These two need the launcher of a release that knows them, so run
+`ops/install-ocean-daemon.sh` once if the daemon log says that it skipped a line.
 
 The file rules are unchanged: owned by you, not group/other-writable, parsed as
 data and never executed. The launcher skips `OCEAN_LOGIN_HUB_KEY` with a warning
@@ -813,7 +824,7 @@ on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 | Installed plist path | `~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist` |
 | Binary run | `~/.local/libexec/ocean-daemon/current` (immutable artifact from reviewed **main**) |
 | Working directory | neutral directory outside any git repo (`$HOME` by default; override with `OCEAN_DAEMON_CWD`) |
-| Bind address | `127.0.0.1:4780` (binary default; env `OCEAN_BIND` to override) |
+| Bind address | `127.0.0.1:4780` (binary default; env `OCEAN_BIND` to override, several with commas) |
 | Env | `OCEAN_YOLO=1` (matches the prior hand-launch) |
 | Logs (stdout+stderr) | `~/.local/state/ocean/logs/daemon.log`. launchd opens `/private/tmp/ocean-daemon.log`; the daemon moves its output from there when it starts. |
 
@@ -958,8 +969,8 @@ overloaded daemon can still be in the middle of a turn.
 If a daemon already on main reports the wrong
 revision or is not ready, the same recovery may proceed after a verified idle
 observation; busy activity still defers it.
-The updater takes the daemon's address from `OCEAN_BIND` in the installed plist or
-in the systemd unit's `Environment=`, so that a daemon on another address does not
+The updater takes the daemon's address, the first one, from `OCEAN_BIND` in the
+installed plist or in the systemd unit's `Environment=`, so that a daemon on another address does not
 look dead; `OCEAN_UPDATE_BIND` overrides it. The monotonic
 `OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 900 seconds, the AgentsWorld
 floor's 15-minute ceiling on an Ocean drain) includes HTTP

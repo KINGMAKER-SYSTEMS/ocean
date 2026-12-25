@@ -471,8 +471,6 @@ fn local_client() -> reqwest::Client {
         .get_or_init(|| {
             crate::http::streaming_client_builder()
                 .read_timeout(local_first_token_window())
-                // A redirect could take the words of a local chat to another server.
-                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("build local streaming reqwest client")
         })

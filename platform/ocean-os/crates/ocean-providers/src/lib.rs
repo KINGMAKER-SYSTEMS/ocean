@@ -7,6 +7,7 @@
 mod auth_file;
 mod codex_token;
 mod health;
+mod hub_keys;
 mod login_hub;
 mod model_list;
 mod models;
@@ -15,8 +16,10 @@ mod native_cli;
 mod operator_key;
 mod resting;
 mod stays_local;
+pub use hub_keys::{HubKey, HubKeys};
 pub use login_hub::{
-    parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
+    lent_selection, parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV,
+    LOGIN_HUB_URL_ENV,
 };
 
 #[cfg(unix)]
@@ -1457,7 +1460,7 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::LoginHubUnavailable { url, missing_key } => {
                 let reason = if *missing_key {
-                    "missing operator key"
+                    "OCEAN_LOGIN_HUB_KEY is not set; `ocean hub key new <name>` makes a key on the hub"
                 } else {
                     "health check failed"
                 };

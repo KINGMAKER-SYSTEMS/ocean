@@ -339,35 +339,57 @@ another server, for a local stand-in when testing this.
 
 A login hub lets hosts without their own provider logins borrow the logins of
 one Ocean daemon. The hub is the mini's daemon by default; it needs its own
-provider logins and never relays through another hub. It must be reachable from the other hosts on the private network or tailnet,
-never from the public Internet. Exposing a daemon off loopback needs explicit
-operator approval (see the trust boundary in
-[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
+provider logins and never relays through another hub.
 
-A supervised hub is not supported yet. The shipped LaunchAgent leaves
-`OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
-hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
-and `/ready` checks. Until the daemon can listen on both, run the hub as an
-operator-started daemon outside launchd, in place of the supervised daemon on
-that host, with the approved `OCEAN_BIND` on its tailnet address and the
-caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
-supervised.
+On the hub, make a key for every host that borrows. It is printed once, works at
+once, and opens the hub's one route and nothing else:
+
+```bash
+ocean hub key new rt-host       # and `ocean hub key list`
+ocean hub key remove rt-host    # it stops working at once
+```
+
+The hub must be reachable from the other hosts on the private network or tailnet,
+never from the public Internet. `OCEAN_BIND` takes several addresses, separated by
+commas. Name the loopback address first, which this machine's own programs and the
+installer use, and then the private one:
+
+```bash
+OCEAN_BIND=127.0.0.1:4780,<private address>:4780
+OCEAN_ALLOWED_HOSTS=mini
+```
+
+A supervised daemon reads both from `~/.config/ocean-rs/mesh.env` too
+([launcher setup](../ops/README.md#login-hub)). `OCEAN_ALLOWED_HOSTS` holds the name
+by which the hosts call the hub. The first address has to be there when the daemon
+starts. A later one may come up afterwards, as that of a VPN does; the daemon looks
+for it every five seconds. Every address serves the whole daemon, and most routes ask
+for no key, so opening one needs explicit operator approval (see the trust boundary in
+[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
 
 On every other host set:
 
 - `OCEAN_LOGIN_HUB_URL` — the hub daemon's base URL, for example
   `http://mini:4780` (not a model-server `/v1` URL).
-- `OCEAN_LOGIN_HUB_KEY` — the hub daemon's operator bearer key. Blank or absent
-  uses the owner-only `operator.key` in this daemon's config directory.
+- `OCEAN_LOGIN_HUB_KEY` — the key that the hub made for this host.
 
 Supervised daemons read both from `~/.config/ocean-rs/mesh.env`
 ([launcher setup](../ops/README.md#login-hub)).
 
+A hub takes its operator key only from its own machine. To a host without a hub key it
+answers 401 and says how to make one; the host's turn goes on with another provider if
+it may. A hub from before the hub keys takes only its operator key. So update the hub
+first and then give each host its key; a host may stay on an older Ocean. Without `OCEAN_LOGIN_HUB_KEY` a host still sends the
+`operator.key` in its config directory, for a hub that has not been updated.
+
 Only the model call is relayed, through the hub's
 `POST /v1/hub/model-stream`. The agent loop, code, files, tools and tests stay
 on the job's machine; the hub never runs the job, and provider credentials
-never leave the hub.
+never leave the hub. The host names a provider and a model, and the hub looks both up
+in its own table: it alone decides the address, the protocol and the login. It refuses
+a model that is not in there, for example one that only a newer Ocean knows. Several
+logins of one provider take each other's place on the hub as in its own turns, and the
+host learns why a request was refused and when the limit ends.
 
 A host with its own login for a provider keeps using it; the hub is used only
 when no local login exists, so a local login is chosen before the hub is

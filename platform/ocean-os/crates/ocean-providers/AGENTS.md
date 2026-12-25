@@ -49,7 +49,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 - A login hub is configured with `OCEAN_LOGIN_HUB_URL` and
   `OCEAN_LOGIN_HUB_KEY`. A blank or absent key uses the daemon config
-  directory's owner-only `operator.key`. Local logins take precedence.
+  directory's owner-only `operator.key`, which only a hub from before the hub keys
+  takes. Local logins take precedence.
   Eligible routes use a two-second unauthenticated `GET /health` probe with
   a 15-second per-URL cache. An unavailable hub is excluded from fallback,
   and its selected turn can use another locally credentialed catalog route
@@ -58,6 +59,12 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   execution stays local. Codex (`openai-codex`), Grok, Cursor and Antigravity
   native CLIs never use the hub and need their own local login. Operator
   setup is in `../../docs/OPERATIONS.md#login-hub`.
+
+- `hub_keys.rs` owns `<config_dir>/hub-keys.json`, the hashes of the keys with which
+  other machines use this Ocean as their hub. The daemon reads it for every request;
+  `ocean hub key` changes it. `login_hub.rs::lent_selection` is what a hub resolves a
+  borrowed request with; it lends the same providers that `resolve` borrows. Verify
+  with `cargo test --locked -p ocean-providers --lib hub`.
 
 - `resolve_browser_pool_token` returns the bearer token for the browser pool:
   env `OCEAN_BROWSER_POOL_TOKEN`, then the auth-file `browser-pool` block

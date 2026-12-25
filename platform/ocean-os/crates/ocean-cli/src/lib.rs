@@ -11,6 +11,7 @@ mod commands {
     pub(crate) mod extension;
     pub(crate) mod health;
     pub(crate) mod hooks;
+    pub(crate) mod hub;
     pub(crate) mod mcp;
     pub(crate) mod notify;
     pub(crate) mod onboard;
@@ -19,7 +20,7 @@ mod commands {
     pub(crate) mod sessions;
 }
 use commands::{
-    agents, doctor, extension, health, hooks, mcp, notify, onboard, prompt, restore, sessions,
+    agents, doctor, extension, health, hooks, hub, mcp, notify, onboard, prompt, restore, sessions,
 };
 
 mod owner;
@@ -59,6 +60,11 @@ pub enum Command {
     Hooks {
         #[command(subcommand)]
         command: hooks::HooksCommand,
+    },
+    /// Let other machines borrow the logins of this one.
+    Hub {
+        #[command(subcommand)]
+        command: hub::HubCommand,
     },
     /// Connect tool servers (MCP), sign in to them, test them and take them out.
     Mcp {
@@ -104,6 +110,7 @@ pub fn run(
             Command::Extension { subcmd } => return extension::run(&daemon, subcmd).await,
             Command::Restore(args) => restore::run(args),
             Command::Hooks { command } => hooks::run(command),
+            Command::Hub { command } => hub::run(command),
             Command::Mcp { command } => mcp::run(&daemon, command).await,
             Command::Notify => notify::run(),
             Command::Health => health::run(&daemon).await,
