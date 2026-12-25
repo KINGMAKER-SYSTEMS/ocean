@@ -99,6 +99,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod database_version;
 pub mod places;
+mod room_cards;
 mod room_connection;
 mod room_mail_drafts;
 mod room_profile;
@@ -107,6 +108,7 @@ mod room_retirement;
 mod session_messages;
 pub mod snapshot;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
+pub use room_cards::RoomCards;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
@@ -2162,7 +2164,6 @@ impl SqliteRoomStore {
         }
         self.conn.execute_batch(
             r#"
-            CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
             -- G1 thread reads: bounded per-root reply lookups
             -- (`thread_reply_count`, `thread_page`) and the in-transaction
             -- parent check all filter on (room_id, thread_parent_seq) and order
@@ -2464,6 +2465,7 @@ impl SqliteRoomStore {
               FROM room_agent_bindings;
             "#,
         )?;
+        self.conn.execute_batch(&room_cards::ddl())?;
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;

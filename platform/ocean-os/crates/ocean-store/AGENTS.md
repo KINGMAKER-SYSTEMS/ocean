@@ -32,6 +32,12 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `src/room_cards.rs` owns the partial index of messages that carry a board card
+  and `room_cards`, the only read a board needs. The condition of the index is the
+  first check of `ocean_board::decode`, in SQL, so SQLite keeps it for every writer,
+  an older Ocean included. The read names the index and fails without it. `(room_id,
+  seq)` is the primary key of `messages`: do not add a second index on it. Verify
+  with `cargo test --locked -p ocean-store --lib room_cards`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is

@@ -2530,10 +2530,9 @@ impl App {
         }
     }
 
-    /// `/board <room-key>` — hydrate the room's transcript, fold it into a
-    /// board, and start the live tail. The app owns the async boundary; the
-    /// component owns rows + fold. Hydrate paging finishes at `last_seq`, then
-    /// the events SSE replays strictly after it — snapshot+tail with no seam.
+    /// `/board <room-key>` — ask the daemon for the room's board, then start the
+    /// live tail strictly after the message that board reaches. The app owns the
+    /// async boundary; the component goes on folding from there.
     fn open_board(&mut self, room_key: String) {
         self.board_generation = self.board_generation.wrapping_add(1);
         let generation = self.board_generation;
@@ -2546,61 +2545,12 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         tokio::spawn(async move {
-            let result = async {
-                let snapshot = client.room_snapshot(&room_key).await?;
-                // Join-if-absent: the daemon classifies post authors by exact
-                // id+kind roster match, so the operator must be on the roster
-                // before any card op can land.
-                if !snapshot.closed {
-                    let owner = client.room_owner().await?;
-                    let joined = snapshot.participants.iter().any(|participant| {
-                        participant.id == owner.participant_id
-                            && participant.kind == ocean_core::RoomParticipantKind::Human
-                    });
-                    if !joined {
-                        client
-                            .join_room(&room_key, &owner.participant_id, &owner.display_name)
-                            .await?;
-                    }
-                }
-                let mut rows: Vec<crate::shell::components::board::BoardRow> = snapshot
-                    .transcript
-                    .iter()
-                    .map(crate::shell::components::board::BoardRow::from_message)
-                    .collect();
-                let mut last_seq = snapshot.last_seq;
-                let mut has_more = snapshot.has_more;
-                let mut next_seq = snapshot.next_seq;
-                while has_more {
-                    let after =
-                        next_seq.ok_or_else(|| "missing room transcript cursor".to_string())?;
-                    let page = client.room_transcript_page(&room_key, after).await?;
-                    last_seq = page
-                        .messages
-                        .last()
-                        .map(|m| m.seq)
-                        .unwrap_or(last_seq)
-                        .max(last_seq);
-                    rows.extend(
-                        page.messages
-                            .iter()
-                            .map(crate::shell::components::board::BoardRow::from_message),
-                    );
-                    has_more = page.has_more;
-                    next_seq = page.next_seq;
-                    if has_more && next_seq.is_none_or(|next| next <= after) {
-                        return Err("room transcript cursor did not advance".into());
-                    }
-                }
-                Ok::<_, String>((rows, last_seq))
-            }
-            .await;
-            let action = match result {
-                Ok((rows, last_seq)) => Action::BoardHydrated {
+            let action = match client.open_room_board(&room_key).await {
+                Ok(opened) => Action::BoardHydrated {
                     generation,
                     room_key,
-                    rows,
-                    last_seq,
+                    board: Box::new(opened.board),
+                    last_seq: opened.last_seq,
                 },
                 Err(message) => Action::BoardOpFailed {
                     generation,
@@ -4060,8 +4010,8 @@ impl App {
                     None => self.set_notice("usage: /board <room-key>".to_string()),
                 }
             }
-            // Hydrate finished: start the live tail strictly after the last
-            // hydrated seq. The component folds the rows via its own update.
+            // The board arrived: start the live tail strictly after the message
+            // it reaches. The component takes the board via its own update.
             Action::BoardHydrated {
                 generation,
                 room_key,
@@ -16583,11 +16533,91 @@ mod tests {
 
     use crate::shell::action::ComponentAnswer;
 
-    async fn recv_confirm(app: &mut App) -> Action {
+    async fn next_action(app: &mut App) -> Action {
         tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
             .await
-            .expect("timed out waiting for ComponentAnswerResult")
+            .expect("timed out waiting for the app's next action")
             .expect("actions channel open")
+    }
+
+    /// Whatever the length of the room, `/board` asks three times and then follows
+    /// it from the message that the board reaches.
+    #[tokio::test]
+    async fn a_board_opens_with_three_requests_and_follows_from_its_newest_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut board = ocean_board::Board::default();
+        let card = ocean_board::CardEnvelope::new(
+            "c1",
+            ocean_board::CardOp::Create {
+                title: "Ship it".into(),
+                column: "next".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        board.apply(ocean_board::BoardEvent {
+            clock: ocean_board::EventClock::Pending(4),
+            author_id: "ann",
+            body: &card,
+        });
+        let answers = [
+            serde_json::json!({
+                "ok": true,
+                "closed": false,
+                "participants": [{ "id": "ann", "kind": "human", "display_name": "Ann" }],
+                "transcript": [],
+                "has_more": true,
+            }),
+            serde_json::json!({ "participant_id": "ann", "display_name": "Ann" }),
+            serde_json::json!({ "ok": true, "board": board, "last_seq": 100_000 }),
+        ];
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            let mut answers = answers.iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                asked.push(head.lines().next().unwrap().to_string());
+                let Some(answer) = answers.next() else {
+                    return asked;
+                };
+                socket
+                    .write_all(http_json("200 OK", &answer.to_string()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut app = offline_app();
+        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.dispatch(Action::OpenBoard {
+            room_key: Some("factory".into()),
+        });
+        let opened = next_action(&mut app).await;
+        app.dispatch(opened);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("Ship it"), "{screen}");
+        let asked = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the board follows its room")
+            .unwrap();
+        assert_eq!(
+            asked,
+            [
+                "GET /v1/rooms/persistent/factory/snapshot?tail=true&limit=1 HTTP/1.1",
+                "GET /v1/me HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/board HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/events?after_seq=100000 HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -16632,7 +16662,7 @@ mod tests {
             )
         );
 
-        match recv_confirm(&mut app).await {
+        match next_action(&mut app).await {
             Action::ComponentAnswerResult {
                 component_id: id,
                 answer: got,
@@ -16675,7 +16705,7 @@ mod tests {
         });
         server.await.expect("confirm error server finished");
 
-        let action = recv_confirm(&mut app).await;
+        let action = next_action(&mut app).await;
         match &action {
             Action::ComponentAnswerResult {
                 result: Err(err), ..
@@ -16755,7 +16785,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,
@@ -16874,7 +16904,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,

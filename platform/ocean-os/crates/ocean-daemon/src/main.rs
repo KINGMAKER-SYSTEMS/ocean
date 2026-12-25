@@ -29152,6 +29152,7 @@ esac
             persistent_rooms::room_board(State(state.clone()), Path("board-fixture".into())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["board"]["cards"]["card-1"]["title"], "Ship the fix");
+        assert_eq!(value["last_seq"], 1);
         let (status, _) = persistent_rooms::room_board(State(state), Path("absent".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }

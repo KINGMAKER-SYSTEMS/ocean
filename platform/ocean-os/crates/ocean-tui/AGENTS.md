@@ -801,7 +801,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Editor tab peek transition and git gutter loading: `cargo test -p ocean-tui commit_peek` and `cargo test -p ocean-tui load_git`.
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
 - @-mention file index scan (gitignore, hidden files and directories excluded): `cargo test --locked -p ocean-tui mentions::`.
-- Kanban board replay, transcript-row clock choice (`BoardRow::from_message`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`.
+- Kanban board: `/board` takes the daemon's folded board (`DaemonClient::open_room_board`) and folds the live tail into it from `last_seq`; it never reads the room's transcript. Replay, clock choice (`board_event`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`; the requests it makes: `cargo test --locked -p ocean-tui --bin ocean-tui a_board_opens`.
 - FLOW rail, its polls and what Enter opens: `cargo test --locked -p ocean-tui flow`.
 - Workflow node activity across all execution phases: `cargo test -p ocean-tui workflow_node_is_active`.
 - Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.

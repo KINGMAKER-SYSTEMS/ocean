@@ -4911,49 +4911,38 @@ pub(super) async fn room_transcript(
     }
 }
 
-/// Fold the transcript into the same card projection used by the TUI.
+/// `GET /v1/rooms/persistent/{key}/board`: the cards of a room, open or closed,
+/// and `last_seq`, from where `/events?after_seq=` brings what comes next. It reads
+/// the messages that carry a card and no others.
 pub(super) async fn room_board(
     State(state): State<AppState>,
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    let board =
-        tokio::task::spawn_blocking(move || {
-            with_rooms(&state, |store| {
-                let mut rows = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page = read_transcript_page(store, &key, cursor, None)?;
-                    rows.extend(projected_transcript(page.messages).into_iter().filter(
-                        |message| {
-                            !matches!(
-                                ocean_board::decode(&message.body),
-                                ocean_board::Decoded::NotCardEvent
-                            )
-                        },
-                    ));
-                    if !page.has_more {
-                        break;
-                    }
-                    cursor = page.next_seq;
+    let board = tokio::task::spawn_blocking(move || {
+        with_rooms(&state, |store| store.room_cards(&key)).map(|cards| {
+            let messages = projected_transcript(cards.messages);
+            let board = ocean_board::project(messages.iter().map(|message| {
+                ocean_board::BoardEvent {
+                    clock: message
+                        .federated
+                        .as_ref()
+                        .map_or(ocean_board::EventClock::Pending(message.seq), |metadata| {
+                            ocean_board::EventClock::Confirmed(metadata.global_sequence)
+                        }),
+                    author_id: &message.author_id,
+                    body: &message.body,
                 }
-                Ok(ocean_board::project(rows.iter().map(|message| {
-                    ocean_board::BoardEvent {
-                        clock: message
-                            .federated
-                            .as_ref()
-                            .map_or(ocean_board::EventClock::Pending(message.seq), |metadata| {
-                                ocean_board::EventClock::Confirmed(metadata.global_sequence)
-                            }),
-                        author_id: &message.author_id,
-                        body: &message.body,
-                    }
-                })))
-            })
+            }));
+            (board, cards.last_seq)
         })
-        .await;
+    })
+    .await;
     match board {
-        Ok(Ok(board)) => (StatusCode::OK, Json(json!({"ok": true, "board": board}))),
+        Ok(Ok((board, last_seq))) => (
+            StatusCode::OK,
+            Json(json!({"ok": true, "board": board, "last_seq": last_seq})),
+        ),
         Ok(Err(error)) => room_store_error_response(error),
         Err(error) => {
             tracing::warn!(%error, "room board worker failed");
@@ -16227,6 +16216,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/database_version.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/places.rs"),
+            include_str!("../../ocean-store/src/room_cards.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),

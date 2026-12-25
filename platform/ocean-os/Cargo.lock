@@ -4059,6 +4059,7 @@ dependencies = [
  "chrono",
  "flate2",
  "fs2",
+ "ocean-board",
  "ocean-core",
  "rusqlite",
  "serde",

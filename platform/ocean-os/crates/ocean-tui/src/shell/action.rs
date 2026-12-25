@@ -587,20 +587,16 @@ pub enum Action {
     OpenBoard {
         room_key: Option<String>,
     },
-    /// Async board hydrate completed: the full transcript page walk is done.
-    /// `generation` rejects A→B→A board switches; `last_seq` is where the app
-    /// starts the room events SSE tail (strictly after).
+    /// The daemon's board of a room. `generation` rejects A→B→A board switches;
+    /// `last_seq` is where the app starts the room events SSE tail (strictly after).
     BoardHydrated {
         generation: u64,
         room_key: String,
-        /// Retained `(clock, author_id, body)` rows — the component re-folds
-        /// them through `ocean_board::project` on every update so hydrate plus
-        /// live tail equals full replay by construction.
-        rows: Vec<crate::shell::components::board::BoardRow>,
-        last_seq: u64,
+        board: Box<ocean_board::Board>,
+        last_seq: Option<u64>,
     },
-    /// One live room message from the board's SSE tail. The component appends
-    /// it to its retained rows and re-folds — the fold is order-independent.
+    /// One live room message from the board's SSE tail. The component folds it
+    /// into its board — the fold is order-independent.
     BoardRoomMessage {
         generation: u64,
         message: Box<ocean_core::RoomMessage>,
