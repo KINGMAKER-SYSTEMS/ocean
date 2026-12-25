@@ -731,6 +731,11 @@ before the update.
 A newer Ocean can also put something into a copy that an older one does not know.
 `ocean restore --use` names it and leaves it in the copy.
 
+An Ocean from before #2698 reads the chats of a newer one, but shows two things in
+them as plain text: the line `[workspace: ...]` in front of a message, and steps of
+found tools under the name `call_tool`. Nothing in the chats is damaged, and a newer
+Ocean shows them as they should be again.
+
 ## Search engine
 
 The `grep` tool searches with the engine `classic` by default. Start the daemon
