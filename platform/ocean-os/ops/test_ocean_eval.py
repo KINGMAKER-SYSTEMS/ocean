@@ -2,7 +2,6 @@
 
 import contextlib
 import copy
-import http.client
 import io
 import json
 import os
@@ -198,18 +197,7 @@ class EvaluationTest(unittest.TestCase):
             self.assertNotIn(key, env)
         self.assertEqual(env["HOME"], str(self.root))
 
-    def test_scripted_openai_reply_and_scoped_tool_trace(self):
-        def first_event(body):
-            return json.loads(body.splitlines()[0][5:])["choices"][0]
-
-        write = self.suite["cases"][0]["write"]
-        call = {"name": "write", "arguments": write}
-        first = first_event(runner.scripted_reply("qa01-scripted", [{"role": "user"}], call))
-        self.assertEqual(first["finish_reason"], "tool_calls")
-        self.assertEqual(json.loads(first["delta"]["tool_calls"][0]["function"]["arguments"]), write)
-        done = first_event(runner.scripted_reply("qa01-scripted", [{"role": "tool"}], call))
-        self.assertEqual(done["finish_reason"], "stop")
-
+    def test_the_trace_of_one_turn_is_read_to_its_end(self):
         def event(kind, turn="mine"):
             return {"type": kind, "turn_id": turn, "session_id": "session"}
 
@@ -239,8 +227,8 @@ class EvaluationTest(unittest.TestCase):
         case = self.grep_case()
         check(self.suite)
         for fields, message in (
-            ({"write": write}, "either a write or a call"),
-            ({"call": None}, "a write or a call in every case"),
+            ({"write": write}, "a write, a call or steps"),
+            ({"call": None}, "a write, a call or steps in every case"),
             ({"call": {**case["call"], "name": "bash"}}, "one of glob, grep, ls, read"),
             ({"call": {**case["call"], "arguments": "pending"}}, "name and arguments"),
             ({"call": {"name": "grep"}}, "name and arguments"),
@@ -248,26 +236,37 @@ class EvaluationTest(unittest.TestCase):
             with self.subTest(message), self.assertRaisesRegex(runner.EvalError, message):
                 check({**self.suite, "cases": [{**case, **fields}]})
 
-    def test_scripted_call_reaches_the_daemon_and_its_tools_are_saved(self):
-        config = {"endpoint": "scripted", "model": runner.MODELS["scripted"][0]}
-        tools = [{"type": "function", "function": {"name": "grep", "description": "Search é"}}]
-        with runner.provider_endpoint(config, self.grep_case(), self.root) as provider:
-            port = int(provider["OCEAN_OPENAI_BASE_URL"].split(":")[2].split("/")[0])
-            for role in ("user", "tool"):
-                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                with contextlib.closing(connection):
-                    connection.request("POST", "/v1/chat/completions", json.dumps({
-                        "model": "qa01-scripted", "stream": True, "tools": tools,
-                        "messages": [{"role": role}],
-                    }))
-                    body = connection.getresponse().read()
-                if role == "user":
-                    delta = json.loads(body.splitlines()[0][5:])["choices"][0]["delta"]
-                    function = delta["tool_calls"][0]["function"]
-                    self.assertEqual(function["name"], "grep")
-                    self.assertEqual(json.loads(function["arguments"]), {"pattern": "pending"})
-        saved = (self.root / "tools.jsonl").read_text().splitlines()
-        self.assertEqual([json.loads(line) for line in saved], [tools, tools])
+    def test_a_script_that_cannot_be_played_is_refused(self):
+        case = {"id": "a", "prompt": "Do it.", "test": ["true"], "steps": [{"reply": "Done."}]}
+        runner.validate_suite({**self.suite, "cases": [case]})
+        for fields, message in (
+            ({"steps": []}, "nonempty list"),
+            ({"steps": [{"expect": {}}]}, "step 1 needs one of"),
+            ({"steps": [{"reply": "x"}, {"reply": "x", "body": {}}]}, "step 2 needs one of"),
+            ({"steps": [{"reply": {"end": "never"}}]}, "no provider gives"),
+            ({"steps": [{"http": "/v1/running"}]}, "a method and a path"),
+            ({"steps": [{"restart": "now"}]}, "kill or stop"),
+            ({"model": "openai/gpt-4o"}, "cannot serve 'openai/gpt-4o'"),
+            ({"logins": ["glm#2", "deepseek"]}, "cannot serve 'deepseek'"),
+            ({"env": {"HOME": "/"}}, "begin with OCEAN_"),
+            ({"write": {"path": "a", "content": ""}}, "a write, a call or steps"),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(runner.EvalError, message):
+                runner.validate_suite({**self.suite, "cases": [{**case, **fields}]})
+        with self.assertRaisesRegex(runner.EvalError, "scripted endpoint"):
+            runner.validate_candidate(
+                {"cases": [case]}, "fake", runner.MODELS["fake"][0], "cli", 30, 0, None)
+
+    def test_a_script_starts_with_the_prompt_and_ends_with_the_turn(self):
+        def kinds(*steps):
+            return [next(iter(step)) for step in runner.steps_of({"steps": list(steps)})]
+
+        self.assertEqual(kinds({"reply": "x"}), ["turn", "reply", "event"])
+        self.assertEqual(kinds({"http": "GET /health"}, {"turn": {}}, {"reply": "x"}),
+                         ["http", "turn", "reply", "event"])
+        self.assertEqual(kinds({"reply": "x"}, {"turn": {}}, {"reply": "x"}, {"event": {}}),
+                         ["turn", "reply", "turn", "reply", "event"])
+        self.assertEqual(len(runner.steps_of(self.suite["cases"][0])), 6)
 
     def test_search_engine_is_recorded_and_passed_to_the_daemon(self):
         for engine in ("native", None):
@@ -286,6 +285,82 @@ class EvaluationTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as error:
             self.assertEqual(self.run_cli("resume", self.run_dir), 2)
         self.assertIn("unknown search engine: 'nativ'", error.getvalue())
+
+    def play(self, name, cases):
+        """Run `cases` with the real daemon and return their results by id."""
+        suite = self.root / f"{name}.json"
+        suite.write_text(json.dumps({**self.suite, "cases": cases}))
+        repo = self.root / f"{name}-repo"
+        repo.mkdir()
+        runner.git(repo, "init", "--quiet", "--object-format=sha1")
+        with (runner.FIXTURES / "smoke.fast-import").open("rb") as seed:
+            runner.git(repo, "fast-import", "--quiet", stdin=seed)
+        self.run_dir = self.root / name
+        proc = subprocess.run(
+            [sys.executable, "-IB", runner.__file__, "run", str(self.run_dir),
+             "--daemon", os.environ["OCEAN_EVAL_TEST_DAEMON"], "--suite", str(suite), "--repo", str(repo)],
+            text=True, capture_output=True, timeout=30 * len(cases) + 30,
+        )
+        self.assertTrue((self.run_dir / "results.json").exists(), proc.stderr)
+        return {result["id"]: result for result in self.results()}
+
+    def requests(self, case):
+        lines = (self.run_dir / case / "requests.jsonl").read_text().splitlines()
+        return [json.loads(line) for line in lines]
+
+    @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
+    def test_real_daemon_plays_two_rounds_in_each_protocol(self):
+        routes = ("xai/grok-4.7", "anthropic/claude-opus-5", "google/gemini-9", "openai-codex/gpt-6.2-sol")
+        call = {"name": "bash", "arguments": {"command": "cat answer.txt; echo $((40 + 2))"}}
+        cases = [{
+            "id": route.split("/")[0], "model": route, "env": {"OCEAN_YOLO": "1"}, "prompt": "Read answer.txt.",
+            "steps": [
+                {"expect": {"login": route.split("/")[0], "tools": {"has": ["bash", "read"], "lacks": "missing"},
+                            "messages.-1.role": "user", "new": {"has": "Read answer.txt."}, "bytes": {"max": 200000}},
+                 "reply": {"text": "I look.", "calls": [call]}},
+                {"expect": {"start": "unchanged", "messages.-2.text": "I look.", "messages.-2.calls": [call],
+                            "messages.-1.role": "tool", "new": {"has": ["pending", "42"]}},
+                 "reply": "Done."},
+            ],
+            "test": ["true"],
+        } for route in routes]
+        for name, result in self.play("protocols", cases).items():
+            with self.subTest(name):
+                self.assertEqual(result["status"], "passed", result)
+                self.assertEqual(len(self.requests(name)), 2)
+                self.assertGreater(result["terminal_event"]["total_tokens"], 0)
+
+    @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
+    def test_real_daemon_follows_every_kind_of_step(self):
+        cases = runner.read_json(runner.FIXTURES / "script.json")["cases"]
+        for name, result in self.play("script", cases).items():
+            with self.subTest(name):
+                self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(len(self.requests("error-then-answer")), 2)
+        roles = [message["role"] for message in self.requests("killed-between-steps")[-1]["body"]["messages"]]
+        self.assertEqual(roles.count("tool"), 1)
+
+    @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
+    def test_real_daemon_that_does_something_else_fails_and_is_told_what(self):
+        def case(name, *steps):
+            return {"id": name, "prompt": "Do it.", "steps": list(steps), "test": ["true"]}
+
+        read = {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}}
+        results = self.play("wrong", [
+            case("text", read, {"expect": {"new": {"has": "ready"}}, "reply": "Done."}),
+            case("no-request", {"reply": "Done."}, {"reply": "Again."}),
+            case("one-more-request", read),
+            case("status", {"reply": {"status": 400, "body": {"error": {"message": "no"}}}}),
+        ])
+        for name, message in (
+            ("text", 'step 2 .*new is ".*pending.*fails has "ready"'),
+            ("no-request", "step 2 .*was not asked.*turn_finished"),
+            ("one-more-request", "asked once more"),
+            ("status", 'step 2 .*status is "failed", not "completed"'),
+        ):
+            with self.subTest(name):
+                self.assertEqual((results[name]["status"], results[name]["score"]), ("failed", 0))
+                self.assertRegex(results[name]["error"], message)
 
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
     def test_real_daemon_searches_with_either_engine_and_keeps_its_tools(self):
@@ -314,9 +389,10 @@ class EvaluationTest(unittest.TestCase):
                         if event["type"] == "tool_call_finished"]
             self.assertIn("answer.txt:1:pending", result["output"])
             self.assertEqual(result["metadata_json"]["search"]["engine"], engine)
-            first, second = (self.run_dir / artifacts["tools.jsonl"]).read_bytes().splitlines()
+            lines = (self.run_dir / artifacts["requests.jsonl"]).read_text().splitlines()
+            first, second = (json.loads(line)["body"]["tools"] for line in lines)
             self.assertEqual(first, second)
-            tools.append([tool["function"] for tool in json.loads(first)])
+            tools.append([tool["function"] for tool in first])
         [(classic, native)] = [pair for pair in zip(*tools, strict=True) if pair[0] != pair[1]]
         self.assertEqual((classic["name"], native["name"]), ("grep", "grep"))
         options = [tool["parameters"]["properties"].keys() for tool in (classic, native)]

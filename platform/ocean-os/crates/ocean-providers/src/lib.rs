@@ -2965,12 +2965,14 @@ fn model_for_explicit_provider(
         ProviderId::DeepSeek => DEEPSEEK_BASE_URL,
         ProviderId::OpenAi | ProviderId::OpenAiChatGpt => OPENAI_BASE_URL,
         ProviderId::OpenAiCodex => url(ENV_CODEX_BASE_URL, CODEX_BASE_URL),
-        ProviderId::Anthropic | ProviderId::ClaudeCode => ANTHROPIC_BASE_URL,
+        ProviderId::Anthropic | ProviderId::ClaudeCode => {
+            url("OCEAN_ANTHROPIC_BASE_URL", ANTHROPIC_BASE_URL)
+        }
         ProviderId::MiniMax => url("OCEAN_MINIMAX_BASE_URL", MINIMAX_BASE_URL),
         ProviderId::KimiCoding => url("OCEAN_KIMI_CODING_BASE_URL", KIMI_CODING_BASE_URL),
         ProviderId::Kimi => MOONSHOT_BASE_URL,
         ProviderId::Glm => url("OCEAN_GLM_BASE_URL", GLM_BASE_URL),
-        ProviderId::Google => GOOGLE_BASE_URL,
+        ProviderId::Google => url("OCEAN_GOOGLE_BASE_URL", GOOGLE_BASE_URL),
         ProviderId::Xai => url("OCEAN_XAI_BASE_URL", XAI_BASE_URL),
         ProviderId::Grok => "native-cli://grok",
         ProviderId::Cursor => "native-cli://cursor",
@@ -3594,6 +3596,9 @@ mod tests {
     fn a_base_url_setting_moves_its_provider() {
         for (route, setting) in [
             ("codex/gpt-6.2-sol", ENV_CODEX_BASE_URL),
+            ("anthropic/claude-opus-5", "OCEAN_ANTHROPIC_BASE_URL"),
+            ("claude-code/claude-opus-5", "OCEAN_ANTHROPIC_BASE_URL"),
+            ("google/gemini-9", "OCEAN_GOOGLE_BASE_URL"),
             ("minimax/MiniMax-M4", "OCEAN_MINIMAX_BASE_URL"),
             ("kimi-coding/k3.1-pro", "OCEAN_KIMI_CODING_BASE_URL"),
             ("glm/glm-5.4", "OCEAN_GLM_BASE_URL"),

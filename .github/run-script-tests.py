@@ -49,6 +49,7 @@ GROUPS = {
         platform/ocean-os/ops                           python3 -B -m unittest test_browser_pool_image.py
         platform/ocean-os/ops                           python3 -B -m unittest test_ocean_eval.py
         platform/ocean-os/ops                           python3 -B -m unittest test_rule_count.py
+        platform/ocean-os/ops                           python3 -B -m unittest test_stand_in.py
         platform/ocean-os/ops/browser-pool              python3 -B -m unittest test_desktop_actions.py
         platform/ocean-os/ops/browser-pool              python3 -B -m unittest test_gateway.py
         platform/ocean-os/ops/browser-pool              python3 -B -m unittest test_pool_service.py
