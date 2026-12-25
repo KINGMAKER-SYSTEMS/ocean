@@ -119,8 +119,10 @@ pub fn claude_code_inputs(name: &str, args: &Value, cwd: &Path) -> Vec<Value> {
     };
     let inputs: Vec<_> = files
         .iter()
-        // The tools take anything else for a name that is no file.
-        .filter(|path| classify(path) == Reference::Path)
+        // These three take `skill://x` for a name that is no file.
+        .filter(|path| {
+            !["read", "write", "edit"].contains(&name) || classify(path) == Reference::Path
+        })
         .map(|path| {
             with(
                 "file_path",
@@ -199,5 +201,10 @@ mod tests {
         let files: Vec<_> = inputs.iter().map(|input| &input["file_path"]).collect();
         assert_eq!(files, ["/work/app/.env", "/work/app/src/a.rs"]);
         assert!(inputs.iter().all(|input| input["patch"] == patch));
+
+        // This tool opens whatever the path leads to.
+        let patch = json!({"patch": "[x://../.env#1A2B]\nDEL 1\n"});
+        let input = &claude_code_inputs("hashline_edit", &patch, Path::new("/work"))[0];
+        assert_eq!(input["file_path"], "/work/.env");
     }
 }
