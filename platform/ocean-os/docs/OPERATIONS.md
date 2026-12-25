@@ -109,8 +109,10 @@ availability. Explicit turns still use configuration readiness, so a success
 can clear the account-wide refusal and any refusal for that model.
 
 When the selected model has no credential because its login expired, `/ready`
-renews the login with its refresh token, as a turn would. It waits for at most
-two seconds; a slower renewal goes on, and a later request shows the result. A
+renews the login with its refresh token, as a turn would. This covers logins
+in Ocean's own auth file and in Claude Code's `.credentials.json`; Ocean only
+reads the macOS keychain and Codex's own file. A request waits for at most two
+seconds; a slower renewal goes on, and a later request shows the result. A
 refused renewal is tried again after a minute. If `/ready` keeps reporting
 `no_credential`, sign in again with `/login` in the TUI.
 

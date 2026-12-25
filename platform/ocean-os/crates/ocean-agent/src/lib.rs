@@ -668,6 +668,8 @@ impl OwnedPlugins {
     }
 }
 
+type LoginRenewal = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
@@ -716,6 +718,9 @@ pub struct AgentRuntime {
     /// Observed credential refusals affect fallback selection only, shared by
     /// this runtime's clones but isolated from independently constructed runtimes.
     provider_quarantine: Arc<ProviderRefusalQuarantine>,
+    /// The latest login renewal that a readiness check began (see
+    /// [`Self::renew_login_for_readiness`]).
+    login_renewal: Arc<std::sync::Mutex<Option<LoginRenewal>>>,
     /// Test-only override for the per-turn environment snapshot used by provider
     /// failover (OCEAN-275). Production always reads the real process env via
     /// [`AgentRuntime::turn_env`]; tests inject a deterministic [`ProviderEnv`]
@@ -810,6 +815,7 @@ impl AgentRuntime {
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
+            login_renewal: Arc::default(),
             #[cfg(test)]
             test_env: None,
             #[cfg(test)]
@@ -1209,10 +1215,12 @@ impl AgentRuntime {
     /// the updater would refuse every new version.
     ///
     /// Does nothing while the model has a credential, when a login hub serves
-    /// it, or when its provider has no login to renew. Waits for at most
-    /// `wait`; a longer renewal goes on, because dropping it after the issuer
-    /// has answered would lose a rotated refresh token.
+    /// it, or when its provider has no login to renew. Requests share one
+    /// renewal and wait for at most `wait`; a longer one goes on, because
+    /// dropping it after the issuer has answered would lose a rotated refresh
+    /// token.
     pub async fn renew_login_for_readiness(&self, wait: std::time::Duration) {
+        use futures::FutureExt;
         let config = self.snapshot().provider_config;
         if config.hub.is_some() || config.readiness().ok {
             return;
@@ -1222,24 +1230,53 @@ impl AgentRuntime {
         if blocks.is_empty() {
             return;
         }
-        let runtime = self.clone();
-        let renewal = tokio::spawn(async move {
-            let env = runtime.turn_env();
-            if let Some(auth_file) = &env.auth_file {
-                for block in blocks {
-                    oauth_refresh::ensure_provider_fresh(auth_file, block).await;
+        let renewal = {
+            let mut latest = self.login_renewal.lock().unwrap_or_else(|e| e.into_inner());
+            match latest.as_ref().filter(|renewal| renewal.peek().is_none()) {
+                Some(running) => running.clone(),
+                None => {
+                    let renewal = tokio::spawn(self.clone().renew_login(provider, blocks))
+                        .map(|_| ())
+                        .boxed()
+                        .shared();
+                    *latest = Some(renewal.clone());
+                    renewal
                 }
             }
-            if provider == ProviderId::ClaudeCode {
-                oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-            }
-            // Reads the auth file and the keychain.
-            let _ = tokio::task::spawn_blocking(move || {
-                runtime.refreshed_global_snapshot(&env);
-            })
-            .await;
-        });
+        };
         let _ = tokio::time::timeout(wait, renewal).await;
+    }
+
+    async fn renew_login(self, provider: ProviderId, blocks: &'static [&'static str]) {
+        let env = self.turn_env();
+        if let Some(auth_file) = &env.auth_file {
+            for block in blocks {
+                oauth_refresh::ensure_provider_fresh(auth_file, block).await;
+            }
+        }
+        if provider == ProviderId::ClaudeCode {
+            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
+        }
+        // Reads the auth file and the keychain.
+        let _ = tokio::task::spawn_blocking(move || {
+            self.refreshed_global_snapshot(&env);
+        })
+        .await;
+    }
+
+    /// At shutdown, let a login renewal that is under way save its result, for
+    /// at most `wait`.
+    pub async fn finish_login_renewal(&self, wait: std::time::Duration) {
+        let latest = self
+            .login_renewal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(renewal) = latest {
+            if tokio::time::timeout(wait, renewal).await.is_err() {
+                tracing::warn!("exiting while a login renewal still runs");
+            }
+        }
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -12673,6 +12710,7 @@ done
             steering: SteeringRegistry::default(),
             settings,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
+            login_renewal: Arc::default(),
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
