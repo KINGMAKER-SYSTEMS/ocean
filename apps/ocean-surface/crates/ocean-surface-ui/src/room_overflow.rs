@@ -5,6 +5,7 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::device::Feature;
 use crate::room_close::{close_offered, RoomCloseState};
 use crate::rooms::{
     fetch_agent_settings, save_agent_settings, RoomAgentSettings, RoomParticipant,
@@ -65,12 +66,15 @@ pub fn RoomOverflow(
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let settings_open = RwSignal::new(false);
-    let can_share =
-        move || crate::rooms_workspace::access_allows_sharing(rooms.access.get().as_ref());
-    let has_agents = move || !room_agents(rooms).is_empty();
+    let manages = move || rooms.device.offers(Feature::ManageRooms);
+    let can_share = move || {
+        manages() && crate::rooms_workspace::access_allows_sharing(rooms.access.get().as_ref())
+    };
+    let has_agents = move || manages() && !room_agents(rooms).is_empty();
     // The daemon's member lane, mirrored (`room_close::close_offered`): the
     // item is absent, not disabled, for anyone the daemon would refuse.
-    let can_close = move || close_offered(rooms.identity_id.get(), rooms.open_room.get().as_ref());
+    let can_close =
+        move || manages() && close_offered(rooms.identity_id.get(), rooms.open_room.get().as_ref());
 
     view! {
         <div class="room-overflow">
@@ -152,7 +156,7 @@ pub fn RoomOverflow(
                             "Agents"
                         </button>
                     })}
-                    {move || {
+                    {move || manages().then(|| {
                         let muted = room_muted(rooms);
                         view! {
                             <button
@@ -167,8 +171,8 @@ pub fn RoomOverflow(
                                 {if muted { "Unmute" } else { "Mute" }}
                             </button>
                         }
-                    }}
-                    {joined.then(|| view! {
+                    })}
+                    {move || (joined && manages()).then(|| view! {
                         <button
                             class="room-overflow__item room-overflow__item--danger"
                             role="menuitem"

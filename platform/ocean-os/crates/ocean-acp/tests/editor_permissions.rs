@@ -106,6 +106,7 @@ impl Daemon {
                 reason: "permission required for land_pr".into(),
                 args: json!({ "number": 7 }),
                 person_required: true,
+                can_always_allow: false,
             },
         );
     }

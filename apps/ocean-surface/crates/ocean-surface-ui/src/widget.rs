@@ -30,6 +30,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     let turns = daemon.turns;
     let endpoint_ready = daemon.endpoint_ready;
     let device_notice = daemon.device_notice;
+    let device = daemon.device;
     let daemon_model_control = daemon.clone();
 
     // Browser float mode keeps Ocean's surface; native overlays retain alpha.
@@ -68,6 +69,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     view! {
         <div class="ocean-float">
             <DeviceNotice notice=device_notice />
+            <crate::device::LostNotice device=device />
             <PermissionPrompts daemon=daemon_perms.get_value() />
 
             <div class="ocean-float__corridor" id="ocean-float-corridor">
@@ -79,7 +81,11 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
                         </div>
                     </div>
                 </Show>
-                <form class="ocean-float__composer" on:submit=submit>
+                <Show
+                    when=move || device.offers(crate::device::Feature::Sending)
+                    fallback=crate::device::ReadOnlyNote
+                >
+                <form class="ocean-float__composer" on:submit=submit.clone()>
                     <input
                         type="text"
                         class="ocean-float__input"
@@ -111,6 +117,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
                         </button>
                     </Show>
                 </form>
+                </Show>
             </div>
 
             <Show when=move || !status.get().is_empty()>
