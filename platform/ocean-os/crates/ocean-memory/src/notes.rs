@@ -127,10 +127,27 @@ struct Candidate {
 }
 
 impl Candidates {
-    /// By their paths in the working copy of the chat.
-    pub fn files(&self) -> Vec<String> {
-        let files = self.notes.iter().flat_map(|found| &found.files);
-        files.cloned().collect()
+    pub fn name_files(&self) -> bool {
+        self.notes.iter().any(|found| !found.files.is_empty())
+    }
+
+    /// Which of the files that these notes name are gone, by their paths in the working
+    /// copy of the chat. It asks for each once, and only while that matters: the best note
+    /// first, until enough of them are not in doubt.
+    pub fn gone(&self, is_gone: impl Fn(&str) -> bool) -> HashSet<String> {
+        let mut known: HashMap<&String, bool> = HashMap::new();
+        let mut open = self.limit;
+        for found in &self.notes {
+            if open == 0 {
+                break;
+            }
+            let mut files = found.files.iter();
+            let in_doubt = found.note.doubt.is_some()
+                || files.any(|file| *known.entry(file).or_insert_with(|| is_gone(file)));
+            open -= usize::from(!in_doubt);
+        }
+        let gone = known.into_iter().filter(|(_, is_gone)| *is_gone);
+        gone.map(|(file, _)| file.clone()).collect()
     }
 }
 
@@ -291,7 +308,12 @@ impl SqliteMemoryStore {
     /// The notes that fit best: those with more of the words first, and of two with
     /// as many that of the project before the operator's own. [`Self::take_notes`] has
     /// the last word on them.
-    pub fn find_notes(&self, reach: &NoteReach, query: &NoteQuery<'_>) -> Result<Candidates> {
+    pub fn find_notes(
+        &self,
+        reach: &NoteReach,
+        query: &NoteQuery<'_>,
+        now: i64,
+    ) -> Result<Candidates> {
         let limit = clamp_page_limit(Some(query.limit));
         let mut hits = match query.words {
             [] => self.newest(reach, limit)?,
@@ -310,7 +332,7 @@ impl SqliteMemoryStore {
         hits.truncate(CANDIDATES.max(limit));
         let mut notes = Vec::new();
         for hit in hits {
-            notes.extend(self.look_at(&hit)?);
+            notes.extend(self.look_at(&hit, now)?);
         }
         Ok(Candidates { notes, limit })
     }
@@ -319,25 +341,25 @@ impl SqliteMemoryStore {
     /// after all others: one that names a file which is `gone`, or that nobody has used.
     pub fn take_notes(
         &self,
-        found: Candidates,
+        found: &Candidates,
         gone: &HashSet<String>,
         now: i64,
     ) -> Result<Vec<FoundNote>> {
-        let Candidates { mut notes, limit } = found;
-        for found in &mut notes {
-            let file = found.files.iter().find(|file| gone.contains(*file));
-            let unused = (now - found.used_at > UNUSED).then_some(Doubt::Unused);
-            found.note.doubt = file.cloned().map(Doubt::FileGone).or(unused);
+        let mut notes = Vec::new();
+        for candidate in &found.notes {
+            let file = candidate.files.iter().find(|file| gone.contains(*file));
+            let doubt = file.cloned().map(Doubt::FileGone);
+            notes.push((candidate, doubt.or_else(|| candidate.note.doubt.clone())));
         }
-        notes.sort_by_key(|found| found.note.doubt.is_some());
-        notes.truncate(limit);
-        for found in &notes {
+        notes.sort_by_key(|(_, doubt)| doubt.is_some());
+        notes.truncate(found.limit);
+        for (candidate, _) in &notes {
             let Candidate {
                 note,
                 shelf,
                 used_at,
                 ..
-            } = found;
+            } = candidate;
             // Once a day is enough, and a full disk must not stop the search.
             if now - used_at >= DAY {
                 let _ = self.conn.execute(
@@ -348,7 +370,11 @@ impl SqliteMemoryStore {
                 );
             }
         }
-        Ok(notes.into_iter().map(|found| found.note).collect())
+        let notes = notes.into_iter().map(|(candidate, doubt)| FoundNote {
+            doubt,
+            ..candidate.note.clone()
+        });
+        Ok(notes.collect())
     }
 
     fn newest<'a>(&self, reach: &'a NoteReach, limit: usize) -> Result<Vec<Hit<'a>>> {
@@ -429,7 +455,7 @@ impl SqliteMemoryStore {
         Ok(hits)
     }
 
-    fn look_at(&self, hit: &Hit<'_>) -> Result<Option<Candidate>> {
+    fn look_at(&self, hit: &Hit<'_>, now: i64) -> Result<Option<Candidate>> {
         let mut row = self.conn.prepare_cached(
             "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
                     substr(json_extract(m.body, '$.text'), 1, ?5),
@@ -467,9 +493,10 @@ impl SqliteMemoryStore {
             };
             Ok((note, provenance, row.get(10)?))
         });
-        let Some((note, provenance, used_at)) = found.optional()? else {
+        let Some((mut note, provenance, used_at)) = found.optional()? else {
             return Ok(None);
         };
+        note.doubt = (now - used_at > UNUSED).then_some(Doubt::Unused);
         // The chats of a Room, or of the operator, work in different folders.
         let in_project = matches!(hit.shelf.scope, SessionMemoryScope::Project(_));
         let from = provenance.filter(|_| in_project);
