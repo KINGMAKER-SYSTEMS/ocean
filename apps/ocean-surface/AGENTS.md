@@ -496,10 +496,12 @@ outlines without a browser or canvas.
   have taken over. That one gets a message once and without an id, and a lost answer is
   an error for the person.
 - An unanswered message is part of the chat: a loaded snapshot keeps its row, what is
-  sent next waits behind it, and Stop ends the repeats and cancels the turn if it had
-  started. "Remove" takes the row away at once and keeps the id until Ocean has heard
-  that it shall not run. `sessionStorage` keeps all this over a reload, for this tab
-  only, and nothing goes out by itself then. Over 1 MB it is saved without its pictures.
+  sent next waits behind it, and Stop ends the repeats. "Remove" takes the row away at
+  once and keeps the id until Ocean has heard that it shall not run. After either, Ocean
+  is told to cancel what it may have started, at the end of the try and whenever the
+  connection is back, whatever chat is open; "Try again" takes a Stop back.
+  `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
+  by itself then. Over 1 MB it is saved without its pictures.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when
   the time is over. A forgotten request goes out once the network is back, after the
   person was told that it did not.
