@@ -536,8 +536,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
-  `real_folder` test replays a private list of searches; keep that list out of
-  the repository.
+  `real_folder` test replays a private list of searches and gives a cause for
+  every line that only one engine finds; keep that list out of the repository.
+  To measure speed, use a release build and repeat a search in the list: the
+  first run fills the file cache.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 

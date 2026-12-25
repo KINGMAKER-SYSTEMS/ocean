@@ -13,8 +13,11 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
+use ocean_runtime::artifacts::read_durable_artifact;
+use ocean_runtime::capability::{BuiltinProvider, CapabilityRegistry, SessionContext};
 use ocean_runtime::tools::grep::{
     GrepTool,
     SearchEngine::{self, Classic, Native},
@@ -27,7 +30,7 @@ use serde_json::{json, Value};
 // One search.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Row {
     /// Relative to the search root; the file name when the root is a file.
     path: String,
@@ -119,17 +122,31 @@ fn grep_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Found, Option<usize>), String> {
-    let result = call(engine, root, pattern, offset, limit)?;
+    call(engine, root, pattern, offset, limit).map(|result| read(&result, root))
+}
+
+fn read(result: &AgentToolResult, root: &Path) -> (Found, Option<usize>) {
     let records = &result.details["records"];
     let number = |value: &Value| value.as_u64().unwrap() as usize;
     let shown = number(&records["shown"]["end"]) - number(&records["shown"]["start"]);
     let output = result.content[0].as_text().unwrap();
     let note = "(pattern is not valid regex; searched as a literal substring)\n";
-    let rows = output.strip_prefix(note).unwrap_or(output);
+    let page = output.strip_prefix(note).unwrap_or(output);
+    let page: String = page.split_inclusive('\n').take(shown).collect();
+    let found = Found {
+        rows: rows(&page, root),
+        total: number(&records["observed"]),
+        literal: output.starts_with(note),
+        complete: !records["total"].is_null(),
+    };
+    let next = records["next_offset"].as_u64().map(|next| next as usize);
+    (found, next)
+}
+
+fn rows(output: &str, root: &Path) -> Vec<Row> {
     let prefix = root.display().to_string();
-    let rows = rows
-        .split('\n')
-        .take(shown)
+    output
+        .split_terminator('\n')
         .map(|row| {
             let row = row.strip_prefix(&prefix).expect("row under the root");
             // The first number between colons; a file name may hold a colon.
@@ -146,17 +163,7 @@ fn grep_page(
                 text: text.to_owned(),
             }
         })
-        .collect();
-    let found = Found {
-        rows,
-        total: number(&records["observed"]),
-        literal: output.starts_with(note),
-        complete: !records["total"].is_null(),
-    };
-    Ok((
-        found,
-        records["next_offset"].as_u64().map(|next| next as usize),
-    ))
+        .collect()
 }
 
 fn relative(root: &Path, path: &str) -> String {
@@ -1022,55 +1029,86 @@ fn random_patterns() {
 // Replaying recorded searches on a real folder.
 // ---------------------------------------------------------------------------
 
-/// `grep` searches again for every 20,000 bytes of output, so a replay stops
-/// reading its rows here.
-const REPLAY_PAGES: usize = 50;
-
-/// Why `native` has no row for a line that `classic` found.
+/// Why only one engine has a row.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cause {
+    /// `native` does not read links to files.
     Link,
+    /// `native` treats a zero byte as binary.
     ZeroByte,
+    /// `classic` skips a file that is not UTF-8, and keeps a byte-order mark in
+    /// the first line.
+    Encoding,
     /// Unexplained.
     Neither,
 }
 
-fn cause(root: &Path, path: &str) -> Cause {
+fn cause(root: &Path, row: &Row, found_by: SearchEngine) -> Cause {
+    // The path of a root that is a file is its name.
+    if root.is_file() {
+        return cause(root.parent().unwrap(), row, found_by);
+    }
     let mut file = root.to_path_buf();
-    let linked = Path::new(path).components().any(|component| {
+    let linked = Path::new(&row.path).components().any(|component| {
         file.push(component);
         file.is_symlink()
     });
-    if linked {
-        Cause::Link
-    } else if fs::read(&file).is_ok_and(|content| content.contains(&0)) {
-        Cause::ZeroByte
-    } else {
-        Cause::Neither
+    let content = fs::read(&file).unwrap_or_default();
+    let marked = row.line == 1 && content.starts_with("\u{feff}".as_bytes());
+    match found_by {
+        Classic if linked => Cause::Link,
+        Classic if content.contains(&0) => Cause::ZeroByte,
+        Native if std::str::from_utf8(&content).is_err() => Cause::Encoding,
+        _ if marked => Cause::Encoding,
+        _ => Cause::Neither,
     }
 }
 
-/// The rows of the first pages, and the milliseconds that one page takes.
+/// Every row that one search finds, read from its saved output when they do not
+/// fit on a page, and the milliseconds it takes. Rows are missing when they fit
+/// in neither.
 fn timed(engine: SearchEngine, root: &Path, pattern: &str) -> Result<(Found, u128), String> {
-    let (mut found, mut next) = grep_page(engine, root, pattern, 1, usize::MAX)?;
-    for _ in 1..REPLAY_PAGES {
-        let Some(offset) = next else { break };
-        let more;
-        (more, next) = grep_page(engine, root, pattern, offset, usize::MAX)?;
-        found.rows.extend(more.rows);
+    let state = tempfile::tempdir().unwrap();
+    let session = SessionContext {
+        cwd: state.path().into(),
+        session_id: Some("replay".into()),
+        artifacts: true,
+        ..SessionContext::default()
+    };
+    let provider = BuiltinProvider::with_artifact_state(state.path()).with_search_engine(engine);
+    let args = json!({"pattern": pattern, "path": root});
+    let (result, time) = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let tools = CapabilityRegistry::new(vec![Arc::new(provider)])
+                .tools_for_session(&session)
+                .await;
+            let grep = tools.iter().find(|tool| tool.name() == "grep").unwrap();
+            let start = Instant::now();
+            let result = grep.execute("replay", args).await;
+            (result, start.elapsed().as_millis())
+        });
+    let result = result.map_err(|error| match error.as_str() {
+        "filesystem walk exceeded its time budget" => format!("out of time after {time} ms"),
+        _ => String::from("failed"),
+    })?;
+    let (mut found, _) = read(&result, root);
+    if let Some(id) = result.details["records"]["recovery"]["id"].as_str() {
+        let (_, saved) = read_durable_artifact(state.path(), "replay", id).unwrap();
+        found.rows = rows(&String::from_utf8(saved).unwrap(), root);
     }
-    // The files are in the cache by now, for either engine.
-    let start = Instant::now();
-    grep_page(engine, root, pattern, 1, usize::MAX)?;
-    Ok((found, start.elapsed().as_millis()))
+    Ok((found, time))
 }
 
-/// Run every `{"pattern", "path"}` line of `replay` in both. The report names
-/// a search only by its line number, so it can be shared when the searches and
-/// the folder cannot.
+/// Run every `{"pattern", "path"}` line of `replay` once in both. The report
+/// names a search only by its line number, so it can be shared when the searches
+/// and the folder cannot. A speed test repeats a line, so that the files are in
+/// the cache.
 fn replay(root: &Path, replay: &str) -> String {
     let mut report = String::new();
     let mut unexplained = 0;
+    let mut not_compared = 0;
     for (index, line) in replay.lines().enumerate() {
         write!(report, "line {}: ", index + 1).unwrap();
         let search: Value = serde_json::from_str(line).unwrap_or_default();
@@ -1082,40 +1120,53 @@ fn replay(root: &Path, replay: &str) -> String {
         let root = root.join(path);
         let mut both = Vec::new();
         for (name, engine) in [("classic", Classic), ("native", Native)] {
-            let Ok((found, time)) = timed(engine, &root, pattern) else {
-                write!(report, "{name} failed; ").unwrap();
-                continue;
+            let (found, time) = match timed(engine, &root, pattern) {
+                Ok(found) => found,
+                Err(error) => {
+                    write!(report, "{name} {error}; ").unwrap();
+                    continue;
+                }
             };
             let incomplete = if found.complete { "" } else { " (incomplete)" };
             write!(report, "{name} {} in {time} ms{incomplete}; ", found.total).unwrap();
             // The two orders differ, so only all rows can be compared.
             if found.rows.len() == found.total {
-                let rows = found.rows.into_iter().map(|row| (row.path, row.line));
-                both.push(rows.collect::<HashSet<_>>());
+                both.push(found.rows.into_iter().collect::<HashSet<_>>());
             }
         }
         let [classic, native] = &both[..] else {
             report.push_str("rows not compared\n");
+            not_compared += 1;
             continue;
         };
-        let causes: Vec<_> = classic
-            .difference(native)
-            .map(|(path, _)| cause(&root, path))
-            .collect();
-        let count = |cause| causes.iter().filter(|other| **other == cause).count();
-        unexplained += count(Cause::Neither);
-        writeln!(
-            report,
-            "only classic {} (link {}, zero byte {}, neither {}); only native {}",
-            causes.len(),
-            count(Cause::Link),
-            count(Cause::ZeroByte),
-            count(Cause::Neither),
-            native.difference(classic).count(),
-        )
-        .unwrap();
+        for (name, engine, one, other) in [
+            ("classic", Classic, classic, native),
+            ("native", Native, native, classic),
+        ] {
+            let causes: Vec<_> = one
+                .difference(other)
+                .map(|row| cause(&root, row, engine))
+                .collect();
+            let count = |cause| causes.iter().filter(|other| **other == cause).count();
+            unexplained += count(Cause::Neither);
+            write!(
+                report,
+                "only {name} {} (link {}, zero byte {}, encoding {}, neither {}); ",
+                causes.len(),
+                count(Cause::Link),
+                count(Cause::ZeroByte),
+                count(Cause::Encoding),
+                count(Cause::Neither),
+            )
+            .unwrap();
+        }
+        report.push('\n');
     }
-    writeln!(report, "unexplained rows: {unexplained}").unwrap();
+    writeln!(
+        report,
+        "unexplained rows: {unexplained}; searches not compared: {not_compared}"
+    )
+    .unwrap();
     report
 }
 
@@ -1126,25 +1177,42 @@ fn replay_output_is_private() {
         let secret = "secret-word\n";
         write(&root, "secret-folder/secret-a", secret);
         write(&root, "secret-folder/secret-zero", "secret-word\0\n");
+        write(&root, "secret-folder/secret-mark", "\u{feff}secret-word\n");
+        write(&root, "secret-folder/secret-latin", b"secret-word \xe9\n");
         symlink("secret-a", root.join("secret-folder/secret-link")).unwrap();
         // The planted difference: only `classic` searches a .git folder.
         write(&root, "secret-folder/.ignore", "!.*\n");
         write(&root, "secret-folder/.git/secret-note", secret.repeat(2));
+        // More rows than fit on a page, and more than an artifact may hold.
+        write(&root, "secret-many", secret.repeat(2_000));
+        let line = format!("secret-word{}\n", "x".repeat(100_000));
+        for file in 0..3 {
+            write(&root, &format!("secret-large/{file}"), line.repeat(30));
+        }
         let searches = [
             r#"{"pattern": "secret-word", "path": "secret-folder"}"#,
             r#"{"pattern": "secret-word", "path": "secret-missing"}"#,
+            r#"{"pattern": "secret-word", "path": "secret-many"}"#,
+            r#"{"pattern": "secret-word", "path": "secret-large"}"#,
             r#"{"pattern": "secret-word""#,
         ];
         let report = replay(&root, &searches.join("\n"));
         let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(lines.len(), 4, "{report}");
-        assert!(
-            lines[0].contains("only classic 4 (link 1, zero byte 1, neither 2); only native 0"),
-            "{report}"
+        assert_eq!(lines.len(), 6, "{report}");
+        let (_, only) = lines[0].split_once("only classic ").unwrap();
+        assert_eq!(
+            only,
+            "5 (link 1, zero byte 1, encoding 1, neither 2); \
+             only native 2 (link 0, zero byte 0, encoding 2, neither 0); "
         );
         assert_eq!(lines[1].matches("(incomplete)").count(), 2, "{report}");
-        assert_eq!(lines[2], "line 3: not a pattern and a path");
-        assert_eq!(lines[3], "unexplained rows: 2");
+        assert_eq!(lines[2].matches(" 2000 in ").count(), 2, "{report}");
+        assert!(lines[2].contains("only classic 0 "), "{report}");
+        assert!(lines[2].contains("only native 0 "), "{report}");
+        assert_eq!(lines[3].matches(" 90 in ").count(), 2, "{report}");
+        assert!(lines[3].ends_with("rows not compared"), "{report}");
+        assert_eq!(lines[4], "line 5: not a pattern and a path");
+        assert_eq!(lines[5], "unexplained rows: 2; searches not compared: 1");
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains(root.to_str().unwrap()), "{report}");
     });
