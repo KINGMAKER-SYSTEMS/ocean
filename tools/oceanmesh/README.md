@@ -62,13 +62,12 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 
 ## When things go wrong
 
-- **Agent killed mid-turn:** the next agent on that device marks the turn as an error on startup. The seat goes on with it, and its session has the answer.
-- **Agent stopped cleanly (SIGTERM, Ctrl-C):** every running turn is marked as an error before the agent exits.
+- **Agent killed or stopped mid-turn:** the seat goes on with the turn, and its result stays `claimed`. The next agent on that device takes the turn up again once its seat answers and writes the answer; the time limit starts anew. Do not send the message again. The claim names the session, where you can look meanwhile. Only a turn that an agent before 0.2.0 had claimed, or whose seat is gone from the config, is marked as an error.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
 ## Not done yet
 
-- Only the Studio is on the mesh. It was verified against the live Bedrock on 2026-11-20 (heartbeat, a real turn on `local-mimo@studio`, a rejected bad address) with token `mesh-studio`, a contributor scoped to `/shared/mesh`. Kill and restart recovery were tested against `fake_bedrock.py` only.
+- Only the Studio is on the mesh. It was verified against the live Bedrock on 2026-11-20 (heartbeat, a real turn on `local-mimo@studio`, a rejected bad address) with token `mesh-studio`, a contributor scoped to `/shared/mesh`. Kill and restart recovery were tested against stand-ins for Bedrock and the seat only.
 - The Studio's agent runs as the login service `com.risingtides.ocean-mesh` (installed 2026-11-20; launchd restarted it after a `kill -9`). Stop it with `launchctl bootout gui/$(id -u)/com.risingtides.ocean-mesh`. Like the other login services here, it does not start after a reboot until someone logs in.
 - The Studio's seat list was written by hand at `init`; `provider-routes.json` listed only three of its seven live seats.
 - Claude Code and Codex sessions are counted in the heartbeat but are not addressable.

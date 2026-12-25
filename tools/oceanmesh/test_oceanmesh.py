@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +92,7 @@ class FakeOcean:
     """Runs each message id once, like the daemon. A test says what gets lost."""
 
     def __init__(self, test):
+        self.up = True
         self.level = 4
         self.lose = set()        # (method, how many-th request of this kind): no answer
         self.refusal = None      # (status, error)
@@ -130,12 +132,14 @@ class FakeOcean:
 
     def answer(self, method, path, body):
         if path == '/health':
-            return 200, {'ok': True, 'session_messages': self.level}
+            return 200 if self.up else 503, {'ok': self.up, 'session_messages': self.level}
         if path == '/v1/agent/turns':
             ids = {'turn_id': body['message_id'], 'session_id': body['session_id']}
             if self.refusal:
                 return self.refusal[0], {'ok': False, 'error': self.refusal[1], **ids}
             repeated = body['message_id'] in self.turns
+            if repeated and self.turns[body['message_id']] != body:
+                return 409, {'ok': False, 'error': 'message_id_conflict', **ids}
             self.turns.setdefault(body['message_id'], body)
             return 200 if repeated else 202, {'ok': True, 'repeated': repeated, **ids}
         kind, message_id = path.split('/')[2:4]
@@ -215,3 +219,94 @@ class RunOnSeatTests(unittest.TestCase):
         self.assertIn("was stopped", self.handle(timeout=0.2)["error"])
         turn, = self.ocean.turns
         self.assertEqual(self.ocean.requests[-1][:2], ("POST", f"/v1/requests/{turn}/cancel"))
+
+
+class FakeBedrock:
+    def __init__(self):
+        self.files = {}
+
+    def list(self, path):
+        return [name[len(path) + 1:] for name in self.files if name.startswith(path + "/")]
+
+    def get(self, path):
+        return self.files.get(path)
+
+    def put(self, path, obj, create_only=False):
+        if create_only and path in self.files:
+            return False
+        self.files[path] = obj
+        return True
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.ocean = FakeOcean(self)
+        self.bedrock = FakeBedrock()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.directory = temp_dir.name
+        for name, value in (("PAUSES", (0.01, 0.01)), ("Bedrock", lambda _: self.bedrock)):
+            patched = patch.object(oceanmesh, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.day = oceanmesh.scan_days()[0]
+        self.mid = f"{self.day}-020304-abcdef"
+        self.bedrock.put(f"inbox/here/{self.day}/{self.mid}.json",
+                         {"id": self.mid, "to": "seat@here", "from": "somebody", "prompt": "hello"})
+
+    def agent(self, started, cwd):
+        """An agent of this device, with its own idea of where a prompt runs."""
+        path = os.path.join(self.directory, cwd)
+        agent = oceanmesh.Agent({"device": "here", "seats": {"seat": {"url": self.ocean.url}},
+                                 "default_cwd": path, "turn_timeout_seconds": 30})
+        agent.started = started
+        agent.log = lambda *_: None
+        return agent
+
+    def wait(self, what):
+        until = time.monotonic() + 20
+        while not what():
+            self.assertLess(time.monotonic(), until, "it did not happen")
+            time.sleep(0.01)
+
+    def result(self):
+        return self.bedrock.get(f"results/{self.day}/{self.mid}.json")
+
+    def test_the_next_agent_gets_the_answer_of_a_turn_that_goes_on(self):
+        end, self.ocean.end = self.ocean.end, {"state": "running"}
+        killed = self.agent("first", "a")
+        killed.finish = lambda *_: None
+        killed.poll()
+        self.wait(lambda: self.ocean.turns)
+        self.assertEqual(self.result()["status"], "claimed")
+        session = self.result()["session"]
+        self.ocean.end = end
+
+        # After a reboot the agent can be there before its seat.
+        self.ocean.up = False
+        after = self.agent("second", "b")
+        after.recover()
+        after.take_up()
+        after.poll()
+        self.assertEqual((after.busy, self.result()["status"]), ({}, "claimed"))
+        self.ocean.up = True
+        after.take_up()
+        self.wait(lambda: not after.busy and self.result()["status"] != "claimed")
+        result = self.result()
+        self.assertEqual((result["status"], result["stdout"]), ("done", "the answer\n"))
+        self.assertEqual(result["session"], session)
+        self.assertEqual([turn["session_id"] for turn in self.ocean.turns.values()], [session])
+        after.take_up()
+        self.assertEqual(after.owed, [])
+
+    def test_a_turn_without_an_id_is_not_sent_again(self):
+        # As an agent before 0.2.0 claimed it.
+        self.bedrock.put(f"results/{self.day}/{self.mid}.json",
+                         {"id": self.mid, "to": "seat@here", "by": "here", "agent": "older", "status": "claimed"})
+        agent = self.agent("newer", "a")
+        agent.recover()
+        agent.take_up()
+        agent.poll()
+        self.assertEqual(self.result()["status"], "error")
+        self.assertIn("cannot find its answer", self.result()["error"])
+        self.assertEqual(self.ocean.posted(), [])

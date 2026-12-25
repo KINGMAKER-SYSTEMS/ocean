@@ -17,7 +17,6 @@ import datetime as dt
 import json
 import os
 import secrets
-import signal
 import socket
 import subprocess
 import sys
@@ -210,6 +209,15 @@ def ask_seat(seat, method, path, body=None, limit=ANSWER_LIMIT):
     return s, r if isinstance(r, dict) else {"error": f"seat HTTP {s}: {b[:300].decode(errors='replace')}"}
 
 
+def seat_of(msg):
+    return str(msg.get("to", "")).split("@")[0]
+
+
+def session_of(msg, mid):
+    """The session that a message runs in, on its seat."""
+    return msg.get("session") or str(uuid.uuid5(TURN_IDS, "session " + mid))
+
+
 def start_turn(seat, turn):
     """Send the turn until the seat answers. Returns why it does not run, or None."""
     sent = False
@@ -223,7 +231,9 @@ def start_turn(seat, turn):
             size = len(json.dumps(turn))
             s, r = ask_seat(seat, "POST", "/v1/agent/turns", turn, ANSWER_LIMIT + size / 50_000)
             sent = True
-            if r.get("ok"):
+            # The id stands for this one message, so a conflict means that it runs, sent with the
+            # working directory of an earlier config.
+            if r.get("ok") or r.get("error") == "message_id_conflict":
                 return None
             # With a turn_id these are the daemon's own words: nothing runs.
             known = "turn_id" in r and r.get("error") != "message_lookup_failed"
@@ -246,7 +256,7 @@ def run_on_seat(seat, msg, mid, timeout, default_cwd):
     until = time.monotonic() + timeout
     turn = {"prompt": msg["prompt"], "create_if_missing": True, "cwd": cwd, "on_restart": "resume",
             "message_id": str(uuid.uuid5(TURN_IDS, mid)),
-            "session_id": msg.get("session") or str(uuid.uuid5(TURN_IDS, "session " + mid))}
+            "session_id": session_of(msg, mid)}
     refusal = start_turn(seat, turn)
     if refusal:
         return {"status": "error", "error": refusal}
@@ -304,10 +314,10 @@ class Agent:
         self.default_cwd = os.path.expanduser(cfg.get("default_cwd") or "~/.local/share/ocean-mesh/work")
         os.makedirs(self.default_cwd, exist_ok=True)
         self.started = iso()
-        self.busy = {}          # seat name -> (day, message id, claim) being run
+        self.busy = {}          # seat name -> message id being run
+        self.owed = []          # turns of an earlier agent whose seat has not answered yet
         self.handled = set()    # message ids this process has claimed or skipped
         self.lock = threading.Lock()
-        self.stopping = False
         self.last_beat = 0.0
 
     def log(self, *a):
@@ -320,7 +330,7 @@ class Agent:
             "agent_version": VERSION,
             "agent_started": self.started,
             "updated": iso(),
-            "seats": [dict(probe_seat(n, s, self.device), busy=(self.busy.get(n) or (None, None))[1])
+            "seats": [dict(probe_seat(n, s, self.device), busy=self.busy.get(n))
                       for n, s in sorted(self.seats.items())],
             "other": other_instances(),
         }
@@ -336,8 +346,6 @@ class Agent:
         except Exception as e:
             fields = {"status": "error", "error": f"{type(e).__name__}: {e}"}
         with self.lock:
-            if self.stopping:
-                return  # stop() already wrote this turn's result
             self.busy.pop(seat_name, None)
         try:
             self.finish(day, mid, claim, fields)
@@ -346,32 +354,48 @@ class Agent:
             self.log(f"{mid} result write failed: {e}")
 
     def recover(self):
-        """Close turns a previous agent on this device claimed and never finished.
+        """Look for turns that an earlier agent on this device claimed and never finished.
 
-        They are marked as errors, not re-run: a half-finished turn may already have changed files.
+        The seat goes on with a turn when the agent dies, and starts one id once. So such a message
+        is handled again, which gets its answer and never runs it twice.
         """
         for day in scan_days():
             for name in self.bedrock.list(f"results/{day}"):
                 r = self.bedrock.get(f"results/{day}/{name}")
                 if not r or r.get("status") != "claimed" or r.get("by") != self.device or r.get("agent") == self.started:
                     continue
-                self.finish(day, r["id"], r, {"status": "error",
-                            "error": "the device's agent restarted while this turn was running; the seat may have done part of the work. Check, then send again."})
-                self.log(f"{r['id']} closed: orphaned by an earlier agent")
+                if r["id"] in self.handled:
+                    continue
+                msg = self.bedrock.get(f"inbox/{self.device}/{day}/{name}")
+                seat_name = seat_of(r)
+                # Agents before 0.2.0 named no session in the claim and gave the turn no id.
+                if msg and seat_name in self.seats and r.get("session"):
+                    self.owed.append((day, r["id"], msg, r, seat_name))
+                else:
+                    self.finish(day, r["id"], r, {"status": "error",
+                                "error": "the device's agent restarted while this turn was running and cannot find its answer; the seat may have done part of the work. Check before you send it again."})
+                    self.log(f"{r['id']} closed: orphaned by an earlier agent")
+                self.handled.add(r["id"])
 
-    def stop(self):
-        """On a clean stop, say so on every turn still running instead of leaving it claimed."""
+    def take_up(self):
+        """Go on with what recover() found, once its seat answers."""
+        waiting = []
+        for owed in self.owed:
+            day, mid, msg, claim, seat_name = owed
+            if probe_seat(seat_name, self.seats[seat_name], self.device)["ok"] and self.occupy(seat_name, mid):
+                self.log(f"{mid} taken up again on {seat_name}")
+                self.start(day, mid, msg, claim, seat_name)
+            else:
+                waiting.append(owed)
+        self.owed = waiting
+
+    def occupy(self, seat_name, mid):
+        """One turn per seat at a time. Returns whether the seat was free."""
         with self.lock:
-            self.stopping = True
-            running = list(self.busy.values())
-            self.busy.clear()
-        for day, mid, claim in running:
-            try:
-                self.finish(day, mid, claim, {"status": "error",
-                            "error": "the device's agent was stopped while this turn was running; the seat may still finish it locally. Check, then send again."})
-                self.log(f"{mid} closed: agent stopping")
-            except Exception as e:
-                self.log(f"{mid} could not be closed: {e}")
+            return self.busy.setdefault(seat_name, mid) == mid
+
+    def start(self, *work):
+        threading.Thread(target=self.work, args=work, daemon=True).start()
 
     def poll(self):
         for day in scan_days():
@@ -386,9 +410,10 @@ class Agent:
                 msg = self.bedrock.get(f"inbox/{self.device}/{day}/{name}")
                 if not msg:
                     continue
-                seat_name = str(msg.get("to", "")).split("@")[0]
+                seat_name = seat_of(msg)
                 claim = {"id": mid, "to": msg.get("to"), "from": msg.get("from"), "by": self.device,
-                         "agent": self.started, "status": "claimed", "started": iso()}
+                         "agent": self.started, "status": "claimed", "started": iso(),
+                         "session": session_of(msg, mid)}
                 reject = None
                 if seat_name not in self.seats:
                     reject = f"no seat \"{seat_name}\" on {self.device}"
@@ -401,45 +426,37 @@ class Agent:
                     if self.bedrock.put(f"results/{day}/{mid}.json", dict(claim, status="rejected", error=reject, finished=iso()), create_only=True):
                         self.log(f"{mid} rejected: {reject}")
                     continue
-                with self.lock:
-                    if seat_name in self.busy:
-                        continue  # one turn per seat at a time; picked up on a later poll
-                    self.busy[seat_name] = (day, mid, claim)
+                if not self.occupy(seat_name, mid):
+                    continue  # picked up on a later poll
                 self.handled.add(mid)
                 if not self.bedrock.put(f"results/{day}/{mid}.json", claim, create_only=True):
                     with self.lock:
                         self.busy.pop(seat_name, None)
                     continue
                 self.log(f"{mid} claimed for {seat_name} from {msg.get('from')}")
-                threading.Thread(target=self.work, args=(day, mid, msg, claim, seat_name), daemon=True).start()
+                self.start(day, mid, msg, claim, seat_name)
 
     def run(self, once=False):
         self.log(f"oceanmesh agent {VERSION} device={self.device} seats={','.join(sorted(self.seats)) or '(none)'}")
-
-        def on_term(*_):
-            raise KeyboardInterrupt
-        signal.signal(signal.SIGTERM, on_term)
         recovered = False
-        try:
-            while True:
-                try:
-                    if not recovered:
-                        self.recover()
-                        recovered = True
-                    if once or time.time() - self.last_beat >= BEAT_SECONDS:
-                        self.beat()
-                    self.poll()
-                    days = tuple(scan_days())
-                    self.handled = {m for m in self.handled if m.startswith(days)}
-                except Exception as e:
-                    self.log(f"poll error: {type(e).__name__}: {e}")
-                if once:
-                    while self.busy:
-                        time.sleep(0.5)
-                    return
-                time.sleep(self.cfg["poll_seconds"])
-        finally:
-            self.stop()
+        while True:
+            try:
+                if not recovered:
+                    self.recover()
+                    recovered = True
+                self.take_up()
+                if once or time.time() - self.last_beat >= BEAT_SECONDS:
+                    self.beat()
+                self.poll()
+                days = tuple(scan_days())
+                self.handled = {m for m in self.handled if m.startswith(days)}
+            except Exception as e:
+                self.log(f"poll error: {type(e).__name__}: {e}")
+            if once:
+                while self.busy:
+                    time.sleep(0.5)
+                return
+            time.sleep(self.cfg["poll_seconds"])
 
 
 # ---------------------------------------------------------------- commands
