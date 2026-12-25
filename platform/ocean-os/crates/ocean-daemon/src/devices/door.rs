@@ -75,6 +75,7 @@ const RULES: &[&str] = &[
     "GET /v1/sessions/{id}",
     "GET /v1/sessions/{id}/sync",
     "GET /v1/requests",
+    "GET /v1/running",
     "GET /v1/permissions",
     "GET /v1/settings/permissions",
     "GET /v1/agents",
@@ -250,12 +251,25 @@ impl Door {
         Ok(())
     }
 
+    /// Waits up to a second for the port. A program that Ocean starts has a copy of
+    /// every socket until it runs, so also of a door that was closed just before.
     async fn listen(&self) -> Result<TcpListener, Problem> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await;
-        listener.map_err(|error| {
-            tracing::warn!(port = self.port, %error, "the door for connected devices stays closed");
-            Problem::PortTaken
-        })
+        let mut tries = 20;
+        loop {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await;
+            match &listener {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && tries > 0 => {
+                    tries -= 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                _ => {
+                    return listener.map_err(|error| {
+                        tracing::warn!(port = self.port, %error, "the door for connected devices stays closed");
+                        Problem::PortTaken
+                    });
+                }
+            }
+        }
     }
 
     async fn open(&self, listener: TcpListener, computer: Computer, state: &AppState) {

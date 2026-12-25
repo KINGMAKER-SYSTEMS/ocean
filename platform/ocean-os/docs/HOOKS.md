@@ -14,12 +14,12 @@ From then on, the computer that runs the daemon shows a desktop alert when
 
 - a turn of more than a minute ends, however it ended;
 - the daemon died during a turn, however long that ran;
-- a turn waits for you, or has been silent for ten minutes.
+- a turn waits for you, or has been silent for a long time.
 
 This covers your own chats and the foreman, not worker sessions. The alert shows
 the title of the chat, what happened and how long it took, never the text of the
-chat. A chat without a title of its own is called by the start of its first
-message. Alerts need `osascript` (part of macOS) or `notify-send` (Linux).
+chat. Until a chat has a [title](OPERATIONS.md#chat-titles), it is called by the
+start of its first message, also in the alert about its first turn. Alerts need `osascript` (part of macOS) or `notify-send` (Linux).
 
 The command writes the two entries below. It keeps the rest of the file, and it
 counts at once, without a restart.
@@ -65,9 +65,12 @@ one is lost.
 
 - `permission_prompt`: a tool waits until somebody allows it;
 - `question`: the agent opened a form or a choice and waits for the answer;
-- `silent`: nothing came from the turn for ten minutes. A command that runs that
-  long without output counts too. It is told once per turn, and not while the
-  turn waits for a permission.
+- `silent`: nothing came from the turn for ten minutes, or for thirty while a
+  tool is at work, because a long build often prints nothing. It is told once per
+  turn, and not while the turn waits for a permission or an answer.
+  `GET /v1/running` calls the same turn `stuck`. `OCEAN_STUCK_SECONDS` in the
+  daemon's environment replaces the ten minutes; with a tool it is three times
+  that.
 
 ## Settings of an entry
 

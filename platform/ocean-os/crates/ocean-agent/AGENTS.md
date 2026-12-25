@@ -37,7 +37,7 @@ transcripts by session id.
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
   `policy_hook_broken`, before any provider call or tool. The daemon has saved
   the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
-- `src/turn_hooks.rs` tells the `TurnEnd` and `Notification` hooks, always in a
+- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd` and `Notification` hooks, always in a
   task of their own. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
@@ -46,6 +46,9 @@ transcripts by session id.
   and a new mistake in them is logged. The daemon calls `finish_turn_hooks`
   before it exits, because the end of the process kills them. The daemon gives each turn
   one `TurnNotices`, which its permission policy and the turn's event loop share.
+  It keeps when the turn was last heard, the tools at work and the open
+  questions; `turn_signs` shows them for a turn that runs. `SILENCE` there is the
+  one place that says what silent means, for the hooks and for `GET /v1/running`.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
@@ -341,8 +344,9 @@ transcripts by session id.
   may have a gap.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
-  call: the user's requests word for word, the last answer, open tasks, the goal
-  and the changed files, each with a size limit. A request without a row yet is
+  call: the user's requests word for word, the last answer, open tasks, the goal,
+  the changed files and those that an undo changed since that answer, each with a
+  size limit. A request without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the
@@ -558,8 +562,8 @@ transcripts by session id.
 - Desktop Surface guidance is exclusively `surface-tauri` and uses the shared
   Leptos component contract; do not add parallel desktop prompt families.
 - `src/session/index.rs` answers every question about all sessions at once from
-  `<config_dir>/session-index.db`: the list, history search, unfinished turns and
-  owed continuations. It is derived. The session files stay the only authority,
+  `<config_dir>/session-index.db`: the list, history search, unfinished turns,
+  owed continuations and last turns that ended badly (`session_overview`). It is derived. The session files stay the only authority,
   and saving, resuming, healing and GC never read it. Every read first walks the
   store and parses again only files whose time or size moved, so another writer,
   a restored backup or a deleted folder needs no notice, and a lost, damaged or
@@ -893,10 +897,20 @@ execution context while retaining the original durable prompt.
   moved to a fresh session"` notices), records `TitleSource::Auto`, keeps
   first-write-wins for auto titles, and never overwrites a `TitleSource::User`
   title. `Session::new_continuation` / `Session::inherit_title_from` inherit
-  the parent's title and source; `session_display_title` applies the same
+  the parent's title, source and count of title calls; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
-- Auto-title prompt tests pin the system instruction to an unquoted,
-  punctuation-free 3-7 word title and preserve multiline or empty conversation
-  excerpts verbatim. Validate with
-  `cargo test --locked -p ocean-agent session::autotitle::`.
+- `src/session/autotitle.rs` owns every change of a title after a chat has begun,
+  and the calls to a small model that writes one. `record_turn_completed_with_lease`
+  asks `TitleCall::due` when a turn has answered. `Session::title_calls` counts a
+  call as made in that same save, so neither a failure, a restart nor a compaction
+  brings a third one. The rules hold for every change here: only a chat whose
+  client is a person's, never one that a Room used; only the provider that has
+  just answered, checked again on the resolved route; one call at a time, 20
+  seconds, sent once to one login, and its refusal is recorded nowhere, because
+  the small model can have limits of its own. Neither a title nor the error of such a call may reach a log
+  line, because both can hold the words of a chat. Saving never queues for the
+  session lane: it would get the lane just when the person's next message comes.
+  That message in turn waits out a short save (`session_operation_soon`).
+  `on_title` tells the daemon while the lane is held. Validate with
+  `cargo test --locked -p ocean-agent --lib title`.

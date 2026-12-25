@@ -109,6 +109,9 @@ POST /v1/agent/turns
                                           #   mutate the runtime's global thinking_level)
     "message_id": "<uuid>",               # optional; the caller's own id for this turn,
                                           #   so a repeated request never runs twice
+    "title": "Fix the build",             # optional; what a person called this work, such as
+                                          #   an issue's title. The chat gets it as if a
+                                          #   person had typed it, unless a person did
     "on_restart": "resume",               # optional, only with a message_id; what a daemon
                                           #   restart does with the turn: "stop" it (the
                                           #   default) or "resume" it once

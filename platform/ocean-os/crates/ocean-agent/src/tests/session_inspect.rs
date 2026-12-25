@@ -514,9 +514,37 @@ fn a_handover_names_what_an_undo_changed_after_the_last_answer() {
     let mut stored = session::load(&rt.config_dir, id).unwrap();
     stored.note_undone(["src/x.rs".to_string()]);
     session::save(&rt.config_dir, &stored).unwrap();
-    let text = handover(&rt, id);
     let section = "## Changed by an undo since the last answer\n\n\"src/x.rs\"\n";
+    let text = handover(&rt, id);
     assert!(text.contains(section), "{text}");
+
+    // The next request tells the model, but somebody stops it before it answers.
+    let note = stored.next_undone_block();
+    stored
+        .messages
+        .push(Message::user_text(format!("[TUI] {note}now y")));
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    assert!(text.contains(section), "{text}");
+    assert!(text.contains("> now y\n"), "{text}");
+
+    // The model works on for so long that this request is summarised as well.
+    let mut history = ocean_runtime::context_checkpoint::ContextHistory::default();
+    let request = stored.messages.last().cloned();
+    history.compact(3, 3, |_| "[a summary]".into(), request, "They want y.");
+    stored.context_history = Some(history);
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    assert!(text.contains(section), "{text}");
+
+    let answer = Message::Assistant(scripted_assistant("Added y."));
+    stored.messages.push(answer);
+    // Somebody's own words are no note, even if they quote one.
+    let quoted = format!("[TUI] What does this mean?\n{note}");
+    stored.messages.push(Message::user_text(quoted));
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    assert!(!text.contains("## Changed by an undo"), "{text}");
 }
 
 fn handover(rt: &AgentRuntime, id: SessionId) -> String {

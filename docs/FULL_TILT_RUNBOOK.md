@@ -28,7 +28,7 @@ Ocean OS is the Cargo workspace at `platform/ocean-os/` (Rust pin `1.97.0` in
 | Group | Crates | Notes |
 | --- | --- | --- |
 | Programs CI also builds by name | `ocean-daemon`, `ocean-tui`, `ocean-cli`, `ocean-acp`, `ocean-mcp` | `--workspace` joins features and can hide a program that does not build alone. |
-| Other default members | `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
+| Other default members | `ocean-core`, `ocean-protocol`, `ocean-providers`, `ocean-runtime`, `ocean-spawn`, `ocean-store`, `ocean-longhouse`, `ocean-call`, `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
 | Not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `ocean-hands`, `xtask` | The first four are built through `ocean-runtime`. Name them with `-p` to run their own tests. |
 
 Surface is the workspace at `apps/ocean-surface/`:
@@ -71,14 +71,17 @@ The floor's steady-state backlog is small, single-function test issues, titled
 ## CI seats and the CI contract
 
 Routine CI is `.github/workflows/ci.yml`; `.github/AGENTS.md` owns it and lists
-its jobs. A pull request that can affect both components occupies seven runners
-side by side, two of them Macs. GitHub runs five Mac jobs at a time for the whole
-organization.
+its jobs. A pull request that can affect both components occupies up to seven
+runners side by side. GitHub runs five Mac jobs at a time for the whole
+organization, so the daemon's Mac job runs only for about every fifth change to
+Ocean: near code for one system, and for dependencies. The desktop app's runs for
+each change to Surface.
 
 Contract:
 
-- Every package of the Ocean workspace is tested on Linux, and those with macOS
-  code on a Mac too. Development profiles, locked dependencies, read-only
+- Every package of the Ocean workspace is tested on Linux. `ocean-daemon`,
+  `ocean-runtime`, `ocean-hands`, `ocean-spawn` and `ocean-walker` are tested on a
+  Mac too when a change may differ there. Development profiles, locked dependencies, read-only
   permissions and bounded jobs.
 - Scope selection: changes under `platform/ocean-os/` run the Ocean jobs; under
   `apps/ocean-surface/` the Surface jobs; what one compiles from the other, both.

@@ -27,6 +27,7 @@ jobs:
       ocean: ${{ steps.scope.outputs.ocean }}
       surface: ${{ steps.scope.outputs.surface }}
       installers: ${{ steps.scope.outputs.installers }}
+      mac: ${{ steps.scope.outputs.mac }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +50,7 @@ jobs:
           fi
           script="$RUNNER_TEMP/build-scope.py"
           if [ -z "$BASE_SHA" ] || ! git show "$BASE_SHA:.github/build-scope.py" > "$script" || ! python3 "$script"; then
-            printf '%s=true\n' ocean surface installers >> "$GITHUB_OUTPUT"
+            printf '%s=true\n' ocean surface installers mac >> "$GITHUB_OUTPUT"
           fi
 
   rules:
@@ -129,7 +130,7 @@ jobs:
   mac-daemon:
     name: Daemon on macOS
     needs: scope
-    if: *ocean
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mac != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 60
     defaults: *platform
@@ -138,7 +139,10 @@ jobs:
       - *rust
       - *platform-cache
       - name: Test
-        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands
+        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn -p ocean-walker
+      # Shipped for the Mac, with much code that only a Mac compiles.
+      - name: Check the terminal app
+        run: cargo check --locked -p ocean-tui --all-targets
       - name: Test Ocean Buddy
         run: swift test --package-path integrations/ocean-buddy
       - name: Test Ocean iMessage
@@ -252,9 +256,10 @@ jobs:
       - name: Every job succeeded, or the change cannot affect it
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e '(.scope.result == "success" and .scope.outputs[env.COMPONENT] == "false") as $unaffected
+          jq -e '(if .scope.result == "success" then .scope.outputs else {} end) as $scope
             | .rules.result == "success"
-            and (del(.scope) | all(.result == "success" or ($unaffected and .result == "skipped")))' <<< "$NEEDS"
+            and (del(.scope) | to_entries | all(.value.result == "success" or (.value.result == "skipped"
+              and ($scope[env.COMPONENT] == "false" or (.key == "mac-daemon" and $scope.mac == "false")))))' <<< "$NEEDS"
 
   build-surface:
     name: Build Surface

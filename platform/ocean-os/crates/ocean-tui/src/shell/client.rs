@@ -13,6 +13,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -32,7 +33,8 @@ use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
     EventPayload, ObservatorySnapshot,
 };
-use tokio::sync::mpsc;
+use reqwest::Method;
+use tokio::sync::{mpsc, Notify};
 
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
@@ -76,6 +78,8 @@ pub struct DaemonClient {
     /// continue over SSE.
     turn_http: reqwest::Client,
     base: String,
+    /// Asks the global event stream for the permissions that wait now.
+    permissions_wanted: Arc<Notify>,
 }
 
 impl DaemonClient {
@@ -99,6 +103,7 @@ impl DaemonClient {
             http,
             turn_http,
             base: base_url.trim_end_matches('/').to_string(),
+            permissions_wanted: Arc::default(),
         })
     }
     /// The daemon's base URL (e.g. `http://127.0.0.1:4780`).
@@ -508,49 +513,31 @@ impl DaemonClient {
 }
 
 impl DaemonClient {
+    /// A short request to a route of the daemon.
+    pub(super) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let request = self.http.request(method, format!("{}{path}", self.base));
+        request.timeout(Duration::from_secs(10))
+    }
+
+    /// The same to another server, which answers soon or is not there.
+    pub(super) fn request_elsewhere(&self, url: &str) -> reqwest::RequestBuilder {
+        self.http.get(url).timeout(Duration::from_secs(3))
+    }
+
+    /// Whether the daemon has an address of this computer.
+    pub(super) fn is_on_this_computer(&self) -> bool {
+        reqwest::Url::parse(&self.base).is_ok_and(|url| ocean_providers::is_loopback_url(&url))
+    }
+
+    /// Show the permissions that already wait in the chat that was just opened.
+    /// The event stream asks, so a newer event is never undone by the answer.
+    pub fn refresh_permissions(&self) {
+        self.permissions_wanted.notify_one();
+    }
+
     /// Subscribe to the GLOBAL `/v1/events` stream (permission requests and
     /// decisions ride here, not on the agent stream), forwarding each decoded
     /// `EventEnvelope` onto the action channel. Fire-and-forget task.
-    /// Feed the FLOW rail's host and factory cards. The host sample is the
-    /// daemon's own machine (`GET /v1/host`), so a remote TUI reports the box
-    /// the work runs on. The factory line is an optional read of an AgentsWorld
-    /// control API (`AGENTSWORLD_URL`, else its default local address); any
-    /// failure clears it, so nothing depends on AgentsWorld being there.
-    pub fn spawn_flow_status_poll(
-        &self,
-        actions: mpsc::UnboundedSender<Action>,
-    ) -> tokio::task::JoinHandle<()> {
-        let http = self.http.clone();
-        let base = self.base.clone();
-        let factory_base = std::env::var("AGENTSWORLD_URL")
-            .ok()
-            .map(|url| url.trim().trim_end_matches('/').to_string())
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| FACTORY_DEFAULT_URL.to_string());
-        tokio::spawn(async move {
-            let mut tick: u64 = 0;
-            loop {
-                let host = fetch_json(&http, &format!("{base}{HOST_PATH}"))
-                    .await
-                    .and_then(|body| serde_json::from_value(body).ok())
-                    .map(Box::new);
-                if actions.send(Action::FlowHost(host)).is_err() {
-                    return;
-                }
-                if tick.is_multiple_of(FACTORY_EVERY_HOST_POLLS) {
-                    let factory = fetch_json(&http, &format!("{factory_base}{FACTORY_LIVE_PATH}"))
-                        .await
-                        .and_then(|body| crate::shell::flow_panel::FactoryCounts::from_live(&body));
-                    if actions.send(Action::FlowFactory(factory)).is_err() {
-                        return;
-                    }
-                }
-                tick = tick.wrapping_add(1);
-                tokio::time::sleep(HOST_POLL_INTERVAL).await;
-            }
-        })
-    }
-
     pub fn spawn_global_event_stream(&self, actions: mpsc::UnboundedSender<Action>) {
         let client = self.clone();
         tokio::spawn(async move {
@@ -577,6 +564,10 @@ impl DaemonClient {
                 loop {
                     let chunk = tokio::select! {
                         _ = actions.closed() => return,
+                        _ = client.permissions_wanted.notified() => {
+                            client.reconcile_permissions(&actions).await;
+                            continue;
+                        }
                         chunk = stream.next() => chunk,
                     };
                     let Some(chunk) = chunk else { break };
@@ -1619,29 +1610,6 @@ struct SessionModelPatch<'a> {
 #[derive(serde::Serialize)]
 struct SessionTitlePatch<'a> {
     title: &'a str,
-}
-
-const HOST_PATH: &str = "/v1/host";
-const HOST_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Where the `aw` console reaches AgentsWorld's control API by default.
-const FACTORY_DEFAULT_URL: &str = "http://127.0.0.1:4795";
-const FACTORY_LIVE_PATH: &str = "/api/v1/live";
-/// The factory is read on every sixth host poll (every 30 seconds).
-const FACTORY_EVERY_HOST_POLLS: u64 = 6;
-
-/// One short, credential-free JSON read. Any failure is `None`: both FLOW
-/// status cards are optional.
-async fn fetch_json(http: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
-    let response = http
-        .get(url)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    serde_json::from_str(&response.text().await.ok()?).ok()
 }
 
 const SESSION_ACTIVE_OPERATION: &str = "session has an active operation; try again shortly";

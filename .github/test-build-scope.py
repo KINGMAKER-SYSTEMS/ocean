@@ -46,9 +46,15 @@ class Selection(unittest.TestCase):
                      f'{PLATFORM}/ocean-observatory/src/lib.rs',    # the proxy
                      f'{PLATFORM}/ocean-core/src/speech.rs',        # the web client, by #[path]
                      f'{SURFACE}/crates/ocean-surface-proxy/src/lib.rs',  # the daemon's tests
-                     f'{SURFACE}/extension/manifest.json',          # the daemon, by include_str!
-                     'platform/ocean-os/Cargo.toml'):               # by `workspace = true` in what Surface links
+                     f'{SURFACE}/extension/manifest.json'):         # the daemon, by include_str!
             self.assertSelects(path, 'ocean', 'surface')
+        # by `workspace = true` in what Surface links
+        self.assertSelects('platform/ocean-os/Cargo.toml', 'ocean', 'surface', 'mac')
+
+    def test_what_may_differ_on_a_mac_selects_one(self):
+        for path in ('crates/ocean-hands/src/lib.rs', 'crates/ocean-spawn/src/lib.rs', 'crates/ocean-walker/src/lib.rs', 'Cargo.lock',
+                     'integrations/ocean-buddy/Package.swift'):
+            self.assertIn('mac', {name for name, on in scope.build_scope([f'platform/ocean-os/{path}']).items() if on}, path)
 
     def test_daemon_source_that_only_surface_tests_read_needs_no_mac_build(self):
         # `surface-linux` runs those tests for either component.
@@ -57,7 +63,7 @@ class Selection(unittest.TestCase):
 
     def test_workflow_and_shared_inputs_select_everything(self):
         for path in ('.github/workflows/ci.yml', '.github/build-scope.py', '.cargo/config.toml', 'Cargo.lock'):
-            self.assertSelects(path, 'ocean', 'surface', 'installers')
+            self.assertSelects(path, 'ocean', 'surface', 'installers', 'mac')
 
     def test_installer_folders_select_their_slow_tests(self):
         for folder in ('ops', 'deploy', 'packaging'):
@@ -99,8 +105,8 @@ class WorkflowStep(unittest.TestCase):
             'GITHUB_REPOSITORY': 'o/r', 'EVENT_NAME': event, 'BASE_SHA': base})
         return dict(line.split('=') for line in output.read_text().splitlines())
 
-    ALL = {'ocean': 'true', 'surface': 'true', 'installers': 'true'}
-    NONE = {'ocean': 'false', 'surface': 'false', 'installers': 'false'}
+    ALL = {'ocean': 'true', 'surface': 'true', 'installers': 'true', 'mac': 'true'}
+    NONE = {'ocean': 'false', 'surface': 'false', 'installers': 'false', 'mac': 'false'}
 
     def test_a_pull_request_builds_what_it_changes(self):
         self.commit({'docs/a.md': ''})
@@ -112,7 +118,22 @@ class WorkflowStep(unittest.TestCase):
         base = self.commit({'platform/ocean-os/crates/a/Cargo.toml': '', 'apps/ocean-surface/b/c.rs': '',
                             'platform/ocean-os/crates/a/tests/all/d.rs': 'join("../../../../apps/ocean-surface/b")'})
         self.commit({'apps/ocean-surface/b/c.rs': 'changed'})
-        self.assertEqual(self.run_step('pull_request', base), {**self.ALL, 'installers': 'false'})
+        self.assertEqual(self.run_step('pull_request', base), {**self.ALL, 'installers': 'false', 'mac': 'false'})
+
+    def test_a_change_near_code_for_one_system_needs_a_mac(self):
+        lines = ['// line\n'] * 200
+        lines[100] = '#[cfg(target_os = "macos")]\n'
+        name = 'platform/ocean-os/crates/a/src/lib.rs'
+        base = self.commit({name: ''.join(lines)})
+        for place, mac in ((10, 'false'), (75, 'true'), (100, 'true'), (125, 'true'), (190, 'false')):
+            self.commit({name: ''.join(lines[:place] + ['// changed\n'] + lines[place + 1:])})
+            self.assertEqual(self.run_step('pull_request', base), {**self.NONE, 'ocean': 'true', 'mac': mac}, place)
+        self.git('rm', '-q', name)
+        self.commit({})
+        self.assertEqual(self.run_step('pull_request', base)['mac'], 'true', 'removed')
+        base = self.commit({'docs/a.rs': lines[100]})
+        self.commit({'docs/a.rs': ''})
+        self.assertEqual(self.run_step('pull_request', base), self.NONE, 'no part of Ocean')
 
     def test_a_file_moved_out_of_a_component_counts_there(self):
         base = self.commit({'platform/ocean-os/a.rs': 'fn main() {}\n' * 9})
