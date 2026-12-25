@@ -146,7 +146,7 @@ fn read(path: &Path, errors: &mut Vec<String>) -> String {
     }
 }
 
-fn parse_array(input: &str, key: &str) -> Vec<String> {
+pub fn parse_array(input: &str, key: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut active = false;
     for raw in input.lines() {
@@ -169,7 +169,7 @@ fn parse_array(input: &str, key: &str) -> Vec<String> {
     values
 }
 
-fn quoted_values(line: &str) -> Vec<String> {
+pub fn quoted_values(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(start) = rest.find('"') {
@@ -181,7 +181,7 @@ fn quoted_values(line: &str) -> Vec<String> {
     out
 }
 
-fn package_name(manifest: &str) -> Option<String> {
+pub fn package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;
     for raw in manifest.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -199,7 +199,7 @@ fn package_name(manifest: &str) -> Option<String> {
     None
 }
 
-fn toml_section<'a>(manifest: &'a str, heading: &str) -> &'a str {
+pub fn toml_section<'a>(manifest: &'a str, heading: &str) -> &'a str {
     let Some(start) = manifest.find(heading) else {
         return "";
     };
