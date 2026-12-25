@@ -124,7 +124,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   too old, not one without the app. Verify with
   `cargo test --locked -p ocean-tui -- connect devices` and
   `cargo test --locked -p ocean-tui --test connect_terminal`, which runs the program in
-  a terminal of two sizes.
+  a terminal of three sizes.
 - Requests that need the owner's key go through `DaemonClient::owner`
   (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
