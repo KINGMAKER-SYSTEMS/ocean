@@ -553,7 +553,7 @@ async fn room_archive_round_trip_preserves_history_and_roster() {
     );
     assert_eq!(
         archived["prefs"],
-        json!({ "archived": true, "muted": true })
+        json!({ "archived": true, "muted": true, "local_only": false })
     );
     let archived_detail = expect_status(
         get(&state, &room_uri).await,
@@ -598,7 +598,10 @@ async fn room_archive_round_trip_preserves_history_and_roster() {
         StatusCode::OK,
         "legacy mute update",
     );
-    assert_eq!(legacy["prefs"], json!({ "archived": true, "muted": false }));
+    assert_eq!(
+        legacy["prefs"],
+        json!({ "archived": true, "muted": false, "local_only": false })
+    );
     let unarchived = expect_status(
         put_prefs(json!({ "archived": false })).await,
         StatusCode::OK,

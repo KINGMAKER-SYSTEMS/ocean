@@ -4145,6 +4145,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "fs2",
+ "getrandom 0.3.4",
  "libc",
  "ocean-core",
  "ocean-observatory",

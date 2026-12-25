@@ -10,7 +10,7 @@
 //! | Any, once a native client has shown something             | Never      |
 //! | Final for the login or the content, or a busy local model | Never      |
 //! | A reply that breaks off or fails after visible output     | Once       |
-//! | A limit, an overload or a failed connection               | Twice, and three times after long waits when finished rounds are at stake |
+//! | A limit, an overload or a failed connection               | Twice, and three times after long waits when finished rounds or a long wait are at stake |
 //! | Any other, in the last round                              | Twice      |
 
 use std::time::Duration;
@@ -60,8 +60,8 @@ pub(crate) struct RoundRetry {
 }
 
 impl RoundRetry {
-    /// `work_at_stake`: the turn would lose finished rounds, and can wait for
-    /// the provider.
+    /// `work_at_stake`: the turn would lose finished rounds or hours of waiting, and
+    /// can wait for the provider.
     pub(crate) fn new(work_at_stake: bool, last_round: bool) -> Self {
         Self {
             work_at_stake,

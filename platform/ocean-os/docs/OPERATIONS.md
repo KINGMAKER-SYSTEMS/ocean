@@ -176,12 +176,51 @@ one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
 (`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
 its own order, but only routes that have answered a turn with the key or on the plan
 you have now. Each provider is asked once. The client shows every move. When all refuse, the
-turn ends with the first refusal and names the others.
+turn ends with the first refusal, names the others and says when the first of them can
+answer again.
+
+A chat in the terminal or the web app then waits and goes on by itself at that time, if it
+is less than a day away: "waiting for Claude until 14:20". It repeats nothing that it
+finished, and a restart of Ocean does not change it. Meanwhile you can
+
+- cancel it: Esc in the terminal, or Cancel;
+- let it go on now: `/now`, or Go on now;
+- choose another model, which goes on at once;
+- write something else, which takes its place and has the unfinished work before it.
+
+A login without credit, a rejected login and a model outside the plan do not come back by
+themselves, so nothing waits for those.
 
 Never replaced: a model asked for with `exact_model`, a model whose agent sets
 `fallback = "none"`, and a local model by a hosted one. An agent whose model does not
 exist stops and says so. The Grok, Cursor and Antigravity programs can hand a turn
 over before they have done anything, but never take one.
+
+### Chats that stay on your own computers
+
+A chat that starts on a local model stays on your own computers, and the client says
+so: "This chat stays on your own computers." No request of it goes to a hosted model:
+not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
+gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+with that reason. The chat may leave again when you choose a hosted model for it, with
+`/model`, in the web app or in the editor, and the client says that too. The web app
+keeps its model when you open another chat, which is no choice for that chat. It then
+offers "Let it leave" when a message was refused.
+
+Your own computers are this one, those on your network or tailnet and your mesh peers.
+A local engine behind a public address is not one of them, and neither is a model of
+Ollama's cloud (`...:cloud`, `...-cloud`), which an Ollama server on this computer only
+passes on.
+
+An agent and a room can have the same mark:
+
+- `local_only = true` in the `agent.toml` of an agent.
+- `PUT /v1/rooms/persistent/{key}/prefs` with `{"local_only":true}` for a room. Its
+  agents and its summary then need a local model, so name one as `summarize` in
+  `[roles]`.
+
+Nobody can choose these away in a chat. The mark is about requests to models. Tools
+still do what you allow them to, such as a web search, and so does speech.
 
 ### Backup accounts for one provider
 
@@ -198,7 +237,8 @@ provider.
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
 and keeps one turn on its starting login across rounds unless that login is
-refused. Unset it or set it to `0` to retain priority-order behavior.
+refused. Unset it or set it to `0` to retain priority-order behavior. Requests that a
+[login hub](#login-hub) serves for other hosts always start in priority order.
 
 A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in
@@ -245,11 +285,12 @@ exits gives up its place. Cloud providers are not gated. By default one request
 per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
 as comma-separated `url=n` entries by base URL or `*` for every server, for
 example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
-`OCEAN_LOCAL_GATE_WAIT_SECS` caps how long a turn waits in that line; a turn
-still waiting after that many seconds fails as a busy local model (message
+A request waits in that line for five minutes at most, and at a mesh peer as well;
+`OCEAN_LOCAL_GATE_WAIT_SECS` sets another limit in seconds, and `0` none. After that
+the turn fails as a busy local model (message
 starting `local model unavailable:`) and moves on to `OCEAN_LOCAL_FALLBACK`
 instead of queueing, never to a hosted model. A cancelled wait is not counted
-as busy. Unset or `0` waits without limit.
+as busy.
 `OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
@@ -302,35 +343,57 @@ another server, for a local stand-in when testing this.
 
 A login hub lets hosts without their own provider logins borrow the logins of
 one Ocean daemon. The hub is the mini's daemon by default; it needs its own
-provider logins and never relays through another hub. It must be reachable from the other hosts on the private network or tailnet,
-never from the public Internet. Exposing a daemon off loopback needs explicit
-operator approval (see the trust boundary in
-[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
+provider logins and never relays through another hub.
 
-A supervised hub is not supported yet. The shipped LaunchAgent leaves
-`OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
-hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
-and `/ready` checks. Until the daemon can listen on both, run the hub as an
-operator-started daemon outside launchd, in place of the supervised daemon on
-that host, with the approved `OCEAN_BIND` on its tailnet address and the
-caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
-supervised.
+On the hub, make a key for every host that borrows. It is printed once, works at
+once, and opens the hub's one route and nothing else:
+
+```bash
+ocean hub key new rt-host       # and `ocean hub key list`
+ocean hub key remove rt-host    # it stops working at once
+```
+
+The hub must be reachable from the other hosts on the private network or tailnet,
+never from the public Internet. `OCEAN_BIND` takes several addresses, separated by
+commas. Name the loopback address first, which this machine's own programs and the
+installer use, and then the private one:
+
+```bash
+OCEAN_BIND=127.0.0.1:4780,<private address>:4780
+OCEAN_ALLOWED_HOSTS=mini
+```
+
+A supervised daemon reads both from `~/.config/ocean-rs/mesh.env` too
+([launcher setup](../ops/README.md#login-hub)). `OCEAN_ALLOWED_HOSTS` holds the name
+by which the hosts call the hub. The first address has to be there when the daemon
+starts. A later one may come up afterwards, as that of a VPN does; the daemon looks
+for it every five seconds. Every address serves the whole daemon, and most routes ask
+for no key, so opening one needs explicit operator approval (see the trust boundary in
+[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
 
 On every other host set:
 
 - `OCEAN_LOGIN_HUB_URL` — the hub daemon's base URL, for example
   `http://mini:4780` (not a model-server `/v1` URL).
-- `OCEAN_LOGIN_HUB_KEY` — the hub daemon's operator bearer key. Blank or absent
-  uses the owner-only `operator.key` in this daemon's config directory.
+- `OCEAN_LOGIN_HUB_KEY` — the key that the hub made for this host.
 
 Supervised daemons read both from `~/.config/ocean-rs/mesh.env`
 ([launcher setup](../ops/README.md#login-hub)).
 
+A hub takes its operator key only from its own machine. To a host without a hub key it
+answers 401 and says how to make one; the host's turn goes on with another provider if
+it may. A hub from before the hub keys takes only its operator key. So update the hub
+first and then give each host its key; a host may stay on an older Ocean. Without `OCEAN_LOGIN_HUB_KEY` a host still sends the
+`operator.key` in its config directory, for a hub that has not been updated.
+
 Only the model call is relayed, through the hub's
 `POST /v1/hub/model-stream`. The agent loop, code, files, tools and tests stay
 on the job's machine; the hub never runs the job, and provider credentials
-never leave the hub.
+never leave the hub. The host names a provider and a model, and the hub looks both up
+in its own table: it alone decides the address, the protocol and the login. It refuses
+a model that is not in there, for example one that only a newer Ocean knows. Several
+logins of one provider take each other's place on the hub as in its own turns, and the
+host learns why a request was refused and when the limit ends.
 
 A host with its own login for a provider keeps using it; the hub is used only
 when no local login exists, so a local login is chosen before the hub is
@@ -359,7 +422,7 @@ one that began before Ocean had titles.
   of programs or of rooms.
 - The words go to the provider that has just answered in this chat, to its
   cheapest model that is ready, and to no other provider. A chat on a local model
-  asks that same model. When the provider is not ready, and in a chat on the Grok,
+  asks that same model. An answer of the wrong shape is asked for once more. When the provider is not ready, and in a chat on the Grok,
   Cursor or Antigravity CLI, the first words stay.
 - A call that fails, or takes longer than 20 seconds, is not repeated. A refusal
   does not change which providers and logins count as ready.

@@ -457,6 +457,8 @@ pub enum Action {
     OpenMemory,
     /// `/rewind` — take back what a turn changed in the project.
     Rewind(super::app::rewind::RewindAction),
+    /// A chat that waits until a provider can serve it.
+    ProviderWait(super::app::provider_wait::WaitAction),
     /// `/connect` — let a phone or laptop use Ocean.
     Connect(super::app::connect::ConnectAction),
     /// `/devices` — the connected phones and laptops.
@@ -494,7 +496,7 @@ pub enum Action {
     SwitchProject(String),
     /// The async `GET /v1/models` fetch for the picker came back.
     ModelsLoaded(crate::shell::client::ModelsResponse),
-    ModelPullProgress(String),
+    ModelPullProgress(uuid::Uuid, String),
     ModelPullFinished {
         notice: Option<String>,
         catalog: Option<crate::shell::client::ModelsResponse>,

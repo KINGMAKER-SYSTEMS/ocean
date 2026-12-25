@@ -105,6 +105,7 @@ mod room_cards;
 mod room_connection;
 mod room_context;
 mod room_damage;
+mod room_local_only;
 mod room_mail_drafts;
 mod room_message_ids;
 mod room_profile;
@@ -2505,6 +2506,8 @@ impl SqliteRoomStore {
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
+        self.conn
+            .execute_batch(room_local_only::ROOM_LOCAL_ONLY_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
         // Serialize inspection and ALTER across concurrent store openers.
         let tx = self

@@ -1399,7 +1399,8 @@ pub async fn run_agent_with_history(
             &config.model.provider,
             &local_base_url,
         );
-        let mut retry = RoundRetry::new(turn > 1 && !native, final_answer_round);
+        let work_at_stake = (turn > 1 || config.goes_on) && !native;
+        let mut retry = RoundRetry::new(work_at_stake, final_answer_round);
         loop {
             streamed_text.clear();
             let mut visible = false;

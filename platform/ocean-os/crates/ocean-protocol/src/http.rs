@@ -140,7 +140,8 @@ pub fn streaming_client() -> reqwest::Client {
 }
 
 /// The pre-configured builder behind [`streaming_client`], exposed so a caller
-/// can layer on additional, provider-specific options before building.
+/// can layer on additional, provider-specific options before building. No redirect is
+/// followed: a login and the words of a chat go only to the address of the route.
 pub fn streaming_client_builder() -> reqwest::ClientBuilder {
     let timeouts = StreamingTimeouts::from_env();
     reqwest::Client::builder()
@@ -148,6 +149,7 @@ pub fn streaming_client_builder() -> reqwest::ClientBuilder {
         .read_timeout(timeouts.stall)
         .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(IDLE_CONNECTION)
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// Read what the server still sends after a reply's last event. A connection

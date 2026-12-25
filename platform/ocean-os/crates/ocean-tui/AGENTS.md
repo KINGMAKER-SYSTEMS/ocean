@@ -403,7 +403,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   continues from the workspace's newest handover, and does not send it. Verify
   `cargo test --locked -p ocean-tui hand`.
 - `/jobs` is a topic of the read-only panel (`inspect.rs`). `/jobs stop <n>` and `/stop`
-  where no turn runs send `Action::StopJobs`. Esc never stops a job: it can come a
+  where no turn runs and none waits for a provider send `Action::StopJobs`. Esc never stops a job: it can come a
   moment after the turn has ended.
   `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
 - Every command in `slash.rs` works. Do not list one before it does.
@@ -449,6 +449,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
     from a daemon on this computer, because their commands run here. An older
     daemon answers 404: the rail says so in one place, with no notice, and keeps
     its other parts.
+  - The same list says whether the chat on screen waits for a provider
+    (`shell/app/provider_wait.rs`), beside the event `ocean.turn_waiting`, which only
+    comes sooner. The line stands above the composer. Esc on an empty composer and
+    `/stop` cancel the wait, `/now` ends it, and choosing a model goes on with that one.
   - A hidden rail opens by itself when the first turn starts to run or something
     new needs a person, unless the operator closed it. It never replaces a rail
     that is shown, and what already waited when the terminal started does not

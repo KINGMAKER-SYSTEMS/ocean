@@ -587,6 +587,9 @@ pub struct AgentConfig {
     /// history ends with them. They count toward `max_turns` and
     /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
     pub rounds_done: u32,
+    /// The run goes on with a turn that has waited for its provider, so even its first
+    /// round is worth long waits.
+    pub goes_on: bool,
     /// Total wall-clock ceiling for one provider round attempt, including
     /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
@@ -659,6 +662,7 @@ impl AgentConfig {
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
             rounds_done: 0,
+            goes_on: false,
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
@@ -903,6 +907,11 @@ pub enum AgentEvent {
         effective: String,
         reason: String,
     },
+    /// The chat stays on its owner's own computers from now on, or no longer.
+    LocalOnly {
+        session_id: Option<String>,
+        local_only: bool,
+    },
     /// One login for the provider hit its limit before the request produced
     /// anything, and the same request moved to the next login for that
     /// provider (same model). `from`/`to` are account labels, never
@@ -1019,6 +1028,7 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { .. }
             | AgentEvent::PermissionDenied { .. }
             | AgentEvent::ModelRerouted { .. }
+            | AgentEvent::LocalOnly { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
@@ -1061,6 +1071,7 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { session_id, .. }
             | AgentEvent::PermissionDenied { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
+            | AgentEvent::LocalOnly { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }

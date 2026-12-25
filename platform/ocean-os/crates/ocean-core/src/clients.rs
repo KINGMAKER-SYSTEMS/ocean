@@ -60,6 +60,9 @@ pub struct Client {
     pub machines: bool,
     /// Its turns only carry on the chat they arrive in. See [`turn_client`].
     pub wakes: bool,
+    /// It shows that a chat waits until a provider answers again, and can stop that.
+    /// The chats of other clients get the refusal instead.
+    pub waits: bool,
     /// What the agent is told about it: who reads the chat, on what screen, and
     /// what that screen draws. Facts only, at most 150 words; what to do is up
     /// to the base prompt and the tools. Empty: the agent is told nothing.
@@ -76,6 +79,7 @@ const PERSON: Client = Client {
     jobs: false,
     machines: false,
     wakes: false,
+    waits: false,
     text: "This client is new to Ocean. Use plain text.",
 };
 const PROGRAM: Client = Client {
@@ -100,12 +104,12 @@ const UNNAMED: Client = Client {
 /// Every client Ocean knows. A row holds what sets it apart from its group.
 #[rustfmt::skip]
 pub const CLIENTS: &[Client] = &[
-    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, machines: true, text: include_str!("clients/tui.md"), ..PERSON },
+    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, machines: true, waits: true, text: include_str!("clients/tui.md"), ..PERSON },
     Client { name: "acp-zed", flag: "ACP", harness: Acp, jobs: true, text: include_str!("clients/acp-zed.md"), ..PERSON },
     Client { name: "agentsworld-chat", harness: Tui, jobs: true, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
-    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-web.md"), ..PERSON },
-    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
-    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
+    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, machines: true, waits: true, text: include_str!("clients/surface-web.md"), ..PERSON },
+    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, machines: true, waits: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
+    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, machines: true, waits: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
     Client { name: "surface-mobile", flag: "MOBL", text: include_str!("clients/surface-mobile.md"), ..PERSON },
     Client { name: "surface-canvas", flag: "CNVS", text: include_str!("clients/surface-canvas.md"), ..PERSON },
     Client { name: "surface-slack", flag: "SLACK", text: include_str!("clients/surface-slack.md"), ..PERSON },

@@ -210,11 +210,13 @@ impl StepHooks {
 
     /// Tell the hooks that a turn starts, before any model gets to know it. `source`
     /// is there when the chat starts as well, and `outside` names a program that will
-    /// run the turn with tools of its own.
+    /// run the turn with tools of its own. Without a `prompt` the turn goes on after a
+    /// wait, with a message that the hooks know: nobody is told, and only the program is
+    /// looked at.
     pub(crate) async fn open_turn(
         &self,
         source: Option<Source>,
-        prompt: &str,
+        prompt: Option<&str>,
         outside: Option<&str>,
     ) -> anyhow::Result<()> {
         let mut blind = self.config.labelled(HookEvent::PreToolUse);
@@ -229,6 +231,9 @@ impl StepHooks {
             .into());
         }
 
+        let Some(prompt) = prompt else {
+            return Ok(());
+        };
         let mut context = Vec::new();
         if let Some(source) = source {
             let news = News::SessionStart { source };

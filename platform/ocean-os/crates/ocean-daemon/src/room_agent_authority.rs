@@ -229,6 +229,8 @@ pub(super) struct ResolvedPackage {
     pub(super) subprocess_capabilities: Vec<ocean_agent::agentdir::SubprocessCapability>,
     /// `Some(false)` keeps the turn out of skip-all permissions.
     pub(super) yolo: Option<bool>,
+    /// Only models on the owner's own computers may serve the turn.
+    local_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +501,7 @@ fn resolve_captured_package(
         root: definition.root,
         subprocess_capabilities: definition.config.subprocess_capabilities,
         yolo: definition.config.yolo,
+        local_only: definition.config.local_only,
     })
 }
 
@@ -2629,6 +2632,7 @@ pub(super) fn apply_admission_to_control(
     };
     control = control
         .with_agent_name(&admission.package.package_id)
+        .with_local_only(admission.package.local_only)
         .with_agent_fallback(admission.package.fallback.clone())
         .with_agent_model(states::model(
             runtime,
@@ -3086,6 +3090,7 @@ mod tests {
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
             yolo: None,
+            local_only: false,
         };
         let registry = DeviceRegistry::default();
         for ambient in [
@@ -3229,6 +3234,7 @@ mod tests {
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
             yolo: None,
+            local_only: false,
         };
         let device_grant = "device:workbench:status";
         package

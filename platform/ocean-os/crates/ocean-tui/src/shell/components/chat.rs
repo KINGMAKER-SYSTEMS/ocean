@@ -6,6 +6,8 @@
 //! inline `code`/**bold**/*italic*), tool cards with ⌃O collapse/expand,
 //! multi-line input (⌃J newline), and wheel/PageUp scrollback.
 
+mod provider_wait;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -43,7 +45,8 @@ use super::{
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
     app::{
-        connect::ConnectAction, devices::DevicesAction, logout::LogoutAction, rewind::RewindAction,
+        connect::ConnectAction, devices::DevicesAction, logout::LogoutAction,
+        provider_wait::WaitAction, rewind::RewindAction,
     },
     client::SteerError,
     component::Component,
@@ -54,7 +57,9 @@ use crate::shell::{
     inspect::Topic,
     kitty::{self, LogicalImage, Placement},
     markdown::Markdown,
-    panel, slash,
+    panel,
+    running::ProviderWait,
+    slash,
     theme::{self, g},
 };
 
@@ -584,6 +589,8 @@ pub struct ChatComponent {
     /// local-route turn sits at the model gate or for its first token. Cleared
     /// the same way as `retry_status`: by the next delta or the turn's edges.
     waiting_status: Option<String>,
+    /// What this chat waits for, as last heard. See `chat/provider_wait.rs`.
+    provider_wait: Option<ProviderWait>,
     /// Monotonic local identity for optimistic user echoes. Daemon admission
     /// failures may arrive after unrelated stream events, so prompt text or a
     /// tail index alone cannot safely identify the row to roll back.
@@ -2358,11 +2365,14 @@ impl ChatComponent {
     /// retaining follow-ups that never belonged to that snapshot. Session
     /// switches use `load_history` directly and intentionally drop this queue.
     pub fn load_synchronized_history(&mut self, story: impl Into<Story>) {
+        let wait = self.provider_wait.take();
         let queued = std::mem::take(&mut self.queued_prompts);
         let queue_was_paused = self.queued_prompts_paused;
         let queue_pause_owner = self.queued_prompts_pause_owner;
         let queue_model_generation = self.queued_prompts_model_generation;
         self.load_history(story);
+        self.provider_wait = wait;
+        self.show_that_it_waits();
         self.queued_prompts = queued;
         self.queued_prompts_paused = queue_was_paused;
         self.queued_prompts_pause_owner = queue_pause_owner;
@@ -2736,7 +2746,7 @@ impl ChatComponent {
     }
 
     fn submit_next_queued_prompt(&mut self) -> Option<Action> {
-        if self.busy || self.queued_prompts_paused {
+        if self.busy || self.queued_prompts_paused || self.waits_for().is_some() {
             return None;
         }
         let prompt = self.queued_prompts.pop_front()?;
@@ -3324,6 +3334,7 @@ impl ChatComponent {
     pub(crate) fn reset_session_usage(&mut self) {
         self.last_tok_per_s = None;
         self.last_provider_footprint = None;
+        self.provider_wait = None;
     }
 
     /// The model driving turns (the header pill), for the status bar. `None`
@@ -3555,12 +3566,15 @@ impl ChatComponent {
         let args = args.trim();
         match name {
             "/quit" => Some(Action::Quit),
+            "/now" => Some(Action::ProviderWait(WaitAction::Start(None))),
             "/restart" => Some(Action::Restart),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if let Some(cancel) = self.cancel_wait() {
+                    Some(cancel)
                 } else if cleared == 0 {
                     Some(Action::StopJobs(None))
                 } else {
@@ -4889,6 +4903,7 @@ impl Component for ChatComponent {
                 Some(self.take_interrupt_and_send())
             }
             (KeyCode::Esc, _) if self.busy => Some(Action::InterruptTurn),
+            (KeyCode::Esc, _) if self.input.trim().is_empty() => self.cancel_wait(),
             (KeyCode::Enter, m) if self.busy && m.contains(KeyModifiers::CONTROL) => None,
             (KeyCode::PageUp, _) => self.reach_back(10),
             (KeyCode::PageDown, _) => {
@@ -5485,6 +5500,7 @@ impl Component for ChatComponent {
                     // …and any reconnect or queue notice from the turn before it.
                     self.retry_status = None;
                     self.waiting_status = None;
+                    self.provider_wait = None;
                     if let Some(m) = model {
                         self.model = Some(m.clone());
                     }
@@ -5715,6 +5731,10 @@ impl Component for ChatComponent {
                         || error.is_some();
                     if cancelled {
                         self.turns.push(Turn::Interrupted);
+                    } else if let Some(note) = self.wait_note(*turn_id) {
+                        self.turns.push(Turn::ErrorNotice { note });
+                        // What is queued follows once that turn has gone on.
+                        return None;
                     } else if failed {
                         self.turns.push(story::failed(error.as_deref()));
                     }
@@ -5754,6 +5774,16 @@ impl Component for ChatComponent {
                 AgentTurnEvent::Extension {
                     extension, payload, ..
                 } if extension == "advisor" => self.push_advisor(payload),
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
+                } if extension == "ocean.local_only" => {
+                    if let Some(text) = payload["text"].as_str() {
+                        self.turns.push(Turn::Notice(sanitize_line(text)));
+                    }
+                }
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
+                } => self.hear_provider_wait(extension, payload),
                 _ => {}
             }
         }
@@ -5807,14 +5837,15 @@ impl Component for ChatComponent {
         } else {
             0
         };
+        let composer_lines = input_lines + 1 + self.wait_rows();
         let constraints: Vec<Constraint> = if pinned_lines > 0 {
             vec![
                 Constraint::Min(3),
                 Constraint::Length(pinned_lines),
-                Constraint::Length(input_lines + 1),
+                Constraint::Length(composer_lines),
             ]
         } else {
-            vec![Constraint::Min(3), Constraint::Length(input_lines + 1)]
+            vec![Constraint::Min(3), Constraint::Length(composer_lines)]
         };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -5825,6 +5856,7 @@ impl Component for ChatComponent {
         } else {
             (chunks[0], chunks[1])
         };
+        let composer_area = self.draw_wait(frame, composer_area);
 
         // Command palette state for this frame (empty unless in `/`-mode, and
         // suppressed while the ⌃R search overlay owns the screen). Clamp the
@@ -7305,6 +7337,17 @@ mod tests {
             }
             _ => panic!("expected an advisor turn"),
         }
+    }
+
+    #[test]
+    fn a_chat_that_stays_on_the_owners_computers_says_so_once() {
+        let mut chat = ChatComponent::default();
+        let text = "This chat stays on your own computers.";
+        chat.update(&extension("ocean.local_only", json!({ "text": text })));
+        assert!(matches!(&chat.turns[..], [Turn::Notice(told)] if told == text));
+        // What a later Ocean may send without words.
+        chat.update(&extension("ocean.local_only", json!({})));
+        assert_eq!(chat.turns.len(), 1);
     }
 
     #[test]

@@ -438,7 +438,8 @@ target.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
-  A turn with a row never runs twice, except that a restart resumes it once.
+  A turn with a row never runs twice, except that a restart resumes it once. A
+  message that waited for a provider gets a new turn, which repeats nothing.
   `after_restart` is the one place that decides this, from the row and the
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
@@ -475,7 +476,8 @@ target.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
-  message startable has to wake it, and a pass that changes nothing must not.
+  message startable has to wake it, and a pass that changes nothing must not. Only
+  while a message waits for a provider does it also look every 30 s.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
   gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
@@ -489,27 +491,33 @@ target.
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
-  supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
+  supervised launcher loads both hub settings, and `OCEAN_BIND` and
+  `OCEAN_ALLOWED_HOSTS` for a hub, from `~/.config/ocean-rs/mesh.env`
   with the shared loader; already-set values win, and the key loads only from
   an owner-only (not group/other-readable) file. Operator setup lives in
   `../../docs/OPERATIONS.md#login-hub`; verify the launcher with
   `python3 -m unittest ops/test_install_ocean_daemon.py -k LauncherEnvFileContract`
   from `platform/ocean-os`.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
-  `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
-  relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the
-  daemon's own credential (`resolve_credential_for_env` after the ordinary OAuth
-  refresh seam), never a caller-supplied key, and answers ndjson events;
-  401 for a missing/invalid operator bearer (503 when no operator key is
-  configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
-  `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
+  `hub_relay.rs` owns `POST /v1/hub/model-stream` (the login hub, #970): it
+  relays one `HubStreamRequest`. The caller names a provider and a model;
+  `ocean_providers::lent_selection` looks them up in the hub's own table, and
+  `ocean_agent::lend` sends the request with the hub's own logins. The caller's
+  `base_url` and `api` are never read. Another machine needs a key from
+  `ocean_providers::HubKeys` (`ocean hub key`), which opens this route alone; the
+  operator key counts only for a request made on this computer. Answers are ndjson
+  events; 401 `hub_key_required` with a message that says how to make a key, before the
+  body is read; 422 for a model that is not lent and 409 without a login, both as a
+  `HubRefusal` with a `message`, so that the borrower's turn can move on. A
   provider's refusal is a 502 `HubRefusal` (`ocean-protocol`), which says what it
-  means and whether waiting helps; a busy local model keeps its 503, and a hub
+  means and whether waiting helps; a hub
   that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
   the shutdown cuts off is cut off for the client too, so the round retry sees
   what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
   is logged. The route takes bodies up to 10 MiB (`MAX_BODY_BYTES`), since a chat
-  that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
+  that fills a 1,000,000-token window is larger than Axum's 2 MiB default. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon hub_relay` and
+  `cargo test --locked -p ocean-daemon --test login_hub`.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
   OAuth publication fence even when an HTTP future drops; revoke and settle it
@@ -524,7 +532,7 @@ target.
 
 - An implicit project (`ocean_agent::git_project`) is listed after the registered ones and never starts Git: `git_dirty` stays null and `worktrees` empty. It has no extension scope, `PATCH` refuses it with 409, and a turn that names it is scoped by its folder alone. So is a turn with an id that no registered project has: the id of an implicit project changes with its `origin`, and clients keep the old one.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
-- Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
+- Startup resolves `OCEAN_BIND`, one address or several with commas, once to parsed socket addresses before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes them without re-reading or re-parsing the environment. `listeners.rs` takes them before any store opens and serves them, with `[::1]` beside `127.0.0.1`. Only the first has to be there; a later one that this computer does not have yet is looked for every five seconds. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon listeners` and `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code
@@ -645,13 +653,31 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `provider_wait.rs` lets a person's chat wait when no provider can serve it, and owns
+  `POST /v1/requests/{id}/start`. The turn ends for good. `begin` turns its message
+  into a `waiting` row before clients hear of the end, and gives a turn without a row
+  one. `look` tells the dispatcher what may go on: at its time, early when a route no
+  longer rests, when the clock was set back, or when its device is gone. `look` also
+  tells clients every change (`ocean.turn_waiting`) from what they were `told` last, so
+  nothing else has to. Change a waiting row only with its admission lock
+  (`claim_provider_wait`), because the turn that begins has read it before. The next
+  turn has a new id and goes through `agent_turn_admission` like any other, but
+  `PromptControl::going_on_after` makes it ask the unanswered round without a new
+  message. That holds only while the turn that stopped is the last one of the
+  session: `claim_wait` checks it under the lease, and every admitted turn and every
+  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats and
+  keeps the deadline that the message came with;
+  a row that is started without it would be asked without end. Which clients wait is
+  `Client::waits` in `ocean-core`: set it only for one that shows the wait and can
+  stop it. Verify with `cargo test --locked -p ocean-daemon provider_wait` and
+  `--bin ocean-daemon session_messages`.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
-  request that did not end, joined with the session index, and what needs a
+  request that did not end and per chat that waits for a provider, joined with the session index, and what needs a
   person (`question`, `failed`, `stuck`, `plan_empty`). It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's
-  (`classify_session`) and no turn runs in it. Only the ids that a person has seen
+  (`classify_session`) and no turn runs or waits in it. Only the ids that a person has seen
   are saved, in `needs-you-seen.json` in the config directory; each save drops
   those of entries that are over. An id holds the kind, the chat, the turn and
   which question, silence or ending it is, so a new one appears again. Connected
@@ -743,7 +769,10 @@ target.
   each native `/api/tags` before returning the endpoint and its discovery
   source. It owns the `POST /v1/models/pull` and status
   `GET /v1/models/pull/{id}` routes beside model selection. One job runs per
-  endpoint, and final states are retained in memory for one hour.
+  server, and the others wait in line for it (`waits_behind`). A download without a new
+  byte for a minute is asked for again, because Ollama's progress lines go on without
+  one. `DELETE` on the status path cancels. Final states are retained in memory for one
+  hour. The state names stay those that older terminals can read.
   `GET /v1/models?pull_peers=true` returns verified Ollama peer names in
   configuration order, including peers with empty inventories. Pull status
   includes the effective `context_tokens` once a copy is underway. Optional
@@ -1525,6 +1554,14 @@ target.
 - Deferred: Room metrics/sampler, attachment context/maintenance,
   profile/resource writes,
   retirement/summary/maintenance/workspace bridge, client onboarding/UI, extension
+- `local_only.rs` holds the one sentence that the owner gets when a chat begins or stops
+  to stay on their own computers, as the event `ocean.local_only`. The rule is in
+  `ocean-agent`. The daemon passes on the mark of the agent, of
+  the room (`local_only` in its prefs) and of the chat that sent a message
+  (`SavedRequest::local_only`). Verify with `cargo test --locked -p ocean-daemon --test
+  local_only`.
+- The advisor's model gives its own severity (`advisor.rs`). Do not read one from the
+  words of a note.
 - `room_summary.rs` owns the one summary of a room. A pass reads the last summary
   and the chat messages after `covers_seq`, never the lines that Ocean writes itself, makes one timed, permit-limited provider call
   without tools or a session, and saves the words and the new reach in one
@@ -1532,7 +1569,8 @@ target.
   own (`run_summaries`, woken by the room wake bus) after 200 new messages in a room
   with an active `room_history` agent. A pass that fails leaves the old summary and
   is not repeated on its own for 15 minutes. Prefer explicit `summarize`, then `fast`
-  roles; otherwise preserve the bound provider/model pair.
+  roles; otherwise preserve the bound provider/model pair. In a room that stays on its
+  owner's computers a model elsewhere is refused, and no other one takes its place.
   Reject unknown/agent/system requesters before provider work, and reclassify the
   requester after it under the store guard of the write. Only a first summary may
   leave messages out, and it and every later one say so. Verify with

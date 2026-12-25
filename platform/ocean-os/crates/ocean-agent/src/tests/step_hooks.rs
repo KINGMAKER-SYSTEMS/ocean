@@ -588,7 +588,7 @@ async fn an_outside_program_is_refused_while_a_hook_has_to_check_every_tool() {
         let (turn, id) = (RequestId::new_v4(), SessionId::new_v4());
         let hooks = fixture.runtime.step_hooks(&request, turn, id, &control);
         let (hooks, source) = hooks.await.unwrap().unwrap();
-        let opened = hooks.open_turn(source, "go", Some("grok")).await;
+        let opened = hooks.open_turn(source, Some("go"), Some("grok")).await;
         assert_eq!(opened.is_err(), refused, "{settings}");
         if let Err(error) = opened {
             assert_eq!(prompt_error_status(&error), (403, "hook_blocked"));
@@ -596,7 +596,7 @@ async fn an_outside_program_is_refused_while_a_hook_has_to_check_every_tool() {
                 .to_string()
                 .contains("`check` has to check every tool"));
         }
-        assert!(hooks.open_turn(source, "go", None).await.is_ok());
+        assert!(hooks.open_turn(source, Some("go"), None).await.is_ok());
     }
 }
 

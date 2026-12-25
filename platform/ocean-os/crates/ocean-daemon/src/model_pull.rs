@@ -16,12 +16,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio_util::sync::CancellationToken;
+
 use super::local_model_discovery::LocalModelDiscovery;
 
 const KEEP_JOBS_FOR: Duration = Duration::from_secs(60 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PULL_LINE: usize = 64 * 1024;
+/// A download that gets no new byte for so long is asked for again. Ollama goes on
+/// with what it has, and its own progress lines never stop, so they mean nothing.
+const STALLED_AFTER: Duration = Duration::from_secs(60);
+/// So many times in a row without a new byte, and the download has failed.
+const MAX_STALLS: u32 = 5;
+/// Ollama says nothing while it checks the weights that it has.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// The most downloads that wait for one server.
+const MAX_WAITING: usize = 16;
+const CANCELLED: &str = "cancelled";
 const NO_TOOLS_WARNING: &str = "this model can't call tools, so Ocean won't list it";
 
 /// Time allowed for the native tags probe, including the response body.
@@ -167,6 +179,8 @@ pub(super) struct JobView {
     pub(super) completed_bytes: u64,
     pub(super) total_bytes: u64,
     pub(super) model: String,
+    /// The model whose download this one waits for, as `pulling` with no bytes.
+    pub(super) waits_behind: Option<String>,
     pub(super) long_context_model: Option<String>,
     pub(super) tools: Option<bool>,
     pub(super) context_tokens: Option<u32>,
@@ -192,14 +206,22 @@ impl JobState {
 struct Job {
     endpoint_root: String,
     view: JobView,
+    /// Another download runs on this server.
+    waits: bool,
+    cancel: CancellationToken,
     finished_at: Option<Instant>,
 }
+
+/// Held by the one download that runs on a server. The others get it in turn.
+type Lane = Arc<tokio::sync::Mutex<()>>;
 
 /// The daemon's pull jobs, in memory.
 pub(super) struct PullJobs {
     client: reqwest::Client,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
+    lanes: Mutex<HashMap<String, Lane>>,
     keep_for: Duration,
+    stalled_after: Duration,
 }
 
 /// The daemon's process-wide pull jobs.
@@ -227,6 +249,12 @@ pub(super) async fn pull_start(Json(body): Json<Value>) -> Result<Response, Refu
 
 pub(super) async fn pull_status(Path(id): Path<String>) -> Result<Json<JobView>, Refusal> {
     shared().status(&id)
+}
+
+/// `DELETE /v1/models/pull/{id}`: stop a download, or take it out of the line. Ollama
+/// keeps what it has, so that the next download of the model goes on from there.
+pub(super) async fn pull_cancel(Path(id): Path<String>) -> Result<Json<JobView>, Refusal> {
+    shared().cancel(&id).await
 }
 
 fn parse_request(body: &Value) -> Result<(&str, &str, Option<WantedContext>), Refusal> {
@@ -262,7 +290,9 @@ impl PullJobs {
                 .build()
                 .unwrap_or_default(),
             jobs: Arc::default(),
+            lanes: Mutex::default(),
             keep_for,
+            stalled_after: STALLED_AFTER,
         }
     }
 
@@ -285,7 +315,25 @@ impl PullJobs {
             .ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "no pull job with that id"))
     }
 
-    /// Start a pull on `endpoint`, or refuse with 409 while one runs there.
+    /// Ask a job to stop and wait until it has.
+    async fn cancel(&self, id: &str) -> Result<Json<JobView>, Refusal> {
+        let cancel = {
+            let jobs = self.jobs.lock().expect("pull jobs poisoned");
+            jobs.get(id).map(|job| job.cancel.clone())
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        let stopped = async {
+            while self.view(id).is_some_and(|view| view.state.running()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(PROBE_TIMEOUT, stopped).await;
+        self.status(id)
+    }
+
+    /// Start a pull on `endpoint`, behind those that it has already.
     /// The job refreshes `discovery` for the endpoint when it ends.
     fn start(
         &self,
@@ -295,19 +343,22 @@ impl PullJobs {
         discovery: &'static LocalModelDiscovery,
     ) -> Result<String, Refusal> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let lane = {
+            let mut lanes = self.lanes.lock().expect("pull lanes poisoned");
+            lanes.entry(endpoint.root.clone()).or_default().clone()
+        };
+        let mut turn = lane.clone().try_lock_owned().ok();
+        let cancel = CancellationToken::new();
         {
             let mut jobs = self.jobs.lock().expect("pull jobs poisoned");
             prune(&mut jobs, self.keep_for);
-            if let Some(running) = jobs.values().find(|job| {
-                job.view.state.running()
-                    && (job.view.endpoint == endpoint.name || job.endpoint_root == endpoint.root)
-            }) {
+            let waiting = jobs
+                .values()
+                .filter(|job| job.waits && job.endpoint_root == endpoint.root);
+            if waiting.count() >= MAX_WAITING {
                 return Err(Refusal::new(
                     StatusCode::CONFLICT,
-                    format!(
-                        "{} is already pulling {}; wait for it to finish",
-                        endpoint.name, running.view.model
-                    ),
+                    format!("{MAX_WAITING} downloads already wait for {}", endpoint.name),
                 ));
             }
             jobs.insert(
@@ -320,12 +371,15 @@ impl PullJobs {
                         completed_bytes: 0,
                         total_bytes: 0,
                         model: name.to_string(),
+                        waits_behind: None,
                         long_context_model: None,
                         tools: None,
                         context_tokens: None,
                         warning: None,
                         error: None,
                     },
+                    waits: turn.is_none(),
+                    cancel: cancel.clone(),
                     finished_at: None,
                 },
             );
@@ -337,10 +391,22 @@ impl PullJobs {
             endpoint,
             name: name.to_string(),
             context,
+            stalled_after: self.stalled_after,
         };
         tokio::spawn(async move {
-            let outcome = run.pull_and_copy().await;
-            discovery.refresh_now(&run.endpoint.source).await;
+            let work = async {
+                if turn.is_none() {
+                    turn = Some(lane.lock_owned().await);
+                    run.its_turn();
+                }
+                let outcome = run.pull_and_copy().await;
+                discovery.refresh_now(&run.endpoint.source).await;
+                outcome
+            };
+            let outcome = tokio::select! {
+                outcome = work => outcome,
+                () = cancel.cancelled() => Err(CANCELLED.into()),
+            };
             run.finish(outcome);
         });
         Ok(id)
@@ -349,7 +415,17 @@ impl PullJobs {
     pub(super) fn view(&self, id: &str) -> Option<JobView> {
         let mut jobs = self.jobs.lock().expect("pull jobs poisoned");
         prune(&mut jobs, self.keep_for);
-        jobs.get(id).map(|job| job.view.clone())
+        let job = jobs.get(id)?;
+        let mut view = job.view.clone();
+        if job.waits {
+            let runs = |other: &&Job| {
+                !other.waits
+                    && other.view.state.running()
+                    && other.endpoint_root == job.endpoint_root
+            };
+            view.waits_behind = jobs.values().find(runs).map(|job| job.view.model.clone());
+        }
+        Some(view)
     }
 }
 
@@ -369,9 +445,34 @@ struct Run {
     endpoint: PullEndpoint,
     name: String,
     context: Option<WantedContext>,
+    stalled_after: Duration,
+}
+
+/// Why a stream of `/api/pull` ended before the model was there.
+enum Broken {
+    /// Nothing came for too long, or there is no connection.
+    Stalled {
+        why: String,
+        /// What was there by then, in bytes.
+        completed: u64,
+    },
+    Failed(String),
+}
+
+impl From<String> for Broken {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
 }
 
 impl Run {
+    fn its_turn(&self) {
+        let mut jobs = self.jobs.lock().expect("pull jobs poisoned");
+        if let Some(job) = jobs.get_mut(&self.id) {
+            job.waits = false;
+        }
+    }
+
     fn update(&self, change: impl FnOnce(&mut JobView)) {
         if let Some(job) = self
             .jobs
@@ -386,6 +487,7 @@ impl Run {
     fn finish(&self, outcome: Result<(), String>) {
         let mut jobs = self.jobs.lock().expect("pull jobs poisoned");
         if let Some(job) = jobs.get_mut(&self.id) {
+            job.waits = false;
             match outcome {
                 Ok(()) => job.view.state = JobState::Done,
                 Err(error) => {
@@ -533,90 +635,159 @@ impl Run {
         })
     }
 
-    /// `POST /api/pull`, streaming progress into the job.
+    /// Download the model. A download that stalls is asked for again, and Ollama goes
+    /// on with what it has.
     async fn pull(&self) -> Result<(), String> {
+        let (mut stalls, mut most) = (0, 0);
+        loop {
+            match self.pull_once().await {
+                Ok(()) => return Ok(()),
+                Err(Broken::Failed(error)) => return Err(error),
+                Err(Broken::Stalled { why, completed }) => {
+                    stalls = if completed > most { 0 } else { stalls + 1 };
+                    most = most.max(completed);
+                    if stalls == MAX_STALLS {
+                        return Err(why);
+                    }
+                    tracing::info!(
+                        endpoint = %self.endpoint.name,
+                        model = %self.name,
+                        stalls,
+                        "a model download stalled; asking for it again"
+                    );
+                    tokio::time::sleep(self.stalled_after / 60 * (1 << stalls)).await;
+                }
+            }
+        }
+    }
+
+    /// `POST /api/pull`, streaming progress into the job.
+    async fn pull_once(&self) -> Result<(), Broken> {
         let mut response = self
             .client
             .post(format!("{}/api/pull", self.endpoint.root))
             .json(&json!({"model": self.name, "stream": true}))
             .send()
             .await
-            .map_err(|_| self.unreachable())?;
+            .map_err(|_| Broken::Stalled {
+                why: self.unreachable(),
+                completed: 0,
+            })?;
         if !response.status().is_success() {
-            return Err(ollama_error(response).await);
+            return Err(ollama_error(response).await.into());
         }
-        // Ollama reports each layer separately; the job sums them.
-        let mut layers: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut progress = Progress::default();
         let mut pending: Vec<u8> = Vec::new();
-        let mut succeeded = false;
+        let mut last = (progress.mark(), Instant::now());
         loop {
-            let chunk = response.chunk().await.map_err(|_| {
-                format!(
+            if progress.mark() != last.0 {
+                last = (progress.mark(), Instant::now());
+            }
+            let patience = if progress.checking {
+                CHECK_TIMEOUT.max(self.stalled_after)
+            } else {
+                self.stalled_after
+            };
+            let left = patience.saturating_sub(last.1.elapsed());
+            let chunk = if left.is_zero() {
+                None
+            } else {
+                tokio::time::timeout(left, response.chunk()).await.ok()
+            };
+            let completed = progress.bytes().0;
+            let stalled = |why| Broken::Stalled { why, completed };
+            let Some(chunk) = chunk else {
+                let name = &self.endpoint.name;
+                return Err(stalled(format!("the download to {name} stalled")));
+            };
+            let chunk = chunk.map_err(|_| {
+                stalled(format!(
                     "the connection to {} dropped during the download",
                     self.endpoint.name
-                )
+                ))
             })?;
             let Some(chunk) = chunk else { break };
             for part in chunk.split_inclusive(|byte| *byte == b'\n') {
                 if pending.len() + part.len() > MAX_PULL_LINE {
-                    return Err("Ollama sent an oversized download progress record".into());
+                    let error = "Ollama sent an oversized download progress record";
+                    return Err(error.to_string().into());
                 }
                 pending.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    if let Some(done) = self.progress(&pending, &mut layers)? {
-                        succeeded = done;
-                    }
+                    self.progress(&pending, &mut progress)?;
                     pending.clear();
                 }
             }
         }
         if !pending.is_empty() {
-            if let Some(done) = self.progress(&pending, &mut layers)? {
-                succeeded = done;
-            }
+            self.progress(&pending, &mut progress)?;
         }
-        if succeeded {
+        if progress.succeeded {
             Ok(())
         } else {
             Err(format!(
                 "{}'s Ollama ended the download without finishing it",
                 self.endpoint.name
-            ))
+            )
+            .into())
         }
     }
 
-    /// Apply one streamed pull line. `Some(true)` when it reports success.
-    fn progress(
-        &self,
-        line: &[u8],
-        layers: &mut BTreeMap<String, (u64, u64)>,
-    ) -> Result<Option<bool>, String> {
+    /// Apply one streamed pull line.
+    fn progress(&self, line: &[u8], progress: &mut Progress) -> Result<(), String> {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            return Ok(None);
+            return Ok(());
         };
         if let Some(error) = event["error"].as_str() {
             return Err(safe_error(error));
         }
-        if let (Some(digest), Some(total)) = (event["digest"].as_str(), event["total"].as_u64()) {
-            let completed = event["completed"].as_u64().unwrap_or(0).min(total);
-            let layer = layers.entry(digest.to_string()).or_default();
-            *layer = (layer.0.max(completed).min(total), total);
-            let (completed, total) =
-                layers
-                    .values()
-                    .fold((0_u64, 0_u64), |(c, t), (layer_c, layer_t)| {
-                        (c.saturating_add(*layer_c), t.saturating_add(*layer_t))
-                    });
+        progress.take(&event);
+        let (completed, total) = progress.bytes();
+        if total > 0 {
             self.update(|view| {
                 view.completed_bytes = completed;
                 view.total_bytes = total;
             });
         }
-        Ok(Some(event["status"] == "success"))
+        Ok(())
     }
 
     fn unreachable(&self) -> String {
         format!("could not reach {}'s Ollama", self.endpoint.name)
+    }
+}
+
+/// What one stream of `/api/pull` has said.
+#[derive(Default)]
+struct Progress {
+    /// Ollama reports each layer separately: its bytes here, and all of them.
+    layers: BTreeMap<String, (u64, u64)>,
+    /// The weights are there and Ollama checks them.
+    checking: bool,
+    succeeded: bool,
+}
+
+impl Progress {
+    fn take(&mut self, event: &Value) {
+        let status = event["status"].as_str().unwrap_or_default();
+        self.checking = status.starts_with("verifying") || status.starts_with("writing");
+        self.succeeded = status == "success";
+        if let (Some(digest), Some(total)) = (event["digest"].as_str(), event["total"].as_u64()) {
+            let completed = event["completed"].as_u64().unwrap_or(0).min(total);
+            let layer = self.layers.entry(digest.to_string()).or_default();
+            *layer = (layer.0.max(completed).min(total), total);
+        }
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        self.layers.values().fold((0, 0), |(c, t), layer| {
+            (c.saturating_add(layer.0), t.saturating_add(layer.1))
+        })
+    }
+
+    /// Changes only when the download gets on.
+    fn mark(&self) -> (u64, usize, bool) {
+        (self.bytes().0, self.layers.len(), self.checking)
     }
 }
 

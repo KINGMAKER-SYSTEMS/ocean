@@ -23,6 +23,11 @@ struct Stub {
     /// Holds `/api/pull` open until set.
     release: Arc<AtomicBool>,
     omit_success: bool,
+    /// So many first downloads get no further than their first bytes, while the
+    /// progress lines go on.
+    stalling: Arc<AtomicUsize>,
+    /// What was asked of `/api/pull`, in order.
+    pulls: Arc<Mutex<Vec<String>>>,
 }
 
 async fn tags(State(stub): State<Stub>) -> Json<Value> {
@@ -60,6 +65,17 @@ async fn pull_route(State(stub): State<Stub>, Json(body): Json<Value>) -> Respon
             Json(json!({"error": "registry is offline"})),
         )
             .into_response();
+    }
+    stub.pulls.lock().unwrap().push(name.clone());
+    let stalling = |left: usize| left.checked_sub(1);
+    let order = Ordering::SeqCst;
+    if stub.stalling.fetch_update(order, order, stalling).is_ok() {
+        let line =
+            "{\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":1000,\"completed\":250}\n";
+        let ticks = tokio::time::interval(Duration::from_millis(5));
+        let lines = tokio_stream::wrappers::IntervalStream::new(ticks);
+        let lines = tokio_stream::StreamExt::map(lines, move |_| Ok::<_, std::io::Error>(line));
+        return Response::new(Body::from_stream(lines));
     }
     let Some(model) = stub.registry.lock().unwrap().get(&name).cloned() else {
         // Ollama streams the failure as a line after a 200.
@@ -231,59 +247,113 @@ async fn a_failed_pull_reports_ollamas_words_and_frees_the_endpoint() {
         .is_ok());
 }
 
-#[tokio::test]
-async fn a_second_pull_on_the_same_endpoint_is_refused_while_one_runs() {
+/// A server that has these models to give.
+async fn stub_with(names: &[&str]) -> (Stub, String) {
     let stub = Stub::default();
-    stub.registry.lock().unwrap().insert(
-        "qwen3:8b".into(),
-        StubModel {
-            show: json!({"capabilities": ["tools"]}),
-        },
-    );
+    let model = StubModel {
+        show: json!({"capabilities": ["tools"]}),
+    };
+    let models = names.iter().map(|name| ((*name).into(), model.clone()));
+    stub.registry.lock().unwrap().extend(models);
     let base = stub_ollama(stub.clone()).await;
+    (stub, base)
+}
+
+#[tokio::test]
+async fn downloads_to_one_server_run_one_after_the_other() {
+    let (stub, base) = stub_with(&["qwen3:8b", "glm:flash", "never"]).await;
     let jobs = PullJobs::new(KEEP_JOBS_FOR);
-    let first = jobs
-        .start(
-            endpoint("studio", &base, ProviderId::Mesh),
-            "qwen3:8b",
-            None,
-            discovery(),
-        )
-        .unwrap();
-    let refused = jobs
-        .start(
-            endpoint("studio", &base, ProviderId::Mesh),
-            "glm:flash",
-            None,
-            discovery(),
-        )
-        .unwrap_err();
-    assert_eq!(refused.status, StatusCode::CONFLICT);
-    assert!(refused.error.contains("qwen3:8b"), "{}", refused.error);
-    let alias = jobs
-        .start(
-            endpoint("alias", &base, ProviderId::Mesh),
-            "glm:flash",
-            None,
-            discovery(),
-        )
-        .unwrap_err();
-    assert_eq!(alias.status, StatusCode::CONFLICT);
-    let other = Stub::default();
-    let other_base = stub_ollama(other).await;
-    let independent = jobs
-        .start(
-            endpoint("local", &other_base, ProviderId::Ollama),
-            "http-error",
-            None,
-            discovery(),
-        )
-        .unwrap();
+    let start = |server: &str, base: &str, model| {
+        let endpoint = endpoint(server, base, ProviderId::Mesh);
+        jobs.start(endpoint, model, None, discovery()).unwrap()
+    };
+    let first = start("studio", &base, "qwen3:8b");
+    let second = start("studio", &base, "glm:flash");
+    // Another name for the same server has the same line.
+    let third = start("alias", &base, "never");
+    for waiting in [&second, &third] {
+        let view = jobs.view(waiting).unwrap();
+        assert_eq!(view.state, JobState::Pulling);
+        assert_eq!(view.waits_behind.as_deref(), Some("qwen3:8b"));
+    }
+    assert_eq!(jobs.view(&first).unwrap().waits_behind, None);
+
+    // Another server does not wait.
+    let other_base = stub_ollama(Stub::default()).await;
+    let independent = start("local", &other_base, "http-error");
     let failed = wait_done(&jobs, &independent).await;
     assert_eq!(failed.error.as_deref(), Some("registry is offline"));
-    assert_eq!(jobs.view(&first).unwrap().state, JobState::Pulling);
+
+    // One that was taken out of the line never starts.
+    let cancelled = jobs.cancel(&third).await.unwrap().0;
+    assert_eq!(cancelled.state, JobState::Failed);
+    assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
     stub.release.store(true, Ordering::SeqCst);
-    assert_eq!(wait_done(&jobs, &first).await.state, JobState::Done);
+    for id in [&first, &second] {
+        let done = wait_done(&jobs, id).await;
+        assert_eq!((done.state, done.waits_behind), (JobState::Done, None));
+    }
+    assert_eq!(*stub.pulls.lock().unwrap(), ["qwen3:8b", "glm:flash"]);
+}
+
+#[tokio::test]
+async fn the_line_of_a_server_has_an_end() {
+    let (_stub, base) = stub_with(&["qwen3:8b"]).await;
+    let jobs = PullJobs::new(KEEP_JOBS_FOR);
+    let start = || {
+        let endpoint = endpoint("studio", &base, ProviderId::Mesh);
+        jobs.start(endpoint, "qwen3:8b", None, discovery())
+    };
+    for _ in 0..=MAX_WAITING {
+        start().unwrap();
+    }
+    assert_eq!(start().unwrap_err().status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_cancelled_download_ends_and_lets_the_next_one_start() {
+    let (stub, base) = stub_with(&["qwen3:8b", "glm:flash"]).await;
+    let jobs = PullJobs::new(KEEP_JOBS_FOR);
+    let start = |model| {
+        let endpoint = endpoint("studio", &base, ProviderId::Mesh);
+        jobs.start(endpoint, model, None, discovery()).unwrap()
+    };
+    let (first, second) = (start("qwen3:8b"), start("glm:flash"));
+    let cancelled = jobs.cancel(&first).await.unwrap().0;
+    assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+    stub.release.store(true, Ordering::SeqCst);
+    assert_eq!(wait_done(&jobs, &second).await.state, JobState::Done);
+    assert!(!stub.models.lock().unwrap().contains_key("qwen3:8b"));
+    // A cancel that comes too late changes nothing.
+    assert_eq!(jobs.cancel(&second).await.unwrap().state, JobState::Done);
+    let unknown = jobs.cancel("unknown").await.unwrap_err();
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_stalled_download_is_asked_for_again() {
+    for (stalling, state) in [
+        (2, JobState::Done),
+        (MAX_STALLS as usize + 1, JobState::Failed),
+    ] {
+        let (stub, base) = stub_with(&["qwen3:8b"]).await;
+        stub.stalling.store(stalling, Ordering::SeqCst);
+        stub.release.store(true, Ordering::SeqCst);
+        let jobs = PullJobs {
+            stalled_after: Duration::from_millis(60),
+            ..PullJobs::new(KEEP_JOBS_FOR)
+        };
+        let endpoint = endpoint("studio", &base, ProviderId::Mesh);
+        let id = jobs.start(endpoint, "qwen3:8b", None, discovery()).unwrap();
+        let ended = wait_done(&jobs, &id).await;
+        assert_eq!(ended.state, state, "{ended:?}");
+        if state == JobState::Failed {
+            let error = ended.error.unwrap();
+            assert_eq!(error, "the download to studio stalled");
+        } else {
+            assert_eq!(stub.pulls.lock().unwrap().len(), stalling + 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -368,7 +438,7 @@ async fn pull_http_acknowledges_reports_status_and_refuses_invalid_or_unknown_jo
                 }
             }),
         )
-        .route("/v1/models/pull/{id}", get(pull_status));
+        .route("/v1/models/pull/{id}", get(pull_status).delete(pull_cancel));
     let request = |method, path: String, body: Body| {
         Request::builder()
             .method(method)
@@ -400,8 +470,15 @@ async fn pull_http_acknowledges_reports_status_and_refuses_invalid_or_unknown_jo
     assert_eq!(progress["state"], "pulling");
     assert_eq!(progress["endpoint"], "download-test");
     assert_eq!(progress["model"], model);
-    let (status, _) = send(Method::POST, path.clone(), Body::from(body.to_string())).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    // The same download once more waits for this one, and can be cancelled.
+    let (status, second) = send(Method::POST, path.clone(), Body::from(body.to_string())).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let second = format!("{path}/{}", second["job"].as_str().unwrap());
+    let (_, waiting) = send(Method::GET, second.clone(), Body::empty()).await;
+    assert_eq!(waiting["waits_behind"], model);
+    let (status, cancelled) = send(Method::DELETE, second, Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["error"], "cancelled");
 
     let invalid = json!({"endpoint": "download-test", "name": model, "context": "forty"});
     let response = Router::new()
