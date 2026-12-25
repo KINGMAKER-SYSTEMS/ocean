@@ -3700,6 +3700,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-spawn",
  "ocean-store",
  "ocean-surface-proxy",
  "regex",
@@ -4009,10 +4010,12 @@ dependencies = [
  "ocean-minimizer",
  "ocean-protocol",
  "ocean-search",
+ "ocean-spawn",
  "png",
  "proptest",
  "regex",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -4037,6 +4040,15 @@ dependencies = [
  "ocean-walker",
  "regex",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-spawn"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

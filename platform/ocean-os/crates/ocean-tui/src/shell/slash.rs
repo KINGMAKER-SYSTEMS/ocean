@@ -56,6 +56,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "session",
     },
     SlashCommand {
+        name: "/rewind",
+        desc: "take back what a turn changed in the project",
+        group: "session",
+    },
+    SlashCommand {
         name: "/web",
         desc: "open this chat in the web surface (browser)",
         group: "session",

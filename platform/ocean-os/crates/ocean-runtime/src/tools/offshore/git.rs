@@ -42,6 +42,9 @@ impl AgentTool for OffshoreWorkspaceTool {
     fn requires_permission(&self) -> bool {
         true
     }
+    fn writes_files(&self) -> bool {
+        false
+    }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let repo = args
             .get("repo")
@@ -110,6 +113,9 @@ impl AgentTool for OffshoreShipTool {
     }
     fn requires_permission(&self) -> bool {
         true
+    }
+    fn writes_files(&self) -> bool {
+        false
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let (job, repo) = job_repo_args(&args)?;
@@ -202,6 +208,9 @@ impl AgentTool for OffshoreCleanTool {
     }
     fn requires_permission(&self) -> bool {
         true
+    }
+    fn writes_files(&self) -> bool {
+        false
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let (job, repo) = job_repo_args(&args)?;

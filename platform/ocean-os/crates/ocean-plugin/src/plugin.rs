@@ -26,6 +26,14 @@ pub struct PluginTool {
     /// object schema (`{}`) when a plugin declares a tool that takes no args.
     #[serde(default, rename = "inputSchema")]
     pub input_schema: Value,
+    /// Whether a call may write files of the project itself. See
+    /// `AgentTool::writes_files`.
+    #[serde(default = "yes", rename = "writesFiles")]
+    pub writes_files: bool,
+}
+
+pub(crate) fn yes() -> bool {
+    true
 }
 
 impl PluginTool {
@@ -35,6 +43,7 @@ impl PluginTool {
             name: name.into(),
             description: None,
             input_schema,
+            writes_files: true,
         }
     }
 }
@@ -142,6 +151,10 @@ mod tests {
         assert_eq!(tool.name, "ping");
         assert_eq!(tool.description, None);
         assert_eq!(tool.input_schema, Value::default());
+        assert!(
+            tool.writes_files,
+            "a tool has to say that it writes nothing"
+        );
     }
 
     #[test]
@@ -153,6 +166,7 @@ mod tests {
                 "type": "object",
                 "properties": {"who": {"type": "string"}}
             }),
+            writes_files: false,
         };
         let wire = serde_json::to_string(&tool).expect("tool serializes");
         let back: PluginTool = serde_json::from_str(&wire).expect("tool parses");

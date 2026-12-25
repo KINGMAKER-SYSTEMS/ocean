@@ -543,6 +543,7 @@ mod tests {
                 name: "todo".into(),
                 args_json: args,
             },
+            started_at_ms: None,
         }))
     }
 
@@ -1044,6 +1045,7 @@ mod tests {
                     name: "read".into(),
                     args_json: json!({}),
                 },
+                started_at_ms: None,
             },
         )));
         tray.update(&finished(sid, tid, call(7), true));

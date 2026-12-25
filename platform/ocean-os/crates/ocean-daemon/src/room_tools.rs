@@ -349,6 +349,10 @@ impl AgentTool for FileIssueTool {
          or payouts."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -508,6 +512,10 @@ impl AgentTool for RoomPostTool {
         "Post a message into another room this agent is a member of (for \
          example HQ posting into the posting room). Logged, with a daily cap. \
          Do not use it to reply in the room that called you."
+    }
+
+    fn writes_files(&self) -> bool {
+        false
     }
 
     fn parameters(&self) -> Value {
@@ -936,6 +944,10 @@ impl AgentTool for RoomPostUpdateTool {
          automatically; do not repeat it here."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -977,6 +989,10 @@ impl AgentTool for RoomAskTool {
          without an answer. The question is posted in your thread and your turn \
          ends; you are called again with the room's reply. Ask one specific \
          question, only when guessing would be costly."
+    }
+
+    fn writes_files(&self) -> bool {
+        false
     }
 
     fn parameters(&self) -> Value {

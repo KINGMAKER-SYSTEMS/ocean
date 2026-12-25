@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::live_output::LiveCall;
+
 pub type TurnId = String;
 pub type CallId = String;
 
@@ -51,6 +53,9 @@ pub enum Block {
         output: String,
         status: ToolStatus,
         expanded: bool,
+        /// Only while the daemon says that the call is running.
+        #[serde(default)]
+        live: Option<LiveCall>,
     },
     /// A live UI component rendered by the agent.
     Component {

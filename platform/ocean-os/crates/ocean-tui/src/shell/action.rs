@@ -415,6 +415,8 @@ pub enum Action {
     /// `/memory` — open the retained-memory browser (fetched from the daemon's
     /// long-term store). Read/search view of what the agent has remembered.
     OpenMemory,
+    /// `/rewind` — take back what a turn changed in the project.
+    Rewind(super::app::rewind::RewindAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.

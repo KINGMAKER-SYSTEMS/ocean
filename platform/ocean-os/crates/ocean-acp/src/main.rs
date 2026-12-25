@@ -47,7 +47,7 @@ use ocean_agent_sdk::ThinkingLevel;
 use ocean_core::{permission_answer, permission_details, PermissionDetail};
 use serde_json::Value;
 
-use convert::{event_to_update, stop_reason_for, text_block, verbatim_block};
+use convert::{event_to_update, stop_reason_for, text_block, verbatim_block, RunningCalls};
 use daemon::{DaemonClient, DEFAULT_BASE_URL};
 
 #[derive(Parser, Debug)]
@@ -739,9 +739,9 @@ async fn run_turn(
     let model_id = sessions.model_id(acp_session_id);
 
     // Subscribe to the agent event stream BEFORE submitting so we can't miss
-    // early deltas (the daemon stream is global and live; there's no replay).
+    // early deltas (the daemon stream is live; there's no replay).
     let mut stream = client
-        .event_stream()
+        .event_stream(known_daemon_id.as_deref())
         .await
         .context("open daemon event stream")?;
 
@@ -815,6 +815,7 @@ async fn run_turn(
     let mut turn_id: Option<String> = None;
     let mut daemon_session_id: Option<String> = known_daemon_id.clone();
     let mut request_id_tx = Some(request_id_tx);
+    let mut running = RunningCalls::new();
 
     loop {
         // Race the SSE read against the submit task. A synchronously-rejected
@@ -905,19 +906,22 @@ async fn run_turn(
             );
         }
 
-        // Learn the turn id (== request id) the first time we see a turn-scoped
-        // event for our session, then hand it to the permission bridge and
-        // record the cancel target.
+        // Learn the turn id (== request id) from the first `TurnStarted` of our
+        // session, then hand it to the permission bridge and record the cancel
+        // target. What comes before it is of a turn that was already running: a new
+        // stream starts with its commands and what they printed.
         if turn_id.is_none() {
-            if let Some(seen_turn) = event_turn_id(&event) {
-                turn_id = Some(seen_turn.clone());
-                sessions.set_active_request(acp_session_id, seen_turn.clone());
-                if let Some(tx) = request_id_tx.take() {
-                    // Bridge dropped early (e.g. control stream gone) → ignore.
-                    let _ = tx.send(seen_turn.clone());
-                }
-                tracing::info!(%acp_session_id, turn_id = %seen_turn, "turn id learned from stream");
+            let ocean_agent_sdk::AgentTurnEvent::TurnStarted { turn_id: seen, .. } = &event else {
+                continue;
+            };
+            let seen_turn = seen.0.to_string();
+            turn_id = Some(seen_turn.clone());
+            sessions.set_active_request(acp_session_id, seen_turn.clone());
+            if let Some(tx) = request_id_tx.take() {
+                // Bridge dropped early (e.g. control stream gone) → ignore.
+                let _ = tx.send(seen_turn.clone());
             }
+            tracing::info!(%acp_session_id, turn_id = %seen_turn, "turn id learned from stream");
         }
 
         // Is this the terminal event for our turn?
@@ -936,7 +940,7 @@ async fn run_turn(
             continue;
         }
 
-        if let Some(update) = event_to_update(&event) {
+        if let Some(update) = event_to_update(&event, &mut running) {
             conn.send_notification(SessionNotification::new(acp_session.clone(), update))
                 .map_err(|e| anyhow::anyhow!("send session/update: {e}"))?;
         }
@@ -1915,11 +1919,13 @@ mod tests {
                     name: "fs_write".into(),
                     args_json: serde_json::json!({}),
                 },
+                started_at_ms: None,
             },
             AgentTurnEvent::ToolCallChunk {
                 session_id: sid(),
                 turn_id: tid,
                 call_id: ToolCallId(uuid::Uuid::new_v4()),
+                offset: Some(0),
                 chunk: "x".into(),
             },
             AgentTurnEvent::ToolCallFinished {

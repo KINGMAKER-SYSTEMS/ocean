@@ -53,6 +53,11 @@ transcripts by session id.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
+- `src/undo.rs` decides which turns the runtime records for undo: all but factory
+  turns, under the session id and the request id. The recorder is also the edit
+  tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run
+  in the session. `session/undone.rs` then names the changed files once in the next
+  user message, after the goal block; the transcript view hides that. Verify with `cargo test --locked -p ocean-agent --lib undo`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
