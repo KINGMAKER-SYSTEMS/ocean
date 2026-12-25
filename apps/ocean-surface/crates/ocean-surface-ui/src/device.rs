@@ -114,6 +114,12 @@ impl Device {
         })
     }
 
+    /// Whether this page itself shows a notification when a turn ends. A browser has
+    /// one permission for them all, and on a connected device it is for `alerts.rs`.
+    pub(crate) fn tells_of_ended_turns(self) -> bool {
+        self.now().is_none()
+    }
+
     pub fn is_lost(self) -> bool {
         self.lost.with(Option::is_some)
     }
@@ -550,6 +556,13 @@ mod tests {
         }
         // The door sends no key for maps.
         assert!(!device(true).offers(Feature::Maps));
+    }
+
+    #[test]
+    fn a_turn_that_ends_asks_for_no_permission_on_a_device() {
+        assert!(Device::new().tells_of_ended_turns());
+        assert!(!device(true).tells_of_ended_turns());
+        assert!(!device(false).tells_of_ended_turns());
     }
 
     #[test]

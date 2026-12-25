@@ -32,6 +32,13 @@ pub(crate) fn keep_draft(place: &str, text: &str) {
     keep(&format!("{DRAFT}{place}"), text);
 }
 
+/// `text` was sent from `place`. What the person has typed there since stays.
+pub(crate) fn drop_sent_draft(place: &str, text: &str) {
+    if draft(place) == text {
+        keep_draft(place, "");
+    }
+}
+
 /// The room that this tab showed.
 pub(crate) fn room() -> Option<String> {
     kept(ROOM)
@@ -80,7 +87,8 @@ fn follow_to(before: Option<&str>, place: Option<&str>, typed: &str) -> String {
         keep_draft(place, typed);
         return typed.into();
     }
-    if let Some(before) = before.filter(|_| !typed.is_empty()) {
+    if let Some(before) = before {
+        // The text goes along, or the app has emptied the input, as `/new` does.
         keep_draft(before, "");
     }
     let kept = draft(place);
@@ -126,6 +134,25 @@ mod tests {
         // Typed before the chat was back.
         assert_eq!(follow_to(None, Some("a"), "now"), "for a new chat\nnow");
         assert_eq!(draft("a"), "for a new chat\nnow");
+    }
+
+    #[test]
+    fn a_command_that_opens_another_chat_does_not_come_back() {
+        follow_to(None, Some("a"), "");
+        follow_to(Some("a"), Some("a"), "/new");
+        // The input is emptied and the new chat opens at the same time.
+        assert_eq!(follow_to(Some("a"), Some(""), ""), "");
+        assert_eq!(follow_to(Some(""), Some("a"), ""), "");
+    }
+
+    #[test]
+    fn a_sent_text_goes_and_a_newer_one_stays() {
+        keep_draft("thread", "yes");
+        drop_sent_draft("thread", "yes");
+        assert_eq!(draft("thread"), "");
+        keep_draft("thread", "yes, and");
+        drop_sent_draft("thread", "yes");
+        assert_eq!(draft("thread"), "yes, and");
     }
 
     #[test]

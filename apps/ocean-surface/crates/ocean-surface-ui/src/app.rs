@@ -2311,7 +2311,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             // Native OS notification when a turn finishes off-focus, so the
             // user is pulled back to the answer (OS-presence slice). Same
             // falling edge the TTS speak guards; independent of `muted`.
-            if !window_focused() {
+            if device.tells_of_ended_turns() && !window_focused() {
                 let title = "Ocean".to_string();
                 wasm_bindgen_futures::spawn_local(async move {
                     crate::host::notify(&title, "Turn complete").await;

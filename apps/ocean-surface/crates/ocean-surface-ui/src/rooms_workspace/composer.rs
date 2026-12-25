@@ -9,7 +9,7 @@ use super::attachments::{upload_control_enabled, RoomAttachmentsState};
 use super::mentions::MentionState;
 use crate::daemon::kept;
 use crate::device::{Feature, ReadOnlyNote};
-use crate::rooms::{OutboxItemState, Rooms};
+use crate::rooms::{OutboxItemState, RoomMessage, Rooms};
 
 /// Whether the composer should clear after the normalized wire body is
 /// confirmed. The current draft must still be the exact original draft so
@@ -55,6 +55,25 @@ pub(super) struct PendingRoomSend {
 }
 
 pub(super) type PendingRoomSends = HashMap<RoomDraftIdentity, PendingRoomSend>;
+
+/// The replies of the open room that are under way, by the root of their thread. A
+/// reply stays here when its thread closes.
+pub(super) type PendingReplies = HashMap<u64, PendingRoomSend>;
+
+/// Whether a reply to `root_seq` is in the transcript now.
+pub(super) fn reply_is_confirmed(
+    root_seq: u64,
+    reply: &PendingRoomSend,
+    transcript: &[RoomMessage],
+    me: &str,
+) -> bool {
+    transcript.iter().any(|m| {
+        m.seq > reply.sent_at_seq
+            && m.body == reply.wire
+            && m.author_id == me
+            && m.thread_parent_seq == Some(root_seq)
+    })
+}
 
 pub(super) fn retire_pending_room_send(
     pending: &mut PendingRoomSends,
@@ -285,6 +304,7 @@ pub(super) fn ChannelComposer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rooms_workspace::test_support::test_msg;
 
     #[test]
     fn a_draft_comes_back_after_a_reload_in_its_room_only() {
@@ -304,6 +324,26 @@ mod tests {
         assert_eq!(open("video"), "");
         room("music").unwrap().keep_draft("");
         assert_eq!(open("music"), "");
+    }
+
+    #[test]
+    fn a_reply_is_confirmed_by_its_own_row_only() {
+        let reply = PendingRoomSend {
+            original_draft: "yes ".into(),
+            wire: "yes".into(),
+            sent_at_seq: 5,
+        };
+        for (row, confirms) in [
+            (test_msg(6, "yes", Some(1)), true),
+            (test_msg(5, "yes", Some(1)), false),
+            (test_msg(6, "no", Some(1)), false),
+            (test_msg(6, "yes", Some(2)), false),
+            (test_msg(6, "yes", None), false),
+        ] {
+            assert_eq!(reply_is_confirmed(1, &reply, &[row], "user"), confirms);
+        }
+        let row = test_msg(6, "yes", Some(1));
+        assert!(!reply_is_confirmed(1, &reply, &[row], "another"));
     }
 
     #[test]

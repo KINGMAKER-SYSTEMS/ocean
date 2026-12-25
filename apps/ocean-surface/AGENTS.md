@@ -516,6 +516,8 @@ outlines without a browser or canvas.
 - `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
   reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
   too, before the one in `localStorage`, which another tab can change.
+  What was sent or emptied must not come back: a reply is taken out when it arrives,
+  also if its thread is closed by then.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when
   the time is over. A forgotten request goes out once the network is back, after the
   person was told that it did not.
@@ -1955,6 +1957,8 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
   `public/sw.js` shows them. Ask the browser for its permission only in the handler of a
   tap. Every push must show an alert, also if Ocean cannot be asked, because Apple ends
   the permission of an app that stays silent. An alert never says what a call would do.
+  "Turn complete" (`host::notify`) shares that permission and asks for it without a tap,
+  so it stays off on a device (`Device::tells_of_ended_turns`).
   A device that leaves or was removed ends its subscription (`alerts::unsubscribe`), so
   that joining again does not turn alerts on by itself.
 - A device loads the 30 newest chats, with one request, and 30 more on "More". An open

@@ -26,7 +26,8 @@ const HAD: &str = "ocean.app.had";
 
 /// While one of these is on the page, a person is busy with something that a reload
 /// would end: an open question or setting, an upload, a chosen file, voice or a call.
-const BUSY: &str = "dialog[open], [role='dialog']:not([hidden] *), [aria-busy='true'], \
+const BUSY: &str = "dialog[open], [role='dialog']:not([hidden] *), \
+                    [role='alertdialog']:not([hidden] *), [aria-busy='true'], \
                     .ocean-composer__attachment, .voice-plan, .voice-orb.is-recording, \
                     .voice-orb.is-transcribing, .voice-orb.is-live, .ocean-call, .ocean-livekit";
 
@@ -249,7 +250,7 @@ pub fn UpdateNotice(daemon: Daemon) -> impl IntoView {
                     {move || if waits.get() {
                         "Ocean has a new version. You can reload once your messages are sent."
                     } else {
-                        "Ocean has a new version. A reload keeps your text, but not added files."
+                        "Ocean has a new version. A reload keeps your message, but not forms or added files."
                     }}
                 </span>
                 <button
@@ -413,6 +414,15 @@ mod tests {
             .request_list
             .set(request(RequestSnapshotState::Completed));
         assert!(!daemon.is_in_use());
+    }
+
+    #[test]
+    fn a_question_on_top_of_the_page_keeps_it() {
+        let question = include_str!("../room_close.rs");
+        assert!(question.contains(r#"role="alertdialog""#));
+        for role in ["dialog", "alertdialog"] {
+            assert!(BUSY.contains(&format!("[role='{role}']")), "{role}");
+        }
     }
 
     #[test]

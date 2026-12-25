@@ -60,7 +60,7 @@ pub(super) fn ThreadPanel(
     thread: Memo<Vec<RoomMessage>>,
     member_ids: Memo<HashSet<String>>,
     thread_composer: RwSignal<String>,
-    thread_send_in_flight: RwSignal<bool>,
+    thread_send_in_flight: Memo<bool>,
     mention: MentionState,
     on_send: Callback<()>,
 ) -> impl IntoView {
