@@ -619,7 +619,7 @@ def deadline(seconds):
 
 
 @contextlib.contextmanager
-def daemon_connection(port, member, timeout=2):
+def daemon_connection(port, member, timeout=10):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         identity = request(connection, "GET", "/v1/identity")

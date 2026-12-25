@@ -5,7 +5,8 @@
   "model": "glm/glm-5.4",
   "env": {"OCEAN_YOLO": "1"},
   "steps": [
-    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "mkdir -p ~/.local/bin; cat > ~/.local/bin/agy <<'END'\n#!/bin/sh\ncase \"$*\" in\n*input-format*) head -c 150000 > ~/read.json; echo '{\"event\": \"result\", \"result\": {\"status\": \"SUCCESS\", \"response\": \"Done.\"}}' ;;\n*) echo Signed in as somebody ;;\nesac\nEND\nchmod +x ~/.local/bin/agy; seq 1000000 1020000 > numbers.txt"}}]}},
+    {"reply": {"calls": [{"name": "write", "arguments": {"path": "agy", "content": "#!/usr/bin/env python3\nimport json, pathlib, sys\nif '--input-format' not in sys.argv:\n    print('Signed in as somebody')\nelse:\n    prompt = json.loads(sys.stdin.readline())['message']['content']\n    (pathlib.Path.home() / 'read.txt').write_text(prompt[:150000])\n    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'Done.'}}))\n"}}]}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "mkdir -p ~/.local/bin && mv agy ~/.local/bin/ && chmod +x ~/.local/bin/agy && seq 1000000 1020000 > numbers.txt"}}]}},
     {"reply": {"calls": [
       {"name": "read", "arguments": {"path": "numbers.txt", "offset": 1}},
       {"name": "read", "arguments": {"path": "numbers.txt", "offset": 2001}},
@@ -22,5 +23,5 @@
     {"turn": {"model_id": "antigravity/auto", "prompt": "Find the codeword PELICAN-7."}},
     {"event": {"type": "turn_finished", "status": "completed"}}
   ],
-  "test": ["grep", "-q", "PELICAN-7", "../home/read.json"]
+  "test": ["grep", "-q", "PELICAN-7", "../home/read.txt"]
 }

@@ -1,18 +1,19 @@
 {
   "fix": "#1539",
-  "fault": "A limit that a provider gives without an end was forgotten, so every turn tried that provider again before it went on to the next.",
+  "fault": "A limit that Claude gives without an end was forgotten, so every turn tried the refused login again before it went on.",
   "prompt": "Do the task.",
-  "model": "google/gemini-9",
-  "logins": ["google", "anthropic", "glm"],
-  "env": {"OCEAN_PROVIDER_FALLBACK": "anthropic/claude-opus-5,glm/glm-5.4", "OCEAN_RETRY_MAX_ATTEMPTS": "1"},
+  "model": "anthropic/claude-opus-5",
+  "logins": ["anthropic", "anthropic#2"],
+  "env": {"OCEAN_RETRY_MAX_ATTEMPTS": "1"},
   "steps": [
-    {"expect": {"provider": "google"}, "reply": {"status": 429, "body": {"error": {"status": "RESOURCE_EXHAUSTED", "message": "limit"}}}},
-    {"expect": {"provider": "anthropic"}, "reply": {"status": 429, "body": {"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}}}},
-    {"expect": {"provider": "glm"}, "reply": "Done."},
+    {"expect": {"login": "anthropic"}, "reply": {"status": 429, "body": {"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}}}},
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."},
     {"event": {"type": "turn_finished", "status": "completed"}},
     {"turn": {"prompt": "Another task."}},
-    {"expect": {"provider": "google"}, "reply": {"status": 429, "body": {"error": {"status": "RESOURCE_EXHAUSTED", "message": "limit"}}}},
-    {"expect": {"provider": "glm"}, "reply": "Done."}
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"prompt": "A third task."}},
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."}
   ],
   "test": ["true"]
 }

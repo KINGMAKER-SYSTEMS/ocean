@@ -9,9 +9,13 @@
       {"name": "bash", "arguments": {"command": "echo FIRST; seq 10000 14000"}},
       {"name": "bash", "arguments": {"command": "echo SECOND; seq 20000 24000"}},
       {"name": "bash", "arguments": {"command": "echo THIRD; seq 30000 34000"}},
-      {"name": "bash", "arguments": {"command": "echo FOURTH; seq 40000 44000"}}
+      {"name": "bash", "arguments": {"command": "echo FOURTH; seq 40000 44000"}},
+      {"name": "bash", "arguments": {"command": "echo FIFTH; seq 50000 54000"}},
+      {"name": "bash", "arguments": {"command": "echo SIXTH; seq 60000 64000"}},
+      {"name": "bash", "arguments": {"command": "echo SEVENTH; seq 70000 74000"}},
+      {"name": "bash", "arguments": {"command": "echo EIGHTH; seq 80000 84000"}}
     ]}},
-    {"expect": {"bytes": {"max": 90000}, "text": {"has": ["PELICAN-7", "FIRST", "SECOND", "THIRD", "FOURTH", "44000"]}}, "reply": "Done."}
+    {"expect": {"bytes": {"max": 90000}, "text": {"has": ["PELICAN-7", "FIRST", "SECOND", "THIRD", "FOURTH", "FIFTH", "SIXTH", "SEVENTH", "EIGHTH", "84000"]}}, "reply": "Done."}
   ],
   "test": ["true"]
 }
