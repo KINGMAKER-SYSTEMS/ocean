@@ -5296,10 +5296,12 @@ impl Daemon {
     /// snapshot is still the current one.
     fn spawn_session_projection(&self, id: String, generation: u64) {
         let daemon = self.clone();
-        spawn_local(async move {
-            let result = daemon.recover_session_projection(&id, generation).await;
-            daemon.finish_session_projection(&id, generation, result);
-        });
+        spawn_local(async move { daemon.load_session_projection(&id, generation).await });
+    }
+
+    async fn load_session_projection(&self, id: &str, generation: u64) {
+        let result = self.recover_session_projection(id, generation).await;
+        self.finish_session_projection(id, generation, result);
     }
 
     fn finish_session_projection(&self, id: &str, generation: u64, result: Result<(), String>) {
