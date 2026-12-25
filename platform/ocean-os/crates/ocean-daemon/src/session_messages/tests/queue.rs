@@ -968,7 +968,7 @@ async fn the_hooks_hear_once_how_a_chat_ended_that_waited() {
     let mut fixture = Fixture::new().await;
     let file = fixture.dir.path().join("told");
     let settings = format!(
-        "[[hooks.TurnEnd]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
+        "[[hooks.TurnEnd]]\ncommand = '/bin/sh'\nargs = ['-c', 'printf \"%s\\n\" \"$(cat)\" >> {}']\n",
         file.display()
     );
     let toml = fixture.state.runtime.config_dir().join("ocean.toml");
@@ -990,9 +990,10 @@ async fn the_hooks_hear_once_how_a_chat_ended_that_waited() {
 
     let told = async || {
         let told = std::fs::read_to_string(&file).unwrap_or_default();
-        let told = told.lines().map(|line| {
-            let told: Value = serde_json::from_str(line).unwrap();
-            (told["session_id"].clone(), told["outcome"].clone())
+        // A line still being written does not parse yet; the next poll reads it whole.
+        let told = told.lines().filter_map(|line| {
+            let told: Value = serde_json::from_str(line).ok()?;
+            Some((told["session_id"].clone(), told["outcome"].clone()))
         });
         let mut told: Vec<_> = told.collect();
         let order = [goes_on, given_up, late].map(|session| json!(session));
