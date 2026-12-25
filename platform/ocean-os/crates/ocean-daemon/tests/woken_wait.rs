@@ -478,7 +478,10 @@ async fn a_cancel_ends_the_wait_and_leaves_the_helpers_alone() {
     assert_eq!(first["state"], "cancelled");
     assert_eq!(fixture.cancel(&message).await, first);
     let answer = fixture.daemon().get("/v1/running").await.unwrap();
-    assert_eq!(answer["helpers"].as_array().unwrap().len(), 1, "{answer}");
+    let helper = answer["helpers"][0]["id"].as_str().unwrap();
+    let path = format!("/v1/messages/{helper}");
+    let helper = fixture.daemon().get(&path).await.unwrap();
+    assert_eq!(helper["cancel_ms"], Value::Null, "nobody has stopped it");
     let stop = json!({ "session_id": chat });
     fixture.post("/v1/messages/cancel", stop).await;
     assert_eq!(fixture.message(&message, "cancelled").await, "cancelled");
