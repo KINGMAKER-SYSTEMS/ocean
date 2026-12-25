@@ -2,7 +2,6 @@ import importlib.util
 import json
 import tempfile
 import threading
-import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,12 +15,13 @@ SPEC.loader.exec_module(crew)
 
 
 class FakeOcean:
-    def __init__(self, fail_first_for=None):
+    def __init__(self, fail_first_for=None, hold=0):
+        """`hold`: how many seconds a request waits for a second one beside it."""
         self.fail_first_for = fail_first_for
         self.attempts = {}
         self.prompts = {}
         self.active = 0
-        self.max_active = 0
+        self.overlapped = threading.Event()
         self.lock = threading.Lock()
         owner = self
 
@@ -39,8 +39,11 @@ class FakeOcean:
                     attempt = owner.attempts[task_id]
                     owner.prompts[task_id] = prompt
                     owner.active += 1
-                    owner.max_active = max(owner.max_active, owner.active)
-                time.sleep(0.05)
+                    if owner.active > 1:
+                        owner.overlapped.set()
+                owner.overlapped.wait(timeout=hold)
+                with owner.lock:
+                    owner.active -= 1
                 should_fail = owner.fail_first_for == task_id and attempt == 1
                 body = {
                     "ok": not should_fail,
@@ -58,8 +61,6 @@ class FakeOcean:
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
                 self.wfile.write(encoded)
-                with owner.lock:
-                    owner.active -= 1
 
             def log_message(self, *_args):
                 pass
@@ -115,14 +116,14 @@ class CrewDemoTests(unittest.TestCase):
         return path
 
     def test_parallel_workers_feed_dependent_lead_and_persist(self):
-        with tempfile.TemporaryDirectory() as root, FakeOcean() as ocean:
+        with tempfile.TemporaryDirectory() as root, FakeOcean(hold=4) as ocean:
             workflow = self.write_workflow(root)
             state_path = Path(root) / "state.json"
             state = crew.run_workflow(
                 workflow, state_path, ocean.url, root, max_workers=2, timeout=5
             )
             self.assertEqual(state["status"], "succeeded")
-            self.assertGreaterEqual(ocean.max_active, 2)
+            self.assertTrue(ocean.overlapped.is_set())
             self.assertIn("## alpha\nresult from alpha", ocean.prompts["lead"])
             self.assertIn("## beta\nresult from beta", ocean.prompts["lead"])
             durable = json.loads(state_path.read_text())
