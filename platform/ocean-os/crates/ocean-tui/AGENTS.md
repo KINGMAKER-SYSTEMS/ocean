@@ -658,11 +658,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   outcome-unknown only while the TUI lacks acknowledgement. An authoritative
   failed `TurnFinished` is definitive, must never claim an unknown outcome, and
   must state that any completed tool checkpoints remain saved.
-- Turn submission uses a dedicated HTTP client with a 30-minute deadman timeout
-  and opens a fresh connection for each non-idempotent POST; do not reuse idle
+- Each submission has a `message_id` of its own, and `ocean_cli::once::send` sends the
+  same request again until the daemon answers. When an answer comes so late that the
+  turn has ended, `TurnEndedUnheard` reads the session again, because no stream may
+  tell. A daemon below level 3 of `session_messages` gets the request without the id
+  and only once. For it, turn submission uses a dedicated HTTP client with a
+  30-minute deadman timeout
+  and opens a fresh connection for each POST; do not reuse idle
   keep-alive sockets whose server-side close can race the next acknowledgement.
-  Provider rounds own their runtime timeout. Retry/restore only definitely-unsent
-  connect failures or pre-execution 4xx rejection. HTTP 408 is a known executed
+  Provider rounds own their runtime timeout. Restore the prompt only after
+  definitely-unsent tries or a rejection. HTTP 408 is a known executed
   runtime failure in Ocean and must decode its normal response. On
   `TurnOutcomeUnknown`, never restore or replay the prompt because tools may
   have run; keep input latched and reconcile through the generation-scoped

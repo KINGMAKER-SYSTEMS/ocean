@@ -227,11 +227,10 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-For a **real, compiling** end-to-end integration — including the SSE reader and
-the permission bridge — read `crates/ocean-cli/src/commands/prompt.rs`. (Note: the CLI
-currently drives the *legacy* `/v1/prompt` + `/v1/events` rail using `ocean-core`
-types; the `/v1/agent/*` rail described here is the product-level equivalent the
-TUI, ACP bridge, and ocean-surface use.)
+For a **real, compiling** program that waits for a turn instead of streaming it,
+read `crates/ocean-cli/src/commands/prompt.rs` and `crates/ocean-cli/src/once.rs`. It
+sends the turn with a `message_id`, so that a lost answer never runs it twice, and
+gets its permission questions and its result from `GET /v1/messages/{id}`.
 
 ---
 

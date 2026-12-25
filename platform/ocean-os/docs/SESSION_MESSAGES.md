@@ -5,10 +5,11 @@ A `planned` part does not exist yet. The change that builds it changes its mark.
 
 A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
-table, `session_messages`, and delivers it. So far this works for programs: a
-turn that is sent with a `message_id` is such a message. Ocean can also queue work
-for a session, and stop a message with everything beneath it. Sessions cannot send
-each other messages yet, so nothing uses the queue so far.
+table, `session_messages`, and delivers it. So far this works for programs,
+the terminal and the web app: a turn that is sent with a `message_id` is such a message.
+Ocean can also queue work for a session, and stop a message with everything
+beneath it. Sessions cannot send each other messages yet, so nothing uses the
+queue so far.
 
 ## The decision
 
@@ -144,7 +145,7 @@ room.
 | The same request with the same id gets the first answer and starts nothing. Another request with that id is refused. This holds for as long as Ocean keeps the message | `built` |
 | A refused turn leaves no message, so its id can be used again | `built` |
 | A task gets one result. It is saved while the turn still holds the session | `built` |
-| A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that | `built` |
+| A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that or a person wrote it | `built` |
 | Only a saved request to cancel counts as somebody's wish | `built` |
 | The messages queued for a session start one after the other, oldest first, also after a restart | `built` |
 | A message that ends cancelled, interrupted or out of time takes everything beneath it along. That is saved at once for all of them | `built` |
@@ -195,7 +196,7 @@ Still open: 1
 
 | Rule | Status |
 | --- | --- |
-| A turn that Ocean resumes or starts from the queue has nobody to ask, so whatever needs an approval is denied at once | `built` |
+| A turn that Ocean resumes for a program or starts from the queue has nobody to ask, so whatever needs an approval is denied at once. What a person wrote asks that person | `built` |
 | The same holds for a wake | `planned` |
 | A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device while a turn of the message runs cancels it with everything beneath it. After that Ocean neither resumes the message nor starts it from the queue, where it ends as `failed` with `device_not_connected` | `built` |
 | Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
@@ -238,8 +239,8 @@ guesses. The time that a task waits for an answer does not count against it.
 | Ocean stops before the message is saved | Nothing ran. The sender sends the same request again | `built` |
 | The answer to the sender is lost | The same request, or `GET /v1/messages/{id}`, gives the first answer | `built` |
 | The table cannot be written | The turn is refused with 503. It never runs unsaved | `built` |
-| Ocean stops after saving the message, before the session file has the turn | The turn ends as `interrupted`. With `on_restart: "resume"` it starts instead, if it was to create its session and the message is less than a day old. In any other case nothing tells whether it ran, and the reason is `unknown_outcome` | `built` |
-| Ocean stops during the turn, in a crash or a planned restart | The turn ends as `interrupted`. With `on_restart: "resume"` it is resumed instead, but only once | `built` |
+| Ocean stops after saving the message, before the session file has the turn | The turn ends as `interrupted`. One that a restart resumes starts instead, if it was to create its session and the message is less than a day old. In any other case nothing tells whether it ran, and the reason is `unknown_outcome` | `built` |
+| Ocean stops during the turn, in a crash or a planned restart | The turn ends as `interrupted`. With `on_restart: "resume"`, or when a person wrote it and the request says nothing about restarts, it is resumed instead, but only once | `built` |
 | Ocean stops after the turn, before its message says so | The next start takes the end from the session file | `built` |
 | The end of a turn cannot be saved | It stays in memory and is tried again. `/health` counts it in `message_writes_pending` | `built` |
 | The daemon is too old for a field | It ignores the field and does not echo it. `session_messages` in `/health` says what it knows | `built` |
@@ -278,9 +279,9 @@ moves or deletes what it names.
 
 | Route | What it does today | What becomes of it |
 | --- | --- | --- |
-| `POST /v1/prompt` | Runs a turn and answers when it has ended. The same request again runs it again | Deleted once its callers below send turns with an id |
-| `POST /v1/requests` | The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
-| `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none |
+| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Of the programs here only the crew demo calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
+| `POST /v1/requests` | Deprecated. The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
+| `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none, but the web app and the terminal send one, so that they can repeat a message whose answer got lost |
 | `POST /v1/rooms/persistent/{key}/messages` | A mention, or an answer to a room agent, starts the agent from memory. A restart can lose it, and the post waits while the agent is busy | The task is saved together with the room message, and the post returns at once |
 | `POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke` | Starts a room agent for a message that a person has posted | No step covers it yet |
 
@@ -294,11 +295,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| [`ocean prompt`](../crates/ocean-cli/src/commands/prompt.rs) | Uses `POST /v1/prompt` | Sends a turn with an id and waits with a held request |
-| Courier hub ([`router.py`](../../../packages/ocean-agents/couriers/hub/router.py)) | Uses `POST /v1/prompt`, and after a timeout again, so one command can run twice | Sends one id with every try |
-| [`oceanmesh`](../../../tools/oceanmesh/README.md) | Uses `POST /v1/prompt` | Sends an id made from the mesh message. Later retired |
-| [Terminal](../crates/ocean-tui/src/shell/client.rs) | Sends no id, so after a lost answer it cannot tell whether the turn runs | Sends an id and asks again |
-| Surface and its check scripts, ACP, `ocean-heartbeat`, iMessage, Grok Bot, `ocean_eval.py` | Send no id | Can send one, in no fixed order |
+| Voice plans in Surface and its check scripts, ACP, `ocean-heartbeat`, iMessage, Grok Bot, `ocean_eval.py` | Send no id | Can send one, in no fixed order |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |
 | `offshore_dispatch`, `offshore_sessions`, `offshore_events` and `offshore_cancel` ([`remote.rs`](../crates/ocean-runtime/src/tools/offshore/remote.rs)) | Start, watch and stop sessions of a daemon on another machine | Retired later. The tools that move files stay |
@@ -322,6 +319,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Table, states, clean-up | [`ocean-store/src/session_messages.rs`](../crates/ocean-store/src/session_messages.rs) | `cargo test --locked -p ocean-store --lib session_messages` |
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
+| Sending once and waiting, for Ocean's own clients | [`ocean-cli/src/once.rs`](../crates/ocean-cli/src/once.rs) | `cargo test --locked -p ocean-cli --test lost_answers` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |
 
 The daemon's test `the_document_says_what_is_built` compares this document with

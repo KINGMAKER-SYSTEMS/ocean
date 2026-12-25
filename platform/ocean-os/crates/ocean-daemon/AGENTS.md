@@ -364,6 +364,8 @@ target.
   disarm after checked result recording (including an ignored superseded result).
   Cancellation retains its terminal precedence; no agent-bus events are invented.
   Existing Room/agent completion adapters retain their separate contracts.
+  Both routes are deprecated, and `legacy_prompt_calls_total` in `/health` counts
+  their calls. They go once it stays at zero, so add no caller.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `session_messages.rs` lets that caller send the turn again. With a
@@ -385,12 +387,13 @@ target.
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
   a turn that was certainly cut off or never started. The saved request is the
-  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  right to do so: only a turn that `goes_on` has one (sent with `on_restart:
+  "resume"`, or without `on_restart` by a client where a person writes), and resuming
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
-  nothing. The resumed turn has no caller, so its permission policy is
-  `unattended` and denies what would raise a prompt, whatever was always allowed. A
-  cancel saves `cancel_ms`
+  nothing. A turn resumed for a program has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt, whatever was always allowed.
+  What a person wrote can still ask. A cancel saves `cancel_ms`
   before it signals the turn. A turn that ends cancelled without it while the
   daemon shuts down leaves its row `running` for the next start.
   The final state is saved in one update with the turn's result, which

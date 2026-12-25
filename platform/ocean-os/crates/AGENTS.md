@@ -175,7 +175,14 @@ The workspace currently contains 34 Rust packages.
 
 - Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
 
-- `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
+- `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including those of `ocean prompt`, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
+- `ocean-cli/src/once.rs` sends a turn so that it runs once, and waits for its end
+  across a restart of the daemon. `ocean prompt` and the terminal use it, and another
+  Rust program that starts turns should as well. When its pauses or its idea of a
+  final answer change, change them in the web app, the courier hub and `oceanmesh`
+  too; `../docs/OCEAN_ECOSYSTEM_CONTRACT.md` has the rules. Verify with
+  `cargo test --locked -p ocean-cli --test lost_answers` and, against a real daemon,
+  `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `ocean prompt` asks at the terminal about a call that needs a person, with
   every detail, whatever `--permission-mode allow` or `--yolo` say. Without a
   terminal it denies the call at once. A call that the daemon settles by itself

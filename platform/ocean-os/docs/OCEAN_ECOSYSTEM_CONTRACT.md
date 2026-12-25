@@ -114,7 +114,7 @@ POST /v1/agent/turns
                                           #   person had typed it, unless a person did
     "on_restart": "resume",               # optional, only with a message_id; what a daemon
                                           #   restart does with the turn: "stop" it (the
-                                          #   default) or "resume" it once
+                                          #   default for programs) or "resume" it once
     "model_id": "claude-opus-4-7" }       # optional; per-turn / per-session model override
                                           #   (OCEAN-36). Drives this turn only, leaving the
                                           #   runtime's global model selection untouched, so
@@ -172,24 +172,43 @@ again, also after a daemon restart:
   does not know whether the turn has run. Send the same request with the same id
   again, never under a new one. `status` and `session_id` say nothing here.
 
+This is how Ocean's own clients try again: the web app, the terminal,
+`ocean prompt`, the courier hub and `oceanmesh`. Use the same rules.
+
+- Read `GET /health` before every try. Another Ocean may answer by now, and one that
+  does not know the ids would run a repeat as new work.
+- Wait 15 seconds for an answer, and longer for a request with pictures. Without one,
+  try again after 1, 2, 4 and 8 seconds.
+- Any answer of Ocean but `message_lookup_failed` is final, and so is every other
+  `4xx`. Anything else counts as no answer.
+- After the last try the web app waits until the connection or the person comes back.
+  The others say that nobody can tell whether the turn runs.
+- Once a program has its answer, a lost request for the result costs nothing. It asks
+  again every 8 seconds at most: `ocean prompt` until Ocean has been away for five
+  minutes, the courier hub and `oceanmesh` as long as the turn may take.
+
 ### When the daemon restarts during a turn
 
 A daemon that starts looks at every turn with a `message_id` that the one before
 it left unfinished, before it accepts requests. A turn that had ended keeps its
 outcome. A turn that was cut off, by a crash or by a shutdown that did not wait
 for it, ends as `interrupted`, and its caller decides how to go on. Ocean resumes
-it, once, only when the caller sent `"on_restart": "resume"`. A caller that does
-not send the field therefore never gets a second turn that it did not start:
+it, once, only when the caller sent `"on_restart": "resume"`. A program that does
+not send the field therefore never gets a second turn that it did not start. What a
+person wrote is different: with a `client_type` where a person writes, such as
+`surface-web` or `tui`, a turn without `on_restart` is resumed once as well, as it is
+without a `message_id`:
 
 - A resumed turn is one more turn in the same session, with the model, thinking
   level, turn limit and agent of the request. It is told that the daemon
   restarted, and to check what is already done before it repeats an action. The
   message stays `running`, with `attempt` `2` and the `turn_id` of the new turn.
   A turn that had not started yet starts with its own prompt.
-- Nobody is there to answer a resumed turn, so whatever needs an approval is
-  denied at once. It never waits for a permission.
+- Nobody is there to answer a turn that was resumed with `resume`, so whatever needs
+  an approval is denied at once. It never waits for a permission. What a person
+  wrote asks that person, as before.
 - `interrupted` with the reason `daemon_restarted` means that a restart ended the
-  turn: it was sent without `resume`, it had been resumed before, or it could not
+  turn: it was not to be resumed, it had been resumed before, or it could not
   be resumed. That includes a request whose pictures had not reached the session
   yet, because Ocean does not save them anywhere else, and a turn whose agent is
   gone or whose connected device was removed. The daemon log says why, and so
@@ -213,8 +232,8 @@ in the list. `POST /v1/requests/{id}/cancel` stops the turn and does the same fo
 its session. A message stays `running` until its turn has stopped.
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
-without the pictures, the `decision_token` and the `client_context`. Without
-`resume` it never stores the request.
+without the pictures, the `decision_token` and the `client_context`. It never stores
+the request of a turn that it would not resume.
 
 Send `on_restart` and `create_if_missing` only when `GET /health` reports
 `session_messages` of `3` or more. The reply echoes `on_restart` when it was

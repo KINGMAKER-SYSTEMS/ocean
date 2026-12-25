@@ -582,6 +582,12 @@ See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor
 [Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
 [Hooks](HOOKS.md) for `hooks`.
 
+`ocean prompt` runs its turn once, also when an answer gets lost, and waits out a
+restart of the daemon. It prints the text when the turn has ended, and before it, on
+stderr, the tools that ran. After a restart nobody can answer the turn's questions, so
+what needs an approval is denied. Ctrl-C stops the turn too. The daemon has to be of
+the same version or newer.
+
 When running from Cargo, include the Cargo separator before CLI args:
 
 ```bash
@@ -636,6 +642,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -1040,9 +1047,9 @@ through the existing messages route, while Create & start submits exactly one
 normal `POST /v1/agent/turns` with a fresh decision token. Planner minting itself
 creates no session, message, turn, or filesystem change.
 
-# Legacy / debug prompt + request API
+# Legacy / debug prompt + request API (POST /v1/prompt and POST /v1/requests are deprecated)
 GET    /v1/events                         global SSE stream (debug/legacy)
-POST   /v1/prompt                         synchronous one-shot prompt
+POST   /v1/prompt                         deprecated: synchronous one-shot prompt
 
 # Observatory (read-only, scoped observer token required)
 GET    /v1/observatory/snapshot           consistent projection at a watermark cursor (nodes, edges, attention, instance ids)
@@ -1061,7 +1068,7 @@ POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its
 POST   /v1/extensions/{id}/update         replace a disabled package, same body as install; the new version is untrusted
 DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
-POST   /v1/requests                       enqueue an async request
+POST   /v1/requests                       deprecated: start an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
@@ -1257,8 +1264,8 @@ supported by this endpoint.
 
 ### Synchronous prompt
 
-This call and the next one are for a quick try by hand. Both go once their
-callers have moved. A program sends `POST /v1/agent/turns` with a `message_id`
+This call and the next one are deprecated. They still serve a quick try by hand, and
+go once `legacy_prompt_calls_total` in `/health` stays at zero. A program sends `POST /v1/agent/turns` with a `message_id`
 instead; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
 
 ```bash

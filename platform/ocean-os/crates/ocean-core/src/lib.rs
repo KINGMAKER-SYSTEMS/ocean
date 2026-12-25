@@ -103,7 +103,7 @@ pub struct PromptImage {
     pub data: String,
 }
 
-/// Payload for `POST /v1/prompt`.
+/// Payload for the deprecated `POST /v1/prompt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub prompt: String,
