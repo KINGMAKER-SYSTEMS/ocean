@@ -12820,6 +12820,7 @@ mod tests {
                 reason: "permission required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
@@ -12849,6 +12850,7 @@ mod tests {
                 reason: "approval required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
             env.session_id = event_session;
             env.request_id = Some(request_id);
@@ -12930,6 +12932,8 @@ mod tests {
                     args: serde_json::json!({"number": 7}),
                     created_at: chrono::Utc::now(),
                     person_required,
+                    can_always_allow: false,
+                    room: None,
                 };
                 let id = status.permission_id;
                 if live {
@@ -12938,6 +12942,7 @@ mod tests {
                         reason: status.reason,
                         args: status.args,
                         person_required,
+                        can_always_allow: false,
                     });
                     env.session_id = status.session_id;
                     env.request_id = Some(request_id);
@@ -13009,6 +13014,7 @@ mod tests {
             reason: "permission required for land_pr".into(),
             args: serde_json::json!({"number": 7}),
             person_required: false,
+            can_always_allow: false,
         });
         env.session_id = Some(session.0);
         env.request_id = Some(RequestId::new_v4());
@@ -13067,6 +13073,8 @@ mod tests {
             args: serde_json::json!({}),
             created_at: chrono::Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         };
         let envelope = |permission: &PermissionStatus, event| {
             let mut env = EventEnvelope::new(event);
@@ -13083,6 +13091,7 @@ mod tests {
                     reason: permission.reason.clone(),
                     args: permission.args.clone(),
                     person_required: permission.person_required,
+                    can_always_allow: false,
                 },
             )
         };

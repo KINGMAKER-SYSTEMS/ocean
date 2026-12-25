@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 use super::agents::{AddAgentPicker, AgentBindingMenu, AgentOwnerAttribution};
 use super::format::{avatar_identity_class, participant_kind_label};
+use crate::device::Feature;
 use crate::rooms::{
     FederatedActorType, FederatedRoomMemberProjection, FederatedRoomRole, MemberPresence,
     RoomAccessState, RoomParticipant, Rooms,
@@ -83,7 +84,9 @@ pub(super) fn MembersPanel(rooms: Rooms) -> impl IntoView {
                         }.into_any()
                     }}
 
-                    <AddAgentPicker rooms=rooms />
+                    {move || rooms.device.offers(Feature::ManageRooms).then(|| view! {
+                        <AddAgentPicker rooms=rooms />
+                    })}
                 }
                 .into_any()
             }

@@ -1351,7 +1351,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Later than the deadline, and earlier than one that began anew here.
+            tokio::time::sleep(Duration::from_millis(900)).await;
         };
         let fetch = bounded_fetch(
             &url,
@@ -1360,13 +1361,11 @@ mod tests {
             Duration::from_secs(2),
             16,
         );
-        // No wall-clock bound on the fetch itself: shared runners vary in speed.
-        // The server branch only completes ~5s in, well after the 2s deadline, so
-        // it wins the race only if the fetch ignored its deadline.
-        tokio::pin!(server);
+        // On a stalled machine both can be due at once, and the deadline was first.
         tokio::select! {
+            biased;
             result = fetch => assert!(result.is_err()),
-            _ = &mut server => panic!("fetch exceeded its deadline"),
+            () = server => panic!("fetch exceeded its deadline"),
         }
     }
 
