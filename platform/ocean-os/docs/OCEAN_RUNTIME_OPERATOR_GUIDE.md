@@ -449,7 +449,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
@@ -746,8 +746,8 @@ set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
 unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
-resumes those of them that were sent with `on_restart: "resume"`, once. The others
-do not run again. See
+resumes those of them that a person wrote or that were sent with
+`on_restart: "resume"`, once. The others do not run again. See
 [When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
 `TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
 plugins and browsers.
@@ -1000,7 +1000,7 @@ POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled 
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
 GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
-GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it)
+GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it; ?interactive=true for chats only; ?newest_first=true for the latest change first instead of workspace by workspace)
 GET    /v1/agent/sessions/{id}            agent session detail
 GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
 PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
@@ -1142,7 +1142,7 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
 # Sessions (legacy view)
-GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
+GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
@@ -1352,7 +1352,7 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
 
-`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it.
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. With `"can_always_allow": true` the decision `allow_session` also covers later calls of the tool until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
 
 ### Connected devices
 
@@ -1473,6 +1473,11 @@ waiting. It is a different one for each code, so a window sees when its own is o
 `DELETE /v1/devices/codes` ends only the code that has the `ends_at` in the request.
 
 A device that is not connected gets to `/connect` from every page of the app.
+
+On a device the app shows only what the device may do. Tap the middle of the header for
+the chats, with every question that waits for you on top. If Ocean does not answer, what
+is on screen stays, and a line says so until Ocean answers again. "Disconnect this
+device" in the menu ends the connection from the device's side.
 
 Every connected device can read chats, rooms, projects, models, waiting approvals
 and live events, mark a room as read, stop work and answer approvals. It answers
