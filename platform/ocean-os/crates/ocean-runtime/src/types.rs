@@ -394,6 +394,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// The same for one call, for a tool whose arguments decide it. A call that
+    /// answers [`Concurrency::Shared`] must not write files, and is not recorded
+    /// for undo.
+    fn concurrency_for(&self, _args: &Value) -> Concurrency {
+        self.concurrency()
+    }
     /// Whether a call may write files of the project itself. The undo record takes
     /// what changes there during such a call for its work, so a tool that only
     /// waits or keeps its data elsewhere says no.

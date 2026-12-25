@@ -158,7 +158,10 @@ async fn every_tool_that_may_write_is_recorded() {
 async fn a_turn_that_only_reads_copies_nothing() {
     let world = World::new(&[("a.txt", "one\n")]);
     let replies = vec![
-        vec![call("1", "read", json!({"path": "a.txt"}))],
+        vec![
+            call("1", "read", json!({"path": "a.txt"})),
+            call("2", "bash", json!({"command": "cat a.txt | head"})),
+        ],
         vec![Content::text("done")],
     ];
     let config = world.config(Some(world.turn(Uuid::new_v4())), replies);

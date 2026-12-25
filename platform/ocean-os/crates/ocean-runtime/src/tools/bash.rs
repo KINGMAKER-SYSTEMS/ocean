@@ -18,16 +18,19 @@ use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
-use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
+use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
+
+mod login_path;
+mod readers;
+mod script;
 
 /// Retention bound for unbound commands and the separately capped login-PATH
 /// probes. Artifact-enabled executions instead use the durable entry quota.
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
-/// How much of a long stream a result shows.
+/// How much of a long stream a result shows. Of a text that is the first and the
+/// last part, because the end usually says how it went.
 const SHOWN_BYTES: usize = 10_000;
-/// The same for the text of a command that did not simply succeed, whose end
-/// usually says why.
 const SHOWN_HEAD_BYTES: usize = 3_000;
 const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
 
@@ -65,10 +68,7 @@ pub struct BashTool {
 const ARGV_MODE_DESCRIPTION: &str =
     "Run a command. Provide exactly one of `command` (shell source run via \
 `bash -lc <cmd>`) or `argv` (a program and its arguments executed directly, \
-with no shell; the program must be cargo, git, gh, npm, npx, or pytest). \
-Returns combined stdout/stderr and exit code.";
-
-const ARGV_MODE_ELIGIBLE: &str = "cargo, git, gh, npm, npx, pytest";
+with no shell). Returns combined stdout/stderr and exit code.";
 
 /// The provider-portable plain-object schema offered in argv mode: optional
 /// `command`, optional string-array `argv`, optional `timeout_ms`, no
@@ -87,7 +87,11 @@ pub fn argv_mode_parameters() -> Value {
                 "items": {"type": "string"},
                 "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
             },
-            "timeout_ms": {"type": "integer", "default": 120000}
+            "timeout_ms": {
+                "type": "integer",
+                "default": 120000,
+                "description": "The command is killed when it takes longer than this. Give long work, such as a build, more."
+            }
         }
     })
 }
@@ -96,6 +100,15 @@ pub fn argv_mode_parameters() -> Value {
 enum Invocation<'a> {
     Command(&'a str),
     Argv(Vec<&'a str>),
+}
+
+impl Invocation<'_> {
+    fn only_reads(&self) -> bool {
+        match self {
+            Self::Command(command) => readers::script_only_reads(command),
+            Self::Argv(argv) => readers::argv_only_reads(argv),
+        }
+    }
 }
 
 /// Validate the argv-mode XOR contract before anything is spawned.
@@ -128,12 +141,7 @@ fn parse_argv_mode_args(args: &Value) -> Result<Invocation<'_>, String> {
             match tokens.first() {
                 None => Err("'argv' must not be empty".into()),
                 Some(&"") => Err("'argv' executable must not be empty".into()),
-                Some(&program) => {
-                    if !matches!(program, "cargo" | "git" | "gh" | "npm" | "npx" | "pytest") {
-                        return Err(format!("'argv' executable must be one of: {ARGV_MODE_ELIGIBLE} (use 'command' otherwise)"));
-                    }
-                    Ok(Invocation::Argv(tokens))
-                }
+                Some(_) => Ok(Invocation::Argv(tokens)),
             }
         }
     }
@@ -151,46 +159,10 @@ pub(crate) fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
         return None;
     }
 
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-
-    for ch in command.chars() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                ' ' | '\t' => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_token = true;
-                }
-                _ => {
-                    current.push(ch);
-                    in_token = true;
-                }
-            },
-        }
-    }
-
-    if quote.is_some() {
+    let [words] = &script::commands(command)?[..] else {
         return None;
-    }
-    if in_token {
-        tokens.push(current);
-    }
-
+    };
+    let tokens: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
     let first = tokens.first()?;
     if first.is_empty() || first.contains('=') {
         return None;
@@ -233,6 +205,11 @@ pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
         Invocation::Argv(tokens) => Some(tokens.into_iter().map(str::to_owned).collect()),
         Invocation::Command(cmd) => tokenize_simple_command(cmd),
     }
+}
+
+/// Whether an argv-mode call only shows what is already there.
+pub(crate) fn only_reads(args: &Value) -> bool {
+    parse_argv_mode_args(args).is_ok_and(|invocation| invocation.only_reads())
 }
 
 impl Default for BashTool {
@@ -291,6 +268,14 @@ impl BashTool {
     /// Whether the additive `argv` mode is enabled for this instance.
     pub fn argv_mode(&self) -> bool {
         self.argv_mode
+    }
+
+    fn invocation<'a>(&self, args: &'a Value) -> Result<Invocation<'a>, String> {
+        if self.argv_mode {
+            return parse_argv_mode_args(args);
+        }
+        let command = args.get("command").and_then(Value::as_str);
+        Ok(Invocation::Command(command.ok_or("missing 'command'")?))
     }
 }
 
@@ -458,6 +443,12 @@ impl AgentTool for BashTool {
     fn requires_permission(&self) -> bool {
         true
     }
+    fn concurrency_for(&self, args: &Value) -> Concurrency {
+        match self.invocation(args) {
+            Ok(invocation) if invocation.only_reads() => Concurrency::Shared,
+            _ => Concurrency::Exclusive,
+        }
+    }
     fn description(&self) -> &str {
         if self.argv_mode {
             ARGV_MODE_DESCRIPTION
@@ -527,13 +518,7 @@ impl BashTool {
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(120_000);
-        let invocation = if self.argv_mode {
-            parse_argv_mode_args(args)?
-        } else {
-            let cmd = args.get("command").and_then(|v| v.as_str());
-            Invocation::Command(cmd.ok_or("missing 'command'")?)
-        };
-        let (command, stages, execution_timeout_ms) = match invocation {
+        let (command, stages, execution_timeout_ms) = match self.invocation(args)? {
             Invocation::Command(cmd) => {
                 let (command, stages) = pipeline_shell(cmd).unzip();
                 let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
@@ -543,7 +528,7 @@ impl BashTool {
                 // Direct execution: no shell, alias, function, expansion,
                 // redirection, pipeline, or re-tokenization.
                 let started = tokio::time::Instant::now();
-                let program = resolve_login_path(
+                let program = login_path::resolve(
                     tokens[0],
                     self.cwd.as_deref(),
                     launch,
@@ -564,10 +549,7 @@ impl BashTool {
                 // The executable was selected from the login shell's
                 // post-profile PATH. Preserve that environment for
                 // shebangs such as `#!/usr/bin/env node` as well.
-                command.env(
-                    "PATH",
-                    launch.map_or(path.clone(), |l| l.search_path(&path)),
-                );
+                command.env("PATH", path);
                 (command, None, remaining_ms)
             }
         };
@@ -640,152 +622,6 @@ fn guarded(mut command: Command, launch: Option<&Launch>) -> Command {
         launch.apply(&mut command);
     }
     command
-}
-
-/// Resolve an allowlisted bare name through the login-shell PATH in the turn cwd.
-/// Independent complete probes must agree, preventing ordinary startup output
-/// or function/command shadowing from forging the final framed path.
-async fn resolve_login_path(
-    program: &str,
-    cwd: Option<&std::path::Path>,
-    launch: Option<&Launch>,
-    timeout: Duration,
-) -> Result<Option<(PathBuf, String)>, ()> {
-    let started = tokio::time::Instant::now();
-    let Some(builtin_probe) =
-        resolve_login_path_probe(program, cwd, launch, false, started, timeout).await?
-    else {
-        return Ok(None);
-    };
-    let Some(command_probe) =
-        resolve_login_path_probe(program, cwd, launch, true, started, timeout).await?
-    else {
-        return Ok(None);
-    };
-    Ok((builtin_probe == command_probe).then_some(builtin_probe))
-}
-
-async fn resolve_login_path_probe(
-    program: &str,
-    cwd: Option<&std::path::Path>,
-    launch: Option<&Launch>,
-    command_dispatch: bool,
-    started: tokio::time::Instant,
-    timeout: Duration,
-) -> Result<Option<(PathBuf, String)>, ()> {
-    let dispatch = if command_dispatch {
-        "command builtin"
-    } else {
-        "\\builtin"
-    };
-    let script = format!(
-        "login_cwd=$({dispatch} pwd -P) || exit 1; resolved=$({dispatch} type -P -- {program}) || exit 1; case \"$resolved\" in /*) absolute=\"$resolved\" ;; *) absolute=\"$login_cwd/$resolved\" ;; esac; {dispatch} printf '\\000%s\\000%s\\000%s\\000' \"$absolute\" \"$PATH\" \"$login_cwd\""
-    );
-    let mut command = guarded(shell_command(script, Purpose::Probe), launch);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::null());
-
-    let Ok((mut child, mut process_tree)) = Group::start(&mut command) else {
-        return Ok(None);
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Ok(None);
-    };
-    let probe = async {
-        let capture = read_capped(stdout, MAX_CAPTURE_BYTES).await;
-        let truncated = !capture.complete();
-        let stdout = capture.bytes;
-        let status = child.wait().await;
-        (stdout, truncated, status)
-    };
-    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-        return Err(());
-    };
-    let (stdout, truncated, status) = match tokio::time::timeout(remaining, probe).await {
-        Ok((stdout, truncated, Ok(status))) => {
-            process_tree.disarm();
-            (stdout, truncated, status)
-        }
-        Ok((_stdout, _truncated, Err(_))) => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    if truncated || !status.success() {
-        return Ok(None);
-    }
-    let cwd_end = stdout.iter().rposition(|byte| *byte == 0);
-    let Some(cwd_end) = cwd_end else {
-        return Ok(None);
-    };
-    let cwd_start = stdout[..cwd_end].iter().rposition(|byte| *byte == 0);
-    let Some(cwd_start) = cwd_start else {
-        return Ok(None);
-    };
-    let path_end = cwd_start;
-    let path_start = stdout[..path_end].iter().rposition(|byte| *byte == 0);
-    let Some(path_start) = path_start else {
-        return Ok(None);
-    };
-    let executable_end = path_start;
-    let executable_start = stdout[..executable_end].iter().rposition(|byte| *byte == 0);
-    let Some(executable_start) = executable_start else {
-        return Ok(None);
-    };
-    let resolved = std::str::from_utf8(&stdout[executable_start + 1..executable_end]).ok();
-    let Some(resolved) = resolved else {
-        return Ok(None);
-    };
-    let raw_path = std::str::from_utf8(&stdout[path_start + 1..path_end]).ok();
-    let Some(raw_path) = raw_path else {
-        return Ok(None);
-    };
-    let login_cwd = std::str::from_utf8(&stdout[cwd_start + 1..cwd_end]).ok();
-    let Some(login_cwd) = login_cwd else {
-        return Ok(None);
-    };
-    let login_cwd = PathBuf::from(login_cwd);
-    if !login_cwd.is_absolute() {
-        return Ok(None);
-    }
-    let needs_login_cwd = raw_path.is_empty()
-        || raw_path
-            .split(':')
-            .any(|entry| !PathBuf::from(entry).is_absolute());
-    if needs_login_cwd && login_cwd.to_string_lossy().contains(':') {
-        // A colon cannot be represented inside a PATH component, so passing
-        // an absolute rewrite would change which helper the login PATH names.
-        return Ok(None);
-    }
-    // The direct child runs in the turn cwd, which may differ from the login
-    // profile's cwd. Make PATH entries retain the directory they denoted in
-    // that profile, including empty entries (the shell's current directory).
-    let search_path = if raw_path.is_empty() {
-        // Bash treats an empty PATH as the current directory for command
-        // lookup; preserve that meaning after the direct child returns to the
-        // turn cwd.
-        login_cwd.to_string_lossy().into_owned()
-    } else {
-        raw_path
-            .split(':')
-            .map(|entry| {
-                let entry = PathBuf::from(if entry.is_empty() { "." } else { entry });
-                if entry.is_absolute() {
-                    entry
-                } else {
-                    login_cwd.join(entry)
-                }
-            })
-            .map(|entry| entry.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":")
-    };
-    let executable = PathBuf::from(resolved);
-    Ok(executable
-        .is_absolute()
-        .then_some((executable, search_path)))
 }
 
 impl BashTool {
@@ -945,7 +781,6 @@ impl BashTool {
         let mut combined = String::new();
         let mut streams = serde_json::Map::new();
         let mut capture_failed = false;
-        let simply_succeeded = exit == Some(0) && note.is_empty();
         let mut store = self.artifacts.as_ref().and_then(|store| store.lock().ok());
         // Keep the two previews below the transcript cap together. Only show
         // a valid UTF-8 prefix; invalid bytes are recoverable via byte reads.
@@ -966,7 +801,7 @@ impl BashTool {
             capture_failed |= !complete;
             let ends = capture
                 .text_so_far()
-                .filter(|text| !simply_succeeded && text.len() > SHOWN_BYTES)
+                .filter(|text| text.len() > SHOWN_BYTES)
                 .map(|text| (head_and_tail(text), text.len()));
             let shown = ends.map_or(shown, |((head, _), _)| head);
             let tail = ends.map(|((_, start), end)| (start, end));
@@ -1360,7 +1195,7 @@ mod tests {
 
     #[test]
     fn parse_argv_mode_args_accepts_valid_argv_and_command_with_empty_placeholders() {
-        for program in ["cargo", "git", "gh", "npm", "npx", "pytest"] {
+        for program in ["git", "python3", "bash", "/usr/bin/git", "./run.sh", "Git"] {
             assert!(matches!(
                 parse_argv_mode_args(&json!({"argv": [program, "--version"]})),
                 Ok(Invocation::Argv(tokens)) if tokens == [program, "--version"]
@@ -1391,10 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_argv_mode_args_rejects_missing_conflicting_wrong_type_and_ineligible() {
-        let ineligible_err = format!(
-            "'argv' executable must be one of: {ARGV_MODE_ELIGIBLE} (use 'command' otherwise)"
-        );
+    fn parse_argv_mode_args_rejects_missing_conflicting_and_wrong_type() {
         let cases = [
             (json!({}), "provide exactly one of 'command' or 'argv'"),
             (
@@ -1442,15 +1274,6 @@ mod tests {
                 json!({"argv": ["", "status"]}),
                 "'argv' executable must not be empty",
             ),
-            (
-                json!({"argv": ["bash", "-lc", "echo hi"]}),
-                ineligible_err.as_str(),
-            ),
-            (
-                json!({"argv": ["/usr/bin/git", "status"]}),
-                ineligible_err.as_str(),
-            ),
-            (json!({"argv": ["Git", "status"]}), ineligible_err.as_str()),
         ];
         for (payload, expected) in cases {
             assert_eq!(
@@ -1459,6 +1282,27 @@ mod tests {
                 "payload {payload}"
             );
         }
+    }
+
+    #[test]
+    fn a_call_runs_beside_others_only_when_all_of_it_reads() {
+        let (plain, argv) = (BashTool::new(), BashTool::new().with_argv_mode());
+        let read = json!({"command": "cat a | head"});
+        let write = json!({"command": "cat a; rm b"});
+        for tool in [&plain, &argv] {
+            assert_eq!(tool.concurrency_for(&read), Concurrency::Shared);
+            assert_eq!(tool.concurrency_for(&write), Concurrency::Exclusive);
+            assert_eq!(tool.concurrency_for(&json!({})), Concurrency::Exclusive);
+        }
+        let read = json!({"argv": ["ls"], "command": ""});
+        assert_eq!(argv.concurrency_for(&read), Concurrency::Shared);
+        assert_eq!(plain.concurrency_for(&read), Concurrency::Exclusive);
+        // Only one of the two runs, so the other one must not count.
+        let mixed = json!({"argv": ["ls"], "command": "rm a"});
+        assert_eq!(argv.concurrency_for(&mixed), Concurrency::Exclusive);
+        assert_eq!(plain.concurrency_for(&mixed), Concurrency::Exclusive);
+        let write = json!({"argv": ["rm", "a"]});
+        assert_eq!(argv.concurrency_for(&write), Concurrency::Exclusive);
     }
 
     #[test]

@@ -1732,7 +1732,7 @@ pub async fn run_agent_with_history(
             }
             let shared = tool_obj
                 .as_ref()
-                .map(|t| t.concurrency() == crate::types::Concurrency::Shared)
+                .map(|t| t.concurrency_for(&args) == crate::types::Concurrency::Shared)
                 .unwrap_or(false);
             gated.push(Gated::Run {
                 id,
@@ -1899,7 +1899,9 @@ pub async fn run_agent_with_history(
                         );
                     },
                 );
-                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                // The record is about one call at a time, and those that run side by
+                // side only read.
+                let may_write = !is_shared && tool.as_ref().is_some_and(|tool| tool.writes_files());
                 let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {

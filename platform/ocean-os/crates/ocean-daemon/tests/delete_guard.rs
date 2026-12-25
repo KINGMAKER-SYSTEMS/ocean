@@ -831,6 +831,17 @@ fn argv_mode_is_guarded() {
             .await
             .unwrap_err();
         assert!(error.starts_with("ocean: refused: "), "{error}");
+        // Also without a shell, and with the system's own folders first.
+        std::fs::write(
+            bed.home.join(".bash_profile"),
+            "export PATH=\"/bin:/usr/bin:$PATH\"\n",
+        )
+        .unwrap();
+        let folder = bed.home.join(".config/gh");
+        let error = run_tool(&tool, json!({ "argv": ["rm", "-rf", folder] }))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("ocean: refused: "), "{error}");
         assert!(bed.exists(".config/gh/hosts.yml"));
     });
 }

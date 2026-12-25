@@ -937,6 +937,9 @@ impl AgentTool for SpillingTool {
     fn concurrency(&self) -> crate::types::Concurrency {
         self.inner.concurrency()
     }
+    fn concurrency_for(&self, args: &Value) -> crate::types::Concurrency {
+        self.inner.concurrency_for(args)
+    }
     fn writes_files(&self) -> bool {
         self.inner.writes_files()
     }
@@ -975,10 +978,10 @@ impl AgentTool for SpillingTool {
         // Minimizer M2 identity comes only from the already-authorized direct
         // argv or a strictly tokenized simple single-command string, derived
         // before the single inner execution without altering how bash runs.
-        let invocation = self
+        let filter = self
             .minimization
             .as_ref()
-            .and_then(|_| crate::output_economy::invocation_for_args(&args));
+            .map(|budget| (budget, crate::output_economy::Filter::for_args(&args)));
         let mut result = self
             .inner
             .execute_reporting(tool_call_id, args, progress)
@@ -1005,9 +1008,9 @@ impl AgentTool for SpillingTool {
             .iter()
             .any(|c| matches!(c, Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES));
         if !oversized {
-            if let (Some(budget), Some(invocation)) = (&self.minimization, &invocation) {
+            if let Some((budget, filter)) = &filter {
                 if let Some(projection) =
-                    crate::output_economy::project(invocation, &result, &self.store, budget)
+                    crate::output_economy::project(filter, &result, &self.store, budget)
                 {
                     return Ok(ToolExecutionResult::with_projection(result, projection));
                 }
