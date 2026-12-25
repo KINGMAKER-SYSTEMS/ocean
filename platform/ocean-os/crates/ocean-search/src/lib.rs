@@ -581,6 +581,16 @@ pub enum PathEvent<'a> {
     },
 }
 
+/// What a visitor wants from the files after the one that just ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wanted {
+    /// The events of the requested output mode.
+    AsRequested,
+    /// Only [`PathEvent::FileDone`] with the exact number of matches, to the end of the search. It
+    /// takes much less time than to deliver very many matches.
+    Counts,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PathVisitResult {
     pub interpretation: PatternInterpretation,
@@ -662,7 +672,7 @@ where
         options,
         false,
         heartbeat,
-        |candidate, work, _matcher, summary| {
+        |candidate, work, _search, _matcher, summary| {
             commit_file(
                 &candidate.identity,
                 work,
@@ -688,6 +698,9 @@ where
 /// when its turn comes, and its matches are passed on as they are found. Everything reported about
 /// such a file comes from that second read.
 ///
+/// The return value of `visit` takes effect after a [`PathEvent::FileDone`]. After a match it is
+/// ignored.
+///
 /// A file is read whole before it is searched, so one that cannot be read delivers no match and is
 /// only counted in [`SkipCounters`].
 ///
@@ -696,7 +709,7 @@ where
 pub fn visit_path_matches<H>(
     options: &PathOptions,
     heartbeat: &H,
-    mut visit: impl FnMut(PathEvent<'_>),
+    mut visit: impl FnMut(PathEvent<'_>) -> Wanted,
 ) -> Result<PathVisitResult, SearchError>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
@@ -709,15 +722,9 @@ where
         &options,
         true,
         heartbeat,
-        |candidate, work, matcher, summary| {
+        |candidate, work, search, matcher, summary| {
             visit_file(
-                candidate,
-                work,
-                &options.search,
-                matcher,
-                summary,
-                heartbeat,
-                &mut visit,
+                candidate, work, search, matcher, summary, heartbeat, &mut visit,
             )
         },
     )?;
@@ -729,7 +736,8 @@ where
 
 /// Search all candidates window by window and pass each file's work to `commit` in path order.
 /// With `every_match`, no output limit ends the search, and work over the limits of one file is
-/// passed on as `limited` and without its rows.
+/// passed on as `limited` and without its rows. `commit` may change how the files after it are
+/// searched.
 fn search_windows<H>(
     options: &PathOptions,
     every_match: bool,
@@ -737,6 +745,7 @@ fn search_windows<H>(
     mut commit: impl FnMut(
         &Candidate,
         FileWork,
+        &mut SearchOptions,
         &RegexMatcher,
         &mut SearchSummary,
     ) -> Result<(), SearchError>,
@@ -784,8 +793,9 @@ where
     });
     summary.candidates = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
 
-    let window_size = options.search.limits.path_window;
-    let stage_budget = options.search.path_stage_budget_per_candidate();
+    let mut search = options.search.clone();
+    let window_size = search.limits.path_window;
+    let stage_budget = search.path_stage_budget_per_candidate();
     for (window_index, window) in candidates.chunks(window_size).enumerate() {
         beat(heartbeat)?;
         let slots = Mutex::new(Vec::<(usize, FileWork)>::with_capacity(window.len()));
@@ -793,7 +803,7 @@ where
         ocean_walker::parallel_for_each(&ordinals, |&ordinal| {
             let mut work = search_candidate(
                 &window[ordinal],
-                &options.search,
+                &search,
                 &matcher,
                 stage_budget,
                 None,
@@ -817,16 +827,13 @@ where
         completed.sort_by_key(|(ordinal, _)| *ordinal);
         for (ordinal, work) in completed {
             beat(heartbeat)?;
-            commit(&window[ordinal], work, &matcher, &mut summary)?;
+            commit(&window[ordinal], work, &mut search, &matcher, &mut summary)?;
         }
         let admitted = window_index
             .saturating_add(1)
             .saturating_mul(window_size)
             .min(candidates.len());
-        if !every_match
-            && path_output_saturated(&options.search, &summary)
-            && admitted < candidates.len()
-        {
+        if !every_match && path_output_saturated(&search, &summary) && admitted < candidates.len() {
             summary.limit_reached = true;
             break;
         }
@@ -1718,15 +1725,15 @@ where
 }
 
 /// Pass a file's matches and its end to `visit`. A `limited` file is read again, because its rows
-/// were dropped.
+/// were dropped. A visitor that wants only counts turns `options` into a count of the other files.
 fn visit_file<H>(
     candidate: &Candidate,
     mut work: FileWork,
-    options: &SearchOptions,
+    options: &mut SearchOptions,
     matcher: &RegexMatcher,
     summary: &mut SearchSummary,
     heartbeat: &H,
-    visit: &mut impl FnMut(PathEvent<'_>),
+    visit: &mut impl FnMut(PathEvent<'_>) -> Wanted,
 ) -> Result<(), SearchError>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
@@ -1748,19 +1755,25 @@ where
             heartbeat,
         )?;
     }
-    for matched in work.matches.drain(..) {
-        beat(heartbeat)?;
-        deliver(matched);
+    // A file of the same window may have its rows although only counts are wanted by now.
+    if options.output_mode == OutputMode::Content {
+        for matched in work.matches.drain(..) {
+            beat(heartbeat)?;
+            deliver(matched);
+        }
     }
     summary.add_file(&work);
     summary.result_text_bytes = summary.result_text_bytes.saturating_add(text_bytes);
     if work.match_count > 0 {
         summary.units_returned = summary.units_returned.saturating_add(work.match_count);
         summary.reported_files = summary.reported_files.saturating_add(1);
-        visit(PathEvent::FileDone {
+        let done = PathEvent::FileDone {
             file,
             matches: work.match_count,
-        });
+        };
+        if visit(done) == Wanted::Counts {
+            options.output_mode = OutputMode::Count;
+        }
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use std::path::{Component, Path};
 use ocean_search::{
     visit_path_matches, ContentMatch, IgnoreRules, Interruption, LineRule, OutputMode, PathEvent,
     PathOptions, PatternMode, SearchError, SearchLimits, SearchOptions, SearchSummary,
-    SkipCounters, TextLine,
+    SkipCounters, TextLine, Wanted,
 };
 use serde_json::{json, Value};
 
@@ -142,6 +142,7 @@ pub(super) fn search(
 ) -> Result<(ResultWindow, Value), String> {
     let root = shown_path(&request.root, cwd);
     let root_is_file = request.root.is_file();
+    let mut wanted = Wanted::AsRequested;
     let found = visit_path_matches(request, &|| check().map_err(Interruption), |event| {
         let (PathEvent::Match { file, .. } | PathEvent::FileDone { file, .. }) = event;
         let path = || {
@@ -153,15 +154,25 @@ pub(super) fn search(
         };
         match event {
             PathEvent::Match { matched, .. } => push_match(&mut window, path, &matched),
-            PathEvent::FileDone { matches, .. } => {
-                let row = match request.search.output_mode {
-                    OutputMode::Content => return,
-                    OutputMode::FilesWithMatches => format!("{}\n", path().display()),
-                    OutputMode::Count => format!("{}:{matches}\n", path().display()),
-                };
-                window.push(|| &row, || &row);
-            }
+            PathEvent::FileDone { matches, .. } => match request.search.output_mode {
+                OutputMode::Content => {
+                    if wanted == Wanted::Counts {
+                        window.count(matches);
+                    } else if window.only_counts() {
+                        wanted = Wanted::Counts;
+                    }
+                }
+                OutputMode::FilesWithMatches => {
+                    let row = || format!("{}\n", path().display());
+                    window.push(row, row);
+                }
+                OutputMode::Count => {
+                    let row = || format!("{}:{matches}\n", path().display());
+                    window.push(row, row);
+                }
+            },
         }
+        wanted
     });
     let summary = match found {
         Ok(found) => found.summary,

@@ -171,8 +171,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
   byte paging through `read artifact://<id>` recovers the exact original
-  traversal without rerunning it. Preview rows are bounded separately from
-  capture (grep recovery keeps unclipped rows). Only complete captures within
+  traversal without rerunning it. A pattern can match millions of lines, so
+  render no record that is neither shown nor captured; it is only counted.
+  Preview rows are bounded separately from capture (grep recovery keeps
+  unclipped rows). Only complete captures within
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.

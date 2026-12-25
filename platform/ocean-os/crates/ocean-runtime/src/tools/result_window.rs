@@ -87,6 +87,18 @@ impl ResultWindow {
         }
     }
 
+    /// The records to come are neither shown nor saved.
+    pub(super) fn only_counts(&self) -> bool {
+        self.capture.is_none() && (self.blocked || self.shown >= self.limit)
+    }
+
+    /// Add records without writing them out, which is enough after `only_counts`.
+    pub(super) fn count(&mut self, records: u64) {
+        self.total = self
+            .total
+            .saturating_add(usize::try_from(records).unwrap_or(usize::MAX));
+    }
+
     pub(super) fn finish(
         self,
         tool: &str,
@@ -264,6 +276,27 @@ mod tests {
         let result = window.finish("grep", None, "", "empty");
         let text = result.content[0].as_text().unwrap();
         assert!(text.starts_with("two\n\n[records 2..3 (1-based, end exclusive) of 3;"));
+    }
+
+    #[test]
+    fn only_counts_once_no_record_can_be_shown_or_saved() {
+        let large = "x".repeat(MAX_DURABLE_ENTRY_BYTES);
+        let mut window = ResultWindow::new(2, 1, true);
+        window.push(|| &large, || "one");
+        window.push(|| "two\n", || "two\n");
+        // The second did not fit into the capture.
+        assert!(window.only_counts());
+        window.count(3);
+        let result = window.finish("grep", None, "", "empty");
+        assert_eq!(result.details["records"]["total"], 5);
+        assert_eq!(result.details["records"]["next_offset"], 3);
+
+        let mut window = ResultWindow::new(2, 1, false);
+        window.push(|| "one\n", || "one\n");
+        assert!(!window.only_counts(), "the page is still to come");
+        let mut window = ResultWindow::new(1, 1, true);
+        window.push(|| "one\n", || "one\n");
+        assert!(!window.only_counts(), "the capture has room");
     }
 
     #[test]

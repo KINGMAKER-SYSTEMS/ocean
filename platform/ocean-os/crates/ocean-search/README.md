@@ -16,7 +16,8 @@ behind the `grep` tool.
   number, or with 1 in files mode. The offset and the limits on results are
   ignored. A file with more matches or text than one window may keep for it is
   opened a second time through the same checks, and its matches are passed on
-  one at a time.
+  one at a time. A callback that returns `Wanted::Counts` at the end of a file
+  gets only the numbers for the files after it, which takes much less time.
 - Four options select the line, ignore and root rules of the agent's `grep`
   tool; their defaults keep the behavior described here. `LineRule::RustLines`
   tests the lines of `str::lines()`, `ignore_rules` takes the walker's
