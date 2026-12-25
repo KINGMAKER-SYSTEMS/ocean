@@ -250,11 +250,19 @@ pub struct Screenshot {
     pub css_height: f64,
 }
 
-/// The capture scale that makes an area `css_width` wide come out at most
-/// `max_width` pixels wide, and never larger than its CSS size. Chrome
+/// The tallest capture. Claude scales a longer side down to 2,576 pixels, and
+/// refuses one over 3,000 in a chat with many pictures.
+const MAX_CAPTURE_HEIGHT: f64 = 2_560.0;
+
+/// The capture scale that makes an area come out at most `max_width` pixels wide
+/// and [`MAX_CAPTURE_HEIGHT`] tall, and never larger than its CSS size. Chrome
 /// multiplies the scale by the device pixel ratio, so that is divided out.
-pub fn capture_scale(css_width: f64, dpr: f64, max_width: f64) -> f64 {
-    (max_width / css_width.max(1.0)).min(1.0) / dpr.max(0.1)
+pub fn capture_scale(css_width: f64, css_height: f64, dpr: f64, max_width: f64) -> f64 {
+    let fit = |max: f64, side: f64| max / side.max(1.0);
+    fit(max_width, css_width)
+        .min(fit(MAX_CAPTURE_HEIGHT, css_height))
+        .min(1.0)
+        / dpr.max(0.1)
 }
 
 /// Width and height from a JPEG's start-of-frame header.
@@ -328,14 +336,15 @@ mod tests {
     }
 
     #[test]
-    fn capture_scale_caps_width_and_undoes_the_pixel_ratio() {
-        for (css_width, dpr, max_width, output) in [
-            (800.0, 1.0, 1280.0, 800.0),
-            (800.0, 2.0, 1280.0, 800.0),
-            (2560.0, 1.0, 1280.0, 1280.0),
-            (2560.0, 2.0, 960.0, 960.0),
+    fn capture_scale_caps_both_sides_and_undoes_the_pixel_ratio() {
+        for (css_width, css_height, dpr, max_width, output) in [
+            (800.0, 600.0, 1.0, 1280.0, 800.0),
+            (800.0, 600.0, 2.0, 1280.0, 800.0),
+            (2560.0, 1600.0, 1.0, 1280.0, 1280.0),
+            (2560.0, 1600.0, 2.0, 960.0, 960.0),
+            (1280.0, 12_800.0, 2.0, 1280.0, 256.0),
         ] {
-            let width = css_width * dpr * capture_scale(css_width, dpr, max_width);
+            let width = css_width * dpr * capture_scale(css_width, css_height, dpr, max_width);
             assert!((width - output).abs() < 0.001, "{css_width}@{dpr}: {width}");
         }
     }
