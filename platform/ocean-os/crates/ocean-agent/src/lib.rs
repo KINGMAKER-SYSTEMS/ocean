@@ -1704,7 +1704,11 @@ impl AgentRuntime {
             chat_route.as_deref(),
         ) {
             Ok(state) => state,
-            Err(error) => return provider_unavailable(error),
+            Err(error) => {
+                self.wait_until_ready(&env, &requested, &control, lease)
+                    .await;
+                return provider_unavailable(error);
+            }
         };
         if let Some(credential) = &effective.provider_config.credential {
             use ocean_providers::CredentialSource;

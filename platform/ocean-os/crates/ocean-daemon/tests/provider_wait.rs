@@ -11,14 +11,19 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{Path, State},
-    http::{header::CONTENT_TYPE, StatusCode},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        HeaderMap, StatusCode,
+    },
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::Utc;
 use fixture_daemon::{fixture_root, start, Daemon};
+use ocean_providers::HubKeys;
 use serde_json::{json, Value};
 
 const HOUR: i64 = 3600;
@@ -33,6 +38,11 @@ struct Provider {
     down_for: i64,
     /// Who was asked, with how many tool results and requests of a person.
     asked: Vec<(String, usize, usize)>,
+    /// The Ocean that lends its logins, while it can be reached.
+    hub: Option<String>,
+    /// What the issuer answers a renewal with, unless it renews the login.
+    issuer: Option<StatusCode>,
+    renewals: usize,
 }
 
 type Shared = Arc<Mutex<Provider>>;
@@ -82,10 +92,82 @@ async fn provider(
     ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
+/// Codex runs one command, and is spent in its second round until its reset.
+async fn codex(State(shared): State<Shared>, Json(request): Json<Value>) -> Response {
+    if request["tools"].is_null() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let input = request["input"].as_array().unwrap();
+    let count = |key: &str, value: &str| input.iter().filter(|it| it[key] == value).count();
+    let results = count("type", "function_call_output");
+    let spent_until = {
+        let mut shared = shared.lock().unwrap();
+        let asked = ("codex".into(), results, count("role", "user"));
+        shared.asked.push(asked);
+        if results == 1 && shared.spent_until == 0 {
+            shared.spent_until = Utc::now().timestamp() + shared.spent_for;
+        }
+        shared.spent_until
+    };
+    if spent_until > Utc::now().timestamp() {
+        let error = json!({"type": "usage_limit_reached", "resets_at": spent_until});
+        let body = Json(json!({ "error": error }));
+        return (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+    }
+    let said = if results == 0 {
+        let command = json!({"command": "echo 0 >> ran.txt"}).to_string();
+        json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "id": "fc_0", "call_id": "call_0",
+            "name": "bash", "arguments": command,
+        }})
+    } else {
+        json!({"type": "response.output_text.delta", "delta": "all done"})
+    };
+    let done = json!({"type": "response.completed", "response": {}});
+    let body = format!("data: {said}\n\ndata: {done}\n\n");
+    ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+async fn issuer(State(shared): State<Shared>) -> Response {
+    let mut shared = shared.lock().unwrap();
+    shared.renewals += 1;
+    match shared.issuer {
+        Some(refused) => refused.into_response(),
+        None => Json(login("renewed", 3600)).into_response(),
+    }
+}
+
+/// What an issuer sends, and what Ocean saves of it.
+fn login(access: &str, ends_in: i64) -> Value {
+    json!({
+        "access_token": access, "refresh_token": "refresh", "expires_in": ends_in,
+        "type": "oauth", "access": access, "refresh": "refresh",
+        "expires": Utc::now().timestamp_millis() + ends_in * 1000,
+    })
+}
+
+async fn hub_health(State(shared): State<Shared>) -> StatusCode {
+    match shared.lock().unwrap().hub {
+        Some(_) => StatusCode::OK,
+        None => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn hub(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let hub = shared.lock().unwrap().hub.clone();
+    let request = reqwest::Client::new().post(format!("{}/v1/hub/model-stream", hub.unwrap()));
+    let request = request.header(AUTHORIZATION, &headers[AUTHORIZATION]);
+    let request = request.header(CONTENT_TYPE, "application/json").body(body);
+    let answer = request.send().await.unwrap();
+    (answer.status(), answer.bytes().await.unwrap()).into_response()
+}
+
 struct Fixture {
     daemon: Daemon,
     provider: Shared,
     providers: String,
+    /// What this Ocean starts with beside the rest.
+    vars: Vec<(&'static str, String)>,
     root: PathBuf,
     _folder: tempfile::TempDir,
 }
@@ -96,6 +178,10 @@ impl Fixture {
         provider.lock().unwrap().spent_for = spent_for;
         let routes = Router::new()
             .route("/{provider}/chat/completions", post(self::provider))
+            .route("/codex/responses", post(codex))
+            .route("/token", post(issuer))
+            .route("/health", get(hub_health))
+            .route("/v1/hub/model-stream", post(hub))
             .with_state(provider.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let providers = format!("http://{}", listener.local_addr().unwrap());
@@ -110,15 +196,16 @@ impl Fixture {
         );
         std::fs::write(root.join("config/ocean.toml"), hook).unwrap();
         Self {
-            daemon: Self::daemon(&root, &providers).await,
+            daemon: Self::daemon(&root, &providers, &[]).await,
             provider,
             providers,
+            vars: Vec::new(),
             root,
             _folder: folder,
         }
     }
 
-    async fn daemon(root: &std::path::Path, providers: &str) -> Daemon {
+    async fn daemon(root: &std::path::Path, providers: &str, vars: &[(&str, String)]) -> Daemon {
         start(root, |command| {
             command
                 .env("OCEAN_MODEL", "glm/glm-5.4")
@@ -127,14 +214,17 @@ impl Fixture {
                 .env("OCEAN_GLM_BASE_URL", format!("{providers}/glm"))
                 .env("XAI_API_KEY", "fixture-key")
                 .env("OCEAN_XAI_BASE_URL", format!("{providers}/xai"))
-                .env("OCEAN_YOLO", "1");
+                .env("OCEAN_CODEX_BASE_URL", format!("{providers}/codex"))
+                .env("OCEAN_OAUTH_OPENAI_TOKEN_URL", format!("{providers}/token"))
+                .env("OCEAN_YOLO", "1")
+                .envs(vars.iter().map(|(name, value)| (name, value)));
         })
         .await
     }
 
     async fn restart(&mut self) {
         self.daemon.stop().await;
-        self.daemon = Self::daemon(&self.root, &self.providers).await;
+        self.daemon = Self::daemon(&self.root, &self.providers, &self.vars).await;
     }
 
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
@@ -208,6 +298,33 @@ impl Fixture {
         self.daemon.get(&path).await.unwrap()
     }
 
+    /// Let the waiting message go on now.
+    async fn go_on(&self, message: &str) {
+        let start = format!("/v1/requests/{message}/start");
+        let (status, answer) = self.post(&start, json!({})).await;
+        assert_eq!(status, 202, "{answer}");
+    }
+
+    /// The message once it waits after so many turns.
+    async fn waits_after(&self, message: &str, turns: u32) {
+        let path = format!("/v1/messages/{message}");
+        self.once(&path, |message| {
+            assert_ne!(message["state"], "failed", "{message}");
+            message["state"] == "waiting" && message["attempt"] == turns
+        })
+        .await;
+    }
+
+    /// The limit is over.
+    fn free(&self) {
+        self.provider.lock().unwrap().spent_until = 1;
+    }
+
+    fn sign_in(&self, access: &str, ends_in: i64) {
+        let logins = json!({ "openai-codex": login(access, ends_in) });
+        std::fs::write(self.root.join("auth.json"), logins.to_string()).unwrap();
+    }
+
     fn asked(&self) -> Vec<(String, usize, usize)> {
         std::mem::take(&mut self.provider.lock().unwrap().asked)
     }
@@ -271,6 +388,90 @@ async fn an_outage_right_after_the_wait_is_waited_out() {
     let (chat, _) = fixture.send(json!({"client_type": "tui"})).await;
     fixture.ended(&chat, "completed").await;
     assert_eq!(fixture.ran(), "0\n1\n");
+}
+
+/// A laptop that borrows a login wakes up before its network does.
+#[tokio::test]
+async fn a_login_hub_that_does_not_answer_after_the_wait_is_waited_out() {
+    let mut fixture = Fixture::new(HOUR).await;
+    let hub_folder = tempfile::tempdir().unwrap();
+    let hub_root = fixture_root(&hub_folder);
+    let hub = Fixture::daemon(&hub_root, &fixture.providers, &[]).await;
+    let keys = HubKeys::in_config_dir(&hub_root.join("config"));
+    fixture.vars = vec![
+        ("OCEAN_LOGIN_HUB_URL", fixture.providers.clone()),
+        ("OCEAN_LOGIN_HUB_KEY", keys.add("borrower").unwrap()),
+        // A login of its own would step in.
+        ("OCEAN_GLM_API_KEY", String::new()),
+        ("XAI_API_KEY", String::new()),
+    ];
+    fixture.provider.lock().unwrap().hub = Some(hub.base.clone());
+    fixture.restart().await;
+    let (chat, message) = fixture.send(json!({"client_type": "tui"})).await;
+    fixture.waits().await;
+    assert_eq!(fixture.asked(), asked(&[("glm", 0, 1), ("glm", 1, 1)]));
+
+    fixture.free();
+    fixture.provider.lock().unwrap().hub = None;
+    // Whether a hub answers is known for 15 seconds, but not to a new process.
+    fixture.restart().await;
+    fixture.go_on(&message).await;
+    fixture.waits_after(&message, 2).await;
+    assert_eq!(fixture.asked(), []);
+
+    fixture.provider.lock().unwrap().hub = Some(hub.base.clone());
+    fixture.restart().await;
+    fixture.go_on(&message).await;
+    let session = fixture.ended(&chat, "completed").await;
+    // It goes on where the first turn stopped.
+    assert_eq!(fixture.asked(), asked(&[("glm", 1, 1), ("glm", 2, 1)]));
+    assert_eq!(fixture.ran(), "0\n1\n");
+    let transcript = session["transcript"].as_array().unwrap();
+    let requests = transcript.iter().filter(|row| row["role"] == "user");
+    assert_eq!(requests.count(), 1, "{session}");
+}
+
+/// The access token ended during the wait. Only an issuer that refuses to renew it ends
+/// the chat.
+#[tokio::test]
+async fn a_login_that_cannot_be_renewed_after_the_wait_is_waited_out() {
+    for refused in [false, true] {
+        let mut fixture = Fixture::new(HOUR).await;
+        fixture.sign_in("first", 2 * HOUR);
+        let turn = json!({"client_type": "tui", "model_id": "openai-codex/gpt-6-astra"});
+        let (chat, message) = fixture.send(turn).await;
+        fixture.waits().await;
+        let (_, _, requests) = fixture.asked()[1];
+
+        fixture.free();
+        fixture.sign_in("first", -1);
+        fixture.provider.lock().unwrap().issuer = Some(if refused {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        });
+        fixture.go_on(&message).await;
+        if refused {
+            let path = format!("/v1/messages/{message}");
+            let ended = |message: &Value| message["state"] == "failed";
+            let message = fixture.once(&path, ended).await;
+            let error = message["result"]["error"].as_str().unwrap();
+            assert!(error.contains("missing credential"), "{message}");
+            fixture.nothing_waits().await;
+            continue;
+        }
+        fixture.waits_after(&message, 2).await;
+        assert_eq!(fixture.asked(), []);
+        assert_eq!(fixture.provider.lock().unwrap().renewals, 1);
+
+        fixture.provider.lock().unwrap().issuer = None;
+        // A renewal that failed rests for a minute, but not in a new process.
+        fixture.restart().await;
+        fixture.go_on(&message).await;
+        fixture.ended(&chat, "completed").await;
+        assert_eq!(fixture.asked(), asked(&[("codex", 1, requests)]));
+        assert_eq!(fixture.ran(), "0\n");
+    }
 }
 
 /// The person sees the wait again after a restart, tries too early and then with

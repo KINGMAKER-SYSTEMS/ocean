@@ -235,7 +235,8 @@ transcripts by session id.
   - Each login has one renewal at a time, in a task of its own, so a caller that stops
     waiting never loses a rotated refresh token. The daemon calls
     `finish_login_renewals` at shutdown for the same reason. A failed one rests for
-    60 seconds.
+    60 seconds. `Renewed` tells a refusal by the issuer, which needs the person, from a
+    failure that passes.
   - Network work holds no auth-file custody. A response is merged after a fresh read
     under `ocean-providers::lock_auth_file`, only into the exact block that it renews.
     Removed or changed blocks are never resurrected. Blocking work stays off the
@@ -524,7 +525,10 @@ transcripts by session id.
   hours later is another one (`going_on_after`): it takes over the request's
   `accepted_user_boundary`, adds no message, and counts only its own rounds and
   tokens, because the turn before it has reported the others. Its first round waits as
-  long as a later one, and an outage beyond that puts it back to waiting.
+  long as a later one, and an outage beyond that puts it back to waiting. So does a
+  route that is not ready before the turn for a reason that passes by itself
+  (`failover::is_out_of_reach`): a login hub that does not answer, or a login that could
+  not be renewed just now. Such a turn takes over the request all the same.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - `src/local_only.rs` decides whether a chat stays on its owner's own computers.

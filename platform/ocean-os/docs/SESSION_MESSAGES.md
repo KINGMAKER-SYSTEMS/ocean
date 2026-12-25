@@ -190,8 +190,10 @@ At that time the dispatcher gives the message its next turn. It adds no text to 
 chat and asks the one round that nobody answered, so no finished tool runs again.
 If it is refused again, or the provider is down for longer than a round is repeated,
 it waits again, for at least 1 minute, then 2, 4 and so on up to 30, and for 24 hours
-in all since a round was last finished. A reset that is later than that is not waited
-for. A deadline that the message came with holds while it waits and in its next turn.
+in all since a round was last finished. The same holds when the login hub does not
+answer then, or when the login has ended and its issuer cannot be reached. A login that
+is missing or was rejected ends the message with that reason. A reset that is later than
+those 24 hours is not waited for. A deadline that the message came with holds while it waits and in its next turn.
 
 It goes on earlier when another chat got an answer on one of the routes, when the
 person signed in with another account, or when they start it, with the same model

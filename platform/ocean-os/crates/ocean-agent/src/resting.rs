@@ -5,9 +5,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
-use ocean_providers::RestingRoute;
+use ocean_providers::{ProviderConfig, ProviderEnv, RestingRoute};
 
-use super::{session, AgentRuntime, PromptControl, SessionOperationLease};
+use super::{failover, session, AgentRuntime, PromptControl, SessionOperationLease};
 
 /// Where a turn leaves the routes that rest until their limit is over, the first
 /// one back first. Empty unless that is why the turn failed.
@@ -52,6 +52,31 @@ impl AgentRuntime {
         let mut ended = lease.ended.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ended) = ended.as_mut() {
             ended.withdraw();
+        }
+    }
+
+    /// A turn cannot begin, because `asked` is not ready. One that has waited waits
+    /// again if that passes by itself.
+    pub(crate) async fn wait_until_ready(
+        &self,
+        env: &ProviderEnv,
+        asked: &ProviderConfig,
+        control: &PromptControl,
+        lease: &SessionOperationLease,
+    ) {
+        let Some(request) = control.goes_on_after else {
+            return;
+        };
+        if !failover::is_out_of_reach(env, asked).await {
+            return;
+        }
+        // The turn after this one goes on where this one would have.
+        match self.take_over_request(lease, request) {
+            Ok(_) => {
+                let route = RestingRoute::out_of_reach(&asked.selection);
+                control.resting.set(vec![route]);
+            }
+            Err(error) => tracing::warn!(%error, "a turn cannot wait for its provider again"),
         }
     }
 

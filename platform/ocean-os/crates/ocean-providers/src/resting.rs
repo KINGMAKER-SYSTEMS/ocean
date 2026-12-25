@@ -78,8 +78,10 @@ pub fn route_rests(env: &ProviderEnv, route: &RestingRoute) -> bool {
         // It cannot answer either, so its time is as good as any.
         return true;
     };
+    // A login that ended meanwhile is renewed when the turn goes on.
+    let ended = config.credential.is_none();
     let health = HealthStore::for_env(env).table();
-    RestingRoute::of(env, &health, &config).is_some()
+    ended || RestingRoute::of(env, &health, &config).is_some()
 }
 
 #[cfg(test)]
@@ -166,9 +168,12 @@ mod tests {
         assert!(route_rests(&env, &resting[0]));
 
         let mut other = env.clone();
-        let key = "OCEAN_GLM_API_KEY".to_owned();
-        other.vars.insert(key, "another-key".into());
+        let key = "OCEAN_GLM_API_KEY";
+        other.vars.insert(key.into(), "another-key".into());
         assert!(!route_rests(&other, &resting[0]));
+        // A login that ended does not end the limit.
+        other.vars.remove(key);
+        assert!(route_rests(&other, &resting[0]));
 
         let health = HealthStore::for_env(&env);
         health.succeeded(&login, "glm-5.4", now).unwrap();

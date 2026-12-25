@@ -99,8 +99,6 @@ impl Turn {
     /// A turn on DeepSeek whose requests get `replies`.
     fn new(replies: Vec<Reply>) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let project = home.path().canonicalize().unwrap().join("project");
-        std::fs::create_dir_all(&project).unwrap();
         let env = provider_env(&[
             ("OCEAN_MODEL", "deepseek/deepseek-v4-pro"),
             ("OCEAN_PROVIDER_FALLBACK", ROUTES),
@@ -108,6 +106,12 @@ impl Turn {
             ("OCEAN_GLM_API_KEY", "glm"),
             ("ANTHROPIC_API_KEY", "anthropic"),
         ]);
+        Self::with_env(home, env, replies)
+    }
+
+    fn with_env(home: tempfile::TempDir, env: ProviderEnv, replies: Vec<Reply>) -> Self {
+        let project = home.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(&project).unwrap();
         let mut runtime = runtime_with_env(
             home.path().join("config"),
             resolve_provider_config(&env).unwrap(),
@@ -142,6 +146,26 @@ impl Turn {
         let left = self.script.replies.lock().unwrap().len();
         assert_eq!(left, 0, "requests that never came: {}", response.stderr);
         (response, moves.collect())
+    }
+
+    /// Run the request twice, the second time going on with it as after a wait if
+    /// `goes_on`. Returns the routes that the second turn waits for.
+    async fn twice(&mut self, goes_on: bool, control: impl Fn() -> PromptControl) -> Vec<String> {
+        let id = self.request.session_id.unwrap();
+        let mut resting = Vec::new();
+        for going_on_after in [None, goes_on.then_some(1)] {
+            let lease = self.runtime.session_operation(id).await;
+            let control = control().going_on_after(going_on_after);
+            let left = control.resting.clone();
+            self.request.request_id = Some(RequestId::new_v4());
+            let answer = self
+                .runtime
+                .prompt_with_lease(self.request.clone(), control, &lease);
+            assert!(!answer.await.ok);
+            resting = left.get();
+        }
+        assert_eq!(self.script.replies.lock().unwrap().len(), 0);
+        resting.into_iter().map(|route| route.model).collect()
     }
 
     fn session(&self) -> session::Session {
@@ -379,24 +403,61 @@ async fn an_outage_puts_only_a_turn_that_has_waited_back() {
         let mut replies = vec![refused("deepseek", 429, SPENT)];
         replies.extend((0..tries).map(|_| refused("deepseek", 503, "down")));
         let mut turn = Turn::new(replies);
-        let id = turn.request.session_id.unwrap();
-        let mut resting = Vec::new();
-        for going_on_after in [None, goes_on.then_some(1)] {
-            let lease = turn.runtime.session_operation(id).await;
-            let control = PromptControl::yolo(true).with_exact_model(true);
-            let control = control.going_on_after(going_on_after);
-            let left = control.resting.clone();
-            turn.request.request_id = Some(RequestId::new_v4());
-            let request = turn.request.clone();
-            let answer = turn.runtime.prompt_with_lease(request, control, &lease);
-            assert!(!answer.await.ok);
-            resting = left.get();
-        }
-        assert_eq!(turn.script.replies.lock().unwrap().len(), 0, "{goes_on}");
-        let routes: Vec<_> = resting.iter().map(|route| &route.model[..]).collect();
+        let routes = turn
+            .twice(goes_on, || PromptControl::yolo(true).with_exact_model(true))
+            .await;
         let expected: &[&str] = if goes_on { &["deepseek-v4-pro"] } else { &[] };
         assert_eq!(routes, expected);
     }
+}
+
+/// The limit of a stand-in can be hours longer than the outage of the model that the
+/// person chose.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_has_waited_does_not_wait_out_the_limit_of_a_stand_in() {
+    let mut replies = vec![refused("deepseek", 429, SPENT)];
+    replies.extend((0..6).map(|_| refused("deepseek", 503, "down")));
+    let mut turn = Turn::new(replies);
+    let now = ocean_protocol::now_ms() / 1000;
+    let spent = ocean_providers::RefusalObservation {
+        reason: ocean_providers::UnreadyReason::QuotaExhausted,
+        ready_again_at: Some(now + 3 * 3600),
+    };
+    for (provider, key) in [
+        (ProviderId::Glm, "glm"),
+        (ProviderId::Anthropic, "anthropic"),
+    ] {
+        let login = LoginKey::new(&provider, &ocean_providers::SecretString::new(key).unwrap());
+        HealthStore::in_config_dir(&turn.runtime.config_dir)
+            .refused(&login, None, spent, now)
+            .unwrap();
+    }
+    let resting = turn.twice(true, || PromptControl::yolo(true)).await;
+    assert_eq!(resting, ["deepseek-v4-pro"]);
+}
+
+/// The login ended during the wait, its issuer cannot be reached, and the stand-in has
+/// no money.
+#[tokio::test]
+async fn a_login_that_cannot_be_renewed_now_is_waited_for_when_its_stand_in_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let auth_file = home.path().join("auth.json");
+    let ended = json!({"type": "oauth", "access": "old", "refresh": "refresh", "expires": 1});
+    std::fs::write(&auth_file, json!({ "openai-codex": ended }).to_string()).unwrap();
+    let mut env = provider_env(&[
+        ("OCEAN_MODEL", "openai-codex/gpt-6-astra"),
+        ("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4"),
+        ("OCEAN_GLM_API_KEY", "glm"),
+        ("OCEAN_OAUTH_OPENAI_TOKEN_URL", "http://127.0.0.1:9/token"),
+    ]);
+    env.auth_file = Some(auth_file);
+    let replies = vec![
+        refused("glm", 400, "bad request"),
+        refused("glm", 402, "pay"),
+    ];
+    let mut turn = Turn::with_env(home, env, replies);
+    let resting = turn.twice(true, || PromptControl::yolo(true)).await;
+    assert_eq!(resting, ["gpt-6-astra"]);
 }
 
 /// A stand-in fails in its own way. The person asked for another model and has to know

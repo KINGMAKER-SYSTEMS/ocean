@@ -104,6 +104,7 @@ impl AgentRuntime {
         // The finished rounds when a round was fitted to a smaller window. A second
         // refusal of the same round is final.
         let mut refitted = None;
+        let stood_in = !tried.is_empty();
         let turn = loop {
             let goes_on =
                 first_error.is_some() || refitted.is_some() || failure.earlier_rows.is_some();
@@ -133,12 +134,16 @@ impl AgentRuntime {
             let chat_route = self.chat_route(lease.id);
             renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
+                let asked = &tried[0];
                 let mut resting = resting_routes(env, &tried, &control, chat_route.as_deref());
                 let error = first_error.unwrap_or(error);
-                let error = all_refused(&control, &tried[0].selection, &refusals, error);
+                let error = all_refused(&control, &asked.selection, &refusals, error);
                 let error = with_free_again(error, resting.first());
-                if resting.is_empty() && control.goes_on_after.is_some() && is_outage(&error) {
-                    resting = vec![RestingRoute::out_of_reach(&tried[0].selection)];
+                if control.goes_on_after.is_some()
+                    && (is_outage(&error) || stood_in && is_out_of_reach(env, asked).await)
+                {
+                    // It may be back long before the limit of another route ends.
+                    resting = vec![RestingRoute::out_of_reach(&asked.selection)];
                 }
                 control.resting.set(resting);
                 return Err(error);
@@ -266,6 +271,21 @@ fn is_outage(error: &anyhow::Error) -> bool {
         Some(AgentError::Provider(error))
             if matches!(error.root().failure().class, Overloaded | Unreachable)
     )
+}
+
+/// Whether `route` is not ready for a reason that passes by itself: its login hub does
+/// not answer, or its login could not be renewed just now.
+pub(crate) async fn is_out_of_reach(env: &ProviderEnv, route: &ProviderConfig) -> bool {
+    use ocean_providers::ProviderConfigError::{LoginHubUnavailable, MissingCredential};
+    match route.readiness().error {
+        Some(LoginHubUnavailable { missing_key, .. }) => !missing_key,
+        Some(MissingCredential { .. }) => {
+            oauth_refresh::renewal_is_put_off(env, &route.selection.provider).await
+        }
+        Some(_) => false,
+        // It was not, a moment ago.
+        None => true,
+    }
 }
 
 /// `error` with the time when `first` can answer again.
