@@ -1,15 +1,16 @@
 //! A Git repository in which somebody chats is a project.
 
 use super::*;
-use std::fs;
+use crate::git_project::{GitProjects, Place};
+use std::{fs, sync::Mutex, time::Duration};
 
-struct Fixture {
-    temp: tempfile::TempDir,
-    runtime: AgentRuntime,
+pub(super) struct Fixture {
+    pub(super) temp: tempfile::TempDir,
+    pub(super) runtime: AgentRuntime,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let provider = provider_config(ProviderId::Fake, "fake-ok", false);
         let runtime = runtime(temp.path().join("config"), provider);
@@ -17,12 +18,12 @@ impl Fixture {
         Self { temp, runtime }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         let root = self.temp.path().canonicalize().unwrap();
         root.join(name).to_string_lossy().into_owned()
     }
 
-    fn git(&self, folder: &str, args: &[&str]) {
+    pub(super) fn git(&self, folder: &str, args: &[&str]) {
         let status = std::process::Command::new("git")
             .arg("-C")
             .arg(self.path(folder))
@@ -38,7 +39,7 @@ impl Fixture {
     }
 
     /// A repository with one commit, in a new folder.
-    fn repository(&self, name: &str, origin: Option<&str>) {
+    pub(super) fn repository(&self, name: &str, origin: Option<&str>) {
         fs::create_dir(self.path(name)).unwrap();
         self.git(name, &["init", "-q"]);
         self.git(name, &["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -47,12 +48,12 @@ impl Fixture {
         }
     }
 
-    fn worktree(&self, repository: &str, name: &str) {
+    pub(super) fn worktree(&self, repository: &str, name: &str) {
         let path = self.path(name);
         self.git(repository, &["worktree", "add", "-q", "--detach", &path]);
     }
 
-    fn chat(&self, folder: &str, updated_ms: i64) {
+    pub(super) fn chat(&self, folder: &str, updated_ms: i64) {
         let route = ("fake-ok".to_owned(), "fake".to_owned());
         let mut session = session::Session::new_with_route(SessionId::new_v4(), route.0, route.1);
         session.workspace_root = Some(self.path(folder));
@@ -60,7 +61,7 @@ impl Fixture {
         session::save(&self.runtime.config_dir, &session).unwrap();
     }
 
-    fn register(&self, folder: &str) -> Project {
+    pub(super) fn register(&self, folder: &str) -> Project {
         let project = Project {
             id: uuid::Uuid::new_v4(),
             name: "registered".into(),
@@ -82,8 +83,11 @@ impl Fixture {
     fn belongs_to(&self, folder: &str, project: &Project) {
         assert_eq!(self.of(folder).as_ref(), Some(project), "{folder}");
         assert_eq!(
-            self.runtime.local_memory_scope(&self.path(folder)),
-            ocean_memory::SessionMemoryScope::for_project(project.id),
+            self.runtime
+                .project_of_notes(&self.path(folder))
+                .unwrap()
+                .map(|notes| notes.id),
+            Some(project.id),
             "{folder}"
         );
     }
@@ -191,10 +195,15 @@ fn a_registered_folder_owns_the_repositories_below_it() {
     }
     let work = fixture.register("work");
     let team = fixture.register("work/team");
+    fs::create_dir_all(fixture.path("work/app/client/src")).unwrap();
     fixture.belongs_to("work/app", &work);
     fixture.belongs_to("work/team/tool", &team);
     fixture.belongs_to("work/team/notes", &team);
     assert!(fixture.of("workshop").unwrap().implicit);
+    let app = fixture.register("work/app");
+    let client = fixture.register("work/app/client");
+    fixture.belongs_to("work/app", &app);
+    fixture.belongs_to("work/app/client/src", &client);
 
     let listed = fixture.listed().into_iter();
     let listed: Vec<_> = listed.filter(|project| project.implicit).collect();
@@ -245,15 +254,10 @@ fn the_repositories_of_the_chats_are_listed_after_the_registered_projects() {
         .unwrap();
     assert_eq!(next.items, listed[2..]);
 
-    // Registered projects are the only ones with a file, an extension scope and
-    // memories of their own.
+    // Registered projects are the only ones with a file and an extension scope.
     assert_eq!(fixture.runtime.list_projects().unwrap(), [known]);
     let stored = fs::read_to_string(fixture.runtime.config_dir.join("projects.json")).unwrap();
     assert!(!stored.contains("implicit"), "{stored}");
-    assert_eq!(
-        fixture.runtime.local_memory_scope(&fixture.path("clone")),
-        ocean_memory::SessionMemoryScope::Operator
-    );
 
     fs::remove_dir_all(fixture.path("tool")).unwrap();
     assert_eq!(fixture.listed().len(), 2);
@@ -266,7 +270,8 @@ fn a_registered_project_owns_its_worktrees_in_every_answer() {
     fixture.repository("main", Some("https://example.com/team/app"));
     fixture.worktree("main", "linked");
     let project = fixture.register("main");
-    let index = fixture.runtime.project_index().unwrap();
+    let folders = ["main", "linked"].map(|folder| fixture.path(folder));
+    let index = fixture.runtime.project_index(folders.to_vec()).unwrap();
     for folder in ["main", "linked"] {
         assert_eq!(fixture.of(folder).unwrap(), project);
         let path = fixture.path(folder);
@@ -284,7 +289,10 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let fixture = Fixture::new();
     fixture.repository("app", None);
     let path = fixture.path("app");
-    let in_a_list = || fixture.runtime.project_index().unwrap().project_of(&path);
+    let in_a_list = || {
+        let index = fixture.runtime.project_index(vec![path.clone()]);
+        index.unwrap().project_of(&path)
+    };
     let project = in_a_list().unwrap();
     fixture.git(
         "app",
@@ -294,4 +302,72 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let moved = fixture.of("app").unwrap();
     assert_ne!(moved.id, project.id);
     assert_eq!(in_a_list().unwrap(), moved);
+}
+
+static DISK: Mutex<()> = Mutex::new(());
+
+/// A folder on a disk that does not answer while somebody holds [`DISK`].
+fn look_at(folder: &str) -> Place {
+    if folder.contains("/dead") {
+        drop(DISK.lock());
+    }
+    Place::look_at(folder)
+}
+
+/// Whoever is the first to ask waits a few seconds, and nobody loses a project that is on
+/// another disk. The one that is there can be removed.
+#[tokio::test]
+async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
+    let mut fixture = super::saved_notes::with_store();
+    fixture.repository("app", Some("https://example.com/team/app"));
+    fixture.worktree("app", "linked");
+    fixture.repository("dead", None);
+    for folder in ["dead/one", "dead/two", "dead/three"] {
+        fs::create_dir(fixture.path(folder)).unwrap();
+        fixture.chat(folder, 1);
+    }
+    fixture.chat("linked", 2);
+    let app = fixture.register("app");
+    let dead = fixture.register("dead");
+    fixture.runtime.git_projects = GitProjects::with(look_at);
+    let runtime = &fixture.runtime;
+    assert!(runtime.notes_in(&fixture.path("dead")).await.is_some());
+    let does_not_answer = DISK.lock().unwrap();
+    let in_time = |limit: u64, begun: std::time::Instant| {
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(limit), "{took:?}");
+    };
+
+    let begun = std::time::Instant::now();
+    let linked = fixture.path("linked");
+    assert_eq!(runtime.owning_project_for_root(&linked), Some(app.clone()));
+    in_time(6, begun);
+    // From now on nobody waits for this folder.
+    let begun = std::time::Instant::now();
+    assert!(runtime.notes_in(&linked).await.is_some());
+    assert!(runtime.notes_in(&fixture.path("dead")).await.is_none());
+    fixture.belongs_to("app", &app);
+    in_time(3, begun);
+
+    // Of several folders beside one that hangs only one is asked.
+    let begun = std::time::Instant::now();
+    let listed = fixture.listed();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    in_time(6, begun);
+    let begun = std::time::Instant::now();
+    assert!(runtime.notes_in(&fixture.path("dead/two")).await.is_none());
+    let note = runtime.save_memory("Lemons.", Some(Path::new(&fixture.path("dead/two"))));
+    assert!(note.unwrap_err().to_string().contains("does not answer"));
+    assert!(runtime.delete_project(dead.id).unwrap());
+    assert_eq!(runtime.list_projects().unwrap(), [app]);
+    in_time(3, begun);
+
+    drop(does_not_answer);
+    let is_back = async || {
+        while runtime.notes_in(&fixture.path("dead/one")).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_back = tokio::time::timeout(Duration::from_secs(20), is_back());
+    is_back.await.expect("the disk answers again");
 }

@@ -12,9 +12,12 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_core::{EventEnvelope, PermissionDecision, PermissionDecisionRequest};
+use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::pin::Pin;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio_util::io::StreamReader;
 
@@ -118,6 +121,36 @@ impl DaemonClient {
             resp.provider.unwrap_or_default(),
             resp.model.unwrap_or_else(|| model.to_string()),
         ))
+    }
+
+    /// Choose `model` for a chat that stays on its owner's own computers, so that it may
+    /// leave them. Any other chat needs no choice, because each turn names its model.
+    pub async fn choose_model(&self, session_id: &str, model: &str) -> Result<()> {
+        let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base_url);
+        let chat = self.http.get(&url).send().await;
+        let chat: Value = chat.context("read the chat's model")?.json().await?;
+        // An older daemon does not have the field.
+        if chat["local_only"] != true {
+            return Ok(());
+        }
+        let mut tries = 0;
+        loop {
+            let request = self.http.patch(&url).json(&json!({ "model": model }));
+            let answer = request.send().await.context("choose the chat's model")?;
+            let status = answer.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            // After its last turn a chat is free within a moment.
+            tries += 1;
+            if status == StatusCode::CONFLICT && tries < 8 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let refusal: Value = answer.json().await.unwrap_or_default();
+            let why = refusal["error"].as_str().unwrap_or("no reason given");
+            anyhow::bail!("this chat keeps its model: {why}");
+        }
     }
 
     /// Create (mint + persist) a daemon session up front, binding it to `cwd`.

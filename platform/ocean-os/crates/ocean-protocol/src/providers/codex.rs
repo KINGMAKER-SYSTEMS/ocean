@@ -398,6 +398,9 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     if let Some(m) = options.max_tokens {
         body["max_output_tokens"] = json!(m);
     }
+    if let Some(shape) = &options.answer_shape {
+        body["text"] = json!({"format": shape.responses_format()});
+    }
     body
 }
 

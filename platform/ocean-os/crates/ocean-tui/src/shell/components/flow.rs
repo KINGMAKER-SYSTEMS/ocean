@@ -82,6 +82,12 @@ enum Part<'a> {
     Row(usize, Row<'a>),
 }
 
+fn back_in(until_ms: i64, now: DateTime<Utc>) -> String {
+    let left = (until_ms - now.timestamp_millis()).max(0) as u64 / 1000;
+    // Rounded up, so that it counts minutes to the end.
+    format!("back in {}", age((left + 59).max(60)))
+}
+
 impl Row<'_> {
     fn key(&self) -> String {
         match self {
@@ -102,6 +108,7 @@ impl Row<'_> {
             Self::Turn(turn) => match turn.state.as_str() {
                 "queued" => ("○", theme::COMMENT),
                 "waiting_for_permission" => ("◆", theme::YELLOW),
+                "waiting" => ("◷", theme::MAGENTA),
                 _ => ("●", theme::BLUE),
             },
             Self::Program(session) if session.active => ("●", theme::GREEN),
@@ -140,12 +147,19 @@ impl Row<'_> {
     fn detail(&self, now: DateTime<Utc>) -> String {
         let parts = match self {
             Self::Need(entry) => {
-                let back = entry.until_ms.map(|until| {
-                    let left = (until - now.timestamp_millis()).max(0) as u64 / 1000;
-                    // Rounded up, so that it counts minutes to the end.
-                    format!("back in {}", age((left + 59).max(60)))
-                });
+                let back = entry.until_ms.map(|until| back_in(until, now));
                 [back, Some(entry.text.replace('`', "")), None]
+            }
+            Self::Turn(RunningTurn {
+                waiting: Some(wait),
+                ..
+            }) => {
+                let back = back_in(wait.until_ms, now);
+                [
+                    Some(format!("waits for {}", wait.provider)),
+                    Some(back),
+                    None,
+                ]
             }
             Self::Turn(turn) => {
                 let doing = turn.tool.as_deref().unwrap_or(match turn.state.as_str() {

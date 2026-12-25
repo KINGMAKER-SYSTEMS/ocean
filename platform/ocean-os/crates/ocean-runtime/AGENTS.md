@@ -71,7 +71,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   after 500 ms and 1 second, unless a request loop has already given up on it. A
   connection that closes before any answer is a failed connection
   (`is_request()`), not a dropped stream.
-  When the turn has a finished round and `wait_helps`, three more attempts follow
+  When the turn has a finished round or goes on after a wait (`AgentConfig::goes_on`),
+  and `wait_helps`, three more attempts follow
   after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
   an earlier attempt of the round was cut off. Native routes do not wait this
   long. A longer stated wait takes the place of any of these. One round waits at
@@ -213,8 +214,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
   byte paging through `read artifact://<id>` recovers the exact original
-  traversal without rerunning it. Preview rows are bounded separately from
-  capture (grep recovery keeps unclipped rows). Only complete captures within
+  traversal without rerunning it. A pattern can match millions of lines, so
+  render no record that is neither shown nor captured; it is only counted.
+  Preview rows are bounded separately from capture (grep recovery keeps
+  unclipped rows). Only complete captures within
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.
@@ -430,6 +433,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
+  - `clean` and `shorten` never drop what the last day changed, and only one of them
+    works on a store at a time. Call `pack` once, after the last `shorten`.
+    What `shorten` returns must be what packing frees: count no index of Git in it.
   - Several daemons can share one store, and any of them can stop at any time.
     Replace an index only by a finished one, and end each open call. `recover`
     removes the locks that a killed Git left.
@@ -643,8 +649,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
-  `real_folder` test replays a private list of searches; keep that list out of
-  the repository.
+  `real_folder` test replays a private list of searches and gives a cause for
+  every line that only one engine finds; keep that list out of the repository.
+  To measure speed, use a release build and repeat a search in the list: the
+  first run fills the file cache.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 

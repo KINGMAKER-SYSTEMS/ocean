@@ -168,6 +168,8 @@ pub struct UndoStore {
     not_recorded: Mutex<VecDeque<NotRecorded>>,
     /// Calls that have ended and are being written down.
     ending: TaskTracker,
+    /// Held while old data goes, because two Gits cannot pack one repository.
+    cleaning: tokio::sync::Mutex<()>,
 }
 
 /// A turn in which something was not recorded.
@@ -213,6 +215,7 @@ impl UndoStore {
             folders: Mutex::default(),
             not_recorded: Mutex::default(),
             ending,
+            cleaning: tokio::sync::Mutex::default(),
         }))
     }
 

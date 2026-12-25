@@ -2,21 +2,34 @@
 //! registered it. Such a project lives in memory only and is never written to
 //! `projects.json`. What is asked of Git is read from its files: a list of
 //! chats must not start a program for each folder.
+//!
+//! A folder can be on a disk that does not answer, and then whoever asks waits for
+//! ever. So only [`GitProjects::read`] looks at one, and it leaves out what hangs.
 
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 use std::{
     cmp::Reverse,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     fs::File,
     io::Read as _,
-    iter,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
-use ocean_core::{Project, ProjectConfig, ProjectId, SessionSummary};
+use anyhow::Context as _;
+use ocean_core::{Project, ProjectConfig, ProjectId};
+use ocean_memory::{NoteReach, SqliteMemoryStore};
 use uuid::Uuid;
 
 use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page};
+
+/// A folder that has said nothing for so long does not answer.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// The same for all folders of one question.
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -24,6 +37,8 @@ const FILE_LIMIT: u64 = 1024 * 1024;
 /// The working copy that a folder belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Checkout {
+    /// The top folder of this working copy.
+    top: PathBuf,
     /// The main checkout, also for a linked worktree. One of a bare repository has
     /// none and is its own.
     root: PathBuf,
@@ -31,14 +46,13 @@ pub(crate) struct Checkout {
     holder: PathBuf,
     /// The same for every working copy of one repository.
     id: ProjectId,
+    /// What stays when the repository is moved, registered or gets another `origin`,
+    /// and what one that comes into the same folder later does not get. None where
+    /// the disk does not tell when a folder was made.
+    mark: Option<String>,
 }
 
 impl Checkout {
-    pub(crate) fn of(folder: &Path) -> Option<Self> {
-        let folder = folder.canonicalize().ok()?;
-        folder.ancestors().find_map(Self::at)
-    }
-
     /// `top` has to be the top folder of a working copy.
     fn at(top: &Path) -> Option<Self> {
         let state = git_dir(top)?;
@@ -58,15 +72,17 @@ impl Checkout {
             .and_then(address)
             .unwrap_or_else(|| common.to_string_lossy().into_owned());
         Some(Self {
+            top: top.to_owned(),
             root: if is_checkout { holder } else { top }.to_owned(),
             holder: holder.to_owned(),
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()),
+            mark: mark(&common),
         })
     }
 
     /// The folders with which somebody can have registered the repository, for
     /// every working copy of it.
-    pub(crate) fn homes(&self) -> [&Path; 2] {
+    fn homes(&self) -> [&Path; 2] {
         [&self.holder, &self.root]
     }
 
@@ -82,6 +98,21 @@ impl Checkout {
             implicit: true,
         }
     }
+}
+
+/// See [`Checkout::mark`], for Git's common folder.
+#[cfg(unix)]
+fn mark(common: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let folder = common.metadata().ok()?;
+    let made = folder.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!("{}-{}", folder.ino(), made.as_nanos()))
+}
+
+/// Windows gives a new folder the age of one with its name that has just gone.
+#[cfg(not(unix))]
+fn mark(_: &Path) -> Option<String> {
+    None
 }
 
 /// Where Git keeps the state of the working copy with this top folder: `.git`,
@@ -133,138 +164,494 @@ fn address(url: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}"))
 }
 
-/// A folder of a chat, as it was when somebody looked.
+/// A folder, as it was when somebody looked.
 #[derive(Debug, Clone)]
-struct Place {
-    /// Without links. As the chat names it when it does not exist.
+pub(crate) struct Place {
+    /// Without links. As it was named when it does not exist.
     real: PathBuf,
     /// None when it is in no repository.
     checkout: Option<Checkout>,
 }
 
-/// What is known about the folders of the chats.
-#[derive(Debug, Default)]
-pub(crate) struct GitProjects(Mutex<Known>);
+impl Place {
+    pub(crate) fn look_at(folder: &str) -> Self {
+        let real = Path::new(folder).canonicalize();
+        let checkout = real.as_ref().ok();
+        Self {
+            checkout: checkout.and_then(|real| real.ancestors().find_map(Checkout::at)),
+            real: real.unwrap_or_else(|_| folder.into()),
+        }
+    }
+}
+
+/// What is known about the folders of the chats and of the projects.
+#[derive(Debug, Clone)]
+pub(crate) struct GitProjects {
+    known: Arc<Mutex<Known>>,
+    /// [`Place::look_at`], except in a test.
+    look_at: fn(&str) -> Place,
+}
+
+impl Default for GitProjects {
+    fn default() -> Self {
+        Self::with(Place::look_at)
+    }
+}
 
 #[derive(Debug, Default)]
 struct Known {
-    /// By the folder as a chat names it. Read once and kept; see
+    /// By the folder as somebody names it. Read once and kept; see
     /// [`GitProjects::read`].
     places: HashMap<String, Place>,
-    /// What [`ProjectIndex::unregistered`] found last.
+    /// What [`AgentRuntime::unregistered_projects`] found last.
     projects: HashMap<ProjectId, Project>,
+    /// The folders that threads look at now, since when, and a number for each look.
+    looks: Vec<(u64, String, Instant)>,
+    last_look: u64,
+}
+
+impl Known {
+    /// Whether it is of use to look at `folder`. Not while an earlier look at it hangs,
+    /// nor at one that has never answered beside one that hangs: many chats can have a
+    /// folder of their own on one disk.
+    fn may_answer(&self, folder: &str) -> bool {
+        let is_known = self.places.contains_key(folder);
+        let above = Path::new(folder).parent();
+        let hang = |(_, other, since): &(u64, String, Instant)| {
+            since.elapsed() >= PATIENCE
+                && (other == folder || !is_known && Path::new(other).parent() == above)
+        };
+        !self.looks.iter().any(hang)
+    }
+}
+
+/// A thread looks at a folder, until this is dropped.
+struct Look {
+    git: GitProjects,
+    number: u64,
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        let mut known = self.git.known();
+        known.looks.retain(|(number, ..)| *number != self.number);
+    }
 }
 
 impl GitProjects {
+    pub(crate) fn with(look_at: fn(&str) -> Place) -> Self {
+        Self {
+            known: Arc::default(),
+            look_at,
+        }
+    }
+
     /// Never hold this while the disk is asked: one that does not answer would
     /// stop everybody.
     fn known(&self) -> MutexGuard<'_, Known> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read(&self, folder: &str) -> Place {
-        let real = Path::new(folder).canonicalize();
-        let real = real.unwrap_or_else(|_| folder.into());
-        let place = Place {
-            checkout: Checkout::of(&real),
-            real,
+    /// Look at these folders now, one after the other. One that does not answer is left
+    /// out, now and until it does. Blocks, but not for ever.
+    fn read(&self, folders: Vec<String>) -> HashMap<String, Place> {
+        let mut found = HashMap::new();
+        let end = Instant::now() + LIMIT;
+        let mut open = VecDeque::from(folders);
+        while Instant::now() < end {
+            open.retain(|folder| self.known().may_answer(folder));
+            if open.is_empty() {
+                break;
+            }
+            let (tell, told) = mpsc::channel();
+            let (git, folders) = (self.clone(), open.clone());
+            let look = move || {
+                for folder in folders {
+                    let place = git.look(&folder);
+                    if tell.send((folder, place)).is_err() {
+                        return;
+                    }
+                }
+            };
+            let thread = thread::Builder::new().name("ocean-folders".into());
+            if let Err(error) = thread.spawn(look) {
+                tracing::warn!(%error, "nobody can look at the folders of the projects");
+                break;
+            }
+            while let Ok((folder, place)) = told.recv_timeout(PATIENCE) {
+                open.pop_front();
+                found.insert(folder, place);
+                if Instant::now() >= end {
+                    return found;
+                }
+            }
+            if let Some(folder) = open.pop_front() {
+                tracing::warn!(folder, "the disk with this folder does not answer");
+            }
+        }
+        found
+    }
+
+    fn look(&self, folder: &str) -> Place {
+        let look = {
+            let mut known = self.known();
+            known.last_look += 1;
+            let number = known.last_look;
+            known.looks.push((number, folder.into(), Instant::now()));
+            Look {
+                git: self.clone(),
+                number,
+            }
         };
+        let place = (self.look_at)(folder);
+        drop(look);
         self.known().places.insert(folder.into(), place.clone());
         place
     }
 
-    fn kept(&self, folder: &str) -> Place {
-        let kept = self.known().places.get(folder).cloned();
-        kept.unwrap_or_else(|| self.read(folder))
+    /// The repositories of all folders that somebody asked about, also those that no
+    /// chat ran in.
+    pub(crate) fn seen(&self) -> Vec<Project> {
+        let known = self.known();
+        let checkouts = known.places.values().flat_map(|place| &place.checkout);
+        checkouts.map(Checkout::project).collect()
+    }
+
+    /// Those of these folders that somebody has looked at before.
+    fn kept(&self, folders: &[String]) -> HashMap<String, Place> {
+        let known = self.known();
+        let kept = folders
+            .iter()
+            .filter_map(|folder| known.places.get_key_value(folder));
+        kept.map(|(folder, place)| (folder.clone(), place.clone()))
+            .collect()
+    }
+}
+
+/// Whose notes a chat uses.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NoteProject {
+    pub(crate) id: ProjectId,
+    /// Names the chats that keep their notes together when their project becomes another
+    /// one. All of them must have the same project at any time. It is the mark of the
+    /// repository when the project stands for all of it. A project of one folder in it,
+    /// of one worktree or of a folder above is named as well.
+    pub(crate) place: Option<String>,
+    /// The other projects that an Ocean from before 2026-12-26 may have taken for this
+    /// folder. A chat there keeps the notes from then.
+    pub(crate) older: Vec<ProjectId>,
+}
+
+impl NoteProject {
+    pub(crate) fn reach(&self, store: &mut SqliteMemoryStore) -> ocean_memory::Result<NoteReach> {
+        let mut reach = store.project_reach(self.id, self.place.as_deref())?;
+        store.add_older(&mut reach, &self.older)?;
+        Ok(reach)
+    }
+
+    fn has_all_of(&self, before: &Self) -> bool {
+        let is_same = self.id == before.id && self.place == before.place;
+        is_same && before.older.iter().all(|it| self.older.contains(it))
     }
 }
 
 /// Answers which project a folder belongs to, for many folders from one reading
-/// of `projects.json`.
-pub struct ProjectIndex<'a> {
-    registered: HashMap<String, Project>,
-    git: &'a GitProjects,
+/// of `projects.json`. It does not look at the disk any more.
+#[derive(Debug)]
+pub struct ProjectIndex {
+    /// By folder, each with at least one. The first owns it.
+    registered: HashMap<String, Vec<Project>>,
+    /// The folders that it was made for and those of the registered projects, except
+    /// for one whose disk does not answer.
+    places: HashMap<String, Place>,
+    /// See [`Self::registered_copy`].
+    copies: OnceLock<HashMap<ProjectId, HashSet<ProjectId>>>,
 }
 
-impl ProjectIndex<'_> {
-    /// The project registered for this folder, for its main checkout or for the
-    /// nearest folder above. Otherwise the repository itself.
+impl ProjectIndex {
+    /// The project registered for this folder or for the nearest one above it in the
+    /// same working copy, else for its main checkout, else for the nearest folder
+    /// above. Otherwise the repository itself.
     pub fn project_of(&self, folder: &str) -> Option<Project> {
-        if let Some(project) = self.registered.get(folder) {
-            return Some(project.clone());
+        if let Some(projects) = self.registered.get(folder) {
+            return projects.first().cloned();
         }
-        let Place { real, checkout } = self.git.kept(folder);
-        let homes = checkout.iter().flat_map(Checkout::homes);
-        let mut folders = iter::once(&*real).chain(homes).chain(real.ancestors());
-        folders
-            .find_map(|folder| self.registered.get(&*folder.to_string_lossy()).cloned())
-            .or_else(|| Some(checkout.as_ref()?.project()))
+        let place = self.places.get(folder)?;
+        match self.registered_for(place) {
+            Some((_, project)) => Some(project.clone()),
+            None => Some(place.checkout.as_ref()?.project()),
+        }
     }
 
-    /// The repositories of these chats that nobody registered, newest first. Of
-    /// several working copies the one used last gives the folder.
-    fn unregistered(&self, mut sessions: Vec<SessionSummary>) -> Vec<Project> {
-        sessions.sort_by_key(|session| Reverse(session.updated_ms));
-        let mut found: HashMap<ProjectId, Project> = HashMap::new();
-        for session in sessions {
-            let folder = session.workspace_root.unwrap_or_default();
-            let used = session.updated_ms.unwrap_or_default();
-            let Some(project) = self.project_of(&folder).filter(|found| found.implicit) else {
-                continue;
-            };
-            match found.entry(project.id) {
-                Entry::Occupied(mut newer) => newer.get_mut().created_ms = used,
-                Entry::Vacant(place) => {
-                    if Path::new(&project.workspace_root).is_dir() {
-                        place.insert(Project {
-                            created_ms: used,
-                            updated_ms: used,
-                            ..project
-                        });
-                    }
+    /// With the folder that it is registered for.
+    fn registered_for<'p>(&self, place: &'p Place) -> Option<(&'p Path, &Project)> {
+        let Place { real, checkout } = place;
+        let is_inside = |folder: &&Path| {
+            let checkout = checkout.as_ref();
+            checkout.is_some_and(|checkout| folder.starts_with(&checkout.top))
+        };
+        let inside = real.ancestors().take_while(is_inside);
+        let homes = checkout.iter().flat_map(Checkout::homes);
+        let mut folders = inside.chain(homes).chain(real.ancestors());
+        folders.find_map(|folder| {
+            let project = self.registered_at(folder).first()?;
+            Some((folder, project))
+        })
+    }
+
+    fn registered_at(&self, folder: &Path) -> &[Project] {
+        let projects = self.registered.get(&*folder.to_string_lossy());
+        projects.map_or(&[], Vec::as_slice)
+    }
+
+    /// The projects that an Ocean from before 2026-12-26 may have taken for this place
+    /// in place of `now`. Of several for one folder it took the newest, and for a linked
+    /// worktree that of a folder above before that of its main checkout.
+    fn older(&self, place: &Place, now: ProjectId) -> Vec<ProjectId> {
+        let main = place.checkout.iter().map(|it| it.holder.as_path());
+        let folders = place.real.ancestors().chain(main);
+        let projects = folders
+            .map(|folder| self.registered_at(folder))
+            .find(|projects| !projects.is_empty());
+        let ids = projects.into_iter().flatten().map(|project| project.id);
+        ids.filter(|id| *id != now).collect()
+    }
+
+    fn notes_of(&self, folder: &str) -> Option<NoteProject> {
+        let place = self.places.get(folder)?;
+        let registered = self.registered_for(place);
+        let Some(checkout) = &place.checkout else {
+            let (_, project) = registered?;
+            return Some(NoteProject {
+                id: project.id,
+                place: Some(project.id.to_string()),
+                older: self.older(place, project.id),
+            });
+        };
+        let mark = checkout.mark.clone();
+        let (id, name) = match registered {
+            Some((at, project)) if at != checkout.holder => (
+                project.id,
+                mark.map(|mark| format!("{mark} {}", project.id)),
+            ),
+            Some((_, project)) => (project.id, mark),
+            None => {
+                let copy = self.registered_copy(checkout.id);
+                (copy.unwrap_or(checkout.id), mark)
+            }
+        };
+        Some(NoteProject {
+            id,
+            place: name,
+            older: self.older(place, id),
+        })
+    }
+
+    /// The project of a repository of which one copy is registered, for the others. None
+    /// when several are, because nobody can tell which one is meant.
+    fn registered_copy(&self, repository: ProjectId) -> Option<ProjectId> {
+        let copies = self.copies.get_or_init(|| {
+            let mut copies: HashMap<_, HashSet<_>> = HashMap::new();
+            for project in self.registered.values().flatten() {
+                let Some(place) = self.places.get(&project.workspace_root) else {
+                    continue;
+                };
+                let whole = place.checkout.iter().find(|it| it.holder == place.real);
+                let owner = self.registered_at(&place.real).first();
+                if let Some((copy, owner)) = whole.zip(owner) {
+                    copies.entry(copy.id).or_default().insert(owner.id);
                 }
             }
-        }
-        self.git.known().projects.clone_from(&found);
-        let mut projects: Vec<Project> = found.into_values().collect();
-        sort_projects_newest_first(&mut projects);
-        projects
+            copies
+        });
+        let copies = copies.get(&repository)?;
+        copies.iter().next().copied().filter(|_| copies.len() == 1)
     }
 }
 
 impl AgentRuntime {
-    /// Which project each folder belongs to. A folder is looked at once and then
-    /// kept, so that a list of chats does not wait for the disk.
-    pub fn project_index(&self) -> anyhow::Result<ProjectIndex<'_>> {
-        let projects = project::load_all(&self.config_dir)?;
-        let canonical: Vec<_> = projects
+    /// Which project each of these folders belongs to. A folder is looked at once and
+    /// then kept, so that a list of chats does not wait for the disk.
+    pub fn project_index(&self, folders: Vec<String>) -> anyhow::Result<ProjectIndex> {
+        let kept = self.git_projects.kept(&folders);
+        self.index(folders, kept)
+    }
+
+    /// The same, with these folders as they are at this moment.
+    fn new_index(&self, folders: Vec<String>) -> anyhow::Result<ProjectIndex> {
+        self.index(folders, HashMap::new())
+    }
+
+    fn index(
+        &self,
+        mut folders: Vec<String>,
+        mut places: HashMap<String, Place>,
+    ) -> anyhow::Result<ProjectIndex> {
+        let mut projects = project::load_all(&self.config_dir)?;
+        projects.retain(|project| !project.workspace_root.is_empty());
+        let mut once = HashSet::new();
+        folders.retain(|folder| !places.contains_key(folder));
+        folders.extend(
+            projects
+                .iter()
+                .map(|project| project.workspace_root.clone()),
+        );
+        folders.retain(|folder| once.insert(folder.clone()));
+        places.extend(self.git_projects.read(folders));
+
+        let as_named = projects
             .iter()
-            .map(|project| Path::new(&project.workspace_root).canonicalize().ok())
-            .collect();
-        let mut registered = HashMap::new();
-        for project in projects.iter().filter(|it| !it.workspace_root.is_empty()) {
-            registered
-                .entry(project.workspace_root.clone())
-                .or_insert_with(|| project.clone());
-        }
-        for (project, root) in projects.into_iter().zip(canonical) {
-            if let Some(root) = root {
-                registered
-                    .entry(root.to_string_lossy().into_owned())
-                    .or_insert(project);
+            .map(|project| (project.workspace_root.clone(), project));
+        let without_links = projects.iter().filter_map(|project| {
+            let place = places.get(&project.workspace_root)?;
+            Some((place.real.to_string_lossy().into_owned(), project))
+        });
+        let mut registered: HashMap<String, Vec<Project>> = HashMap::new();
+        for (folder, project) in as_named.chain(without_links) {
+            let here = registered.entry(folder).or_default();
+            if here.iter().all(|other| other.id != project.id) {
+                here.push(project.clone());
             }
         }
         Ok(ProjectIndex {
             registered,
-            git: &self.git_projects,
+            places,
+            copies: OnceLock::new(),
         })
     }
 
     /// The project of one folder, as its files say at this moment.
     pub fn project_of_folder(&self, folder: &str) -> anyhow::Result<Option<Project>> {
-        let index = self.project_index()?;
-        self.git_projects.read(folder);
+        let index = self.new_index(vec![folder.into()])?;
         Ok(index.project_of(folder))
+    }
+
+    /// The project whose notes a chat in this folder uses. An unregistered copy of a
+    /// repository uses those of the registered one. An error when nobody can tell.
+    pub(crate) fn project_of_notes(&self, folder: &str) -> anyhow::Result<Option<NoteProject>> {
+        let index = self.new_index(vec![folder.into()])?;
+        anyhow::ensure!(
+            index.places.contains_key(folder),
+            "the disk with the folder of this chat does not answer"
+        );
+        Ok(index.notes_of(folder))
+    }
+
+    /// The registered project that owns a chat's folder: the one with exactly this path,
+    /// else the one whose path leads to the same folder (macOS has `/var` and
+    /// `/private/var`), else the one of the main checkout of its repository. None on any
+    /// failure.
+    pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
+        let projects = self.list_projects().ok()?;
+        let mut exact = projects.iter();
+        if let Some(project) = exact.find(|it| it.workspace_root == workspace_root) {
+            return Some(project.clone());
+        }
+        if projects.is_empty() {
+            return None;
+        }
+        let index = self.new_index(vec![workspace_root.into()]).ok()?;
+        let place = index.places.get(workspace_root)?;
+        let owner = |home: &Path| {
+            projects.iter().find(|project| {
+                let root = index.places.get(&project.workspace_root);
+                root.is_some_and(|root| root.real == home)
+            })
+        };
+        let homes = place.checkout.iter().flat_map(Checkout::homes);
+        let mut homes = std::iter::once(&*place.real).chain(homes);
+        homes.find_map(owner).cloned()
+    }
+
+    /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`. The chats
+    /// that belong to it from now on keep the notes that they could use.
+    pub fn upsert_project(&self, project: Project, now_ms: i64) -> anyhow::Result<Project> {
+        let chats = self.notes_below(&project).unwrap_or_else(|error| {
+            tracing::warn!(%error, "older notes may not follow to a project");
+            Vec::new()
+        });
+        let project = project::upsert(&self.config_dir, project, now_ms)?;
+        if let Err(error) = self.keep_notes(chats) {
+            tracing::warn!(%error, "older notes do not follow to a project");
+        }
+        Ok(project)
+    }
+
+    /// Remove a project. `false` if it did not exist. Chats are untouched. When another
+    /// project is registered for the same folder, those there keep the notes that they
+    /// could use, unless its disk does not answer: that is a reason to remove a project.
+    pub fn delete_project(&self, id: ProjectId) -> anyhow::Result<bool> {
+        let folder = project::find_by_id(&self.config_dir, id)?
+            .map(|project| project.workspace_root)
+            .filter(|folder| !folder.is_empty() && self.memory_factory.is_some());
+        let before = folder.map(|folder| (self.project_of_notes(&folder), folder));
+        let deleted = project::delete(&self.config_dir, id)?;
+        if let Some((before, folder)) = before {
+            let kept = before.and_then(|before| self.hand_over(folder, before));
+            if let Err(error) = kept {
+                tracing::warn!(%error, "notes of a removed project may be only in /memory now");
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// The chats in this folder could use these notes until its project was removed.
+    fn hand_over(&self, folder: String, before: Option<NoteProject>) -> anyhow::Result<()> {
+        let index = self.project_index(vec![folder.clone()])?;
+        let place = index.places.get(&folder);
+        let has_project = place.is_some_and(|it| !index.registered_at(&it.real).is_empty());
+        match before.filter(|_| has_project) {
+            Some(before) => self.keep_notes(vec![(folder, before)]),
+            None => Ok(()),
+        }
+    }
+
+    /// Whose notes the chats in the folder of a project use, before that project is
+    /// registered for it.
+    fn notes_below(&self, project: &Project) -> anyhow::Result<Vec<(String, NoteProject)>> {
+        let known = project::find_by_id(&self.config_dir, project.id)?;
+        let root = &project.workspace_root;
+        if self.memory_factory.is_none()
+            || root.is_empty()
+            || known.is_some_and(|known| known.workspace_root == *root)
+        {
+            return Ok(Vec::new());
+        }
+        let chats = self.list_sessions(None)?.into_iter();
+        let folders = chats.filter_map(|chat| chat.cwd.or(chat.workspace_root));
+        let index = self.new_index(std::iter::once(root.clone()).chain(folders).collect())?;
+        let root = index.places.get(root);
+        let root = root.context("the disk with the folder of the project does not answer")?;
+        let below = index.places.iter();
+        let below = below.filter(|(_, place)| place.real.starts_with(&root.real));
+        Ok(below
+            .filter_map(|(folder, _)| Some((folder.clone(), index.notes_of(folder)?)))
+            .collect())
+    }
+
+    fn keep_notes(&self, chats: Vec<(String, NoteProject)>) -> anyhow::Result<()> {
+        if chats.is_empty() {
+            return Ok(());
+        }
+        let folders = chats.iter().map(|(folder, _)| folder.clone());
+        let index = self.project_index(folders.collect())?;
+        let moved = chats.into_iter().filter_map(|(folder, before)| {
+            let now = index.notes_of(&folder)?;
+            (!now.has_all_of(&before)).then_some((before, now))
+        });
+        let moved: HashSet<_> = moved.collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let mut store = self.note_store()?.lock();
+        let mut kept = Vec::new();
+        for (before, now) in &moved {
+            if let Some(place) = &now.place {
+                let before = before.reach(&mut store)?;
+                kept.push((before, now.id, place.as_str()));
+            }
+        }
+        Ok(store.keep_reach(&kept)?)
     }
 
     /// One bounded page of projects: the registered ones, as
@@ -288,18 +675,63 @@ impl AgentRuntime {
             return Ok(Some(project));
         }
         let kept = self.git_projects.known().projects.get(&id).cloned();
-        if let Some(project) = kept.filter(|it| Path::new(&it.workspace_root).is_dir()) {
-            return Ok(Some(project));
+        if let Some(project) = kept {
+            if self
+                .are_there([&project].into_iter())
+                .contains(&project.workspace_root)
+            {
+                return Ok(Some(project));
+            }
         }
         let mut projects = self.unregistered_projects()?.into_iter();
         Ok(projects.find(|project| project.id == id))
     }
 
+    /// The folders of those of these repositories that are still there.
+    fn are_there<'a>(&self, projects: impl Iterator<Item = &'a Project>) -> HashSet<String> {
+        let folders: HashSet<_> = projects.map(|it| it.workspace_root.clone()).collect();
+        let places = self.git_projects.read(folders.into_iter().collect());
+        let there = places.into_iter().filter(|(_, it)| it.checkout.is_some());
+        there.map(|(folder, _)| folder).collect()
+    }
+
+    /// The repositories of the chats that nobody registered, newest first. Of several
+    /// working copies the one used last gives the folder.
     fn unregistered_projects(&self) -> anyhow::Result<Vec<Project>> {
-        let sessions = self.list_sessions(None).unwrap_or_else(|error| {
+        let mut sessions = self.list_sessions(None).unwrap_or_else(|error| {
             tracing::warn!(%error, "no chats to find projects with");
             Vec::new()
         });
-        Ok(self.project_index()?.unregistered(sessions))
+        sessions.sort_by_key(|session| Reverse(session.updated_ms));
+        let folders = sessions.iter().filter_map(|it| it.workspace_root.clone());
+        let index = self.project_index(folders.collect())?;
+        let used: Vec<_> = sessions
+            .iter()
+            .filter_map(|session| {
+                let project = index.project_of(session.workspace_root.as_deref()?)?;
+                Some((project, session.updated_ms.unwrap_or_default()))
+            })
+            .filter(|(project, _)| project.implicit)
+            .collect();
+        let there = self.are_there(used.iter().map(|(project, _)| project));
+        let mut found: HashMap<ProjectId, Project> = HashMap::new();
+        for (project, used_ms) in used {
+            match found.entry(project.id) {
+                Entry::Occupied(mut newer) => newer.get_mut().created_ms = used_ms,
+                Entry::Vacant(place) => {
+                    if there.contains(&project.workspace_root) {
+                        place.insert(Project {
+                            created_ms: used_ms,
+                            updated_ms: used_ms,
+                            ..project
+                        });
+                    }
+                }
+            }
+        }
+        self.git_projects.known().projects.clone_from(&found);
+        let mut projects: Vec<Project> = found.into_values().collect();
+        sort_projects_newest_first(&mut projects);
+        Ok(projects)
     }
 }

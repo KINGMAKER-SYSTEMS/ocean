@@ -29,8 +29,8 @@ use crate::{
     config::{
         AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
         DeleteGuardSection, GithubSection, McpSection, OffshoreSection, ProjectCompatibility,
-        ProjectMcpApproval, TitlesSection, VoiceSection, VoiceSttConfig, VoiceTtsConfig,
-        WebSearchConfig,
+        ProjectMcpApproval, StorageSection, TitlesSection, VoiceSection, VoiceSttConfig,
+        VoiceTtsConfig, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -38,7 +38,7 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 17] = [
+const SECTIONS: [&str; 18] = [
     "alerts",
     "browser",
     "code",
@@ -53,6 +53,7 @@ const SECTIONS: [&str; 17] = [
     "provider_retry",
     "provider_round_timeout_secs",
     "roles",
+    "storage",
     "titles",
     "voice",
     "web_search",
@@ -163,6 +164,8 @@ impl Settings {
         settings.state_dir = state_dir.map(Path::to_owned);
         settings.config.project_compatibility.clear();
         settings.config.project_mcp.clear();
+        // The file may ask for a higher limit, and what is deleted does not come back.
+        settings.config.storage = None;
         for problem in &mut settings.problems {
             problem.line = None; // of the copy
         }
@@ -277,7 +280,7 @@ struct Reader<'d> {
 
 impl<'d> Reader<'d> {
     fn config(&mut self) -> DaemonConfig {
-        self.check_names(TOP_LEVEL, &SECTIONS);
+        let spelled = self.check_names(TOP_LEVEL, &SECTIONS);
         self.check_names("hooks", &HookEvent::ALL.map(HookEvent::as_str));
         self.check_names("mcp", &["server"]);
         self.check_names("delete_guard", &["protect", "keep_children"]);
@@ -350,6 +353,12 @@ impl<'d> Reader<'d> {
                 .table("github", |_: &GithubSection| Ok(()))
                 .unwrap_or_default(),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
+            // Another name may stand for the missing `[storage]`, with a higher limit.
+            storage: if spelled || self.find("storage").is_some() {
+                self.table_or_default("storage", |_: &StorageSection| Ok(()))
+            } else {
+                None
+            },
             alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
             code: self
                 .table("code", |_: &CodeSection| Ok(()))
@@ -821,6 +830,7 @@ match = ["silent"]
             ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[github]\nuse_gh = 'yes'", "github"),
             ("[titles]\nautomatic = 'no'", "titles"),
+            ("[storage]\nlimit_gb = 0", "storage"),
             ("[alerts]\nbel = false", "alerts"),
             ("[code]\nstarting_pack = 'sometimes'", "code"),
             ("[brwser]\nheadful = true", "top level"),
@@ -851,6 +861,21 @@ match = ["silent"]
             StartingPack::Trial
         );
         assert!(parsed("[github]\nuse_gh = true\n").config.github.use_gh);
+        // A limit that Ocean cannot read may have been meant to be higher.
+        let limit = |text| Some(parsed(text).config.storage?.limit_bytes());
+        assert_eq!(limit(""), Some(10_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = 40\n"), Some(40_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = '40'\n"), None);
+        assert_eq!(limit("[storge]\nlimit_gb = 40\n"), None);
+        assert_eq!(
+            limit("[storge]\nlimit_gb = 1\n[storage]\nlimit_gb = 40\n"),
+            Some(40_000_000_000)
+        );
+        let folders = Folders::new();
+        assert!(folders.start().config.storage.is_some());
+        folders.start_with("[storage]\nlimit_gb = 5\n");
+        let broken = folders.start_with("[storage]\nlimit_gb = 40GB\n");
+        assert!(broken.config.storage.is_none());
         assert!(parsed("[titles]\nautomatc = false\n")
             .config
             .titles

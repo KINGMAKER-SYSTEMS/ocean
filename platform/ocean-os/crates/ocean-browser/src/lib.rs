@@ -36,7 +36,7 @@ pub mod shell;
 pub use downloads::{Download, DownloadList, DownloadState};
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
-pub use files::{chat_folder, remove_old_files};
+pub use files::{chat_folder, remove_files_before, remove_old_files};
 #[cfg(feature = "legacy-chromium")]
 pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, PrivateDir};
 #[cfg(all(

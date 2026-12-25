@@ -50,6 +50,11 @@ fn is_local(provider: &str) -> bool {
     LOCAL_PROVIDERS.contains(&provider)
 }
 
+/// What a person calls the provider.
+pub(super) fn provider_name(provider: &str) -> String {
+    group_of(provider).1
+}
+
 /// (order, display name) of the group a provider's models go in.
 fn group_of(provider: &str) -> (usize, String) {
     if is_local(provider) {

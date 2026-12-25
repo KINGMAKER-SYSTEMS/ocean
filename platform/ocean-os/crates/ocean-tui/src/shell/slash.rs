@@ -111,6 +111,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "session",
     },
     SlashCommand {
+        name: "/now",
+        desc: "let a chat that waits for a provider go on now",
+        group: "session",
+    },
+    SlashCommand {
         name: "/advisor",
         desc: "pick a post-turn advisor model (or off) — a second opinion each turn",
         group: "session",
@@ -242,7 +247,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     // ── agent ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/memory",
-        desc: "browse + search long-term memories (what the agent retained)",
+        desc: "saved notes: search, forget, or /memory add [--personal] <note>",
         group: "agent",
     },
     SlashCommand {

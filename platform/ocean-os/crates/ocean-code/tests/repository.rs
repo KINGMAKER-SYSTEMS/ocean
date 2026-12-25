@@ -383,6 +383,23 @@ fn a_file_with_only_a_new_time_is_not_read_again() {
     assert_eq!(repository.pack("go_there"), None);
 }
 
+/// As in a repository with Git LFS on a computer without it.
+#[test]
+fn a_filter_that_is_missing_here_costs_no_code() {
+    let repository = Repository::new(&[
+        ("a.rs", "pub fn go_there() {}\n"),
+        ("film.bin", "one"),
+        (".gitattributes", "*.bin filter=gone\n"),
+    ]);
+    for (name, value) in [("clean", "no-such-program"), ("required", "true")] {
+        repository.git(&["config", &format!("filter.gone.{name}"), value]);
+    }
+    write(&repository.root, "film.bin", "another one");
+    write(&repository.root, "a.rs", "pub fn go_there() { now() }\n");
+    let text = repository.text("go_there");
+    assert_eq!(text, "File a.rs:\n1\tpub fn go_there() { now() }\n\n");
+}
+
 #[test]
 fn a_commit_shows_the_code_of_its_time() {
     let repository = Repository::new(&[("a.rs", "pub fn go_there() -> u8 { 1 }\n")]);

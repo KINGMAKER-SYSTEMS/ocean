@@ -134,7 +134,8 @@ fn run(
     command
         .arg("-C")
         .arg(folder)
-        // The project's own settings must not start a program.
+        // The project's settings start no file monitor and no signature program. A clean
+        // filter they can, as in every `git status`.
         .args([
             "-c",
             "core.fsmonitor=false",

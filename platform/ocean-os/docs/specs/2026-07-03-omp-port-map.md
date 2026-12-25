@@ -273,7 +273,7 @@ propagate through git deps).
 - **pi-natives grep mechanism — implemented as `ocean-search` M1, behind `OCEAN_SEARCH_ENGINE`.**
   Plain Rust typed content/count/files output over in-memory bytes or trusted file/directory roots,
   Rust linear-time regex/literal/attributed fallback, explicit multiline, strict OR globs, native
-  type filters, exact native path identity, bounded open-once chunk reads, centralized NUL skips,
+  type filters, exact native path identity, bounded open-once chunk reads, one binary-file check,
   hard oversized-file skips, finite allocation ceilings, cooperative heartbeat, and deterministic
   path-window commit. It deliberately excludes N-API/TypeScript, PCRE2, regex repair,
   auto-multiline, donor oversized-prefix search, cache use, and runtime policy. Its no-follow leaf

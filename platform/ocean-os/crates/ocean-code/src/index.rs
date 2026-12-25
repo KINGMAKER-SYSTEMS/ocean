@@ -53,6 +53,7 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 /// How many days a file's content, and a whole index, stay without being used.
 const KEPT_DAYS: i64 = 30;
+const KEPT: Duration = Duration::from_secs(KEPT_DAYS as u64 * 24 * 60 * 60);
 /// How long to wait while another process saves.
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
 
@@ -189,7 +190,7 @@ impl Index {
         let hash = Sha256::digest(shared.as_os_str().as_encoded_bytes());
         std::fs::create_dir_all(folder)?;
         let file = folder.join(format!("{hash:x}.db"));
-        remove_unused(folder, &file);
+        remove_unused(folder, KEPT, Some(&file));
         Ok(Self {
             db: open(&file)?,
             file,
@@ -206,6 +207,11 @@ impl Index {
             // `diff-files` is faster, but also names files whose time alone is new: all
             // files of a copied checkout, which would then be parsed for every chat.
             let changed = git(root, &["ls-files", "-m", "-z"], String::new());
+            // One that needs a filter whose program is missing here ends the whole list.
+            let changed = changed.or_else(|_| {
+                let names = ["diff-files", "--name-only", "-z"];
+                git(root, &names, String::new())
+            });
             (listed.join().expect("listing does not panic"), changed)
         });
         let mut files = Files::new(None, records(&listed?));
@@ -615,10 +621,9 @@ fn remove(file: &Path) {
     let _ = std::fs::remove_file(file.with_extension("db-journal"));
 }
 
-/// Remove the indexes in `folder` that nobody used for [`KEPT_DAYS`], but not
-/// `own`. An index in use is written to every day.
-fn remove_unused(folder: &Path, own: &Path) {
-    let limit = Duration::from_secs(KEPT_DAYS as u64 * 24 * 60 * 60);
+/// Remove the indexes in `folder` that nobody used for so long, but not `own`. An index
+/// in use is written to every day, and Ocean makes a new one when somebody needs it.
+pub fn remove_unused(folder: &Path, limit: Duration, own: Option<&Path>) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = path.file_stem().unwrap_or_default().as_encoded_bytes();
@@ -627,7 +632,7 @@ fn remove_unused(folder: &Path, own: &Path) {
             && path.extension().is_some_and(|extension| extension == "db");
         let modified = entry.metadata().and_then(|metadata| metadata.modified());
         let age = modified.ok().and_then(|time| time.elapsed().ok());
-        if is_index && path != own && age.is_some_and(|age| age > limit) {
+        if is_index && Some(&*path) != own && age.is_some_and(|age| age > limit) {
             remove(&path);
         }
     }

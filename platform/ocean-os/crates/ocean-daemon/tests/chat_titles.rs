@@ -41,9 +41,9 @@ fn reply(request: Value, calls: &Mutex<Vec<Value>>, refuses_titles: bool) -> Res
         if refuses_titles {
             return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
         }
-        TITLE
+        json!({ "title": TITLE }).to_string()
     } else {
-        "done"
+        "done".to_owned()
     };
     let delta = json!({"choices": [{"delta": {"content": words}, "finish_reason": "stop"}]});
     let body = format!("data: {delta}\n\ndata: [DONE]\n\n");

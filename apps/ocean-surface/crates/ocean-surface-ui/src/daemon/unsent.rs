@@ -375,6 +375,8 @@ async fn read(answer: Response) -> Result<String, String> {
 pub(super) trait Wire {
     /// Whether this Ocean starts one message once. None without an answer.
     async fn starts_once(&self) -> Option<bool>;
+    /// Tell Ocean what the next message of this chat needs to be known first.
+    async fn prepare(&self, _chat: &str) {}
     async fn post(&self, body: String) -> Reply;
     /// Stop what Ocean may have started of a message. None without an answer.
     async fn cancel(&self, id: &str) -> Option<Cancelled>;
@@ -392,6 +394,10 @@ impl Wire for Daemon {
             return None;
         }
         starts_once(&serde_json::from_str(&read(answer).await.ok()?).ok()?)
+    }
+
+    async fn prepare(&self, chat: &str) {
+        self.save_chosen_model(chat).await;
     }
 
     async fn post(&self, body: String) -> Reply {
@@ -692,7 +698,8 @@ impl Daemon {
 
     /// Send a message once. False without an answer.
     async fn post_once(&self, wire: &impl Wire, id: &str) -> bool {
-        let Some(sent) = self.outbox.get(id, |message| message.sent) else {
+        let known = |message: &Unsent| (message.sent, message.session_id.clone());
+        let Some((sent, chat)) = self.outbox.get(id, known) else {
             return true;
         };
         // A repeat is only safe with the Ocean that answers now.
@@ -702,6 +709,9 @@ impl Daemon {
             None => wire.starts_once().await,
         };
         self.outbox.starts_once.set(once);
+        if once.is_some() {
+            wire.prepare(&chat).await;
+        }
         let goes = |message: &Unsent| message.wish == Wish::Send && message.stop == Stop::No;
         let Some(once) = once.filter(|_| self.outbox.is(id, goes)) else {
             return false;

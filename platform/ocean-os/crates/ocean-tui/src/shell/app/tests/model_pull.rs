@@ -92,6 +92,13 @@ async fn models_picker_add_polls_and_refreshes_the_local_group() {
     models_pull_key(&mut app, KeyCode::Enter);
 
     let start = Instant::now();
+    let named = tokio::time::timeout(Duration::from_secs(6), app.actions_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.dispatch(named);
+    assert_eq!(app.models_pull_job, Some(uuid::Uuid::from_u128(1)));
+    assert!(render_app_to_string(&mut app, 100, 40).contains("starting…  · x cancels"));
     for (polls, text) in [
         (1, "↓ qwen5:32b  12.4 / 20.1 GB"),
         (2, "making 1M copy…"),
@@ -117,12 +124,14 @@ async fn models_picker_add_polls_and_refreshes_the_local_group() {
 
 #[tokio::test]
 async fn models_picker_add_reports_failures_and_no_tools_on_the_row() {
-    let (failed, no_tools) = tokio::join!(
+    let (cancelled, failed, no_tools) = tokio::join!(
+        models_pull_outcome(serde_json::json!({"state":"failed","error":"cancelled"})),
         models_pull_outcome(serde_json::json!({"state":"failed","error":"password=untrusted"})),
         models_pull_outcome(
             serde_json::json!({"state":"done","tools":false,"warning":"untrusted"})
         ),
     );
+    assert!(cancelled.contains("The download was cancelled."));
     assert!(failed.contains("Ollama could not finish downloading this model."));
     assert!(no_tools.contains("This model can't call tools, so Ocean won't list it."));
     assert!(!failed.contains("untrusted"));

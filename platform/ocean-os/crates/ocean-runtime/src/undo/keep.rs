@@ -106,6 +106,7 @@ impl UndoStore {
     /// When the rest needs more than `limit` bytes, younger ones go too, the
     /// oldest first, but never those of the last day. Returns the size.
     pub async fn clean(&self, limit: u64) -> Result<u64, UndoError> {
+        let _alone = self.cleaning.lock().await;
         for entry in std::fs::read_dir(self.root.join("tmp"))? {
             let path = entry?.path();
             if changed(&path) < SystemTime::now() - DAY {
@@ -114,28 +115,63 @@ impl UndoStore {
         }
         let repositories = self.repositories()?;
         let mut keep = KEEP;
-        loop {
-            let mut needed = 0;
-            for repository in &repositories {
-                match drop_before(repository, SystemTime::now() - keep).await {
-                    Ok(bytes) => needed += bytes,
-                    Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
-                }
-            }
-            if needed <= limit || keep == DAY {
-                break;
-            }
+        while drop_older(&repositories, keep).await.needed > limit && keep > DAY {
             keep = (keep / 2).max(DAY);
         }
-        // Only now, because Git frees nothing that was written lately, and packing
-        // writes everything that is still needed.
-        for repository in &repositories {
-            if let Err(why) = pack(repository).await {
-                tracing::warn!(%why, "undo data could not be packed");
-            }
-        }
+        pack_all(&repositories).await?;
         self.size().await
     }
+
+    /// Drops what is older than `keep`, or than 14 days, but never what the last day
+    /// changed. Returns how many bytes [`pack`](Self::pack) can free then, of which
+    /// it leaves those of the last hour.
+    pub async fn shorten(&self, keep: Duration) -> Result<u64, UndoError> {
+        let _alone = self.cleaning.lock().await;
+        let rest = drop_older(&self.repositories()?, keep.clamp(DAY, KEEP)).await;
+        Ok(rest.unused)
+    }
+
+    /// Frees what has no name any more. Only once after everything old is dropped:
+    /// packing writes all that is still needed, and Git frees nothing that was
+    /// written in the last hour.
+    pub async fn pack(&self) -> Result<(), UndoError> {
+        let _alone = self.cleaning.lock().await;
+        pack_all(&self.repositories()?).await
+    }
+}
+
+/// The bytes of the objects in the store.
+#[derive(Default)]
+struct Rest {
+    needed: u64,
+    unused: u64,
+}
+
+/// Counts nothing of a repository that cannot be read.
+async fn drop_older(repositories: &[Repository], keep: Duration) -> Rest {
+    let mut rest = Rest::default();
+    for repository in repositories {
+        match drop_before(repository, SystemTime::now() - keep).await {
+            Ok(of_this) => {
+                rest.needed += of_this.needed;
+                rest.unused += of_this.unused;
+            }
+            Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
+        }
+    }
+    rest
+}
+
+/// Goes on after one that cannot be packed, and fails then.
+async fn pack_all(repositories: &[Repository]) -> Result<(), UndoError> {
+    let mut packed = Ok(());
+    for repository in repositories {
+        if let Err(why) = pack(repository).await {
+            tracing::warn!(%why, "undo data could not be packed");
+            packed = Err(why);
+        }
+    }
+    packed
 }
 
 /// A Git that is killed leaves its locks behind. Then nothing can change that ref
@@ -159,9 +195,8 @@ fn remove_old_locks(folder: &Path) {
     }
 }
 
-/// Drops the names of everything from before `cutoff`. Returns how many bytes the
-/// rest needs.
-async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64, UndoError> {
+/// Drops the names of everything from before `cutoff`.
+async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<Rest, UndoError> {
     let since_1970 = cutoff.duration_since(SystemTime::UNIX_EPOCH);
     let oldest = since_1970.map_or(0, |time| time.as_millis() as u64);
     let calls = repository.git().args(["for-each-ref", "refs/undo"]);
@@ -196,7 +231,11 @@ async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64,
     update.input(updates).run().await?;
     let needed = repository.git().args(["rev-list", "--objects", "--all"]);
     let needed = needed.args(["--disk-usage"]).line().await?;
-    Ok(needed.parse().unwrap_or(0))
+    let objects = repository.path.join("objects");
+    let stored = tokio::task::spawn_blocking(move || size_of_objects(&objects)).await??;
+    let needed = needed.parse().unwrap_or(stored);
+    let unused = stored.saturating_sub(needed);
+    Ok(Rest { needed, unused })
 }
 
 /// Packs a repository and frees what has no name any more.
@@ -235,6 +274,18 @@ async fn tree_of(repository: &Repository, index: &Path) -> Result<String, UndoEr
 fn changed(path: &Path) -> SystemTime {
     let changed = path.metadata().and_then(|meta| meta.modified());
     changed.unwrap_or_else(|_| SystemTime::now())
+}
+
+/// Without the indexes that Git keeps beside its packs: packing only writes them again.
+fn size_of_objects(objects: &Path) -> std::io::Result<u64> {
+    let entries = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let is_loose = |name: &str| name.len() == 2;
+    // A pack without a finished name may be one that Git writes now.
+    let is_pack = |name: &str| name.starts_with("pack-") && name.ends_with(".pack");
+    let loose = entries(objects).filter(|entry| entry.file_name().to_str().is_some_and(is_loose));
+    let packs = entries(&objects.join("pack"));
+    let packs = packs.filter(|entry| entry.file_name().to_str().is_some_and(is_pack));
+    loose.chain(packs).map(|entry| size_of(&entry.path())).sum()
 }
 
 /// Skips what disappears meanwhile.

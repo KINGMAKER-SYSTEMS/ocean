@@ -12,7 +12,7 @@ mod index;
 mod pack;
 mod task;
 
-pub use index::{Files, Index};
+pub use index::{remove_unused, Files, Index};
 pub use pack::{Excerpt, Pack, Task, Times};
 
 /// How long a turn waits for its pack, from the first look at the repository.

@@ -1,0 +1,8 @@
+time:      [13:46] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/notes-that-are-found
+type:      [bug-report]
+area:      [backend]
+
+Corrected the saved notes after a review. Two projects in one Git repository, such as two registered folders or a worktree registered by itself, read each other's notes, because Ocean took a chat in the other one for a move of the whole repository. Now only the project of the whole repository goes by the mark of the repository, and any other is named as well. When a folder is registered, its chats keep the notes that they could use until then, also when it is above repositories in which somebody chatted. A chat below a registered folder uses that folder's notes again and not those of the main checkout. Unregistered copies of a repository use the notes of the registered one when there is exactly one. A job has only `recall`: with `retain` or `memory_edit` it could offer what it learned before the merge. When the lesson of a job is taken back, the same lesson of another merged job is found again. A repository that left a project could read the next notes there when a waiting lesson had been replaced, because they got its number; it no longer can. The words of a question are collected in linear time, and of a long text the first and the last count, so a question after a pasted log is searched for. Notes of a room are no longer checked for files, because its agents work in different folders. `/memory` says "an earlier project" where it showed an id.
+_________________________________________________________________________________
