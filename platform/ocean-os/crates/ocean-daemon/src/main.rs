@@ -7596,14 +7596,21 @@ pub(crate) async fn agent_turn_admission(
     let client_type = resolve_turn_client_type(client_type, is_new_session);
     let admission_state = state.clone();
     let workspace = cwd.clone();
-    // Nobody waits for the first words of such a turn, so its model has to be there.
-    let needed_model = ocean_starts_it.then(|| model_resolution.announced_model.clone());
     // An unknown role or a blank model would run on the global model instead.
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
         model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
-    let exact_name =
-        (exact_model && model_resolved).then(|| model_resolution.announced_model.clone());
+    // What the turn runs on, for whatever has to run on it later. The bare name of the
+    // global model can belong to another provider.
+    let global_route = format!("{global_provider}/{global_model}");
+    let route = if !model_resolved && ocean_providers::catalog_model(&global_route).is_some() {
+        global_route
+    } else {
+        model_resolution.announced_model.clone()
+    };
+    // Nobody waits for the first words of such a turn, so its model has to be there.
+    let needed_model = ocean_starts_it.then(|| route.clone());
+    let exact_name = (exact_model && model_resolved).then(|| route.clone());
     let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
         if model_resolution.role_unresolved {
             "unknown_model_role"
@@ -7640,16 +7647,6 @@ pub(crate) async fn agent_turn_admission(
         Some(request_id),
         None,
     );
-    // Kept with the turn, so that a restart continuation runs on it or fails. A
-    // turn that named no model holds on to the global route.
-    let exact_route = exact_model.then(|| {
-        let route = format!("{global_provider}/{global_model}");
-        if !model_resolved && ocean_providers::catalog_model(&route).is_some() {
-            route
-        } else {
-            model_resolution.announced_model.clone()
-        }
-    });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
     let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_queued);
     let turn_origin = match is_wake {
@@ -7697,7 +7694,8 @@ pub(crate) async fn agent_turn_admission(
             origin: turn_origin,
             agent: agent.clone(),
             agent_strict: require_named_agent,
-            exact_model: exact_route.clone(),
+            // A restart continuation runs on it or fails.
+            exact_model: exact_model.then(|| route.clone()),
             thinking_level,
             device: device_id.clone(),
         },
@@ -8468,7 +8466,7 @@ pub(crate) async fn agent_turn_admission(
                 },
                 device: device_id,
                 cwd: cwd.clone(),
-                model: exact_route.unwrap_or(model_resolution.announced_model),
+                model: route,
                 sends: client.helpers || is_helper,
                 asks,
                 tools: own_tools,

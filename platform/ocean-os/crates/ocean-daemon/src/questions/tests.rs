@@ -267,6 +267,40 @@ async fn an_answered_message_goes_on_as_it_began() {
     assert_eq!(saved.matches("be brief").count(), 2, "{saved}");
 }
 
+/// The bare name of either global model belongs to a provider without a login here. The
+/// helper, its answered task, the wake of the chat and the answered message of a program
+/// stay with the provider of the turn before them.
+#[tokio::test]
+async fn whatever_follows_a_turn_stays_with_its_provider() {
+    let mut fixture = fixture().await;
+    for (key, route) in [
+        ("ANTHROPIC_API_KEY", "anthropic/claude-opus-5-6"),
+        ("OPENAI_API_KEY", "openai/gpt-5.5-pro"),
+    ] {
+        std::env::set_var(key, "synthetic");
+        fixture.state.runtime.set_model(route).unwrap();
+        fixture.next_chat();
+        let (turn, task, _) = asked(&fixture, json!({})).await;
+        fixture.next_chat();
+        fixture.plays(helper);
+        let program = RequestId::new_v4();
+        let fields = json!({ "client_type": "a-program", "message_id": program, "agent": "asker" });
+        fixture.say(fields).await;
+        for id in [task, program] {
+            let row = fixture.is(id, Waiting).await;
+            let settings = SavedRequest::read(row.settings.as_deref()).unwrap();
+            assert_eq!(settings.request.model_id.as_deref(), Some(route));
+            let question = open(&fixture, id).await.unwrap().id;
+            let path = format!("/v1/messages/{question}/answer");
+            post(&fixture, path, json!({ "text": "this one" })).await;
+        }
+        for id in [task, program, turn] {
+            let row = fixture.is(id, Done).await;
+            assert!(row.woken && row.result.unwrap().contains("reported"));
+        }
+    }
+}
+
 /// The chat becomes his, but the task goes on as that of a helper.
 #[tokio::test]
 async fn a_person_who_writes_to_a_helper_takes_nothing_from_its_task() {

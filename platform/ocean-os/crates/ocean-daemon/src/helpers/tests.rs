@@ -32,6 +32,7 @@ use crate::{
 };
 
 const ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
     "OCEAN_AGENTS_DIR",
     "OCEAN_AUTH_FILE",
     "OCEAN_CODEX_AUTH_FILE",
@@ -39,6 +40,7 @@ const ENV: &[&str] = &[
     "OCEAN_LONGHOUSE_PREPARE",
     "OCEAN_MODEL",
     "OCEAN_YOLO",
+    "OPENAI_API_KEY",
 ];
 
 /// A request to the model.

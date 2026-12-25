@@ -528,6 +528,8 @@ target.
   [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#helpers) those for people.
   - `SendingTurn` is what the daemon knows about the turn. No argument of a tool may say
     who sends.
+    Its `model` is the qualified route: the bare name of the global model can belong to
+    another provider and login.
   - `TurnMessage` holds the row of the running turn. A turn without one gets it in the
     transaction that saves its first task, and `take` at its end waits for a send in
     progress, so no task is saved that a stop does not find.
