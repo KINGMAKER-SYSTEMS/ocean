@@ -82,12 +82,12 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/connect",
-        desc: "connect a phone or laptop to Ocean",
+        desc: "connect a phone, a laptop or a machine to Ocean",
         group: "session",
     },
     SlashCommand {
         name: "/devices",
-        desc: "connected phones and laptops: what they may do, remove one",
+        desc: "connected phones, laptops and machines: what they may do, remove one",
         group: "session",
     },
     SlashCommand {
@@ -118,6 +118,11 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/login",
         desc: "provider logins (popup) or /login [claude|codex|chatgpt] [label] browser flow",
+        group: "session",
+    },
+    SlashCommand {
+        name: "/logout",
+        desc: "sign out of a provider (Claude, Codex, ChatGPT)",
         group: "session",
     },
     // ── workspace ──────────────────────────────────────────────────────────
@@ -213,6 +218,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         desc: "what this session changed in its folder",
         group: "context",
     },
+    SlashCommand {
+        name: "/spend",
+        desc: "tokens and cost of this chat, today and seven days, and what is left",
+        group: "context",
+    },
     // ── intel ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/lsp",
@@ -226,7 +236,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/rules",
-        desc: "which instruction files are loaded, in order",
+        desc: "which instruction files are loaded; trust a project's skills",
         group: "intel",
     },
     // ── agent ──────────────────────────────────────────────────────────────

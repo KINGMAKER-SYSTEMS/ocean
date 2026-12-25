@@ -369,7 +369,7 @@ mod tests {
         assert!(is_used_after(|daemon| {
             let id = "id".to_string();
             let message = Unsent::first(id, "a", "surface-web", vec![], "a".into(), false);
-            daemon.outbox.put(message);
+            daemon.outbox.begin(message);
         }));
         // A picture.
         assert!(is_used_after(|daemon| {

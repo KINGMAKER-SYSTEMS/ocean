@@ -238,9 +238,20 @@ impl SessionMessageStore {
         Ok(stop)
     }
 
-    /// Save how a job in the background ended, and that its chat is owed the result. The
-    /// row can have ended already: an older Ocean on this file takes it for a turn that
-    /// was interrupted.
+    /// An older Ocean on this file takes the message of a running job for a turn that was
+    /// cut off, and ends it with any stop of the message above. Open those again.
+    pub fn reopen_jobs(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session_messages
+             SET state = 'running', reason = NULL, finished_ms = NULL, cancel_ms = NULL
+             WHERE finished_ms IS NOT NULL
+               AND id IN (SELECT id FROM jobs WHERE state = 'running')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Save how a job in the background ended, and that its chat is owed the result.
     pub fn finish_job(&self, id: RequestId, end: &JobEnd) -> Result<()> {
         let id = id.to_string();
         let tx = self.write()?;
@@ -414,16 +425,28 @@ mod tests {
 
     /// An update was taken back while a job ran, and came again.
     #[test]
-    fn a_job_that_an_older_ocean_took_for_a_turn_is_owed_all_the_same() {
+    fn a_job_that_an_older_ocean_took_for_a_turn_is_open_again() {
         let store = SessionMessageStore::open_in_memory().unwrap();
-        let job = create(&store, 1, None);
-        store.detach_job(job.id).unwrap();
+        let jobs = [1, 2].map(|id| create(&store, id, None));
+        for job in &jobs {
+            store.detach_job(job.id).unwrap();
+        }
+        let [job, stopped] = jobs;
+        store
+            .finish_job(stopped.id, &end(JobState::Stopped))
+            .unwrap();
+        store.told_about_jobs(&[stopped.id], &[]).unwrap();
+        let ended = store.get(stopped.id).unwrap();
+
         let cut_off = SessionMessageState::Interrupted;
         store.finish(job.id, cut_off, None, None, 1_500).unwrap();
-        assert_eq!(store.job_news(CHAT).unwrap().ended, []);
+        store.reopen_jobs().unwrap();
+        assert_eq!(store.get(stopped.id).unwrap(), ended);
+        let which = StopMessages::SessionWithJobs(CHAT);
+        assert_eq!(store.stop(which, 1_700).unwrap().len(), 1);
         store.finish_job(job.id, &end(JobState::Ended)).unwrap();
         let news = store.job_news(CHAT).unwrap();
-        assert_eq!(ended(&news), [1]);
+        assert_eq!(self::ended(&news), [1]);
         assert_eq!(news.ended[0].state, SessionMessageState::Done);
         assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
     }

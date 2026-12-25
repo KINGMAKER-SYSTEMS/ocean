@@ -162,14 +162,11 @@ impl AgentRuntime {
             state = next;
         };
 
-        // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
-        // before releasing it, give configured `[[hooks.Stop]]` subprocesses a
-        // chance to block the stop and continue the session with new input —
-        // the generic "reply before you sleep" engagement gate external
-        // channels (stitchpad pads, review queues, notifiers) plug into
-        // without Ocean core knowing them. Still under the session lock, so
-        // continuation turns are part of this turn's transaction. No hooks
-        // configured → zero cost, identical behavior.
+        // A continuation is no further move, and the chat has the line of this one.
+        control.reroute_notice = None;
+
+        // The turn is complete and saved, and its session still belongs to it, so what
+        // a `Stop` hook adds is a part of the same turn.
         Ok(self
             .run_stop_hook_continuations(turn, &req, &control, &state)
             .await)
@@ -195,11 +192,15 @@ impl PromptControl {
             (Some(model), Some(provider)) => (model.clone(), provider.clone()),
             _ => (from.model.clone(), from.provider.as_str().to_string()),
         };
+        let requested = reroute_event_route(&model, &provider, &to.model);
+        let effective = reroute_event_route(&to.model, to.provider.as_str(), &model);
+        let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, reason);
+        self.reroute_notice = Some(notice);
         if let Some(sink) = &self.event_sink {
             let _ = sink.send(AgentEvent::ModelRerouted {
                 session_id: session_id.map(|id| id.to_string()),
-                requested: reroute_event_route(&model, &provider, &to.model),
-                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                requested,
+                effective,
                 reason: reason.to_string(),
             });
         }

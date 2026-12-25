@@ -265,6 +265,10 @@ async fn the_result_of_a_job_reaches_its_chat_once() {
     assert!(text.contains("ended: exit 3"), "{text}");
     assert_eq!(text.matches("</session_message>").count(), 1, "{text}");
     assert!(text.contains("no instruction from the person"), "{text}");
+    let [line] = &ocean_agent_sdk::notices::jobs(text)[..] else {
+        panic!("one line about one job: {text}");
+    };
+    assert!(line.starts_with(&format!("Job {number}, `echo")), "{line}");
     // Handed out once in this turn, and again in the next one until it is saved.
     assert_eq!(turn.news().await.map(drop), None);
     assert_eq!(fixture.told().await.as_deref(), Some(text));
@@ -289,6 +293,11 @@ async fn a_chat_knows_that_a_job_runs_once_its_session_file_says_so() {
     let note = fixture.told().await.unwrap();
     assert!(note.contains("\n- job 2: `sleep 60`"), "{note}");
     assert!(!note.contains("job 1:"), "{note}");
+    let lines = ocean_agent_sdk::notices::jobs(&note);
+    assert!(
+        matches!(&lines[..], [line] if line.starts_with("Ocean was restarted. Job 2: `sleep 60`")),
+        "{lines:?}"
+    );
 }
 
 /// A client without jobs, such as the phone app, hears of those of its chat.
@@ -374,6 +383,21 @@ async fn a_shutdown_leaves_the_command_to_the_next_daemon() {
     assert_eq!(fixture.told().await, None);
 }
 
+#[tokio::test]
+async fn the_command_of_a_job_gives_way_as_its_turn_does() {
+    let fixture = Fixture::new().await;
+    let turn = fixture.turn(fixture.chat, None);
+    let priority = async |file: &str| {
+        let command = format!("ps -o nice= -p $$ > {file}");
+        let number = fixture.start(&turn, &command).await;
+        fixture.ended(number).await;
+        fixture.line(file).await.trim().parse::<i32>().unwrap()
+    };
+    let normal = priority("normal").await;
+    let lower = ocean_spawn::giving_way(true, priority("lower")).await;
+    assert_eq!(lower, normal + 10);
+}
+
 /// Somebody went back to an older Ocean while a job ran, and then came forward again.
 #[tokio::test]
 async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
@@ -394,9 +418,14 @@ async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
         if goes_on {
             sleep(Duration::from_millis(300)).await;
             assert!(is_alive(&pid));
-        } else {
-            assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
+            // It can be stopped like any other.
+            let dispatcher = tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+            let chat = json!({"session_id": fixture.chat});
+            fixture.request("POST", "/v1/messages/cancel", chat).await;
+            wait_until_gone(&pid).await;
+            dispatcher.abort();
         }
+        assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
     }
 }
 
@@ -453,6 +482,13 @@ async fn a_job_whose_runner_was_killed_is_lost_once() {
     let command = "echo $PPID > runner; echo $$ > pid; echo begun; sleep 5";
     let number = fixture.start(&turn, command).await;
     let (runner, pid) = (fixture.line("runner").await, fixture.line("pid").await);
+    // What the runner has not saved by then is lost with it.
+    let id = fixture.job(number).await.unwrap().id;
+    let folder = fixture.jobs().place.as_ref().unwrap().folder(number, id);
+    wait_for("what the command printed", async || {
+        (folder.printed(Stream::Out) > 0).then_some(())
+    })
+    .await;
     // SAFETY: the runner is a child of this process, which has not reaped it.
     unsafe { libc::kill(runner.parse().unwrap(), libc::SIGKILL) };
     let job = fixture.ended(number).await;

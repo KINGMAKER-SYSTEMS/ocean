@@ -1,0 +1,8 @@
+time:      [12:29] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/usage-meter
+type:      [review]
+area:      [backend]
+
+Two readers looked at the usage meter and at who goes first, and what they found is corrected. The line at a login that was rate limited could outlive the limit: with twenty jobs that never stop asking, one short limit slowed that login down for good. Now each request that gets through lets two more go, and the line ends as soon as everybody in it may go. Each model of a login has a line of its own, because providers count most limits for each model, so a refused title no longer holds up a chat on another model. The last refusal of a request is handed on to programs only, also when it was a person's. A login that Ocean tries only before it moves to another provider is asked at once and does not wait for its limit. The web server of Ocean Surface sends the owner's key with a turn of whoever is signed in, so a chat in the web app counts as a person's again; without a login or a readable key the turn goes on as a program's. The desktop app and the browser extension do not send it yet. When another account takes over the label of a login, its first answer removes the limits of the one before. Antigravity counts thinking beside its output, and a row has both now. The desktop app has a lockfile of its own, which lacked the new dependencies. Checked with Clippy and the tests of the changed crates on Linux, among them twenty jobs that go on asking after a limit, and with the build and the tests of the desktop app on macOS. No paid request was made.
+_________________________________________________________________________________

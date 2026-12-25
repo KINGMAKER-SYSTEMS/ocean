@@ -3621,9 +3621,11 @@ dependencies = [
  "futures",
  "ocean-agent-sdk",
  "ocean-core",
+ "ocean-providers",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -3642,6 +3644,7 @@ dependencies = [
  "clap",
  "fs2",
  "futures",
+ "ignore",
  "ocean-agent-sdk",
  "ocean-code",
  "ocean-context",
@@ -3655,6 +3658,8 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-skills",
+ "ocean-spawn",
  "reqwest 0.12.28",
  "rusqlite",
  "rustix",
@@ -3669,7 +3674,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3818,6 +3822,8 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "similar",
+ "url",
  "uuid",
 ]
 
@@ -3955,14 +3961,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "libc",
  "ocean-core",
+ "ocean-spawn",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
- "tracing",
 ]
 
 [[package]]
@@ -3979,17 +3985,16 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-skills",
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "walkdir",
 ]
 
 [[package]]
@@ -4118,6 +4123,7 @@ dependencies = [
  "eventsource-stream",
  "futures",
  "libc",
+ "ocean-core",
  "ocean-providers",
  "reqwest 0.12.28",
  "serde",
@@ -4137,8 +4143,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "fs2",
  "libc",
+ "ocean-core",
  "ocean-observatory",
  "reqwest 0.12.28",
  "rustls",
@@ -4205,6 +4213,20 @@ dependencies = [
  "ocean-walker",
  "regex",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-skills"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "tracing",
+ "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

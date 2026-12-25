@@ -51,6 +51,12 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
   from the file. The pure half of a run lives here too: argument rules, the fixed
   argv with the requester that Ocean fills in, and `read_output`, which passes on
   only the declared fields of an answer.
+  `merged` puts the machines that joined through `/connect` into the same registry, under
+  their names and with `status`. A table of the file with such a name may only add actions,
+  and one without `host` and without a joined machine is an error, so a removed machine
+  does not come back. Everything that needs the registry calls `DeviceRegistry::of`.
+- `joined.rs` is what a machine has to show before `devices/machine.rs` keeps it, and the
+  call that has its gate clean up.
 - `ssh.rs` starts ssh with fixed options and one device's settings: one identity
   through `-o IdentityFile=`, which unlike `-i` has no fallback to a person's own
   keys, and one host key in a known-hosts file that Ocean writes. Every remote word
@@ -60,9 +66,20 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
   or an edit, and daily; only a clear refusal after a login by key passes. A
   connection that breaks before the answer is `connection_lost`, not a failed check.
 - `device_actions.rs` authorizes, reserves, runs and records one attempt, for a Room
-  agent (`Caller::Room`) or for `POST /v1/devices/{device}/actions/{action}`
-  (`Caller::Owner`: reading actions only, no Room line). The device hears the
-  package name or `owner`; the ledger keeps the member ID.
+  agent (`Caller::Room`), for a chat of the owner (`Caller::Chat`) or for
+  `POST /v1/devices/{device}/actions/{action}` (`Caller::Owner`: reading actions
+  only). The device hears the package name or `owner`; the ledger keeps the member ID,
+  or the chat's ID. Only a Room agent's attempt gets a Room line.
+- `chat.rs` offers every action of the file to a chat, the first 40 at most. Who gets
+  it is `harness_profile::machines`: the `machines` field of the client that sent the
+  turn, not of the chat it runs in, and the turn's decision token; a turn that Ocean
+  starts itself gets none. A chat needs no grant, so `authorize` loads the file again
+  right before ssh and wants the action and its machine unchanged.
+- An action that writes asks through `explicit_permission_preview`, so in every
+  approval mode, for a Room as well as for a chat. `DeviceToolBinding::prepare` is the
+  one place that decides whether a call can run at all; the question and the run both
+  begin there. `execute` refuses a change with `not_asked` unless the same input was
+  asked about.
 - What a machine prints on stderr reaches only the daemon log. Nothing a machine
   says reaches the ledger or a Room.
 - Binding projections always include `device_action_grants` (empty or effective
@@ -74,12 +91,13 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 - The audit payload (#601) has only the input kind, up to 16 checked ASCII argument
   names and an omission flag (1136 serialized bytes at most). A reason is attached
   only at dispatch and serialized only for attempts that were sent.
-- Every attempt is reserved in the durable ledger after `check_limits` and before the
-  action is sent (#602), against bounded snapshots per requester and grant; legacy
-  rows are streamed once. An attempt that did not run gives its use back and starts
-  no cooldown. `pending` counts writing actions only: one that a crash cut off blocks
-  the next until a person clears it as the reference says. Without an absolute Ocean
-  state path the ledger falls back to the daemon's config folder.
+- Every attempt is reserved after `check_limits` and before the action is sent (#602),
+  in the durable ledger and in `uses.rs`: one small file per machine and action, which
+  all callers share. An attempt that did not run gives its use back and starts no
+  cooldown. `open_since` is the start of a change whose end nobody saw, also after a
+  crash. It blocks nothing for good: the next question shows it, and `reserve` accepts
+  the call only if every question showed the value that is stored now. Without an
+  absolute Ocean state path both files are in the daemon's config folder.
 - A stopped turn drops the whole call. `AttemptGuard` then records what may have
   happened: `not_known_whether_it_ran` for a writing action from the moment its ssh
   starts, with or without a login.
@@ -93,10 +111,11 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
 page that the door serves, `web/bundle.rs` how the app is packed, `alerts.rs` the
 alerts of a device that is locked, `routes.rs` the
-owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
-over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
-state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `keys/` and
-`known_hosts/` to device actions.
+owner's routes. `machine.rs` lets a machine join that Ocean acts on over SSH, with the
+door's routes for it in `machine/routes.rs`; what is done with it afterwards belongs to Device actions. Both use paths under `/v1/devices` and the folder `devices/` in the
+state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `known_hosts/` to device
+actions. `keys/<id>` is the key of a joined machine; other files there were made by hand and
+are never touched.
 
 - `devices/devices.json` in the state folder is read for every question and
   changed only under `devices.lock`, because all Oceans of one user share it.
@@ -180,6 +199,21 @@ state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `k
   is as good as a secret: no answer and no log may have it. A damaged
   `alert-key.pk8` stays, because a new key ends every subscription. Tests put a fake
   `Push` in `Devices`; none may call a real push service.
+- `machine/join.sh` and `machine/gate.sh` are the product: people read them before they
+  paste. Keep them short, POSIX sh, free of `eval`, and clean under `shellcheck -s sh`. The
+  door puts the gate and its own address into the script (`script_for`). In the script only
+  the last line runs anything, nothing is written before the y, and every end but a
+  connection takes back what was written; it does that with the gate's own `leave`, which
+  leaves all other bytes of `authorized_keys` alone.
+- A code is for a phone or for a machine (`Attempt::machine`). After the yes a machine is
+  `Pending` in memory. `Key` deletes its file when it is dropped, so every way out but
+  `kept` leaves no key. `Devices::checked` saves the machine only if nobody has stopped it
+  meanwhile. The list keeps the hash of the machine's secret, so that a script that asks
+  late still hears how it ended and does not take its line away.
+- The routes under `/v1/devices/machine` are open to whoever has the address in
+  `X-Forwarded-For` that Tailscale's `whois` calls the owner's or tagged. Never take the
+  address from a body. The tests run the real scripts in a real terminal with a temporary
+  home; no test may read the real `~/.ssh`, start a real ssh connection or `tailscale`.
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 
@@ -326,8 +360,8 @@ target.
   interrupted continuation is settled without scheduling another. Room work cards
   are excluded. The continuation quotes the original request as fenced context. Its
   client, `ocean-daemon-restart`, is a wake in `ocean_core::clients`, so the chat
-  keeps its name, client text and tools, except structural edits: they need the
-  decision token of a turn the person sent.
+  keeps its name, client text and tools, except structural edits and the owner's
+  machines: they need the decision token of a turn the person sent.
   When admission refuses, for example because the named agent or the model is
   gone, the interrupted turn ends as failed with the reason, in its session and as
   a `turn_finished` event; any other refusal only clears the matching owed record.
@@ -355,6 +389,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
+- `hooks.rs` serves `GET /v1/hooks`: the hooks, the mistakes in their settings and the last runs, all from `AgentRuntime::hooks`. It is readable without the owner's key, so it must never carry a command, an argument or the output of a hook. Validate with `cargo test --locked -p ocean-daemon --test step_hooks`.
 - `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that
   preview, in every approval mode. `check_explicit` marks the question
@@ -435,7 +470,7 @@ target.
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
   slot in hand, unattended, and only on a model that is there. It never starts a
   message while its session has an open row, a lease or an owed continuation, and
-  leaves `DISPATCH_RESERVED_SLOTS` free. A tool list saved with the message travels
+  takes only a program's slot. A tool list saved with the message travels
   in `MessageClaim`, never in a request, and is the strict list of every turn of it.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
@@ -487,15 +522,16 @@ target.
   Login failure logs and responses contain only fixed classifications/provider
   identifiers; never log callback descriptions or arbitrary error chains.
 
+- An implicit project (`ocean_agent::git_project`) is listed after the registered ones and never starts Git: `git_dirty` stays null and `worktrees` empty. It has no extension scope, `PATCH` refuses it with 409, and a turn that names it is scoped by its folder alone. So is a turn with an id that no registered project has: the id of an implicit project changes with its `origin`, and clients keep the old one.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code
   takes the values from `runtime.settings()`. Only project grants and approvals,
-  the `[[mcp.server]]` entries, and the `TurnEnd` and `Notification` hooks, are
-  read again. `/health` lists what is not in effect as `settings_problems`: that
-  of the start, but for the tool servers that of the last turn. Verify with
+  the `[[mcp.server]]` entries and the hooks are read again, for each turn. `/health`
+  lists what is not in effect as `settings_problems`: that of the start, but for the
+  tool servers and the hooks that of the last turn. Verify with
   `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
@@ -550,6 +586,30 @@ target.
   a daemon whose `/health` waits. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
+- `usage.rs` saves a row for each request to a model in `usage.db`, through
+  `ocean_store::UsageDatabase`. One thread writes every 250 ms, and prices the rows.
+  Senders never wait: a full queue or a failed save loses rows and counts them in
+  `usage_rows_lost` of `/health`, and `problems` has `usage-not-saved` until a save
+  works. The file never stops the start of the daemon. Every caller of
+  `stream_simple` sets `StreamOptions::meter`, so a new one names its
+  `ocean_core::usage::Purpose`. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon usage` and
+  `--test usage_rows`.
+- `usage/routes.rs` serves `GET /v1/usage` and `GET /v1/limits`; raise `usage::LEVEL`
+  (`usage_rows` in `/health`) when a client has to know that they answer more. The
+  door keeps both closed to connected devices. `usage/programs.rs` asks `agy` and
+  `grok` what is left of their plans: only when a client asks for the limits, at most
+  every five minutes, for 15 seconds at most, and without passing on what they print.
+  A test uses a stand-in, never the real program.
+- `people.rs` decides whether a person waits for a turn: the client's row says
+  `person`, and the request is `Proven` by a connected device or the owner's key.
+  Never decide it by the name alone, or by a `decision_token`, which every program
+  sends. `turn_limiter.rs` gives such a turn one of the slots that programs leave,
+  the `TurnPermit` remembers for whom it is, and `agent_turn_admission` passes that
+  on with `PromptControl::with_person`. A new route that takes a slot uses
+  `try_acquire_owned`, a program's, unless it has that proof. Verify with
+  `cargo test --locked -p ocean-daemon --test people_first` and
+  `--bin ocean-daemon turn_limiter`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -564,7 +624,7 @@ target.
   configured-but-offline redemption keeps its existing durable retry behavior.
   Verify `cargo test --locked -p ocean-daemon room_connection -- --test-threads=1`
   and the store connection/migration fixtures, with isolated auth/config paths.
-- `windows_skill_file.rs` supplies Windows skill and Room-package no-follow opens.
+- `windows_skill_file.rs` supplies Windows Room-package no-follow opens.
   Accept only absolute local-drive paths; retain directory handles and open each
   component relative to its parent, refusing every reparse point and alternate
   stream. Do not weaken this to final-component checks or resolve-then-reopen.
@@ -930,7 +990,7 @@ target.
   ID in the upstream `session.model` body unless a surface explicitly supplies
   a compatible per-request override.
 - Realtime `purpose: "planner"` is pre-session and propose-only: validate the
-  registered project plus canonical live worktree before credential resolution,
+  project, registered or implicit, plus canonical live worktree before credential resolution,
   advertise only bounded read-only workspace inspection tools plus
   `propose_handoff`, and mutate only through the existing session/message/turn
   routes after an explicit Surface click.
@@ -1054,8 +1114,14 @@ target.
   session-scoped replay fence while holding the lease, and delegates model work
   to `AgentRuntime::compact_session_with_lease`. Successful/no-op responses
   include the lease-protected visible transcript snapshot plus that fence.
-  `GET /v1/sessions/{id}/sync` is refresh-only, returns the same bounded public
-  snapshot/fence, and rejects a busy lease with 409. Only genuine absence maps
+  `GET /v1/sessions/{id}/sync` (`session_sync.rs`) is refresh-only, returns the
+  same bounded public snapshot/fence, and rejects a busy lease with 409. With
+  `?limit=` it adds `window`, the session of the same moment as
+  `GET /v1/sessions/{id}?limit=` shows it. With `&running=true` the 409 has it
+  too, and a fence taken before the read, so that a client can open a chat in the
+  middle of a turn. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_sync`.
+  Only genuine absence maps
   to 404; unreadable/internal errors are sanitized 500s and provider failures
   remain `200 ok:false`. No model compaction logic belongs in the daemon.
 - `POST /v1/agent/sessions` accepts an optional catalog model and persists that
@@ -1120,10 +1186,13 @@ target.
   the ones before it, `from` a cursor to read a window again from where it began.
   A windowed answer leaves `messages` empty and adds `transcript_start`,
   `has_older` and `components` (what is still on screen but was drawn earlier).
+  A tool result in it names its call by `call`, a place in `tool_context`, and
+  entries with the role `notice` stand between the messages.
   An unreadable cursor is a 400. Session files are read on the blocking pool.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon session_detail_http`
   and `cargo test --locked -p ocean-daemon --bin ocean-daemon session_lists_can_be_scoped`.
-- `session_inspect.rs` serves `GET /v1/agent/rules`, `GET /v1/sessions/{id}/diff`,
+- `session_inspect.rs` serves `GET /v1/agent/rules`, `POST /v1/agent/rules/trust`
+  (owner key; writes the project's grant), `GET /v1/sessions/{id}/diff`,
   `POST /v1/sessions/{id}/handoff` and `GET /v1/agent/handoff` (the newest one of
   a workspace, or null). They need no session lease and never change the session.
   A refused handover is a 403 for a room session and a 409 otherwise.
@@ -1218,9 +1287,7 @@ target.
 - Room agents in the conversation (team-platform P4): Local-room turns get two turn-bound tools from `room_tools.rs` through the opaque `AgentRuntime::admit_room_turn_tools` rail after the unchanged ambient capability intersection — `room_post_update` (posts into the run's thread and sets the card summary; at most 12 per run) and `room_ask` (posts the question, parks the run in `AwaitingReply`, and terminates the turn). `room_post_message` resumes parked runs: a human reply whose `thread_parent_seq` matches a parked run's thread root first claims the run with the store's durable compare-and-swap (`answer_seq`; a concurrent reply that loses the claim is ignored), then convenes the same (room, agent) session once, sharing the per-row `convened`/`admitted` sets, and only an admitted successor closes the run `Done`. A refused admission releases the claim and leaves the run parked for the next reply. The claim is an `AnswerClaim` guard held across the admission awaits: settled explicitly with the admission outcome, or, when the posting request's future is dropped mid-way (client disconnect), settled on drop from durable evidence exactly like the startup sweep, so a claim never outlives its request. Parked runs survive restart; the startup sweep settles an outstanding claim from durable evidence (a successor run triggered by that answer closes it, otherwise the claim is released) and never replays the ambiguous dispatch. Every room turn's permission waiters are bound to a per-run decision token held only in `room_agent_runs.rs` memory; `DaemonPermissionPolicy.wait_hook` mirrors each wait onto the card (`AwaitingPermission` + `pending_permission { permission_id, tool_label }`, and `details` only for a call that needs a person, never other raw args), and `POST /v1/rooms/persistent/{key}/runs/{run_id}/permission` resolves it through `resolve_permission_waiter`, the same authority as `/v1/permissions/{id}/decision`. The body must name the exact pending request (`permission_id`, plus the card's `tool` when the client has it); a missing id is 400, and anything but the run's current pending request — stale, already decided, another tool, or nothing pending — is 409 without touching any waiter, so a retried Allow/AllowSession never applies to a later request. Per-room agent overrides (`GET/PUT .../agents/{agent_id}/settings`: instructions overlay ≤4000 chars, model alias) are local only; membership is the local roster in Local rooms and, in federated rooms, a bound agent member the credential's local human owns and is eligible for (Live or Recovering room; `room_agent_authority::federated_owned_agent_member`; other members 404 `agent_not_in_room`), captured immutably in the admitted turn, revalidated before registration, and applied from that capture. Both mutation routes require the existing explicit operator header before lookup; by the operator's 2026-10-08 decision a first-party surface the operator is signed into attaches the operator key for exactly these routes and `PUT /v1/me` (web proxy: logged-in session only; Tauri: native shell; see the request-authority manifest below and `apps/ocean-surface/AGENTS.md`); the daemon gate itself is unchanged.
 - Room attention (team-platform P6, owner-local, never federated, no Bedrock changes): `GET .../{key}/search?q=&limit=` returns `kind == message` rows whose body contains the trimmed `q` (≥2 chars else 400 `query_too_short`; ≤200 chars else 400 `query_too_long`; ASCII case-insensitive; default 20, clamp 1..=50) newest first in the transcript `RoomMessage` shape; unknown/closed rooms 404 via `room_store_error_response`. `GET /v1/rooms/inbox?limit=` (outside `/v1/rooms/persistent/{key}` so a room keyed `inbox` stays reachable; default 30, clamp 1..=100) fans out over at most 50 most recently active (`updated_at`) open rooms selected with SQL LIMIT, reads only each roster and newest 500 transcript rows, and yields `{room_id, room_name, reason, author_name, message}` newest first (`author_name` from the room roster, then the federated member projection, else the raw author id): `mention` when another author's chat message @-mentions "me" per `parse_mentions`, else `reply` when another author's thread reply sits under a root "me" wrote. "Me" is the daemon owner participant id in Local rooms and the access projection's `local_member_id` in federated rooms (rooms without one are skipped). `GET/PUT .../{key}/prefs` reads/replaces `RoomPrefs { muted }` (strict body, 400 `invalid_request`), and the room list adds an additive per-room `"muted"` beside the unchanged `Room` fields. Per-reader room state routes are loopback-trust by design: `GET/PATCH .../read-cursor` and `GET/PUT .../prefs` carry no operator gate because they hold the local reader's own view (what was read, whether the room is muted for them), never room state another member or a federation peer sees; the operator key marks owner authority over the room (agent bindings, resources, profile, retirement, run permissions, per-room agent settings), not a login for that view, and every first-party surface writes both without the key (the Surface proxy lends it only on the three owner routes below). `router_contract_operator_gates_match_the_room_route_table` pins the rule: the contract table's `X-Ocean-Operator` rows refuse a header-less request with 503 `operator_credential_missing`, no other row answers with that refusal, the per-reader rows are exactly these four, and the operator-ungated mutations are a pinned list, so a new ungated mutation fails until it is classified there and in the table.
 - `POST /v1/rooms/persistent/{key}/outbox/retry` is the strict retry adapter: accepts `{ "client_event_id": "<id>" }`, returns 202 on durable requeue, 403 revoked, 404 for an unknown room or item, 409 pending/local, 400 for malformed or non-object body, or sanitized store 500 on internal error. `POST .../outbox/discard` takes the same body and deletes the `Failed` row: 200, also in a revoked room, and 409 for a pending row, which may have been sent. No network or provider calls; the adapters own only HTTP validation, store lookup, and wake publication (a retry also ends the room's wait).
-- `longhouse_preparation.rs` owns only the directory-scoped prepare/inspect/workflow HTTP request/projection adapters; its state projection carries no runtime execution handle. Preserve Axum methods/default envelopes, PR #292 exact-token evidence and redaction, cwd roots/cache choice, and all three `spawn_blocking` fail-open lanes. Keep route composition, librarian query/fetch, compatibility subagent spec, and all governance/title/escrow/recall state in `main.rs`; ranking/cache algorithms remain in `ocean-longhouse`. The deferred cached skill-path symlink-retarget finding must be resolved separately before any librarian extraction.
-- `longhouse_turn_preparation.rs` owns only the fresh default-on opt-out gate, deterministic advisory rendering/application, fixed 250 ms deadline, and cached read-only `TurnPrep` selection inside one blocking closure. Keep all three call sites in `main.rs` with exact caller-cwd, request/permit/acknowledgement, event/runtime, raw-versus-guided prompt, and browser-layer order. The exact call-site guard counts production preparation/application calls only; it pins the legacy registration-aware handlers and the agent turn’s resolved cwd, session lease, lifecycle scope, and raw-prompt title before runtime execution. Verify with `cargo test --locked -p ocean-daemon tests::longhouse_turn_preparation_call_sites_and_order_are_exact`. Helper-owned warnings remain fixed-field, while delegated loader path logs, unsanitized advisory names/descriptions, and uncancelled timed-out work behind the process-wide cache lock remain documented separate risks rather than extraction scope.
-  Run `cargo test -p ocean-daemon longhouse_turn_preparation::` for missing and empty cwd defaults, checkout grants, and project skill source mappings.
+- `longhouse_preparation.rs` owns the switch for skill hints and the directory-scoped prepare/inspect/workflow HTTP request/projection adapters; its state projection carries no runtime execution handle. Preserve Axum methods/default envelopes (`sops` stays, empty), PR #292 exact-token evidence and redaction, and all three `spawn_blocking` fail-open lanes. Route composition, librarian query/fetch and the compatibility subagent spec stay in `main.rs`. Each of these looks at the disk through `skill_index`; a turn never does (`ocean_agent::skills::hint`). Main starts `ocean_agent::skills::keep_ready`, which looks once a minute.
 - `longhouse_topics.rs` owns only the detached scripted demo producer and read-only topic list/detail HTTP adapters over the existing `AppState::{agent_events,longhouse}` handles. Preserve the immediate acknowledgement, exact 17-event/delay/content/ID/tally sequence, projection-before-publication with no lock across publish/await, demo skip-on-poison/live-publication asymmetry, list/detail poison recovery, and exact UUID/error/envelope behavior. Keep `longhouse_routes()`, `AppState`, startup's one registry shared with runtime extensions, HTTP/SSE composition, and every title/escrow/revoker/recall/breach/board control path in `main.rs`; do not add a helper, registry, service seam, or broader governance authority here.
 - `longhouse_governance_control.rs` owns only the exact 13-definition claim/revoke/recall/breach/board HTTP adapter boundary. Revoke/recall/breach/board have no caller-authentication extractor: Host/browser-write guards and CORS are the current deployment posture, not authentication. Recall deduplicates caller-supplied voter UUIDs and omitted/zero threshold clamps to one; accepted live-title breach reports accrue persisted strikes, while a post-close report returns 200 with zero strikes rather than 409; board state is an in-memory projection whose poisoned second lock can skip mutation while still publishing and returning success. Preserve these characterized behaviors without endorsing them; keep `AppState`, route composition, Revoker/recall construction, and title storage in composition.
 - `longhouse_convene.rs` owns only the real convene HTTP handler, its request type, and the federation parser: ready-model admission against `known_models_with_readiness` (audit-grade rosters, never silent fallback), the awaited `ocean_longhouse::convene` council over the production provider wire with the `SystemClock`, registry-first projection (`ingest` before `bus.emit`, std Mutex guard dropped before any await), the durable firekeeper grant plus `bind_decision` into `AppState.titles`, and one-time raw-token delivery in the direct HTTP response only — the token and durable title id never appear on any bus frame, event, or projection. `converged` reflects grant success (grant failure maps a converged council to `converged: false`); grant-success/bind-failure still delivers the token. The deterministic characterization (`convene_converged_council_grants_binds_and_delivers_the_raw_token`) uses only the production GLM configuration seam (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) against a loopback OpenAI-compatible endpoint; do not add a resolver, clock, or handle seam. Keep `longhouse_routes()`, both convene mounts, `AppState`, startup registry/title construction, and SSE/bus policy in `main.rs`; council/quorum/title algorithms remain in `ocean-longhouse`.
@@ -1286,7 +1353,7 @@ target.
   reintroduce or blend the two designs.)
 - The Track-0 projection routes (`GET /v1/rooms`, detail, snapshot, events) are retired. Preserve `/v1/rooms/persistent/*` and `/v1/rooms/{room_id}/livekit-token`; these are separate durable-collaboration and media contracts.
 - The explicit method/path set in `app_router`, `banner_routes()`, and the operator-guide HTTP quick reference must remain identical. The room-route table in `docs/OCEAN_ECOSYSTEM_CONTRACT.md` must list exactly the `/v1/rooms` registrations of `room_routes()`, each once, in registration order, with a source-backed purpose and auth rule per row, and `docs/ARCHITECTURE.md`'s two route counts must equal the router's; `router_contract_room_route_table_and_architecture_counts_are_in_parity` pins both, so a room route is added or changed together with its table row and the counts. The table's Auth column is behaviour too: `router_contract_operator_gates_match_the_room_route_table` drives every `/v1/rooms` mutation through the router without the operator header and holds each row's operator claim against the answer, pinning the operator-ungated mutations (`OPERATOR_UNGATED_ROOM_MUTATIONS`) and the per-reader rows (`PER_READER_ROOM_STATE_ROUTES`). Preserve Axum's default 404/405 fallback and the global layer order: HTTP tracing outside Host allowlist outside CORS outside browser-write guard outside route dispatch.
-- `github.rs` owns exactly five public, read-only `GET /v1/repo/github/{project_id}/*` projections: pulls, one pull, full-head-SHA checks, reviews, and commits. Resolve only the registered workspace-root `origin`; accept only exact GitHub remote forms; never send credentials or `Authorization`; and add no aggregate or write route. Preserve route-owned sanitized extractor errors, two-phase byte/field/vector bounds, Link-only pagination, full-SHA Moka singleflight caches (256 entries/60s), pinned GitHub headers, and bounded kill-on-drop git stdout handling.
+- `github.rs` owns exactly five public, read-only `GET /v1/repo/github/{project_id}/*` projections: pulls, one pull, full-head-SHA checks, reviews, and commits. Resolve only the workspace-root `origin` of a project, registered or implicit; accept only exact GitHub remote forms; never send credentials or `Authorization`; and add no aggregate or write route. With `[github] use_gh = true`, and only then, `github/gh.rs` asks `gh api` instead of the REST origin: GET only, through `ocean_spawn` under the same request deadline, with the owner's stored login and without `GH_TOKEN`. Preserve route-owned sanitized extractor errors, two-phase byte/field/vector bounds, Link-only pagination, full-SHA Moka singleflight caches (256 entries/60s), pinned GitHub headers, and bounded kill-on-drop git stdout handling.
 - `POST /v1/longhouse/inspect` is a read-only projection of the exact ordinary preparation ranking: preserve the shared request/cwd roots/cache/cap/exact-token scorer/tie-break path, path-redacted compact response, raw-prompt/session/cwd/body non-echo (only contributing prompt terms and the additive `exact_name_phrase` flag are returned), and separation from turn execution, capabilities, models, and automatic prompt injection.
 - `harness_profile.rs` owns the effective per-turn profile gates applied to `PromptControl`: hashline edits, artifact spill, code intelligence, and Minimizer M2c `command_output_minimization`. Memory remains globally registered, and stream rules / rich context remain unavailable rather than logged-only profile claims. Which profile a client has is its row in `ocean_core::clients`; admission looks up the client the turn runs as (`clients::turn_client`), so a wake gets the tools of the chat it arrives in. `Factory`, `Cli`, and `Tui` enable `command_output_minimization` by default (respecting operator kill-switch `OCEAN_COMMAND_MINIMIZATION=0`/`false`/`off`), while `Web`, `Voice`, and `Acp` leave it off unless explicitly opted in. Preserve the unknown/missing → `Cli` fallback. The Ocean Surface hosts (`surface-web`, `surface-extension`, `surface-tauri`) run one shared Leptos/WASM UI and share the Web profile. Any further external surface classification is a cross-repository policy decision.
 - `observatory_auth.rs` owns the typed Axum auth-state/extractor seam: accept `Authorization: Bearer` or the `Authorization-Observer` compatibility cookie, never query credentials, and map every credential failure to 401. Startup loads the secure secret, atomically mints the private boot-bound `.ocean/observatory-token` (mode 0600 on Unix, protected owner-only DACL on Windows), mounts typed extension state, and rotates the token file every ten minutes; no public token-creation route exists, the daemon never emits `Set-Cookie`, and the signing secret is never distributed. Observer tokens are stateless bearers replayable within scope until expiry or daemon restart; their nonce provides issuance uniqueness, not one-time consumption. Any compatibility-cookie issuance and its `Secure`/`HttpOnly`/`SameSite=Strict`/scoped-Path attributes belong to the authenticated Ocean Surface proxy.
@@ -1322,6 +1389,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
+  On the same terms, and only to a daemon on its own computer, the web proxy sends the
+  key with `POST /v1/agent/turns`, where it is no authority and only shows that a
+  person waits (`people.rs`).
   A connected device from the device list may answer room approvals through the
   device door, "always allow" included (the operator's decision, 2026-12-23), with
   `POST /v1/permissions/{id}/decision` and never with this key.
@@ -1882,7 +1952,6 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon yolo_settings_ -- --nocapture`
 - `cargo test -p ocean-daemon longhouse_inspect -- --nocapture`
 - `cargo test -p ocean-daemon longhouse_preparation_ -- --nocapture --test-threads=1`
-- `cargo test -p ocean-daemon longhouse_turn_preparation_ -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon longhouse_topic_projection_ -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon longhouse_governance_control_ -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon harness_profile -- --nocapture`
@@ -1982,26 +2051,20 @@ registry removal. The six named tests in #692 are the narrow validation;
 
 Issue #696: the Longhouse cap, query-to-fetch, and cwd workflow-match fixtures
 run their exact named test in a child test process with disposable home/native
-skill and config roots, fresh cwd, and caching disabled. This avoids changing
+skill and config roots and a fresh cwd. This avoids changing
 HOME in the parallel parent harness. Prompts explicitly name the candidates
 under Longhouse's strict-majority name gate. Check each individually via
 `cargo test --locked -p ocean-daemon tests::<test_name>` with
 `skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
 and `workflows_prepare_returns_matching_workflows_from_cwd`.
 
-Issue #531/#732: turn consultation, skill query/fetch, prepare/inspect/workflow
-and the compatibility subagent-spec adapter share
-operator-granted project skill snapshots via `longhouse_turn_preparation::skill_roots`. Fetch returns only a manifest
-discovered and validated for the current request. Adapters receive only a
-config-directory projection of `AgentRuntime::config_dir()`, not execution
-authority; grants are reloaded there per request, never from process-global
-configuration. Incomplete granted-source listings withhold combined project
-candidates while preserving native definitions and fixed diagnostics. Removed grants and links
-cannot reuse a cached import. The v1 query returns diagnostic strings with
-source, path and error class. Fetch returns 409 with a structured origin for a
-rejected manifest. Both keep malformed metadata text out of diagnostics.
-The shared skill source serializes OpenCode project origins as `project_open_code`.
-Validate offline with
+Issue #531/#732: skill query/fetch, prepare/inspect/workflow and the compatibility
+subagent-spec adapter take the folders that count from `ocean_agent::skills::roots`,
+which reads the grants of `AgentRuntime::config_dir()` anew for each request, so a
+removed grant works at once. Fetch reads only a file that the list for this request
+has. It answers 409 with a structured origin for a file that is no usable skill;
+query returns the same as strings. Neither says what such a file holds. OpenCode
+project origins are `project_open_code` on the wire. Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
 
 Issue #655 persists ordinary and legacy turn admissions before advisory

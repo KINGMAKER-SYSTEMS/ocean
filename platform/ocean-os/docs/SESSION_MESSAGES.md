@@ -100,7 +100,9 @@ whoever was told that a turn started finds its message again after a power cut.
 | `cancelled` | Stopped on request, or by Ocean itself with the reason `by_ocean` | `built` |
 | `interrupted` | A restart cut it off, and Ocean does not run it again | `built` |
 
-The last four are final, and the first of them that a message gets stays.
+The last four are final, and the first of them that a message gets stays. There is one
+exception: an older Ocean on the same data ends the message of a [job](#jobs) that still
+runs, and the next Ocean that knows jobs opens it again when it starts.
 
 ## Calls for programs
 
@@ -276,7 +278,7 @@ guesses. The time that a task waits for an answer does not count against it.
 | A result is kept | 7 days | `built` |
 | A message is kept | 90 days | `built` |
 | Queued messages for one session | 16 | `built` |
-| Turn slots kept free for people | 4 | `built` |
+| Turn slots that only people get, of 24 | 4 | `built` |
 | Depth of a chain | 2 | `planned` |
 | Open tasks of one sender | 8 | `planned` |
 | Tasks and questions in one chain | 50 | `planned` |

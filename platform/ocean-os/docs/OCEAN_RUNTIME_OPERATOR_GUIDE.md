@@ -112,11 +112,30 @@ Permission decisions remain bound to the submitting turn's `decision_token`
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
 
+#### Answer a question
+
+The card in the terminal says what the call does and shows all of it: the whole
+command, or the change as a diff.
+
+- `Ctrl-Y` allows this one call.
+- `Ctrl-R` allows every call of the tool until the run ends. The card offers it only
+  where it counts: not in `manual` mode, not for the launch of a native CLI and not
+  for [calls that need a person](#calls-that-need-a-person).
+- `Ctrl-N` denies it. You can add a sentence, which the agent reads. `Enter` sends
+  the no, and `Esc` goes back to the question.
+
+A yes first moves through a card that is longer than the window. It counts once all
+of the card has been on screen for a second. Your editor offers the same three
+answers, without the sentence.
+
+While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
+
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
-applying a structural edit, and the room tools that stop, answer, land or pause
-AgentsWorld work. For such a call:
+applying a structural edit, [an action that changes a machine](DEVICE_ACTIONS.md#changes),
+the room tools that stop, answer, land or pause AgentsWorld work, and any call for which a
+[hook](HOOKS.md) answers `ask`. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
   full card of the web client, the room card, `ocean prompt` and the question
@@ -127,9 +146,6 @@ AgentsWorld work. For such a call:
   compact card and a parent agent cannot allow it. Without a terminal,
   `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
-
-In the terminal, `Ctrl-Y` first moves through a card that is longer than the
-window, and allows the call once all of it has been on screen for a second.
 
 A client that does not know this rule yet gets `409` with
 `"error": "needs_person"` for its Allow, and the call keeps waiting. Update or
@@ -358,8 +374,9 @@ curl -s http://127.0.0.1:4780/health | jq .settings_problems
 ```
 
 The list never quotes the file. It is from the last start, except that problems
-with `mcp.server` are those the last turn found. `[]` means that everything is in
-effect.
+with `mcp.server` are those the last turn found, and problems with `hooks` those that
+the last turn or the last `GET /v1/hooks` found. `[]` means that everything
+is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
@@ -369,15 +386,14 @@ effect.
   not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
   Without a copy none of the settings are in effect. The daemon renews the copy at
   each start and each turn, in Ocean's state folder under `settings/`.
-- `on_failure = "block"` on a hook says that no turn may run without it. This
-  version has no hook that can enforce that, so such an entry refuses every turn
-  with `policy_hook_broken` and the reason, before any model or tool runs. The
-  turn is saved as failed. The same holds for one with a
-  misspelled event, and for a file that is not TOML and has an `on_failure` that
-  the last good copy does not have. Correct the file and restart the daemon.
+- `on_failure = "block"` on a hook says that nothing may happen without it. While
+  such an entry has a mistake or a misspelled event, every turn is refused with
+  `policy_hook_broken` and the reason, before any model or tool runs, and saved as
+  failed. So it is while the file is not TOML and has an `on_failure` that the last
+  good copy does not have. Correct the file; the next turn starts again.
 
-`TurnEnd` and `Notification` hooks and `[[mcp.server]]` entries are read again
-each time they are needed, so a change to them counts without a restart.
+Hooks and `[[mcp.server]]` entries are read again for each turn, and `[alerts]` for
+each question, so a change to them counts without a restart.
 [Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
@@ -468,16 +484,17 @@ So the `sessions` folder only grows, and pictures take most of the room; `du -sh
 
 The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
 
-Five SQLite databases and the files of rooms live beside the sessions:
+Six SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
 - `observatory.db` — the recorded events behind the Observatory.
+- `usage.db` — what each request to a model used and cost; see [What requests use](OPERATIONS.md#what-requests-use).
 - `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
 
-The daemon copies all of this except `session-index.db` every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
+The daemon copies all of this except `usage.db` and `session-index.db` every 15 minutes, and does not start on a `rooms.db`, `memory.sqlite` or `titles.db` from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -597,8 +614,10 @@ ocean extension list [--project-id UUID]
 ocean extension status ID
 ocean extension install|trust|enable|disable|update|remove ...
 ocean extension init|validate|inspect|doctor ...
+ocean hooks list|log
 ocean hooks add tell-me
 ocean hooks remove <name>
+ocean hooks test <name> [--with JSON]
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
@@ -671,6 +690,11 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
+- `usage_rows` is the level of [what requests use](OPERATIONS.md#what-requests-use)
+  (`1`: `GET /v1/usage` and `GET /v1/limits` answer).
+- `usage_rows_lost` counts requests to a model that are missing in `usage.db`
+  since the daemon started. `0` is healthy; see
+  [What requests use](OPERATIONS.md#what-requests-use).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - `web_app` is true if this Ocean has the web app for connected devices.
 - Says nothing about whether a provider/credential is configured. A daemon with
@@ -785,17 +809,17 @@ plugins and browsers.
 
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
-shell commands that its turns wait for and the `git` of the undo record, so that
-none of them goes on beside a second try. A [job](SESSION_MESSAGES.md#jobs) goes on,
-also when a call still waits for it: the next daemon tells the chat that it runs. Every
-other program goes on until it ends
-by itself: what a command had left running in the background, the program of a hook,
-the program of a turn on a native command-line agent, and `git` and `ssh` of the
+shell commands that its turns wait for, the `git` of the undo record and the programs
+of hooks, so that none of them goes on beside a second try. A
+[job](SESSION_MESSAGES.md#jobs) goes on, also when a call still waits for it: the next
+daemon tells the chat that it runs. Every other program goes on until it ends by itself:
+what a command had left running in the background, the program of a turn on a native
+command-line agent, and `git` and `ssh` of the
 offshore and device tools. A private browser goes on until the next start ends it.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
-The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Work that Ocean itself queues for a session leaves the last 4 slots to people; with a limit of 5 or less it starts only while no other turn runs. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
+The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Four of the 24 slots are only for [people](OPERATIONS.md#people-first): programs, and work that Ocean itself queues for a session, get the other 20. Another limit keeps a sixth of its slots for people, at least one and at most four; a limit of 1 keeps none. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
 
 ```bash
 (cd "$HOME" && OCEAN_MAX_CONCURRENT_TURNS=8 "$OCEAN_DAEMON_BIN")
@@ -931,13 +955,15 @@ Primary controls:
 
 - `Enter` — submit the chat composer or resume the selected session
 - `Ctrl-J` — insert a composer newline
-- `Ctrl-R` — search prompt history
+- `Ctrl-R` — search prompt history; while a question waits, allow the tool until the run ends
 - `Ctrl-O` — expand/collapse tool drawers
-- `Ctrl-Y` / `Ctrl-N` — allow/deny the approval on screen, or scroll to one that waits
+- `Ctrl-Y` / `Ctrl-N` — [allow/deny](#answer-a-question) the approval on screen, or scroll to one that waits
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project
-- `/models`, `/thinking`, `/login`, `/settings` — runtime controls
+- `/models`, `/thinking`, `/login`, `/logout`, `/settings` — runtime controls
+- `Ctrl-S` in the editor — save; if an agent changed the file meanwhile, Ocean writes
+  nothing and asks: `r` reload, `k` keep yours, `d` show both
 
 Bare `/login` separates **Agent models** from **Voice models**. Agent rows keep
 their existing OAuth/API-key behavior. Voice keys are entered in the same masked
@@ -1048,7 +1074,9 @@ PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (c
                                           (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
                                           403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
-GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>)
+GET    /v1/agent/rules                    instruction files a turn loads, in order, with sizes (?cwd=<folder>&client_type=<client>), and
+                                          `untrusted_skills` { root, count, sources } when the project has skills that do not count yet
+POST   /v1/agent/rules/trust              owner key: let the skills of a project count { root, sources }; writes `[[project_compatibility]]`
 GET    /v1/agent/handoff                  newest handover in the workspace of ?cwd=<folder>, checked against its files (null when none)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
@@ -1184,11 +1212,15 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 # Room media — retained independently from the retired projection API
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
+# What models used
+GET    /v1/usage                          tokens and list-price cost (?by=model|login|client|session&since=<Unix ms>&session=<id>)
+GET    /v1/limits                         what each login's provider last said is used of its limits
+
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
-GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence (409 busy); ?limit=N adds the newest messages with their tool calls as `window`, with &running=true also to the 409
 GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
 POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
@@ -1208,32 +1240,34 @@ POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file bloc
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Connected devices (X-Ocean-Operator)
-GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+GET    /v1/devices                        list connected devices and machines, the one that waits for a yes, and access
 GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
-POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
+POST   /v1/devices/codes                  make a one-time code { open? } or { machine: true }; open is the session the device opens first
 DELETE /v1/devices/codes                  end your code { ends_at } or its waiting request, not a newer one
-POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
+POST   /v1/devices/{device}/decision      yes { number, send, name }, for a machine { number, name }, or no { refuse: true }
 PATCH  /v1/devices/{device}               change { send?, name? }
-DELETE /v1/devices/{device}               remove a device
+DELETE /v1/devices/{device}               remove a device or machine; message says what is left to do on a machine
 
 # Projects (named directory-bound workspaces)
-GET    /v1/projects                       list registered projects
+GET    /v1/projects                       list registered projects, then the Git repositories of the chats (implicit: true)
 POST   /v1/projects                       create a project bound to a directory
 GET    /v1/projects/{id}                  project detail
-PATCH  /v1/projects/{id}                  update name and/or config (partial)
+PATCH  /v1/projects/{id}                  update name and/or config (partial); 409 for an implicit project
 DELETE /v1/projects/{id}                  delete a project (sessions become project-less)
 
-# GitHub repository projection (public repositories only; read-only, no PAT or Authorization header)
+# GitHub repository projection (read-only; private repositories only with [github] use_gh = true)
 GET    /v1/repo/github/{project_id}/pulls                         list pull requests (?state=open|closed|all&page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/pulls/{number}                pull request detail
 GET    /v1/repo/github/{project_id}/head-sha/{sha}/checks         checks for one admitted full 40-hex head SHA
 GET    /v1/repo/github/{project_id}/pulls/{number}/reviews        list pull reviews (?page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/commits                       list commits (?sha=main&page=1&per_page=10; max 25)
 
-These routes resolve only a registered project's workspace-root `origin` and
-accept only exact public GitHub remote forms. They never accept or forward a PAT,
-never send an `Authorization` header, and expose no aggregate or write route.
+These routes resolve only a project's workspace-root `origin` and accept only
+exact GitHub remote forms. They never accept or forward a PAT, never send an
+`Authorization` header, and expose no aggregate or write route. With
+`use_gh`, the GitHub CLI asks instead, with its own login; see
+[Projects](OPERATIONS.md#projects).
 
 # Filesystem and browser surface support
 GET    /v1/fs/dirs                        list home-sandboxed directories
@@ -1258,6 +1292,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 POST   /v1/mcp/reload                     read ocean.toml, try the servers that are not ready, answer the list (X-Ocean-Operator)
 POST   /v1/mcp/servers/{name}/test        have a tool server list its tools now (X-Ocean-Operator)
@@ -1282,7 +1317,7 @@ POST   /v1/component/event                surface component interaction event
 POST   /v1/longhouse/demo                 scripted demo harness (fake events)
 POST   /v1/longhouse/convene              convene a real council; events on /v1/agent/events
 POST   /v1/council/convene                alias of /v1/longhouse/convene (same handler)
-POST   /v1/longhouse/prepare              read-only pre-turn prep: compact skill briefs (advisory, no gate bypass)
+POST   /v1/longhouse/prepare              compact briefs of the skills and workflows a prompt names (advisory, no gate bypass)
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
@@ -1465,6 +1500,9 @@ There you let one send or stop it from sending, remove it, or turn phone access 
 all. Turning access off keeps the list, so the devices work again after the next
 `/connect`.
 
+It lists the machines that Ocean may ask as well. They join in `/connect` too, after `m`:
+see [Device actions](DEVICE_ACTIONS.md#connect-a-machine).
+
 If you lose a device, remove it in `/devices`. It is cut off at once, and the chat turns
 that it started stop. Then remove it from your network in Tailscale as well, which you
 can do in any browser. Removing it does not take back what it approved or wrote before.
@@ -1535,9 +1573,12 @@ longer reach any of them: turn access on again in the one that you use. Turn
 access off in an Ocean you no longer use before you open the door in another one;
 otherwise either of them may get the port at the next start.
 
-Only a person with the same Tailscale sign-in as this computer gets to the door.
-If the computer is signed in by tag, everyone in the network may try a code, and
-you see who asks. The door keeps other computers out. It does not keep out the
+Of phones and laptops, only those with the same Tailscale sign-in as this computer get
+to the door. If the computer is signed in by tag, everyone in the network may try a
+code, and you see who asks. The routes for machines, below, also answer computers that
+are signed in by tag, and they give everyone in your Tailscale network the script that
+connects a machine. It holds no secret: without a code from you it connects nothing.
+The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
 The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
@@ -1649,9 +1690,19 @@ app was opened once.
 A browser keeps the device's secret in a cookie. It sends cookies to every port of
 the same computer name, so serve only pages that you trust from that name.
 
+A machine joins with a code of its own kind (`{"machine": true}`); neither kind works for the
+other. Its script comes from `GET /connect/machine` and uses `POST
+/v1/devices/machine/knock`, `GET` and `DELETE /v1/devices/machine/self` and `POST
+/v1/devices/machine/added`, which answer in plain text. A machine may be signed in by tag,
+so on these routes Ocean asks Tailscale who has the address that the request came from.
+After the yes `joining` in `GET /v1/devices` says how far the machine is: `adding` until the
+person there agrees, `checking`, `connected`, or `failed` with a `message`. The key is
+`devices/keys/<id>` in the state folder and is deleted unless the machine is kept. If
+Ocean stops in the middle, the next one deletes it once it is half an hour old.
+
 The list is `devices/devices.json` in Ocean's state folder
 (`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
-device's secret, not the secret, and the push address of a device with alerts on. If the file is damaged
+device's secret, not the secret, how to reach each machine, and the push address of a device with alerts on. If the file is damaged
 (`device_list_unreadable`) or from a newer Ocean
 (`device_list_from_newer_ocean`), no device is connected, the routes that need
 the list answer 503 with that code, and Ocean does not write over the file.

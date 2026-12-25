@@ -31,7 +31,8 @@ pub struct SessionWindow {
 
 /// The parts of two windows that meet can be joined without a trace: a window
 /// never starts with a tool result, whose call would be in the older one, and
-/// it holds only component calls that no later call replaced or undid.
+/// it holds only component calls that no later call replaced or undid. Between the
+/// messages stand the notices that a client shows there, as entries of their own.
 pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> SessionDetail {
     show_targets(&mut session.messages);
     let end = match window.before {
@@ -57,13 +58,35 @@ pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> Ses
         |(row, cursor)| (row, Some(cursor)),
     );
     let mounted = mounted_components(&session.messages);
-    let transcript = messages[start..]
-        .iter()
-        .zip(start..)
-        .filter(|(message, row)| component_result(message).is_none() || mounted.contains_key(row))
-        .map(|(message, _)| transcript_entry(message))
-        .collect();
-    let tool_context = messages[start..].iter().flat_map(tool_calls).collect();
+    let mut transcript = Vec::new();
+    let mut tool_context = Vec::new();
+    // Where the calls of the latest round begin.
+    let mut round = 0;
+    for (row, message) in (start..).zip(&messages[start..]) {
+        transcript.extend(session.notices_before(row));
+        let mut entry = transcript_entry(message);
+        match message {
+            Message::Assistant(_) => {
+                round = tool_context.len();
+                tool_context.extend(tool_calls(message));
+            }
+            Message::ToolResult(result) => {
+                let id = |call: &SessionToolContext| call.tool_call_id == result.tool_call_id;
+                entry.call = tool_context[round..]
+                    .iter()
+                    .position(id)
+                    .map(|at| round + at);
+            }
+            Message::User { .. } => {}
+        }
+        if component_result(message).is_none() || mounted.contains_key(&row) {
+            transcript.push(entry);
+        }
+    }
+    if window.before.is_none() {
+        // Said after the newest message.
+        transcript.extend(session.notices_before(end));
+    }
     let components = mounted.range(..start).map(|(_, call)| call.clone());
     SessionDetail {
         transcript_start,
@@ -264,6 +287,18 @@ mod tests {
         assert!(TranscriptCursor::try_from("7".to_string()).is_err());
     }
 
+    /// As it was live.
+    #[test]
+    fn what_a_hook_told_the_model_is_not_what_the_tool_said() {
+        let mut answer = result("c", "bash", "built");
+        if let Message::ToolResult(answer) = &mut answer {
+            let hook = ocean_agent_sdk::turn_notes::hook_context(&["not formatted".into()]);
+            answer.content.push(Content::text(hook));
+        }
+        let session = session(vec![call("c", "bash", json!({})), answer]);
+        assert_eq!(texts(&session_window(session, newest(9))), ["", "built"]);
+    }
+
     /// Earlier versions kept only the newest messages, so a cursor can be from
     /// before a cut: the row that it names then holds another message.
     #[test]
@@ -325,6 +360,27 @@ mod tests {
         assert_eq!(
             window.tool_context[0].arguments,
             Some(json!({"command": "ls"}))
+        );
+    }
+
+    #[test]
+    fn a_result_names_its_call_when_every_round_numbers_them_anew() {
+        let session = session(vec![
+            call("1", "bash", json!({"command": "first"})),
+            result("1", "bash", "one"),
+            call("1", "bash", json!({"command": "never ended"})),
+            call("1", "bash", json!({"command": "last"})),
+            result("1", "bash", "two"),
+            result("9", "bash", "whose call is gone"),
+        ]);
+        let window = session_window(session, newest(9));
+        let results = window
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == "tool");
+        assert_eq!(
+            results.map(|entry| entry.call).collect::<Vec<_>>(),
+            [Some(0), Some(2), None]
         );
     }
 

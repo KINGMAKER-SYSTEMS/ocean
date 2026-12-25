@@ -28,8 +28,18 @@ pub fn read(config_dir: &Path, list: &str) -> Result<Vec<serde_json::Value>> {
 /// the same `name` if there is one. An entry that Ocean could not use, or that
 /// takes another setting out of effect, is refused and nothing is written.
 pub fn put(config_dir: &Path, list: &str, entry: &impl Serialize) -> Result<()> {
+    put_by("name", config_dir, list, entry)
+}
+
+/// [`put`] for a list whose entries another setting tells apart, such as `root`.
+pub(crate) fn put_by(
+    key: &str,
+    config_dir: &Path,
+    list: &str,
+    entry: &impl Serialize,
+) -> Result<()> {
     let entry = toml_edit::ser::to_document(entry)?.into_table();
-    let name = name_of(&entry).context("an entry needs a `name`")?;
+    let name = text_of(&entry, key).with_context(|| format!("an entry needs a `{key}`"))?;
     let name = name.to_owned();
     edit(config_dir, |document| {
         let list = list
@@ -45,7 +55,7 @@ pub fn put(config_dir: &Path, list: &str, entry: &impl Serialize) -> Result<()> 
         if list.as_table().is_some_and(Table::is_empty) {
             *list = Item::ArrayOfTables(ArrayOfTables::new());
         }
-        if let Some(index) = position(list, &name)? {
+        if let Some(index) = position(list, key, &name)? {
             let old = list.get_mut(index).and_then(Item::as_table_like_mut);
             merge(old.context("expected a table")?, entry);
             return Ok(());
@@ -70,7 +80,7 @@ pub fn remove(config_dir: &Path, list: &str, name: &str) -> Result<bool> {
         let Some(list) = list else {
             return Ok(false);
         };
-        let Some(index) = position(list, name)? else {
+        let Some(index) = position(list, "name", name)? else {
             return Ok(false);
         };
         match list {
@@ -132,17 +142,17 @@ fn checked(config_dir: &Path) -> Result<(String, Vec<SettingsProblem>)> {
     Ok((String::from_utf8(text)?, parsed.problems))
 }
 
-fn name_of(entry: &dyn TableLike) -> Option<&str> {
-    entry.get("name")?.as_str()
+fn text_of<'a>(entry: &'a dyn TableLike, key: &str) -> Option<&'a str> {
+    entry.get(key)?.as_str()
 }
 
-fn position(list: &Item, name: &str) -> Result<Option<usize>> {
+fn position(list: &Item, key: &str, name: &str) -> Result<Option<usize>> {
     let mut found = entries(Some(list)).enumerate().filter(|(_, entry)| {
         let entry = entry.as_table_like();
-        entry.and_then(name_of) == Some(name)
+        entry.and_then(|entry| text_of(entry, key)) == Some(name)
     });
     let first = found.next();
-    ensure!(found.next().is_none(), "several entries have this `name`");
+    ensure!(found.next().is_none(), "several entries have this `{key}`");
     Ok(first.map(|(index, _)| index))
 }
 

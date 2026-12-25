@@ -75,6 +75,15 @@ struct Compaction {
     summary: Message,
 }
 
+impl ContextHistory {
+    /// The saved row before which the latest summary was made, and how many
+    /// messages it stands for. `None` also for one that an earlier version made.
+    pub fn compacted_at(&self) -> Option<(usize, usize)> {
+        let compaction = self.compaction.as_ref().filter(|it| it.rows > 0)?;
+        Some((compaction.rows, compaction.elided))
+    }
+}
+
 /// What the model reads of a session's saved rows.
 #[derive(Default)]
 pub struct ProjectedHistory {

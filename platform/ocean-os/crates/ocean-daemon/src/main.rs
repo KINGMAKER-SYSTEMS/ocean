@@ -149,10 +149,11 @@ mod extension_service;
 mod extension_service_unsupported_test;
 /// Home-sandboxed directory listing and capped file-read HTTP policy.
 mod filesystem;
-/// Public, read-only GitHub projection for registered project origins.
+/// Public, read-only GitHub projection for the origin of a project.
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
+mod hooks;
 /// Daemon-wide Host allowlist against DNS rebinding.
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
@@ -176,8 +177,6 @@ mod longhouse_governance_control;
 mod longhouse_preparation;
 /// Scripted Longhouse topic producer plus read-only topic projection adapters.
 mod longhouse_topics;
-/// Per-turn Longhouse advisory preparation and model-facing presentation.
-mod longhouse_turn_preparation;
 /// Starts queued messages and stops those whose time or sender is gone.
 mod message_dispatcher;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
@@ -200,6 +199,8 @@ mod ocean_buddy;
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
+/// Whom a turn is for, when there is not enough for everybody.
+mod people;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
@@ -250,6 +251,7 @@ mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
 mod session_messages;
+mod session_sync;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
 /// Tool servers (MCP) and their states, read-only.
@@ -263,6 +265,8 @@ mod turn_log;
 /// The store where turns record what they change, and the routes that take turns
 /// back.
 mod undo;
+/// A row in `usage.db` for each request to a model.
+mod usage;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -315,9 +319,10 @@ use longhouse_governance_control::with_titles;
 use longhouse_governance_control::{
     longhouse_board_post, longhouse_breach, longhouse_claim, longhouse_recall, longhouse_revoke,
 };
-use longhouse_preparation::{longhouse_inspect, longhouse_prepare, workflows_prepare};
+use longhouse_preparation::{
+    longhouse_inspect, longhouse_prepare, longhouse_prepare_enabled, workflows_prepare,
+};
 use longhouse_topics::{longhouse_demo, longhouse_topic, longhouse_topics};
-use longhouse_turn_preparation::{apply_longhouse_prep, longhouse_prep_for_turn};
 use metrics::{InFlightGuard, TurnMetrics};
 use ocean_buddy::ocean_buddy_event;
 use ocean_longhouse::LonghouseMode;
@@ -326,6 +331,7 @@ use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
+use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
@@ -370,10 +376,6 @@ use axum::http::Method;
 use filesystem::{expand_tilde, path_is_under, FsDirsQuery, FsFileQuery, FS_FILE_CAP};
 #[cfg(test)]
 use longhouse_preparation::LonghousePrepareRequest;
-#[cfg(test)]
-use longhouse_turn_preparation::{
-    longhouse_prepare_enabled, render_longhouse_prep, LONGHOUSE_PREP_DEADLINE,
-};
 #[cfg(test)]
 use metrics::{labelled_value, metric_value};
 #[cfg(test)]
@@ -966,6 +968,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/agent/history/search", get(history_search))
         .route("/v1/agent/rules", get(session_inspect::rules))
+        .route("/v1/agent/rules/trust", post(session_inspect::trust))
         .route("/v1/agent/handoff", get(session_inspect::latest_handoff))
         // Voice phases 2/3: ephemeral Realtime client-secret mint (the
         // browser talks WebRTC directly to OpenAI with the returned secret;
@@ -997,10 +1000,12 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
         .merge(room_routes())
+        .route("/v1/usage", get(usage::usage))
+        .route("/v1/limits", get(usage::limits))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
-        .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/sync", get(session_sync::session_sync))
         .route("/v1/sessions/{id}/changes", get(undo::changes))
         .route("/v1/sessions/{id}/undo", post(undo::undo))
         .route("/v1/sessions/{id}/diff", get(session_inspect::diff))
@@ -1078,6 +1083,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/mcp/reload", post(tool_servers::reload))
         .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
@@ -1194,7 +1200,8 @@ async fn serve() -> anyhow::Result<()> {
             // TASK-8 compliance measurement gate: the ANSWER-contract
             // counters and validity-filter rejections trace from
             // ocean_longhouse and must be visible in production logs.
-            .add_directive("ocean_longhouse=info".parse()?),
+            .add_directive("ocean_longhouse=info".parse()?)
+            .add_directive("ocean_skills=info".parse()?),
     );
     #[cfg(unix)]
     let subscriber = subscriber
@@ -1327,11 +1334,13 @@ async fn serve() -> anyhow::Result<()> {
     })
     .await;
     let undo_store = undo::open();
+    let usage = usage::Usage::start(&session_config_dir);
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::with_settings(session_config_dir, settings)?
+            .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
             .with_undo(undo_store.clone()),
@@ -1725,7 +1734,7 @@ async fn serve() -> anyhow::Result<()> {
     .collect();
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
-    let github_service = github::GitHubService::new()?;
+    let github_service = github::GitHubService::new(&state.runtime.settings().config.github)?;
     let app = app_router(
         BrowserOrigins::new(extra_origins),
         allowed_hosts,
@@ -1754,6 +1763,10 @@ async fn serve() -> anyhow::Result<()> {
         let state = state.clone();
         move || health(State(state.clone()))
     });
+    if longhouse_prepare_enabled() {
+        let config_dir = state.runtime.config_dir().to_path_buf();
+        tokio::spawn(ocean_agent::skills::keep_ready(config_dir));
+    }
     state.door.reopen(&state).await;
     let app = app
         .with_state(state)
@@ -1890,6 +1903,7 @@ async fn serve() -> anyhow::Result<()> {
         plugin_shutdown.finish_turn_hooks(),
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    usage.finish().await;
     // Last, because the connections to tool servers go on until now.
     ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
@@ -2229,6 +2243,7 @@ fn banner_routes() -> &'static [&'static str] {
         "PATCH /v1/agent/sessions/{id}/config",
         "GET /v1/agent/history/search",
         "GET /v1/agent/rules",
+        "POST /v1/agent/rules/trust",
         "GET /v1/agent/handoff",
         "POST /v1/agent/sessions/{id}/messages",
         "POST /v1/agent/sessions/{id}/steer",
@@ -2309,6 +2324,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
         "POST /v1/rooms/persistent/{key}/outbox/discard",
+        "GET /v1/usage",
+        "GET /v1/limits",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2351,6 +2368,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/hooks",
         "GET /v1/mcp/servers",
         "POST /v1/mcp/reload",
         "POST /v1/mcp/servers/{name}/test",
@@ -2450,6 +2468,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PATCH /v1/agent/sessions/{id}/config",
             "GET /v1/agent/history/search",
             "GET /v1/agent/rules",
+            "POST /v1/agent/rules/trust",
             "GET /v1/agent/handoff",
             "POST /v1/agent/sessions/{id}/messages",
             "POST /v1/agent/sessions/{id}/steer",
@@ -2530,6 +2549,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
             "POST /v1/rooms/persistent/{key}/outbox/discard",
+            "GET /v1/usage",
+            "GET /v1/limits",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2572,6 +2593,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/hooks",
             "GET /v1/mcp/servers",
             "POST /v1/mcp/reload",
             "POST /v1/mcp/servers/{name}/test",
@@ -2702,6 +2724,12 @@ struct HealthEnvelope {
     /// `delete_guard`.
     #[serde(default)]
     problems: Vec<String>,
+    /// See [`usage::LEVEL`].
+    #[serde(default)]
+    usage_rows: u32,
+    /// Requests to a model whose row is not in `usage.db`; `0` when healthy.
+    #[serde(default)]
+    usage_rows_lost: u64,
     /// What of `ocean.toml` was not in effect when the daemon started. Additive;
     /// it names a section and a line, never what the file says.
     #[serde(default)]
@@ -2815,7 +2843,12 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
-        problems: copies::problems(),
+        problems: copies::problems()
+            .into_iter()
+            .chain(usage::problem())
+            .collect(),
+        usage_rows: usage::LEVEL,
+        usage_rows_lost: usage::rows_lost(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
     })
@@ -3212,23 +3245,6 @@ async fn prompt(
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
-    // OCEAN-318: Longhouse pre-turn consult — same default-ON advisory prep as
-    // `agent_turn`. Fail-open: a None/slow/error consult leaves the prompt
-    // unchanged. PromptRequest carries no guidance/room fields, so we only
-    // apply the skill brief, not the room/operator guidance layer.
-    // TASK-40: the session's switcher label must derive from the ORIGINAL user
-    // prompt, not the Longhouse-composed one. Capture it here, before the
-    // advisory is prepended, and thread it to the runtime as the display title so
-    // the first-turn label is the user's own words instead of the boilerplate.
-    let display_title = req.prompt.clone();
-    let consult = longhouse_prep_for_turn(
-        state.runtime.config_dir(),
-        req.prompt.clone(),
-        req.cwd.clone(),
-    )
-    .await;
-    req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
-
     let control = build_prompt_control(
         &state,
         request_id,
@@ -3237,7 +3253,8 @@ async fn prompt(
         cancel.clone(),
         req.decision_token.clone(),
     )
-    .with_display_title(Some(display_title));
+    .with_display_title(Some(req.prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled());
     let session_id = req.session_id;
     let cwd = req.cwd.clone();
     let started = std::time::Instant::now();
@@ -3395,9 +3412,6 @@ async fn create_request(
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
-    // TASK-40: capture the ORIGINAL prompt for the session label BEFORE the
-    // spawned task prepends the Longhouse advisory (below), so the switcher shows
-    // the user's own words rather than the injected boilerplate.
     let control = build_prompt_control(
         &state,
         request_id,
@@ -3406,7 +3420,8 @@ async fn create_request(
         cancel,
         req.decision_token.clone(),
     )
-    .with_display_title(Some(req.prompt.clone()));
+    .with_display_title(Some(req.prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled());
     let task_state = state.clone();
     let handle = tokio::spawn(async move {
         // `permit` is moved in and dropped when this future ends (or is aborted),
@@ -3414,16 +3429,6 @@ async fn create_request(
         let _turn_permit = permit;
         // Capture an already-armed guard so even abort-before-first-poll settles.
         let mut terminal_guard = terminal_guard;
-        // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
-        // async await does not block the `create_request` response path. Same
-        // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
-        let consult = longhouse_prep_for_turn(
-            task_state.runtime.config_dir(),
-            req.prompt.clone(),
-            req.cwd.clone(),
-        )
-        .await;
-        req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
         let res = match session_lease.as_ref() {
             Some(lease) => {
                 task_state
@@ -3850,6 +3855,7 @@ fn build_prompt_control_inner(
     PromptControl::new(control)
         .with_cancel(cancel)
         .with_notices(notices)
+        .with_permission_mode(mode)
 }
 
 #[async_trait]
@@ -3887,7 +3893,9 @@ impl PermissionPolicy for DaemonPermissionPolicy {
         }
         if self.decision_token.is_none() {
             return AgentPermissionDecision::Deny {
-                reason: "explicit approval requires a submitter decision token".into(),
+                reason: "a person has to allow this, and nobody can answer in this turn. \
+                         Start it from a chat where you can answer"
+                    .into(),
             };
         }
         self.request_permission(tool_name, preview, true).await
@@ -4774,8 +4782,8 @@ fn longhouse_routes(enabled: bool) -> Router<AppState> {
 // (`SkillIndex::prepare`/`prepare_top_n`); `fetch` reads one skill's full file
 // body, but ONLY for a `source_path` the indexer itself discovered — it never
 // reads an arbitrary path off disk, so it cannot be turned into a file-read
-// primitive. The disk scan + file read run on `spawn_blocking`, off the async
-// scheduler, exactly like `longhouse_prepare`.
+// primitive. The look at the disk and the read run on `spawn_blocking`, off the
+// async scheduler, exactly like `longhouse_prepare`.
 //
 // **Skill id = `source_path`.** `SkillBrief` carries no synthetic id; its
 // absolute `source_path` is already unique, stable, and (per the `SkillSource`
@@ -4804,9 +4812,8 @@ struct SkillQueryRequest {
     /// prompt). An empty query yields an empty result (fail-open), not an error.
     #[serde(default)]
     query: String,
-    /// Working directory to scope repo-local `./skills` into the scan, on top of
-    /// the documented home libraries (`SkillRoots::for_cwd`). Omitted → home
-    /// libraries only.
+    /// The folder of the work. The skills of its project come first when the owner
+    /// trusts the project. Omitted → the user's own folders only.
     #[serde(default)]
     cwd: Option<String>,
     /// Cap on how many compact briefs to return. Defaults to
@@ -4819,8 +4826,7 @@ struct SkillQueryRequest {
 ///
 /// Runs the shared [`ocean_longhouse::SkillIndex`] — the exact indexer the
 /// pre-turn prep loop uses (`longhouse_prepare`) — over the documented skill
-/// dirs (`~/.spawner/skills`, `~/.codex/skills`, + repo-local `./skills` when a
-/// `cwd` is given) and returns the top-N compact briefs most relevant to the
+/// dirs (see [`ocean_agent::skills::roots`]) and returns the top-N compact briefs most relevant to the
 /// query by the deterministic keyword-overlap rank. This is `prepare`'s ranking
 /// surfaced as a standalone, queryable endpoint per `docs/LONGHOUSE.md`
 /// §"Skill Librarian" step 1+3.
@@ -4845,14 +4851,10 @@ async fn skills_query(
         ..Default::default()
     };
 
-    // Rank on a blocking thread — same rationale as `longhouse_prepare`: a
-    // cold/stale load walks the skill dirs (filesystem I/O) and must stay off the
-    // async scheduler; a warm cache hit just ranks. Cached (OCEAN-283) so the
-    // librarian shares one index with the prep loop. Fail-open: a JoinError
+    // On a blocking thread, because it looks at the disk. Fail-open: a JoinError
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
-        let index = ocean_longhouse::cached_index_for(&roots);
+        let index = skill_index(&config_dir, brief.cwd.as_deref());
         let skills_indexed = index.len();
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),
@@ -4928,182 +4930,13 @@ struct SkillFetchRequest {
 /// text of its source file (`skill.yaml` / `SKILL.md`), so a caller can query
 /// for candidates and then read the one it chose.
 ///
-/// **Security: the id must be a skill the indexer discovered.** We rebuild the
-/// shared [`ocean_longhouse::SkillIndex`] and only read a `source_path` that
-/// appears in it — never the raw `id` directly. So `fetch` cannot be coerced
-/// into reading an arbitrary file off disk: an unknown / out-of-library path is
-/// a `404`, not a file read.
+/// **Security: the id must be a skill the indexer discovered.** An unknown path is
+/// a `404`, not a file read, and a file that took a link's place since is not read
+/// either ([`ocean_longhouse::SkillBrief::read`]).
 ///
-/// **Advisory + read-only**: loads the index, matches the id, reads one file.
-/// No execution, no permission gate, no mutation. Index load + file read run on
-/// `spawn_blocking`. Errors map to typed `{ ok: false, error }` bodies:
-/// `404` for an unknown id, `500` only if the matched file became unreadable
-/// between index + read (a TOCTOU race) — mirrors the topic-fetch error shape.
-/// Read a skill body such that a symlink planted in the UNTRUSTED portion of
-/// the path is refused rather than followed (TASK-30, #333 done right).
-///
-/// The cached index can name a path that was a regular file at walk time and a
-/// symlink now, and `SkillRoots::for_cwd` adds the repo-local `<cwd>/skills`
-/// root — so the retarget can be shipped by an untrusted repository, not just
-/// the operator. Two earlier path-check attempts were unsound (Codex P1/P2 on
-/// #333): canonicalizing the roots at fetch time moves the allowed boundary if
-/// a root is swapped, and any resolve-then-reopen follows whatever the pathname
-/// points to at read time.
-///
-/// Design: split the path into a TRUSTED PREFIX and an UNTRUSTED REMAINDER.
-/// * Home roots (`~/.config/ocean-rs`, `~/.spawner`, `~/.codex`) are the user's
-///   own config; the whole root is trusted (a symlinked `~/.codex` is legit).
-/// * The repo root trusts only the operator-supplied cwd — the repo controls
-///   `skills/` and everything under it, so `skills` is part of the remainder.
-///
-/// The trusted prefix is canonicalized (resolving LEGITIMATE symlinks such as
-/// macOS `/var -> /private/var` so we do not false-reject real skills), then the
-/// full path is opened with a no-follow open. On the macOS deploy target that is
-/// `O_NOFOLLOW_ANY`, which fails if ANY component is a symlink — checked
-/// atomically at open, and the body is read from THAT handle, so there is no
-/// check-then-read TOCTOU. Because the canonical prefix is already symlink-free,
-/// only a symlink in the untrusted remainder can trip it.
-fn read_skill_body_guarded(
-    source_path: &std::path::Path,
-    roots: &ocean_longhouse::SkillRoots,
-) -> Result<String, String> {
-    // Imported manifests were already opened with the resolver's confined,
-    // bounded reader for this request. Return that snapshot, never reopen.
-    if let Some(file) = roots
-        .project
-        .iter()
-        .find(|file| file.source_path == source_path)
-    {
-        return file.markdown.clone();
-    }
-    use std::path::{Path, PathBuf};
-    // (trusted_prefix, full_root). Home roots trust the whole root; the repo
-    // root trusts only its parent (the operator cwd).
-    let mut candidates: Vec<(PathBuf, &Path)> = Vec::new();
-    for home in [
-        roots.ocean.as_deref(),
-        roots.spawner.as_deref(),
-        roots.codex.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        candidates.push((home.to_path_buf(), home));
-    }
-    if let Some(repo) = roots.repo.as_deref() {
-        let trusted = repo.parent().unwrap_or(repo).to_path_buf();
-        candidates.push((trusted, repo));
-    }
-
-    let (trusted_prefix, _root) = candidates
-        .iter()
-        .find(|(_, root)| source_path.starts_with(root))
-        .ok_or_else(|| "skill path is not under any configured root".to_string())?;
-
-    let remainder = source_path
-        .strip_prefix(trusted_prefix)
-        .map_err(|_| "skill path escapes its trusted prefix".to_string())?;
-
-    // Resolve legitimate symlinks in the TRUSTED prefix only.
-    let canonical_prefix = std::fs::canonicalize(trusted_prefix).map_err(|err| err.to_string())?;
-    let full = canonical_prefix.join(remainder);
-    open_nofollow_read(&full)
-}
-
-/// No-follow open + read: refuse a symlink in ANY component of `path` and read
-/// from the resulting handle (no reopen). Sound on both deploy and CI targets:
-/// * macOS (deploy): `O_NOFOLLOW_ANY`.
-/// * Linux (CI): `openat2` with `RESOLVE_NO_SYMLINKS`.
-/// * Windows: absolute local-drive paths, component-by-component retained
-///   directory handles and native no-reparse opens. UNC/device paths are refused.
-///
-/// Unix performs the no-follow check atomically for the whole path; Windows
-/// checks each relative open against its retained parent. A swapped final
-/// component, ancestor directory, or root is never followed through a link. `path` is `canonical_prefix.join(remainder)` — the prefix is
-/// already symlink-free, so only a symlink in the untrusted remainder trips it.
-fn open_nofollow_read(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-
-    #[cfg(target_os = "linux")]
-    let mut file = open_nofollow_linux(path)?;
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        // macOS: O_NOFOLLOW_ANY rejects a symlink in ANY component. Other Unix
-        // (not a supported target) falls back to O_NOFOLLOW, which guards only
-        // the final component — no such platform is a deploy or CI target.
-        // O_CLOEXEC for the same fd-isolation reason as the Linux path.
-        #[cfg(target_os = "macos")]
-        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
-        #[cfg(not(target_os = "macos"))]
-        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .map_err(|err| {
-                tracing::warn!(path = %path.display(), %err, "refusing skill fetch: no-follow open failed");
-                "skill path could not be opened without following a symlink".to_string()
-            })?
-    };
-
-    #[cfg(windows)]
-    let mut file = windows_skill_file::open(path).map_err(|error| error.to_string())?;
-
-    let mut body = String::new();
-    file.read_to_string(&mut body)
-        .map_err(|err| err.to_string())?;
-    Ok(body)
-}
-
-/// Linux no-follow open via `openat2(RESOLVE_NO_SYMLINKS)` — rejects a symlink
-/// in any path component, unlike `O_NOFOLLOW` which only guards the final one.
-#[cfg(target_os = "linux")]
-fn open_nofollow_linux(path: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    // struct open_how { u64 flags; u64 mode; u64 resolve; }
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const SYS_OPENAT2: libc::c_long = 437;
-
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "skill path contains an interior NUL".to_string())?;
-    let how = OpenHow {
-        // O_CLOEXEC so a concurrent exec in the multithreaded daemon cannot
-        // leak the readable skill fd to a child (Rust's std open sets this by
-        // default; openat2 does not — Codex P2 on #336).
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS,
-    };
-    // SAFETY: openat2 with a valid CString path, a correctly-sized open_how, and
-    // AT_FDCWD. The returned fd (>= 0) is owned by the File below.
-    let fd = unsafe {
-        libc::syscall(
-            SYS_OPENAT2,
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        tracing::warn!(path = %path.display(), %err, "refusing skill fetch: openat2 no-follow open failed");
-        return Err("skill path could not be opened without following a symlink".to_string());
-    }
-    // SAFETY: fd is a fresh, owned, valid file descriptor from openat2.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
-}
-
+/// **Advisory + read-only**. Errors map to typed `{ ok: false, error }` bodies:
+/// `404` for an unknown id, `409` for a file that is no usable skill, `500` only if
+/// the matched file became unreadable meanwhile.
 async fn skills_fetch(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<SkillFetchRequest>,
@@ -5117,16 +4950,9 @@ async fn skills_fetch(
         );
     }
 
-    // Resolve on a blocking thread: take the index (same roots as query, cached
-    // per OCEAN-283), find the brief whose source_path == id, then read that
-    // file's full body. Only an indexed path is ever read — the raw id is never
-    // opened directly, so the security contract (unknown id ⇒ 404, never an
-    // arbitrary file read) is unchanged. A path that vanished since it was cached
-    // falls through to the `Unreadable` (TOCTOU) arm, exactly as before.
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, cwd.as_deref());
-        resolve_skill_fetch(&id_for_task, &roots)
+        resolve_skill_fetch(&id_for_task, &skill_index(&config_dir, cwd.as_deref()))
     })
     .await;
 
@@ -5174,35 +5000,31 @@ async fn skills_fetch(
     }
 }
 
-fn resolve_skill_fetch(id: &str, roots: &ocean_longhouse::SkillRoots) -> SkillFetchOutcome {
-    let index = ocean_longhouse::cached_index_for(roots);
-    let matched = index
-        .skills()
-        .iter()
-        .find(|s| s.source_path.to_string_lossy() == id)
-        .cloned();
+/// The skills for work in `cwd`, as they are on the disk now.
+fn skill_index(config_dir: &std::path::Path, cwd: Option<&str>) -> ocean_longhouse::SkillIndex {
+    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(std::path::Path::new);
+    ocean_agent::skills::library().refresh(&ocean_agent::skills::roots(config_dir, cwd))
+}
 
-    match matched {
-        // Known skill: read its full body through the symlink-safe guard
-        // (TASK-30). The cached index can name a path that has since been
-        // retargeted, and the repo-local `<cwd>/skills` root means the
-        // retarget can be shipped by an UNTRUSTED repository, so a plain
-        // `read_to_string` (which follows symlinks in the final component
-        // AND every ancestor) would be an arbitrary file read.
-        Some(brief) => match read_skill_body_guarded(&brief.source_path, roots) {
-            Ok(body) => SkillFetchOutcome::Found { brief, body },
-            Err(error) => SkillFetchOutcome::Unreadable { error },
-        },
-        None => match index
-            .diagnostics()
-            .iter()
-            .find(|d| d.source_path.to_string_lossy() == id)
-        {
-            Some(diagnostic) => SkillFetchOutcome::Rejected {
-                diagnostic: diagnostic.clone(),
+fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFetchOutcome {
+    let mut skills = index.skills().iter();
+    if let Some(brief) = skills.find(|skill| skill.source_path.to_string_lossy() == id) {
+        return match brief.read() {
+            Ok(body) => SkillFetchOutcome::Found {
+                brief: brief.clone(),
+                body: String::from_utf8_lossy(&body).into_owned(),
             },
-            None => SkillFetchOutcome::Unknown,
+            Err(error) => SkillFetchOutcome::Unreadable {
+                error: error.to_string(),
+            },
+        };
+    }
+    let mut problems = index.diagnostics().iter();
+    match problems.find(|problem| problem.source_path.to_string_lossy() == id) {
+        Some(diagnostic) => SkillFetchOutcome::Rejected {
+            diagnostic: diagnostic.clone(),
         },
+        None => SkillFetchOutcome::Unknown,
     }
 }
 
@@ -5265,8 +5087,7 @@ struct SubagentSpecRequest {
     /// synonyms). Unrecognized/omitted → inferred from the role.
     #[serde(default)]
     model_policy: Option<String>,
-    /// Working directory to scope repo-local `./skills` into the scan, on top of
-    /// the documented home libraries (`SkillRoots::for_cwd`).
+    /// The folder of the work, for the skills of its project.
     #[serde(default)]
     cwd: Option<String>,
     /// Cap on how many skill ids the spec carries. Defaults to
@@ -5335,8 +5156,7 @@ async fn subagent_spec(
     // stay off the async scheduler. Fail-open: a JoinError collapses to a spec
     // assembled against an empty index, which is still a valid minimal spec.
     let spec = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, request.cwd.as_deref());
-        let index = ocean_longhouse::SkillIndex::load_from(&roots);
+        let index = skill_index(&config_dir, request.cwd.as_deref());
         ocean_longhouse::assemble_spec(&request, &index)
     })
     .await
@@ -6013,16 +5833,15 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     }
 
     // Session→project binding (OCEAN-228): map the session's bound
-    // `workspace_root` back to the project that claims that directory, so a
-    // client viewing this session sees the project it belongs to. This is the
-    // reverse of the project→sessions map `GET /v1/projects/{id}` already uses;
-    // resolving it on read (rather than storing a project id on the session)
-    // means a renamed/rebound project is always reflected without rewriting
-    // session files. A project-less workspace simply leaves this `None`; a
-    // lookup error is logged and treated as "no project" so it can never fail a
-    // session read.
+    // `workspace_root` back to the project that claims that directory or its main
+    // checkout, or else to its repository, so a client viewing this session sees
+    // the project it belongs to. Resolving it on read (rather than storing a
+    // project id on the session) means a renamed/rebound project is always
+    // reflected without rewriting session files. A folder in no repository simply
+    // leaves this `None`; a lookup error is logged and treated as "no project" so
+    // it can never fail a session read.
     session.owning_project = session.workspace_root.as_deref().and_then(|root| {
-        match state.runtime.project_for_workspace(root) {
+        match state.runtime.project_of_folder(root) {
             Ok(found) => found.map(ProjectRef::from),
             Err(error) => {
                 tracing::warn!(%error, workspace_root = root, "owning-project lookup failed");
@@ -6043,6 +5862,7 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
 async fn compact_session(
     State(state): State<AppState>,
     Path(session_id): Path<SessionId>,
+    Proven(for_person): Proven,
 ) -> (StatusCode, Json<CompactResponse>) {
     let fail = |stderr: String| CompactResponse {
         ok: false,
@@ -6056,7 +5876,7 @@ async fn compact_session(
 
     // Gate: same concurrency limiter as prompt/requests. Reject-at-capacity,
     // permit held for the whole handler so every exit path releases it.
-    let _turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let _turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -6110,7 +5930,8 @@ async fn compact_session(
         .emit_session_fence(AgentSessionId(session_id));
     emit_session_changed(&state.agent_events, AgentSessionId(session_id));
 
-    match state.runtime.compact_session_with_lease(&lease).await {
+    let runtime = &state.runtime;
+    match runtime.compact_session_with_lease(&lease, for_person).await {
         Ok(mut response) => {
             if response.ok {
                 response.fence = Some(fence);
@@ -6126,70 +5947,6 @@ async fn compact_session(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(fail("internal server error".into())),
-            )
-        }
-    }
-}
-
-/// Refresh-only synchronized public transcript. Fence capture precedes the
-/// lease-protected read; clients replace from the snapshot and replay after the
-/// fence, with typed reset-required recovery if the global ring evicted it.
-async fn session_sync(
-    State(state): State<AppState>,
-    Path(session_id): Path<SessionId>,
-) -> (StatusCode, Json<ocean_core::SessionSyncResponse>) {
-    let lease = match state.runtime.try_session_operation(session_id) {
-        Ok(lease) => lease,
-        Err(_) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("session has an active operation; try again shortly".into()),
-                }),
-            );
-        }
-    };
-    let fence = state
-        .agent_events
-        .emit_session_fence(AgentSessionId(session_id));
-    let runtime = state.runtime.clone();
-    let read = tokio::task::spawn_blocking(move || runtime.sync_session_with_lease(&lease));
-    match read.await.unwrap_or_else(|error| Err(error.into())) {
-        Ok(Some(snapshot)) => (
-            StatusCode::OK,
-            Json(ocean_core::SessionSyncResponse {
-                ok: true,
-                session_id,
-                snapshot: Some(snapshot),
-                fence: Some(fence),
-                error: None,
-            }),
-        ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(ocean_core::SessionSyncResponse {
-                ok: false,
-                session_id,
-                snapshot: None,
-                fence: None,
-                error: Some("session not found".into()),
-            }),
-        ),
-        Err(error) => {
-            tracing::warn!(%session_id, error = %error, "session sync failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("internal server error".into()),
-                }),
             )
         }
     }
@@ -7338,11 +7095,13 @@ async fn submit_agent_turn(
     let session_messages::TurnSubmission {
         request: req,
         device,
+        proven,
         ..
     } = submission;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
-    let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let for_person = proven.is_person(req.client_type.as_deref());
+    let turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -7381,7 +7140,7 @@ fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
-    _turn_permit: TurnPermit,
+    turn_permit: TurnPermit,
     // Of a turn that Ocean starts itself: it goes on with one that a restart cut
     // off, or starts a queued message.
     held_lease: Option<ocean_agent::SessionOperationLease>,
@@ -7767,20 +7526,6 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     durable.message = running_message;
-    // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
-    // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
-    // prompt against the CACHED local skill libraries (off the hot path via
-    // spawn_blocking, under a hard deadline) and prepend the compact, ADVISORY
-    // brief above the guided prompt — the same layering room/operator guidance
-    // uses. Fail-open, time-bounded, and purely additive to context: this changes
-    // nothing the daemon does with permissions or tools, only what the model is
-    // told. A `None` (opted out / empty / scan error / deadline) leaves
-    // `guided_prompt` untouched, so a slow or missing skill library never taxes
-    // or blocks the turn.
-    let consult =
-        longhouse_prep_for_turn(state.runtime.config_dir(), prompt.clone(), cwd.clone()).await;
-    let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
-
     // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
     // active-tab context into the prompt so the agent sees what's loaded. Only
     // wired for `surface-extension` (the surface that ships its own tab state);
@@ -8045,6 +7790,22 @@ pub(crate) async fn agent_turn_admission(
                         phase: phase.as_str().to_string(),
                         elapsed_s,
                         ahead,
+                    });
+                }
+                AgentEvent::HookRan {
+                    hook,
+                    event,
+                    result,
+                    message,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::HookRan {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        hook,
+                        event,
+                        result,
+                        message,
                     });
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
@@ -8376,6 +8137,14 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|ctx| ctx.structural_edit_previews),
         decision_token.is_some(),
     );
+    let machines = harness_profile::machines(
+        prompt_req.client_type.as_deref(),
+        // Ocean saves no token, so a turn that it starts itself has none.
+        decision_token.is_some(),
+    );
+    let device_tool = machines
+        .then(|| device_actions::chat_device_tool(&state, core_sid(session_id), &cancel))
+        .flatten();
     let control = build_prompt_control_inner(
         &state,
         request_id,
@@ -8397,9 +8166,10 @@ pub(crate) async fn agent_turn_admission(
     )
     // TASK-40: label the session from the ORIGINAL `prompt` — captured before
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
-    // instructions, the Longhouse advisory, and browser context — so the switcher
-    // never collapses to any injected prefix, whichever layer fired.
+    // instructions, and browser context — so the switcher never collapses to any
+    // injected prefix, whichever layer fired.
     .with_display_title(Some(prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled())
     // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
     // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
     .with_hashline_edits(harness_caps.hashline_edits)
@@ -8413,6 +8183,8 @@ pub(crate) async fn agent_turn_admission(
     // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
     .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
+    .with_device_tool(device_tool)
+    .with_person(turn_permit.for_person())
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the
@@ -8514,7 +8286,7 @@ pub(crate) async fn agent_turn_admission(
         // Hold the turn permit for the full turn duration; released when this
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
-        let _permit = _turn_permit;
+        let _permit = turn_permit;
         let _ends_with_device = ends_with_device;
         // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
         // The RAII guard decrements metrics.in_flight on drop — including on a
@@ -8672,7 +8444,12 @@ pub(crate) async fn agent_turn_admission(
                                 assistant_response: assistant_text,
                             },
                             move |alias, system, user| async move {
-                                runtime.complete_once(&alias, &system, &user).await
+                                let asker = usage::about_turn(
+                                    ocean_core::usage::Purpose::Advisor,
+                                    session_id,
+                                    turn_id,
+                                );
+                                runtime.complete_once(&alias, &system, &user, asker).await
                             },
                         )
                         .await;
@@ -9240,8 +9017,29 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        q.sessions(&runtime)
-            .map(|(_, sessions)| q.page(q.choose(sessions)))
+        let (_, sessions) = q.sessions(&runtime)?;
+        let page = q.page(q.choose(sessions));
+        // One index for the whole page: it reads `projects.json` once and looks at
+        // each folder once, not for every row and every list.
+        let index = runtime.project_index().ok();
+        let project = |session: &ocean_core::SessionSummary| {
+            let project = index
+                .as_ref()?
+                .project_of(session.workspace_root.as_deref()?)?;
+            Some(AgentOwningProject {
+                id: project.id.to_string(),
+                name: project.name,
+            })
+        };
+        anyhow::Ok(ocean_agent::Page {
+            items: page
+                .items
+                .into_iter()
+                .map(|session| (project(&session), session))
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        })
     })
     .await
     .ok()
@@ -9258,15 +9056,10 @@ async fn agent_sessions(
         let guard = state.requests.read().await;
         guard.values().map(|ctl| ctl.status.clone()).collect()
     };
-    // Resolve owning projects from a SINGLE projects.json read: the old per-row
-    // `owning_project_for_root` spawned a `git` subprocess for every session
-    // that was not an exact project root — hundreds of spawns, ~10s to list a
-    // few hundred sessions. Exact-root lookups cover the panel's grouping.
-    let project_index = state.runtime.owning_project_index().unwrap_or_default();
     let summaries: Vec<AgentSessionSummary> = page
         .items
         .into_iter()
-        .map(|s| {
+        .map(|(owning_project, s)| {
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
@@ -9290,14 +9083,7 @@ async fn agent_sessions(
                 turn_count: s.turns,
                 workspace_root: s.workspace_root.clone(),
                 git_branch: s.git_branch.clone(),
-                owning_project: s
-                    .workspace_root
-                    .as_deref()
-                    .and_then(|root| project_index.get(root))
-                    .map(|p| AgentOwningProject {
-                        id: p.id.to_string(),
-                        name: p.name.clone(),
-                    }),
+                owning_project,
                 client_type: s.client_type.clone(),
                 session_kind: Some(grouping.kind.as_str().to_string()),
                 session_group: grouping.sub_group,
@@ -11146,21 +10932,28 @@ fn resolved_lifecycle_project_id(
         .and_then(|root| state.runtime.owning_project_for_root(root))
         .or_else(|| state.runtime.owning_project_for_root(workspace));
 
-    let Some(explicit) = explicit else {
+    let registered = match explicit {
+        Some(id) => state
+            .runtime
+            .list_projects()
+            .map_err(|_| "project identity could not be resolved".to_string())?
+            .into_iter()
+            .find(|project| project.id == id),
+        None => None,
+    };
+    // Any other id says nothing about the scope. It is one of a repository that
+    // nobody registered, and a client still sends it after the repository got
+    // another origin or was registered.
+    let Some(declared) = registered else {
         return Ok(authoritative.map(|project| project.id).or_else(|| {
             state
                 .extension_lifecycle
                 .project_id_for_workspace(workspace)
         }));
     };
-    let declared = state
-        .runtime
-        .find_project(explicit)
-        .map_err(|_| "project identity could not be resolved".to_string())?
-        .ok_or_else(|| "unknown project_id".to_string())?;
     if authoritative
         .as_ref()
-        .is_some_and(|project| project.id != explicit)
+        .is_some_and(|project| project.id != declared.id)
     {
         return Err("project_id does not own the resolved workspace/session scope".into());
     }
@@ -11173,7 +10966,7 @@ fn resolved_lifecycle_project_id(
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }
-    Ok(Some(explicit))
+    Ok(Some(declared.id))
 }
 
 /// Wrap a raw Uuid in a SessionId type alias.
@@ -11545,88 +11338,6 @@ mod tests {
         ] {
             assert_eq!(context_usage_of(&unmeasured, 7), None);
         }
-    }
-
-    // ---- TASK-30: symlink-safe skill read (#333 done right) --------------
-    #[cfg(test)]
-    fn roots_with_repo(cwd: &std::path::Path) -> ocean_longhouse::SkillRoots {
-        ocean_longhouse::SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: Some(cwd.join("skills")),
-            project: Vec::new(),
-        }
-    }
-
-    /// Happy path: a real skill file under a repo whose cwd sits below a
-    /// LEGITIMATE system symlink (macOS tempdirs live under /var -> /private/var).
-    /// The earlier absolute-path O_NOFOLLOW_ANY attempt WRONGLY rejected this.
-    #[test]
-    fn guarded_read_allows_a_real_file_under_a_legit_system_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        std::fs::create_dir_all(cwd.path().join("skills/a")).expect("mkdir");
-        std::fs::write(cwd.path().join("skills/a/SKILL.md"), "real body").expect("write");
-        let roots = roots_with_repo(cwd.path());
-        let got = read_skill_body_guarded(&cwd.path().join("skills/a/SKILL.md"), &roots);
-        assert_eq!(got.as_deref(), Ok("real body"), "legit file must read");
-    }
-
-    /// Final-component swap: the skill file itself becomes a symlink.
-    #[test]
-    fn guarded_read_refuses_final_component_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let secret = cwd.path().join("secret.txt");
-        std::fs::write(&secret, "CANARY").expect("secret");
-        std::fs::create_dir_all(cwd.path().join("skills")).expect("mkdir");
-        let skill = cwd.path().join("skills/SKILL.md");
-        std::fs::write(&skill, "real").expect("write");
-        std::fs::remove_file(&skill).expect("rm");
-        std::os::unix::fs::symlink(&secret, &skill).expect("symlink");
-        let roots = roots_with_repo(cwd.path());
-        assert!(
-            read_skill_body_guarded(&skill, &roots).is_err(),
-            "final symlink refused"
-        );
-    }
-
-    /// Ancestor swap (Codex P1 round 1): a parent dir under skills/ is a symlink.
-    // Sound on macOS (O_NOFOLLOW_ANY) and Linux (openat2 RESOLVE_NO_SYMLINKS).
-    #[test]
-    fn guarded_read_refuses_ancestor_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::write(outside.path().join("SKILL.md"), "CANARY").expect("secret");
-        std::fs::create_dir_all(cwd.path().join("skills/a")).expect("mkdir");
-        std::fs::remove_dir_all(cwd.path().join("skills/a")).expect("rm");
-        std::os::unix::fs::symlink(outside.path(), cwd.path().join("skills/a")).expect("symlink");
-        let roots = roots_with_repo(cwd.path());
-        let indexed = cwd.path().join("skills/a/SKILL.md");
-        assert!(
-            read_skill_body_guarded(&indexed, &roots).is_err(),
-            "ancestor symlink refused"
-        );
-    }
-
-    /// Root swap (Codex P1 round 2): `<cwd>/skills` itself is retargeted. The
-    /// repo controls `skills`, so it is part of the untrusted remainder and the
-    /// no-follow open must refuse it.
-    // Sound on macOS (O_NOFOLLOW_ANY) and Linux (openat2 RESOLVE_NO_SYMLINKS).
-    #[test]
-    fn guarded_read_refuses_root_directory_swap() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::create_dir_all(outside.path().join("a")).expect("mkdir out");
-        std::fs::write(outside.path().join("a/SKILL.md"), "CANARY").expect("secret");
-        // `<cwd>/skills` is a symlink to the attacker dir.
-        std::os::unix::fs::symlink(outside.path(), cwd.path().join("skills"))
-            .expect("symlink root");
-        let roots = roots_with_repo(cwd.path());
-        let indexed = cwd.path().join("skills/a/SKILL.md");
-        assert!(
-            read_skill_body_guarded(&indexed, &roots).is_err(),
-            "a swapped repo skills root must be refused"
-        );
     }
 
     #[test]
@@ -12110,6 +11821,7 @@ mod tests {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -13935,12 +13647,11 @@ mod tests {
                 .find("register_running_request_with_registration(")
                 .unwrap();
             let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
-            let prep = section.find("let consult =").unwrap();
             let record = section
                 .find("record_prompt_result_for_registration(")
                 .unwrap();
             let disarm = section.find("terminal_guard.disarm()").unwrap();
-            assert!(register < arm && arm < prep && prep < record && record < disarm);
+            assert!(register < arm && arm < record && record < disarm);
             if let Some(spawn) = section.find("tokio::spawn(async move") {
                 assert!(arm < spawn);
                 assert!(section.contains("let mut terminal_guard = terminal_guard;"));
@@ -15241,6 +14952,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             is_error: None,
+            call: None,
         }
     }
 
@@ -20906,15 +20618,8 @@ esac
         let state = capped_turn_state(cap);
 
         // Simulate `cap` turns already in flight by holding their permits.
-        let held: Vec<_> = (0..cap)
-            .map(|_| {
-                state
-                    .turn_limiter
-                    .clone()
-                    .try_acquire_owned()
-                    .expect("permit available up to the cap")
-            })
-            .collect();
+        let limiter = state.turn_limiter.clone();
+        let held = limiter.acquire_many_owned(cap as u32).await.unwrap();
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
         // The next intake must be rejected immediately with 429 + ok:false.
@@ -21050,6 +20755,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -21064,6 +20770,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 2,
                     updated_ms: 2,
+                    implicit: false,
                 },
                 2,
             )
@@ -21566,7 +21273,8 @@ esac
         let state = permission_test_state();
         let ghost = SessionId::new_v4();
 
-        let (status, Json(body)) = compact_session(State(state.clone()), Path(ghost)).await;
+        let (status, Json(body)) =
+            compact_session(State(state.clone()), Path(ghost), Proven::default()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.ok, "unknown session must report ok:false");
         assert_eq!(body.session_id, ghost);
@@ -21588,13 +21296,16 @@ esac
             cwd: tmp.path().to_string_lossy().into_owned(),
         });
 
-        let (status, Json(compact)) = compact_session(State(state.clone()), Path(session_id)).await;
+        let (status, Json(compact)) =
+            compact_session(State(state.clone()), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(compact.ok);
         assert_eq!(compact.sync.as_ref().unwrap().session_id, session_id);
         assert!(compact.fence.unwrap().event_id.is_some());
 
-        let (status, Json(sync)) = session_sync(State(state), Path(session_id)).await;
+        let (status, Json(sync)) =
+            session_sync::session_sync(State(state), Path(session_id), Query(Default::default()))
+                .await;
         assert_eq!(status, StatusCode::OK);
         assert!(sync.ok);
         assert_eq!(sync.snapshot.unwrap().session_id, session_id);
@@ -21969,7 +21680,8 @@ esac
             .try_session_operation(session_id)
             .expect("hold session lane");
 
-        let (status, Json(body)) = compact_session(State(state), Path(session_id)).await;
+        let (status, Json(body)) =
+            compact_session(State(state), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!body.ok);
         assert!(body.stderr.contains("active operation"));
@@ -21991,8 +21703,12 @@ esac
             .expect("one permit");
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
-        let (status, Json(body)) =
-            compact_session(State(state.clone()), Path(SessionId::new_v4())).await;
+        let (status, Json(body)) = compact_session(
+            State(state.clone()),
+            Path(SessionId::new_v4()),
+            Proven::default(),
+        )
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap compact must report ok:false");
         assert!(body.stderr.contains("capacity"));
@@ -24970,6 +24686,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: now_ms,
                     updated_ms: now_ms,
+                    implicit: false,
                 },
                 now_ms,
             )
@@ -29857,6 +29574,7 @@ esac
                 config: ProjectConfig::default(),
                 created_ms: 1000 + i,
                 updated_ms: 1000 + i,
+                implicit: false,
             };
             state.runtime.upsert_project(p, 1000 + i).unwrap();
         }
@@ -30946,7 +30664,7 @@ esac
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_prepare(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // The advisory contract is asserted on the wire: Longhouse recommends,
@@ -30969,13 +30687,7 @@ esac
             "the planted repo skill must surface in the ranked brief, got {:?}",
             prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
-        // SOPs remain empty (no on-disk SOP source). Workflows are populated by
-        // WorkflowIndex when a docs/orchestrator/workflows/ dir exists in the cwd;
-        // this test's cwd has none, so workflows is also empty here.
-        assert!(
-            prep.sops.is_empty(),
-            "SOPs must remain empty — no on-disk source"
-        );
+        assert_eq!(body["prep"]["sops"], json!([]));
         // Workflows: this test cwd has no workflow dir, so must be empty.
         assert!(
             prep.workflows.is_empty(),
@@ -31008,7 +30720,7 @@ esac
             top_n: Some(2),
         };
 
-        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_prepare(trusting(&tmp, cwd), Json(req)).await;
         let prep: ocean_longhouse::TurnPrep =
             serde_json::from_value(body["prep"].clone()).expect("valid TurnPrep");
         assert_eq!(prep.skills.len(), 2, "top_n=2 must cap the returned briefs");
@@ -31299,6 +31011,7 @@ esac
         )
         .expect("workflow");
 
+        trust(tmp.path(), &cwd);
         let app = longhouse_routes(true).with_state(fake_convene_state(&tmp));
         let request = json!({
             "prompt": "adapternonce alpha then adapternonce workflow qzxvnoncontribsecret",
@@ -31464,79 +31177,6 @@ esac
         );
     }
 
-    #[test]
-    fn longhouse_preparation_source_preserves_blocking_read_only_boundary() {
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let extracted = src_dir.join("longhouse_preparation.rs");
-        let owner = if extracted.exists() {
-            extracted
-        } else {
-            src_dir.join("main.rs")
-        };
-        let source = std::fs::read_to_string(&owner).expect("Longhouse preparation owner source");
-        let prepare_start = source
-            .find("async fn longhouse_prepare(")
-            .expect("prepare handler");
-        let inspect_start = source
-            .find("async fn longhouse_inspect(")
-            .expect("inspect handler");
-        let workflows_start = source
-            .find("async fn workflows_prepare(")
-            .expect("workflows handler");
-        let boundary_end = source
-            .find("// --- Skill-librarian API:")
-            .unwrap_or(source.len());
-        let sections = [
-            &source[prepare_start..inspect_start],
-            &source[inspect_start..workflows_start],
-            &source[workflows_start..boundary_end],
-        ];
-        for section in sections {
-            let spawn = section
-                .find("tokio::task::spawn_blocking(move || {")
-                .expect("blocking closure");
-            let roots = section
-                .find("longhouse_turn_preparation::skill_roots(")
-                .unwrap();
-            let cache = section
-                .find("ocean_longhouse::cached_index_for")
-                .expect("cached index inside closure");
-            let await_after_closure = section
-                .find("\n    })\n    .await")
-                .expect("blocking closure awaited");
-            let fallback = section
-                .find("unwrap_or_else")
-                .expect("JoinError fail-open fallback");
-            assert!(
-                spawn < roots
-                    && roots < cache
-                    && cache < await_after_closure
-                    && await_after_closure < fallback,
-                "index work or fallback moved across the blocking closure boundary"
-            );
-        }
-        assert!(sections[0].contains("(ocean_longhouse::TurnPrep::default(), 0)"));
-        assert!(sections[1].contains("ocean_longhouse::TurnPrepInspection::default()"));
-        assert!(sections[2].contains("Vec::new()"));
-
-        let boundary = &source[prepare_start..boundary_end];
-        assert_eq!(boundary.matches("State<SkillConfigDir>").count(), 3);
-        assert!(!boundary.contains("config_dir_from_env"));
-        for forbidden in [
-            "State<AppState>",
-            ".emit(",
-            "tokio::spawn(",
-            "AgentRuntime",
-            "PermissionPolicy",
-            "run_turn",
-        ] {
-            assert!(
-                !boundary.contains(forbidden),
-                "Longhouse preparation boundary gained authority marker {forbidden:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn longhouse_inspect_is_advisory_bounded_and_does_not_echo_sensitive_text() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -31583,7 +31223,7 @@ esac
             client_type: Some("test-client".to_string()),
             top_n: Some(1),
         };
-        let Json(body) = longhouse_inspect(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_inspect(trusting(&tmp, &cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["advisory"], json!(true));
@@ -31656,7 +31296,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(skill_config(), Json(req)).await;
+        let Json(body) = skills_query(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: the librarian only ranks.
@@ -31691,6 +31331,20 @@ esac
         State(SkillConfigDir(ocean_agent::config_dir_from_env()))
     }
 
+    /// A config folder beside the files of a test, which trusts the project at
+    /// `cwd`.
+    fn trusting(tmp: &tempfile::TempDir, cwd: &std::path::Path) -> State<SkillConfigDir> {
+        let config = tmp.path().join("config");
+        trust(&config, cwd);
+        State(SkillConfigDir(config))
+    }
+
+    fn trust(config: &std::path::Path, cwd: &std::path::Path) {
+        let root = cwd.canonicalize().expect("project");
+        let codex = [ocean_agent::ProjectSource::Codex];
+        ocean_agent::skills::trust(config, &root, &codex).expect("the project is trusted");
+    }
+
     // HOME is read by unrelated filesystem tests without a lock. Run these
     // fixtures in a child of the test binary so discovery and cache settings
     // cannot leak into those tests, even during a parallel test run.
@@ -31708,7 +31362,6 @@ esac
             .env(CHILD_ENV, test)
             .env("HOME", home)
             .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
-            .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
             .env("OCEAN_LONGHOUSE_PREPARE", "1")
             .env_remove("OCEAN_LONGHOUSE_MODE")
             .env("OCEAN_CONFIG_DIR", root.path().join("config"))
@@ -31735,8 +31388,6 @@ esac
         use tower::ServiceExt;
         let _guard = process_env_guard_async().await;
         let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
-        let _cache_env = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "600");
         let runtime_dir = tempfile::tempdir().unwrap();
         let process_dir = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&runtime_dir);
@@ -31832,16 +31483,6 @@ esac
                     }
                 }
             }
-            let prep = longhouse_prep_for_turn(
-                state.runtime.config_dir(),
-                "runtime-grant".into(),
-                cwd.to_string_lossy().into_owned(),
-            )
-            .await;
-            assert_eq!(
-                prep.is_some_and(|p| p.skills.iter().any(|s| s.source_path == path)),
-                granted
-            );
         }
     }
 
@@ -31865,167 +31506,92 @@ esac
         let write = |relative: &str, name: &str| {
             let path = cwd.join(relative).join("SKILL.md");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                &path,
-                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body"),
-            )
-            .unwrap();
+            let text =
+                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body");
+            std::fs::write(&path, text).unwrap();
             path
         };
         let codex = write(".agents/skills/alpha", "alpha");
         let open = write(".opencode/skills/beta", "beta");
         let claude = write(".claude/skills/gamma", "gamma");
-        let duplicate = write(".agents/skills/duplicate", "duplicate");
-        // Identity is the exact case-sensitive name: a second exact definition
-        // is ambiguous, while a case variant would be a distinct skill.
-        let duplicate_other = write(".claude/skills/duplicate", "duplicate");
-        let shadowed = write(".opencode/skills/native", "native");
         let native = write("skills/native", "native");
+        let shadowed = write(".opencode/skills/native", "native");
+        let first = write(".agents/skills/duplicate", "duplicate");
+        let second = write(".claude/skills/duplicate", "duplicate");
         let invalid = write(".claude/skills/invalid", "invalid");
-        std::fs::write(
-            &invalid,
-            "---\nname: [invalid]\ndescription: SECRET_FIXTURE\n---\n# Invalid",
-        )
-        .unwrap();
+        std::fs::write(&invalid, "---\nname: [invalid]\n---\nSECRET_FIXTURE").unwrap();
         let oversized = write(".agents/skills/large", "large");
-        std::fs::write(&oversized, "x".repeat(65_537)).unwrap();
-        #[cfg(unix)]
-        {
-            std::fs::create_dir_all(cwd.join(".agents/skills/link")).unwrap();
-            std::os::unix::fs::symlink(&codex, cwd.join(".agents/skills/link/SKILL.md")).unwrap();
-        }
+        std::fs::write(&oversized, "x".repeat(1024 * 1024 + 1)).unwrap();
+
         let scope = Some(cwd.to_string_lossy().into_owned());
-        let mut opencode_query_wire = None;
-        for (name, path) in [
-            ("alpha", &codex),
-            ("beta", &open),
-            ("gamma", &claude),
-            ("native", &native),
+        for (name, path, source) in [
+            ("alpha", &codex, "project_codex"),
+            ("beta", &open, "project_open_code"),
+            ("gamma", &claude, "project_claude"),
+            ("native", &native, "repo"),
+            ("duplicate", &first, "project_codex"),
         ] {
-            let Json(q) = skills_query(
-                skill_config(),
-                Json(SkillQueryRequest {
-                    query: name.into(),
-                    cwd: scope.clone(),
-                    top_n: Some(5),
-                }),
-            )
-            .await;
-            assert_eq!(q["skills"][0]["id"], path.to_string_lossy().as_ref());
-            let (status, Json(f)) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: path.to_string_lossy().into_owned(),
-                    cwd: scope.clone(),
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(f["skill"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("Fixture body"));
-            if name == "beta" {
-                opencode_query_wire = Some((
-                    q["skills"][0]["source"].clone(),
-                    q["diagnostics"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|d| d.is_string()),
-                    f["skill"]["source"].clone(),
-                ));
-            }
-            let diagnostics = q["diagnostics"].to_string();
-            assert!(diagnostics.contains("ambiguous foreign skill name"));
-            assert!(diagnostics.contains("invalid SKILL.md metadata"));
+            let request = SkillQueryRequest {
+                query: name.into(),
+                cwd: scope.clone(),
+                top_n: Some(5),
+            };
+            let Json(found) = skills_query(skill_config(), Json(request)).await;
+            assert_eq!(found["skills"].as_array().unwrap().len(), 1);
+            assert_eq!(found["skills"][0]["id"], path.to_string_lossy().as_ref());
+            assert_eq!(found["skills"][0]["source"], source);
+            let diagnostics = found["diagnostics"].to_string();
+            assert!(diagnostics.contains("gives the skill no name"));
+            assert!(diagnostics.contains("larger than 1 MiB"));
             assert!(!diagnostics.contains("SECRET_FIXTURE"));
         }
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "beta".into(),
-            scope.clone().unwrap(),
-        )
-        .await
-        .expect("advisory turn preparation");
-        assert_eq!(prep.skills[0].source_path, open);
-        assert_eq!(
-            (
-                opencode_query_wire.unwrap(),
-                serde_json::to_value(&prep).unwrap()["skills"][0]["source"].clone(),
-            ),
-            (
-                (json!("project_open_code"), true, json!("project_open_code")),
-                json!("project_open_code"),
-            ),
-            "query source, string diagnostics, fetch source, and prepared-turn source"
-        );
-        for (path, scope, expected) in [
-            (duplicate, scope.clone(), StatusCode::CONFLICT),
-            (duplicate_other, scope.clone(), StatusCode::CONFLICT),
-            (shadowed, scope.clone(), StatusCode::NOT_FOUND),
-            (invalid, scope.clone(), StatusCode::CONFLICT),
-            (oversized, scope.clone(), StatusCode::CONFLICT),
-            #[cfg(unix)]
-            (
-                cwd.join(".agents/skills/link/SKILL.md"),
-                scope.clone(),
-                StatusCode::CONFLICT,
-            ),
-            (
-                codex.clone(),
-                Some(other.to_string_lossy().into_owned()),
-                StatusCode::NOT_FOUND,
-            ),
-            (codex.clone(), None, StatusCode::NOT_FOUND),
-        ] {
-            let (status, Json(response)) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: path.to_string_lossy().into_owned(),
-                    cwd: scope,
-                }),
-            )
-            .await;
-            assert_eq!(status, expected);
-            if status == StatusCode::CONFLICT {
-                assert_eq!(
-                    response["origin"]["source_path"],
-                    path.to_string_lossy().as_ref()
-                );
-                assert!(!response.to_string().contains("SECRET_FIXTURE"));
+
+        let fetch = |path: &std::path::Path, cwd: Option<&std::path::Path>| {
+            let request = SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+            };
+            async move {
+                let (status, Json(answer)) = skills_fetch(skill_config(), Json(request)).await;
+                (status, answer)
             }
+        };
+        let trusted = Some(cwd.as_path());
+        for path in [&codex, &open, &claude, &native, &first] {
+            let (status, answer) = fetch(path, trusted).await;
+            assert_eq!(status, StatusCode::OK);
+            let body = answer["skill"]["body"].as_str().unwrap();
+            assert!(body.ends_with("Fixture body"), "{body}");
+        }
+        for path in [&invalid, &oversized] {
+            let (status, answer) = fetch(path, trusted).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let origin = &answer["origin"]["source_path"];
+            assert_eq!(origin, path.to_string_lossy().as_ref());
+            assert!(!answer.to_string().contains("SECRET_FIXTURE"));
+        }
+        for (path, cwd) in [
+            (&shadowed, trusted),
+            (&second, trusted),
+            (&codex, Some(other.as_path())),
+            (&codex, None),
+        ] {
+            assert_eq!(fetch(path, cwd).await.0, StatusCode::NOT_FOUND);
         }
         #[cfg(unix)]
         {
-            // Swap a previously queried real manifest for a link. The next
-            // fetch must not reuse the old index or follow the replacement.
             let saved = std::fs::read(&codex).unwrap();
             std::fs::remove_file(&codex).unwrap();
             std::os::unix::fs::symlink(&claude, &codex).unwrap();
-            let (status, _) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: codex.to_string_lossy().into_owned(),
-                    cwd: scope.clone(),
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(fetch(&codex, trusted).await.0, StatusCode::NOT_FOUND);
             std::fs::remove_file(&codex).unwrap();
             std::fs::write(&codex, saved).unwrap();
         }
         // Revocation takes effect on the next request.
         std::fs::remove_file(config.join("ocean.toml")).unwrap();
-        let (status, _) = skills_fetch(
-            skill_config(),
-            Json(SkillFetchRequest {
-                id: codex.to_string_lossy().into_owned(),
-                cwd: scope,
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for path in [&codex, &native] {
+            assert_eq!(fetch(path, trusted).await.0, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
@@ -32044,7 +31610,7 @@ esac
 
         let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
         let Json(uncapped) = skills_query(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillQueryRequest {
                 query: query.to_string(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -32060,7 +31626,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
-        let Json(body) = skills_query(skill_config(), Json(req)).await;
+        let Json(body) = skills_query(trusting(&tmp, cwd), Json(req)).await;
         let skills = body["skills"].as_array().expect("skills array");
         assert_eq!(skills.len(), 2, "top_n=2 must cap the returned briefs");
         assert!(
@@ -32117,7 +31683,7 @@ esac
 
         // 1) query → get the fetchable id.
         let Json(qbody) = skills_query(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillQueryRequest {
                 query: "operate the blizzcorp protocol manifold".to_string(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -32137,7 +31703,7 @@ esac
 
         // 2) fetch the id → full body.
         let (status, Json(fbody)) = skills_fetch(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillFetchRequest {
                 id: id.clone(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -32310,7 +31876,7 @@ esac
             budget: None,
             extra_tools: Vec::new(),
         };
-        let Json(body) = subagent_spec(skill_config(), Json(req)).await;
+        let Json(body) = subagent_spec(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: assembler only composes + returns.
@@ -32632,14 +32198,7 @@ esac
         }
     }
 
-    // ---- OCEAN-245: opt-in Longhouse pre-turn consult turn-hook ----------------
-    //
-    // These pin the phase-2 hook that wires `prepare` into the turn path: with the
-    // gate ON a turn consults Longhouse and the compact brief reaches the prompt
-    // the model sees; with it OFF (the default) the turn prompt is byte-for-byte
-    // unchanged. They also pin the three Longhouse invariants — advisory (text
-    // only, never a gate/exec), fail-open (empty/error → no brief, never a block),
-    // and the env gate's default-off posture.
+    // ---- The switch for skill hints ------------------------------------------
 
     /// The `OCEAN_LONGHOUSE_PREPARE` / `OCEAN_LONGHOUSE_MODE` env mutations in
     /// the tests below share the ONE process-env lock, `PROCESS_ENV_LOCK`
@@ -32649,217 +32208,9 @@ esac
     /// mode between a test setting it and the gate reading it (issue #313).
     /// Never take both names in one test (a tokio mutex is not reentrant).
     ///
-    /// Blocking flavor for non-async `#[test]`s (no runtime to stall).
+    /// It blocks, for tests without a runtime to stall.
     fn longhouse_prepare_env_guard() -> tokio::sync::MutexGuard<'static, ()> {
         process_env_guard()
-    }
-
-    /// Awaiting flavor for `#[tokio::test]`s — `blocking_lock` panics inside a
-    /// tokio runtime.
-    async fn longhouse_prepare_env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
-        process_env_guard_async().await
-    }
-
-    /// Build a non-empty `TurnPrep` with the given (name, description) skills and
-    /// workflows, for the pure renderer/injection tests (no disk, no env). SOPs are
-    /// left empty — no daemon test exercises them yet.
-    fn prep_with(skills: &[(&str, &str)], workflows: &[(&str, &str)]) -> ocean_longhouse::TurnPrep {
-        ocean_longhouse::TurnPrep {
-            skills: skills
-                .iter()
-                .map(|(name, desc)| ocean_longhouse::SkillBrief {
-                    name: name.to_string(),
-                    description: desc.to_string(),
-                    source_path: std::path::PathBuf::from(format!("/skills/{name}")),
-                    source: ocean_longhouse::SkillSource::Repo,
-                })
-                .collect(),
-            sops: Vec::new(),
-            workflows: workflows
-                .iter()
-                .map(|(name, desc)| ocean_longhouse::WorkflowBrief {
-                    name: name.to_string(),
-                    description: desc.to_string(),
-                    source_path: std::path::PathBuf::from(format!("/workflows/{name}")),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn render_longhouse_prep_empty_is_none() {
-        // The fail-open / no-op case: nothing to inject → no block at all.
-        assert!(render_longhouse_prep(&ocean_longhouse::TurnPrep::default()).is_none());
-    }
-
-    #[test]
-    fn render_longhouse_prep_lists_skills_under_an_advisory_header() {
-        let prep = prep_with(
-            &[
-                ("Remotion Video", "Build programmatic videos in React"),
-                ("Supabase Postgres", "Optimize Postgres queries and schema"),
-            ],
-            &[],
-        );
-        let block = render_longhouse_prep(&prep).expect("non-empty prep renders a block");
-
-        // Framed explicitly as ADVISORY, not an instruction or a granted
-        // capability — this is the contract that the brief can't read as
-        // permission to bypass a gate.
-        let lower = block.to_ascii_lowercase();
-        assert!(
-            lower.contains("advisory"),
-            "header must mark the block advisory"
-        );
-        assert!(
-            lower.contains("permission gates"),
-            "header must remind the model it still routes through the gates"
-        );
-        // Each skill surfaces as a `name — description` bullet.
-        assert!(block.contains("- Remotion Video — Build programmatic videos in React"));
-        assert!(block.contains("- Supabase Postgres — Optimize Postgres queries and schema"));
-    }
-
-    /// OCEAN-370 GAP 1: `render_longhouse_prep` renders workflows in the same
-    /// `- {name} — {description}` shape as skills (main.rs:9316-9324). Pins that a
-    /// daemon-level prep carrying workflows surfaces each one alongside the skills,
-    /// mirroring the unit-level expectation in prepare.rs.
-    #[test]
-    fn render_longhouse_prep_renders_workflows_alongside_skills() {
-        let prep = prep_with(
-            &[("Remotion Video", "Build programmatic videos in React")],
-            &[
-                (
-                    "ocean-os-factory-tick",
-                    "Ocean-native factory loop for keeping ocean-os moving",
-                ),
-                ("nightly-merge-gate", "Drain the merge queue overnight"),
-            ],
-        );
-        let block = render_longhouse_prep(&prep).expect("non-empty prep renders a block");
-
-        // The skill still renders as a bullet…
-        assert!(
-            block.contains("- Remotion Video — Build programmatic videos in React"),
-            "skill bullet must still render, got:\n{block}"
-        );
-        // …and each workflow surfaces in the same `- {name} — {description}` shape.
-        assert!(
-            block.contains(
-                "- ocean-os-factory-tick — Ocean-native factory loop for keeping ocean-os moving"
-            ),
-            "workflow bullet must render as `- name — description`, got:\n{block}"
-        );
-        assert!(
-            block.contains("- nightly-merge-gate — Drain the merge queue overnight"),
-            "second workflow bullet must render, got:\n{block}"
-        );
-    }
-
-    /// A multi-paragraph skill description must not put a blank line inside the
-    /// consult block: the transcript strip peels the block through the first
-    /// blank line, so one inside it leaked the rest of the brief into the user's
-    /// own message (factory-console Foreman chat).
-    #[test]
-    fn render_longhouse_prep_keeps_each_bullet_on_one_line() {
-        let long = "word ".repeat(200);
-        let prep = ocean_longhouse::TurnPrep {
-            skills: vec![
-                ocean_longhouse::SkillBrief {
-                    name: "Agent Memory Systems".to_string(),
-                    description:
-                        "Memory is the cornerstone.\n\nKey insight: retrieval.\n\tTabs too."
-                            .to_string(),
-                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
-                    source: ocean_longhouse::SkillSource::Repo,
-                },
-                ocean_longhouse::SkillBrief {
-                    name: "Long".to_string(),
-                    description: long,
-                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
-                    source: ocean_longhouse::SkillSource::Repo,
-                },
-            ],
-            ..Default::default()
-        };
-        let block = render_longhouse_prep(&prep).expect("renders");
-        assert!(
-            !block.contains("\n\n"),
-            "no blank line inside the block:\n{block}"
-        );
-        assert!(block.contains(
-            "\n- Agent Memory Systems — Memory is the cornerstone. Key insight: retrieval. Tabs too."
-        ));
-        let long_line = block.lines().last().unwrap();
-        assert!(
-            long_line.ends_with('…'),
-            "long description is capped: {long_line}"
-        );
-        assert!(long_line.chars().count() <= "- Long — ".chars().count() + 241);
-        let applied = apply_longhouse_prep("what john typed", Some(&prep));
-        assert!(applied.ends_with("\n\nwhat john typed"));
-        assert_eq!(applied.matches("\n\n").count(), 1);
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_rendering_and_application_are_exact() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let skill_path = tmp.path().join("skill-body.md");
-        let sop_path = tmp.path().join("sop-body.md");
-        let workflow_path = tmp.path().join("workflow-body.md");
-        std::fs::write(&skill_path, "SKILL_BODY_PRIVATE_SENTINEL").unwrap();
-        std::fs::write(&sop_path, "SOP_BODY_PRIVATE_SENTINEL").unwrap();
-        std::fs::write(&workflow_path, "WORKFLOW_BODY_PRIVATE_SENTINEL").unwrap();
-        let prep = ocean_longhouse::TurnPrep {
-            skills: vec![ocean_longhouse::SkillBrief {
-                name: "Skill Ω".to_string(),
-                description: "  Use first\nline two  ".to_string(),
-                source_path: skill_path.clone(),
-                source: ocean_longhouse::SkillSource::Repo,
-            }],
-            sops: vec![
-                ocean_longhouse::SopBrief {
-                    name: "Deploy SOP".to_string(),
-                    description: "  Follow the checklist  ".to_string(),
-                    source_path: sop_path.clone(),
-                },
-                ocean_longhouse::SopBrief {
-                    name: "Blank SOP".to_string(),
-                    description: "  \t ".to_string(),
-                    source_path: sop_path.clone(),
-                },
-            ],
-            workflows: vec![ocean_longhouse::WorkflowBrief {
-                name: "Nightly workflow".to_string(),
-                description: "  Run nightly  ".to_string(),
-                source_path: workflow_path.clone(),
-            }],
-        };
-        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first line two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
-        let rendered = render_longhouse_prep(&prep).expect("mixed prep renders");
-        assert_eq!(rendered, expected);
-        for private in [
-            skill_path.to_string_lossy().into_owned(),
-            sop_path.to_string_lossy().into_owned(),
-            workflow_path.to_string_lossy().into_owned(),
-            "SKILL_BODY_PRIVATE_SENTINEL".to_string(),
-            "SOP_BODY_PRIVATE_SENTINEL".to_string(),
-            "WORKFLOW_BODY_PRIVATE_SENTINEL".to_string(),
-        ] {
-            assert!(!rendered.contains(&private), "render leaked {private}");
-        }
-
-        for prompt in ["", " \n\t ", "\n  preserve this task byte-for-byte  \n\n"] {
-            assert_eq!(
-                apply_longhouse_prep(prompt, Some(&prep)),
-                format!("{expected}\n\n{prompt}")
-            );
-            assert_eq!(apply_longhouse_prep(prompt, None), prompt);
-            assert_eq!(
-                apply_longhouse_prep(prompt, Some(&ocean_longhouse::TurnPrep::default())),
-                prompt
-            );
-        }
     }
 
     #[test]
@@ -32999,87 +32350,6 @@ esac
     }
 
     #[test]
-    fn apply_longhouse_prep_none_leaves_prompt_byte_for_byte() {
-        // The default-path shape: no consult → the prompt is returned unchanged.
-        let prompt = "ship the feature";
-        assert_eq!(apply_longhouse_prep(prompt, None), prompt);
-        // An empty prep is the same no-op (fail-open: nothing matched).
-        let empty = ocean_longhouse::TurnPrep::default();
-        assert_eq!(apply_longhouse_prep(prompt, Some(&empty)), prompt);
-    }
-
-    #[test]
-    fn apply_longhouse_prep_prepends_brief_above_the_prompt() {
-        let prep = prep_with(
-            &[("Remotion Video", "Build programmatic videos in React")],
-            &[],
-        );
-        let prompt = "render a promo clip";
-        let out = apply_longhouse_prep(prompt, Some(&prep));
-
-        // The brief reaches the prompt context...
-        assert!(
-            out.contains("Remotion Video"),
-            "brief must reach the prompt"
-        );
-        // ...and the original task text is preserved, untouched, after it.
-        assert!(
-            out.ends_with(prompt),
-            "task text preserved verbatim at the end"
-        );
-        let brief_at = out.find("Remotion Video").unwrap();
-        let prompt_at = out.find(prompt).unwrap();
-        assert!(
-            brief_at < prompt_at,
-            "advisory brief precedes the task prompt"
-        );
-    }
-
-    /// End-to-end at the real seam the turn path uses: layering the consult on top
-    /// of the already-guided prompt injects the brief AND preserves operator
-    /// guidance + the task; disabling the consult yields exactly the guided prompt
-    /// (the turn is unchanged). This is the "brief reaches the prompt context vs.
-    /// turn unchanged" assertion, expressed through the same two functions
-    /// `agent_turn` calls in sequence.
-    #[test]
-    fn turn_seam_injects_consult_when_present_and_is_unchanged_when_absent() {
-        let guidance = vec!["focus on tests".to_string()];
-        let guided = apply_turn_guidance(Some(&guidance), "build the widget");
-
-        // Consult disabled (None) → composed prompt IS the guided prompt, verbatim.
-        assert_eq!(
-            apply_longhouse_prep(&guided, None),
-            guided,
-            "with the consult off, the turn prompt must be unchanged"
-        );
-
-        // Consult enabled → brief is prepended; guidance + task both survive below.
-        let prep = prep_with(&[("Widget Builder", "Use when building a widget")], &[]);
-        let composed = apply_longhouse_prep(&guided, Some(&prep));
-        assert!(
-            composed.contains("Widget Builder"),
-            "consult brief reaches prompt"
-        );
-        assert!(
-            composed.contains("Operator guidance for this turn:"),
-            "operator guidance is preserved under the consult"
-        );
-        assert!(
-            composed.contains("build the widget"),
-            "task text is preserved"
-        );
-        // Ordering: advisory consult, then operator guidance, then the task.
-        let consult_at = composed.find("Widget Builder").unwrap();
-        let guidance_at = composed.find("Operator guidance for this turn:").unwrap();
-        let task_at = composed.find("build the widget").unwrap();
-        assert!(
-            consult_at < guidance_at,
-            "consult precedes operator guidance"
-        );
-        assert!(guidance_at < task_at, "guidance precedes the task");
-    }
-
-    #[test]
     fn longhouse_prepare_enabled_defaults_on_and_opts_out_explicitly() {
         let _guard = longhouse_prepare_env_guard();
         let _restore =
@@ -33163,583 +32433,6 @@ esac
             !longhouse_prepare_enabled(),
             "embedded must honour an explicit PREPARE=0"
         );
-    }
-
-    /// Issue #313, end to end at the injection seam: with the daemon disabled a
-    /// turn whose prompt exactly matches a planted skill still injects nothing.
-    #[tokio::test]
-    async fn longhouse_mode_disabled_injects_no_brief_into_the_turn() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        // The TTL variable is part of the restore guard so a pre-existing value
-        // is restored on success AND on a panicking assertion alike.
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_LONGHOUSE_PREPARE",
-            "OCEAN_LONGHOUSE_MODE",
-            "OCEAN_LONGHOUSE_SKILL_TTL_SECS",
-        ]);
-        // TTL=0 so the control half always cold-loads its planted skill, never a
-        // stale cache entry another test left behind.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        ocean_longhouse::clear_index_cache();
-        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-
-        env::set_var("OCEAN_LONGHOUSE_MODE", "disabled");
-        let disabled = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            disabled.is_none(),
-            "a disabled daemon must inject no brief, got {disabled:?}"
-        );
-
-        // Control: the same turn with the mode lifted DOES consult, proving the
-        // None above is the mode and not an empty library or a mis-planted skill.
-        env::set_var("OCEAN_LONGHOUSE_MODE", "embedded");
-        let enabled = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            enabled
-                .as_ref()
-                .is_some_and(|prep| prep.skills.iter().any(|s| s.name == "Zorptastic Widget")),
-            "control: embedded mode must still consult, got {enabled:?}"
-        );
-        ocean_longhouse::clear_index_cache();
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_on_by_default_injects_relevant_brief() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore =
-            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        // TTL=0 so this test always cold-loads its planted skill, never a stale
-        // cache entry from another test in the same process.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
-        // A planted, on-topic repo skill that should surface under the default-on
-        // consult with NO env opt-in set.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-
-        // OCEAN-283: unset env → the consult runs by default.
-        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await
-        .expect("default-on consult must produce a brief when a skill matches");
-        assert!(
-            prep.skills.iter().any(|s| s.name == "Zorptastic Widget"),
-            "the planted skill must surface under the default-on consult, got {:?}",
-            prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_opted_out_injects_nothing() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE"]);
-
-        // A planted, on-topic repo skill that WOULD match — proving the `None` is
-        // the opt-OUT's doing, not an absent library.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget",
-        );
-
-        // Explicit opt-out → consult nothing, even with a matching skill on disk.
-        env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            prep.is_none(),
-            "an explicit opt-out must consult nothing even when a skill would match"
-        );
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_consults_when_enabled_and_is_fail_open() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore =
-            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        env::set_var("OCEAN_LONGHOUSE_PREPARE", "1");
-        // TTL=0 → each call cold-loads its own tempdir, never a stale cache entry.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
-        // (a) Enabled + a matching repo skill → the brief surfaces and would inject.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        // Nonce term no real host skill carries, so the match is unambiguously ours
-        // regardless of the machine's ~/.spawner / ~/.codex libraries.
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await
-        .expect("an on-topic prompt with the gate on must produce a brief");
-        assert!(
-            prep.skills.iter().any(|s| s.name == "Zorptastic Widget"),
-            "the planted repo skill must surface in the consult, got {:?}",
-            prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-        // And it threads through the injection seam into the prompt.
-        let injected = apply_longhouse_prep("build the zorptastic widget", Some(&prep));
-        assert!(injected.contains("Zorptastic Widget"));
-
-        // (b) Fail-open: enabled but an irrelevant prompt against an empty `./skills`
-        // → no brief (None), never an error, so the turn proceeds untouched.
-        let empty_tmp = tempfile::tempdir().expect("tempdir");
-        let none = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "qqzzxx-nonexistent-nonsense-token-7yt".to_string(),
-            empty_tmp.path().to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            none.is_none(),
-            "an unmatched prompt must inject nothing (fail-open), got {none:?}"
-        );
-
-        // (c) Fail-open on an empty or whitespace-only prompt: skip the scan
-        // entirely → None.
-        for empty in [String::new(), " \n\t ".to_string()] {
-            assert!(
-                longhouse_prep_for_turn(
-                    &ocean_agent::config_dir_from_env(),
-                    empty,
-                    cwd.to_string_lossy().into_owned()
-                )
-                .await
-                .is_none(),
-                "an empty prompt can rank nothing and must inject nothing"
-            );
-        }
-    }
-
-    /// Time-bound guarantee (OCEAN-283): default-on means every turn consults, so
-    /// a prep that overruns [`LONGHOUSE_PREP_DEADLINE`] must fail open — inject
-    /// nothing, never block the turn. We don't need a real slow disk: with the
-    /// deadline this short, the assertion that a deadline path returns `None`
-    /// (not an error, not a hang) is the contract. Here we prove the everyday
-    /// path completes well within the deadline AND that the helper's own
-    /// `timeout` wrapper is wired (a zero-length deadline collapses to None).
-    #[tokio::test]
-    async fn longhouse_prep_is_time_bounded_and_fails_open_on_deadline() {
-        // The deadline constant is a real, finite bound (not absurdly large).
-        assert!(
-            LONGHOUSE_PREP_DEADLINE <= std::time::Duration::from_secs(1),
-            "the per-turn consult deadline must be tight enough to protect the turn"
-        );
-
-        // Directly exercise the timeout seam the helper uses: a future that would
-        // outlast a zero deadline collapses to None, never an error or a hang —
-        // the same fail-open shape `longhouse_prep_for_turn` relies on.
-        let slow = tokio::task::spawn_blocking(|| {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            ocean_longhouse::TurnPrep::default()
-        });
-        let bounded = tokio::time::timeout(std::time::Duration::from_millis(0), slow).await;
-        assert!(
-            bounded.is_err(),
-            "a prep that exceeds its deadline must time out (→ fail-open None), not block the turn"
-        );
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_source_preserves_blocking_fail_open_boundary() {
-        fn function_item<'a>(source: &'a str, signature: &str) -> &'a str {
-            let start = source.find(signature).expect("function signature");
-            let relative_end = source[start..]
-                .find("\n}\n")
-                .expect("top-level function end");
-            &source[start..start + relative_end + 3]
-        }
-
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let main_path = src_dir.join("main.rs");
-        let main_source = std::fs::read_to_string(&main_path).expect("daemon composition source");
-        let production_main = main_source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("production main prefix");
-        let extracted = src_dir.join("longhouse_turn_preparation.rs");
-        let is_extracted = extracted.exists();
-        let source = if is_extracted {
-            assert!(production_main.contains("mod longhouse_turn_preparation;"));
-            assert!(production_main.contains("use longhouse_turn_preparation::{"));
-            for signature in [
-                ["fn longhouse_prepare_", "enabled() -> bool"].concat(),
-                ["fn render_longhouse_", "prep("].concat(),
-                ["fn apply_longhouse_", "prep("].concat(),
-                ["async fn longhouse_", "prep_for_turn("].concat(),
-            ] {
-                assert!(
-                    !production_main.contains(&signature),
-                    "production definition remained in main.rs: {signature}"
-                );
-            }
-            std::fs::read_to_string(&extracted).expect("extracted turn-preparation source")
-        } else {
-            main_source
-        };
-        let gate = function_item(&source, "fn longhouse_prepare_enabled() -> bool");
-        let render = function_item(&source, "fn render_longhouse_prep(");
-        let apply = function_item(&source, "fn apply_longhouse_prep(");
-        let prepare = function_item(&source, "async fn longhouse_prep_for_turn(");
-
-        assert!(gate.contains("env::var(\"OCEAN_LONGHOUSE_PREPARE\")"));
-        assert!(gate.contains("v.trim().to_ascii_lowercase().as_str()"));
-        assert!(gate.contains("\"0\" | \"false\" | \"no\" | \"off\""));
-        assert!(gate.contains("Err(_) => true"));
-
-        let skill = render.find("for skill in &prep.skills").unwrap();
-        let sop = render.find("for sop in &prep.sops").unwrap();
-        let workflow = render.find("for wf in &prep.workflows").unwrap();
-        assert!(skill < sop && sop < workflow);
-        assert!(render.contains("let desc = skill.description.trim();"));
-        assert!(render.contains("let desc = sop.description.trim();"));
-        assert!(render.contains("let desc = wf.description.trim();"));
-        assert!(apply.contains("Some(block) => format!(\"{block}\\n\\n{prompt}\")"));
-        assert!(apply.contains("None => prompt.to_string()"));
-        let deadline_prefix = ["const LONGHOUSE_PREP_", "DEADLINE:"].concat();
-        let deadline_start = source.find(&deadline_prefix).expect("deadline constant");
-        let deadline_end = source[deadline_start..].find(';').unwrap() + deadline_start + 1;
-        let normalize_source = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let expected_deadline = [
-            "const LONGHOUSE_PREP_",
-            "DEADLINE: std::time::Duration = std::time::Duration::from_millis(",
-            "250",
-            ");",
-        ]
-        .concat();
-        assert_eq!(
-            normalize_source(&source[deadline_start..deadline_end]),
-            expected_deadline
-        );
-
-        let gate_check = prepare.find("if !longhouse_prepare_enabled()").unwrap();
-        let empty_check = prepare.find("if prompt.trim().is_empty()").unwrap();
-        let spawn = prepare
-            .find("tokio::task::spawn_blocking(move || {")
-            .unwrap();
-        let roots = prepare
-            .find("let roots = skill_roots(&config_dir, Some(&cwd));")
-            .unwrap();
-        let root_resolver = function_item(&source, "pub(crate) fn skill_roots(");
-        assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
-        assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
-        assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
-        assert!(root_resolver.contains("ocean_agent::Settings::load(config_dir)"));
-        assert!(!root_resolver.contains("config_dir_from_env"));
-        assert!(root_resolver.contains("add_project_skills("));
-        assert!(!root_resolver.contains("current_dir"));
-        let cache = prepare
-            .find("ocean_longhouse::cached_index_for(&roots)")
-            .unwrap();
-        let brief = prepare.find("ocean_longhouse::TurnBrief {").unwrap();
-        let brief_cwd = prepare.find("cwd: Some(cwd),").unwrap();
-        let rank = prepare.find("index.prepare(&brief)").unwrap();
-        let closure_end = prepare.find("\n    });").unwrap();
-        let timeout = prepare
-            .find("tokio::time::timeout(LONGHOUSE_PREP_DEADLINE, scan).await")
-            .unwrap();
-        let timeout_match_end = prepare
-            .find("\n    };\n\n    match prep {")
-            .expect("timeout match end");
-        let outcome = prepare.find("match prep {").unwrap();
-        assert!(
-            gate_check < empty_check
-                && empty_check < spawn
-                && spawn < roots
-                && roots < cache
-                && cache < brief
-                && brief < brief_cwd
-                && brief_cwd < rank
-                && rank < closure_end
-                && closure_end < timeout
-                && timeout < timeout_match_end
-                && timeout_match_end < outcome
-        );
-        let timeout_branch = &prepare[timeout..timeout_match_end];
-        assert!(timeout_branch.contains("Err(_elapsed) => {"));
-        assert!(timeout_branch.contains("return None;"));
-        let outcomes = &prepare[outcome..];
-        assert!(outcomes.contains("Ok(prep) if !prep.is_empty() => Some(prep)"));
-        assert!(outcomes.contains("Ok(_) => None"));
-        assert!(outcomes.contains("Err(err) => {"));
-        assert!(outcomes.contains("\n            None\n"));
-        assert!(!prepare.contains("current_dir"));
-        assert!(prepare.contains("Dropping the join handle does not cancel this read-only task,"));
-        assert!(prepare.contains("process-wide cache lock"));
-        // TASK-21: the boundary is now single-flight — an abandoned consult
-        // holds its permit until it truly finishes, so a stalled load can never
-        // be amplified into one detached blocking task per turn.
-        assert!(prepare.contains("try_acquire_owned()"));
-        assert!(prepare.contains("already in flight; injecting no brief"));
-        assert!(prepare.contains("let _permit = permit;"));
-        assert_eq!(prepare.matches("tracing::warn!(").count(), 2);
-        let timeout_warning_start = prepare.find("tracing::warn!(").unwrap();
-        let timeout_warning_end = prepare[timeout_warning_start..]
-            .find("\n            );")
-            .unwrap()
-            + timeout_warning_start
-            + "\n            );".len();
-        let join_warning_start = prepare[timeout_warning_end..]
-            .find("tracing::warn!(")
-            .unwrap()
-            + timeout_warning_end;
-        let join_warning_end = prepare[join_warning_start..]
-            .find(";\n            None")
-            .unwrap()
-            + join_warning_start
-            + 1;
-        let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            normalize(&prepare[timeout_warning_start..timeout_warning_end]),
-            normalize(
-                "tracing::warn!( deadline_ms = LONGHOUSE_PREP_DEADLINE.as_millis() as u64, \"longhouse pre-turn consult exceeded its deadline; injecting no brief\" );"
-            )
-        );
-        assert_eq!(
-            normalize(&prepare[join_warning_start..join_warning_end]),
-            normalize(
-                "tracing::warn!(error = %err, \"longhouse pre-turn consult task failed; injecting no brief\");"
-            )
-        );
-
-        let boundary = format!("{gate}\n{render}\n{apply}\n{prepare}");
-        let authority_boundary = if is_extracted {
-            source.as_str()
-        } else {
-            boundary.as_str()
-        };
-        for forbidden in [
-            "State<AppState>",
-            ".emit(",
-            "tokio::spawn(",
-            "AgentRuntime",
-            "PermissionPolicy",
-            "runtime.prompt",
-            "skills_fetch",
-            "subagent_spec",
-            "room_livekit_token",
-        ] {
-            assert!(
-                !authority_boundary.contains(forbidden),
-                "turn-preparation boundary gained authority marker {forbidden:?}"
-            );
-        }
-        if is_extracted {
-            // The guard bounds PRODUCTION surface in this private leaf; the
-            // #[cfg(test)] module is excluded so regressions can be added
-            // without loosening the real constraint (TASK-21).
-            let source = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            let definitions = source
-                .lines()
-                .map(str::trim_start)
-                .filter(|line| {
-                    line.starts_with("fn ")
-                        || line.starts_with("async fn ")
-                        || line.starts_with("pub(super) fn ")
-                        || line.starts_with("pub(super) async fn ")
-                        || line.starts_with("pub(crate) fn ")
-                })
-                .count();
-            // Original four + single-flight permit + one-line renderer +
-            // shared project roots and resolver-to-index adapter (#531).
-            assert_eq!(definitions, 8, "private owner gained an extra function");
-            assert_eq!(source.matches(&deadline_prefix).count(), 1);
-            assert!(!source.contains("\nstruct "));
-            assert!(!source.contains("\nenum "));
-        }
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_call_sites_and_order_are_exact() {
-        fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
-            let from = source.find(start).expect("section start");
-            let to = source[from..].find(end).expect("section end") + from;
-            &source[from..to]
-        }
-
-        let (source, _) = include_str!("main.rs")
-            .split_once("#[cfg(test)]\nmod tests")
-            .expect("production main prefix");
-        let prep_call = "longhouse_prep_for_turn(";
-        let compact = |s: &str| s.split_whitespace().collect::<String>();
-        let apply_call = "= apply_longhouse_prep(";
-        assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
-        assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
-
-        let prompt = section(source, "async fn prompt(", "async fn create_request(");
-        assert_eq!(prompt.matches(apply_call).count(), 1);
-        let prompt_cwd = prompt.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let prompt_registration = prompt
-            .find("register_running_request_with_registration(")
-            .unwrap();
-        let prompt_user_event = prompt.find("emit_user_message(&state.events").unwrap();
-        let prompt_prep = prompt.find(prep_call).unwrap();
-        let prompt_apply = prompt.find(apply_call).unwrap();
-        let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
-        let prompt_runtime = prompt
-            .find("state.runtime.prompt_with_lease(req, control, lease).await")
-            .unwrap();
-        assert!(
-            prompt_cwd < prompt_registration
-                && prompt_registration < prompt_user_event
-                && prompt_user_event < prompt_prep
-                && prompt_prep < prompt_apply
-                && prompt_apply < prompt_control
-                && prompt_control < prompt_runtime
-        );
-        assert!(compact(prompt).contains("req.prompt.clone(),req.cwd.clone()"));
-        assert!(
-            prompt.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
-        );
-
-        let create = section(
-            source,
-            "async fn create_request(",
-            "async fn cancel_request(",
-        );
-        assert_eq!(create.matches(apply_call).count(), 1);
-        let create_cwd = create.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let create_registration = create
-            .find("register_running_request_with_registration(")
-            .unwrap();
-        let create_user_event = create.find("emit_user_message(&state.events").unwrap();
-        let spawn = create
-            .find("let handle = tokio::spawn(async move {")
-            .unwrap();
-        let permit = create.find("let _turn_permit = permit;").unwrap();
-        let create_prep = create.find(prep_call).unwrap();
-        let create_apply = create.find(apply_call).unwrap();
-        let create_runtime = create
-            .find(".prompt_with_lease(req, control, lease)")
-            .unwrap();
-        let spawned_end = create
-            .find("\n    });\n    attach_request_handle_if_current(")
-            .unwrap();
-        let response = create.rfind("Json(RequestCreateResponse {").unwrap();
-        assert!(
-            create_cwd < create_registration
-                && create_registration < create_user_event
-                && create_user_event < spawn
-                && spawn < permit
-                && permit < create_prep
-                && create_prep < create_apply
-                && create_apply < create_runtime
-                && create_runtime < spawned_end
-                && spawned_end < response
-        );
-        assert!(compact(create).contains("req.prompt.clone(),req.cwd.clone()"));
-        assert!(
-            create.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
-        );
-
-        let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
-        assert_eq!(agent.matches(apply_call).count(), 1);
-        let agent_cwd = agent
-            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
-            .unwrap();
-        let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
-        let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
-        let named_agent_end = agent.find("    } = resolved_agent;").unwrap();
-        let agent_lease = agent.find("let session_lease = match held_lease").unwrap();
-        let agent_scope = agent.find("let lifecycle_scope =").unwrap();
-        let agent_prep = agent.find(prep_call).unwrap();
-        let agent_apply = agent.find(apply_call).unwrap();
-        let browser = agent.find("apply_browser_context(").unwrap();
-        let registration = agent.find("register_running_request(").unwrap();
-        let terminal_authority = agent
-            .find("state.extension_lifecycle.register_request(lifecycle_scope)")
-            .unwrap();
-        let terminal_guard = agent
-            .find("let turn_guard = TurnTerminalGuard::arm_with_lifecycle(")
-            .unwrap();
-        let lifecycle_admission = agent
-            .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
-            .unwrap();
-        assert!(
-            agent_cwd < agent_bound_cwd
-                && agent_bound_cwd < named_agent_end
-                && named_agent_end < agent_lease
-                && agent_lease < agent_scope
-                && agent_scope < agent_prep
-                && agent_prep < agent_apply
-                && agent_apply < browser
-                && browser < registration
-                && registration < terminal_authority
-                && terminal_authority < terminal_guard
-                && terminal_guard < lifecycle_admission
-                && lifecycle_admission < turn_started
-        );
-        assert!(compact(agent).contains("prompt.clone(),cwd.clone()"));
-        assert!(agent.contains("apply_longhouse_prep(&guided_prompt, consult.as_ref())"));
-
-        // TASK-40: every injection site must thread the ORIGINAL prompt as the
-        // session display title so the switcher label is the user's words, not the
-        // injected advisory. The prompt path captures it BEFORE the apply call
-        // (proving the title source is pre-injection); create captures `req.prompt`
-        // at control-build time (before the spawned apply); agent_turn threads the
-        // pre-composition `prompt`. Asserted per-section so the literals in this
-        // test's own body (below the sliced handlers) never self-match.
-        let prompt_title_capture = prompt
-            .find("let display_title = req.prompt.clone();")
-            .expect("prompt path captures the original prompt for the title");
-        assert!(
-            prompt_title_capture < prompt_apply,
-            "the title source must be captured before the Longhouse injection"
-        );
-        assert!(prompt.contains(".with_display_title(Some(display_title))"));
-        let create_title = create
-            .find(".with_display_title(Some(req.prompt.clone()))")
-            .unwrap();
-        assert!(create_user_event < create_title && create_title < spawn);
-        let agent_title = agent
-            .find(".with_display_title(Some(prompt.clone()))")
-            .unwrap();
-        let agent_runtime = agent
-            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
-            .unwrap();
-        assert!(turn_started < agent_title && agent_title < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----
@@ -35595,20 +34288,21 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 205 = 158 (through local background Ollama preloading, #1026) plus
+        // 209 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
-        // eight owner routes for connected devices, the four routes of
+        // eight owner routes for connected devices, the five routes of
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
-        // the two undo routes, the one that discards a refused room message and
-        // the two of an agent's renewal.
+        // the two undo routes, the one that discards a refused room message, the
+        // two of an agent's renewal, the list of hooks, and the usage of the models
+        // with what is left of the limits.
         assert_eq!(
             banner.len(),
-            205,
+            209,
             "route baseline changed; review the manifest"
         );
 
@@ -37232,6 +35926,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 2000,
             updated_ms: 2000,
+            implicit: false,
         };
         let broken = Project {
             id: uuid::Uuid::new_v4(),
@@ -37240,6 +35935,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         state.runtime.upsert_project(good.clone(), 2000).unwrap();
         state.runtime.upsert_project(broken.clone(), 1000).unwrap();
@@ -37323,6 +36019,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -37386,6 +36083,7 @@ esac
             config: original_config.clone(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
 
@@ -37480,6 +36178,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -37638,6 +36337,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -37848,6 +36548,7 @@ prunable gitdir file points to non-existent location
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -40873,6 +39574,3 @@ prunable gitdir file points to non-existent location
         }
     }
 }
-
-#[cfg(test)]
-mod project_compat_skill_tests;

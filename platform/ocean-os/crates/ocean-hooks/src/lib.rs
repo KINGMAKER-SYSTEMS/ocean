@@ -1,85 +1,175 @@
-//! Plugin-agnostic runtime hooks for Ocean.
+//! The programs that Ocean runs when something happens in a chat.
 //!
-//! This crate owns the low-level hook primitive: run configured subprocesses at
-//! lifecycle events and pass a stable JSON payload on stdin. A `Stop` hook can
-//! answer with a decision; [`turn`] hooks are only told. It is deliberately
-//! independent from any one plugin or MCP server: Stitchpad, memory systems,
-//! audit loggers and notification bridges all adapt to this same contract.
+//! This crate owns the settings of a hook, what its program reads and what it can
+//! answer. Whoever calls [`run`] says when something happens and does what the
+//! [`Verdict`] says. It knows no plugin and no tool server: they all adapt to this
+//! one contract, which is that of Claude Code's command hooks.
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context};
+use futures::future::join_all;
 use ocean_core::SessionKind;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+mod answer;
+mod matching;
+pub mod payload;
 mod process;
-pub mod turn;
+mod record;
 
-use turn::{Outcome, Waiting};
+pub use answer::cut;
+use payload::{EndReason, Outcome, Payload, Source, Trigger, Waiting};
+pub use process::Finished;
+pub use record::{Failure, HookRun, RunResult};
 
-/// Default timeout for one hook command, the same as Claude Code's.
+/// Default timeout for one hook command.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
 /// The most a hook of a newer event than `Stop` may ask for.
 const MAX_HOOK_TIMEOUT_SECS: u64 = 600;
 /// The `version` of every payload. New fields do not change it.
 pub const PAYLOAD_VERSION: u32 = 1;
 
-/// A lifecycle event that hooks can subscribe to.
+/// Something that hooks can be run for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HookEvent {
-    /// Fired after an agent turn finishes and before the turn is considered fully
-    /// released back to the operator. A blocking decision can hold the foreground
-    /// flow until the runtime re-enters.
+    /// A chat starts, or goes on after it had ended.
+    SessionStart,
+    /// A turn starts with what somebody wrote.
+    UserPromptSubmit,
+    /// A tool is about to run.
+    PreToolUse,
+    /// A tool has done its work.
+    PostToolUse,
+    /// A tool has failed.
+    PostToolUseFailure,
+    /// A summary is about to take the place of the older messages.
+    PreCompact,
+    /// A turn that went well is about to end.
     Stop,
-    /// Fired after a turn is saved and released, however it ended.
+    /// A turn is saved and its chat is free, however it ended.
     TurnEnd,
-    /// Fired when a running turn needs a person.
+    /// A running turn needs a person.
     Notification,
+    /// Nobody has used a chat for some time.
+    SessionEnd,
 }
 
 impl HookEvent {
     /// The names `[[hooks.<event>]]` accepts.
-    pub const ALL: [Self; 3] = [HookEvent::Stop, HookEvent::TurnEnd, HookEvent::Notification];
+    pub const ALL: [Self; 10] = [
+        Self::SessionStart,
+        Self::UserPromptSubmit,
+        Self::PreToolUse,
+        Self::PostToolUse,
+        Self::PostToolUseFailure,
+        Self::PreCompact,
+        Self::Stop,
+        Self::TurnEnd,
+        Self::Notification,
+        Self::SessionEnd,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            HookEvent::Stop => "Stop",
-            HookEvent::TurnEnd => "TurnEnd",
-            HookEvent::Notification => "Notification",
+            Self::SessionStart => "SessionStart",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::PreCompact => "PreCompact",
+            Self::Stop => "Stop",
+            Self::TurnEnd => "TurnEnd",
+            Self::Notification => "Notification",
+            Self::SessionEnd => "SessionEnd",
         }
+    }
+
+    /// Whether a hook can keep it from happening.
+    pub fn can_block(self) -> bool {
+        matches!(
+            self,
+            Self::UserPromptSubmit | Self::PreToolUse | Self::PreCompact
+        )
+    }
+
+    /// Whether nobody waits for the hook, so that its answer changes nothing.
+    pub fn only_tells(self) -> bool {
+        matches!(self, Self::TurnEnd | Self::Notification | Self::SessionEnd)
+    }
+
+    /// Whether output that is not JSON is for the model.
+    fn takes_plain_text(self) -> bool {
+        matches!(
+            self,
+            Self::SessionStart | Self::UserPromptSubmit | Self::PreCompact
+        )
+    }
+
+    /// Whether what happened has a length that `min_secs` can be compared with.
+    fn has_length(self) -> bool {
+        matches!(
+            self,
+            Self::PostToolUse
+                | Self::PostToolUseFailure
+                | Self::Stop
+                | Self::TurnEnd
+                | Self::Notification
+        )
     }
 }
 
-/// TOML-facing hook section, grouped by lifecycle event.
+/// The hooks of each event, in the order of the file.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct HooksConfig {
-    #[serde(default, rename = "Stop")]
-    pub stop: Vec<HookCommand>,
-    #[serde(default, rename = "TurnEnd")]
-    pub turn_end: Vec<HookCommand>,
-    #[serde(default, rename = "Notification")]
-    pub notification: Vec<HookCommand>,
-}
+#[serde(transparent)]
+pub struct HooksConfig(BTreeMap<HookEvent, Vec<HookCommand>>);
 
 impl HooksConfig {
     pub fn commands_for(&self, event: HookEvent) -> &[HookCommand] {
-        match event {
-            HookEvent::Stop => &self.stop,
-            HookEvent::TurnEnd => &self.turn_end,
-            HookEvent::Notification => &self.notification,
-        }
+        self.0.get(&event).map_or(&[], Vec::as_slice)
     }
 
-    pub fn count_for(&self, event: HookEvent) -> usize {
-        self.commands_for(event).len()
+    /// The hooks of an event, each with what a message calls it. A hook without a name
+    /// has its place in the list, because everybody who follows the chat can read a
+    /// message and the command is not for them.
+    pub fn labelled(&self, event: HookEvent) -> impl Iterator<Item = (String, &HookCommand)> {
+        let hooks = (1..).zip(self.commands_for(event));
+        hooks.map(move |(place, hook)| {
+            let place = || format!("{}#{place}", event.as_str());
+            (hook.name.clone().unwrap_or_else(place), hook)
+        })
     }
 }
 
-/// One subprocess hook command.
+impl<const N: usize> From<[(HookEvent, Vec<HookCommand>); N]> for HooksConfig {
+    fn from(hooks: [(HookEvent, Vec<HookCommand>); N]) -> Self {
+        let hooks = hooks.into_iter().filter(|(_, hooks)| !hooks.is_empty());
+        Self(hooks.collect())
+    }
+}
+
+/// What happens to the action when its hook fails: it does not start, runs out of
+/// time, ends with an error or prints what nobody can read.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OnFailure {
+    #[default]
+    Continue,
+    Block,
+}
+
+/// What a hook that checks tools says about the tools it does not see.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Native {
+    Allow,
+}
+
+/// One entry of `[[hooks.<event>]]`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HookCommand {
     /// What `ocean hooks` calls the entry.
@@ -90,14 +180,17 @@ pub struct HookCommand {
     /// Arguments passed to `command`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// The outcomes or notification types to run for. Empty means all.
+    /// The tools, outcomes or types to run for. Empty means all.
     #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<String>,
+    /// The folders to run in. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
     /// The kinds of chat to run for. Empty means all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SessionKind>,
-    /// Run only when the turn has lasted at least this long. An interrupted turn
-    /// always counts as long enough, because its real length is unknown.
+    /// Run only when what happened has lasted at least this long. An interrupted
+    /// turn always counts as long enough, because its real length is unknown.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_secs: u64,
     /// Names of variables to pass on besides the basic environment.
@@ -109,24 +202,32 @@ pub struct HookCommand {
         skip_serializing_if = "is_default_timeout"
     )]
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "is_continue")]
+    pub on_failure: OnFailure,
+    /// Whether an outside program, whose tools no hook sees, may run a turn although
+    /// this hook has to check every tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Native>,
     /// Disabled entries stay in config but are skipped.
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub enabled: bool,
 }
 
 impl HookCommand {
-    /// Every setting of an entry. `on_failure` is the reader's.
-    pub const SETTINGS: [&'static str; 10] = [
+    /// Every setting of an entry.
+    pub const SETTINGS: [&'static str; 12] = [
         "name",
         "command",
         "args",
         "match",
+        "projects",
         "kinds",
         "min_secs",
         "env",
         "timeout_secs",
-        "enabled",
         "on_failure",
+        "native",
+        "enabled",
     ];
 
     /// `command` for every event it is configured for, without arguments.
@@ -136,10 +237,13 @@ impl HookCommand {
             command: command.into(),
             args: Vec::new(),
             matches: Vec::new(),
+            projects: Vec::new(),
             kinds: Vec::new(),
             min_secs: 0,
             env: Vec::new(),
             timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            on_failure: OnFailure::Continue,
+            native: None,
             enabled: true,
         }
     }
@@ -150,27 +254,45 @@ impl HookCommand {
             "`command` must not be empty"
         );
         self.program()?;
-        let subjects: Vec<_> = match event {
-            HookEvent::Stop => {
-                ensure!(
-                    self.matches.is_empty()
-                        && self.kinds.is_empty()
-                        && self.min_secs == 0
-                        && self.env.is_empty(),
-                    "`match`, `kinds`, `min_secs` and `env` are not for `Stop`"
-                );
-                return Ok(());
+        let known = match event {
+            HookEvent::SessionStart => Some(Source::NAMES),
+            HookEvent::PreCompact => Some(Trigger::NAMES),
+            HookEvent::TurnEnd => Some(Outcome::NAMES),
+            HookEvent::Notification => Some(Waiting::NAMES),
+            HookEvent::SessionEnd => Some(EndReason::NAMES),
+            HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::PostToolUseFailure => None,
+            HookEvent::UserPromptSubmit | HookEvent::Stop => {
+                ensure!(self.matches.is_empty(), "this event has no `match`");
+                None
             }
-            HookEvent::TurnEnd => Outcome::ALL.map(Outcome::as_str).into(),
-            HookEvent::Notification => Waiting::ALL.map(Waiting::as_str).into(),
         };
+        matching::check(&self.matches, known)?;
+        for project in &self.projects {
+            let path = home_path(project)?;
+            ensure!(
+                path.is_absolute(),
+                "`projects` must be absolute or ~/ paths"
+            );
+        }
         ensure!(
-            self.matches
-                .iter()
-                .all(|name| subjects.contains(&name.as_str())),
-            "unknown name in `match`, expected one of `{}`",
-            subjects.join("`, `")
+            self.min_secs == 0 || event.has_length(),
+            "`min_secs` is not for this event, which takes no time"
         );
+        ensure!(
+            self.on_failure == OnFailure::Continue || event.can_block(),
+            "`on_failure` cannot be `block` here, because a hook of this event stops nothing"
+        );
+        ensure!(
+            self.native.is_none() || event == HookEvent::PreToolUse,
+            "`native` is for `PreToolUse`"
+        );
+        if event == HookEvent::Stop {
+            ensure!(
+                self.env.is_empty(),
+                "`env` is not for `Stop`, which gets every variable"
+            );
+            return Ok(());
+        }
         ensure!(
             (1..=MAX_HOOK_TIMEOUT_SECS).contains(&self.timeout_secs),
             "`timeout_secs` must be from 1 to {MAX_HOOK_TIMEOUT_SECS}"
@@ -181,17 +303,22 @@ impl HookCommand {
     /// The file to start. A path that depends on the working directory could
     /// start a file of the project.
     fn program(&self) -> anyhow::Result<PathBuf> {
-        if let Some(rest) = self.command.strip_prefix("~/") {
-            let home = ["HOME", "USERPROFILE"].iter().find_map(std::env::var_os);
-            return Ok(Path::new(&home.context("there is no home folder for `~/`")?).join(rest));
-        }
-        let path = Path::new(&self.command);
+        let path = home_path(&self.command)?;
         ensure!(
             path.is_absolute() || path.file_name() == Some(path.as_os_str()),
             "`command` must be an absolute path, a ~/ path or the name of a program"
         );
-        Ok(path.to_owned())
+        Ok(path)
     }
+}
+
+/// `path` with the home folder in place of `~/`.
+fn home_path(path: &str) -> anyhow::Result<PathBuf> {
+    let Some(rest) = path.strip_prefix("~/") else {
+        return Ok(path.into());
+    };
+    let home = ["HOME", "USERPROFILE"].iter().find_map(std::env::var_os);
+    Ok(Path::new(&home.context("there is no home folder for `~/`")?).join(rest))
 }
 
 fn default_hook_timeout_secs() -> u64 {
@@ -206,224 +333,158 @@ fn is_default_timeout(secs: &u64) -> bool {
     *secs == DEFAULT_HOOK_TIMEOUT_SECS
 }
 
+fn is_continue(on_failure: &OnFailure) -> bool {
+    *on_failure == OnFailure::Continue
+}
+
 fn is_zero(secs: &u64) -> bool {
     *secs == 0
 }
 
-/// Runtime context supplied to every hook.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HookContext {
-    pub cwd: String,
-    pub session_id: String,
-    /// Extra plugin/runtime-neutral context. Hook adapters may ignore keys they do
-    /// not understand; Ocean core does not attach plugin-specific semantics here.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, Value>,
+/// What the hooks of one event say together.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// Why the action may not happen, from the first hook in the file that says so.
+    /// For `Stop` it is what the turn goes on with.
+    pub block: Option<String>,
+    /// Why a person has to decide about the action.
+    pub ask: Option<String>,
+    /// What the model should know.
+    pub context: Vec<String>,
+    /// What went wrong or has no effect. This can quote what a program printed, so it is
+    /// for the owner; a [`HookRun`] is for everybody.
+    pub reports: Vec<String>,
+    /// Every hook that ran, in the order of the file.
+    pub runs: Vec<HookRun>,
 }
 
-impl HookContext {
-    pub fn new(cwd: impl Into<String>, session_id: impl Into<String>) -> Self {
-        Self {
-            cwd: cwd.into(),
-            session_id: session_id.into(),
-            metadata: BTreeMap::new(),
+impl Verdict {
+    /// Take in what came of one hook.
+    fn add(&mut self, label: String, hook: &HookCommand, payload: &Payload, trial: &Trial) {
+        let event = payload.news.event();
+        let said = match &trial.finished {
+            Ok(finished) => answer::read(hook, event, finished),
+            Err(failure) => Err(failure.clone()),
+        };
+        let mut failure = None;
+        let mut said = said.unwrap_or_else(|failed| {
+            self.reports
+                .push(format!("hook `{label}` failed: {failed}"));
+            failure = Some(failed.what);
+            answer::Said::default()
+        });
+        // The model takes the words of a `Stop` hook for its next task.
+        let explained = |reason: String| match reason.as_str() {
+            _ if event == HookEvent::Stop => reason,
+            "" => format!("hook `{label}` gave no reason"),
+            _ => format!("hook `{label}`: {reason}"),
+        };
+        let stops = said.block.take().filter(|reason| {
+            // Without words there is nothing to go on with.
+            event != HookEvent::Stop || !reason.is_empty()
+        });
+        if stops.is_some() && event == HookEvent::SessionStart {
+            said.ignored.push("the chat not to start".into());
         }
-    }
-}
-
-/// JSON payload written to the stdin of a `Stop` hook.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HookPayload {
-    pub version: u32,
-    pub hook_event_name: String,
-    pub cwd: String,
-    pub session_id: String,
-    /// Compatibility field used by local-agent Stop hook adapters to avoid
-    /// recursively re-entering their own stop flow.
-    pub stop_hook_active: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, Value>,
-}
-
-impl HookPayload {
-    pub fn new(event: HookEvent, context: &HookContext, stop_hook_active: bool) -> Self {
-        Self {
-            version: PAYLOAD_VERSION,
-            hook_event_name: event.as_str().to_string(),
-            cwd: context.cwd.clone(),
-            session_id: context.session_id.clone(),
-            stop_hook_active,
-            metadata: context.metadata.clone(),
-        }
-    }
-}
-
-/// Decision returned by a hook command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookOutcome {
-    Continue,
-    Block { reason: String },
-}
-
-/// Complete result of running a hook chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookRunResult {
-    pub outcome: HookOutcome,
-    /// Fail-open warnings from skipped/failed hook commands. Values never include
-    /// secret env values from Ocean; stderr is included only from the child itself.
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawHookOutput {
-    decision: Option<String>,
-    reason: Option<String>,
-}
-
-/// Run every enabled command configured for one hook event.
-///
-/// Failure posture is fail-open: spawn errors, non-zero exit, invalid JSON, and
-/// timeouts are returned as warnings and do not fail the turn. The first command
-/// that prints `{"decision":"block","reason":"..."}` wins and stops the chain.
-pub async fn run_hooks(
-    config: &HooksConfig,
-    event: HookEvent,
-    context: &HookContext,
-    stop_hook_active: bool,
-) -> HookRunResult {
-    let mut warnings = Vec::new();
-    for hook in config.commands_for(event).iter().filter(|h| h.enabled) {
-        match run_one_hook(hook, event, context, stop_hook_active).await {
-            Ok(HookOutcome::Continue) => {}
-            Ok(block @ HookOutcome::Block { .. }) => {
-                return HookRunResult {
-                    outcome: block,
-                    warnings,
-                };
+        let block = match &failure {
+            Some(failure) if hook.on_failure == OnFailure::Block => {
+                Some(format!("hook `{label}` failed: {failure}"))
             }
-            Err(e) => warnings.push(format!("hook `{}` failed: {e}", hook.command)),
-        }
-    }
-    HookRunResult {
-        outcome: HookOutcome::Continue,
-        warnings,
+            _ => stops.map(explained),
+        };
+        let ask = said.ask.map(explained);
+        let prevents = event.can_block() || event == HookEvent::Stop;
+        let result = match (&block, &ask, &failure) {
+            (Some(_), ..) if prevents => RunResult::Blocked,
+            (_, Some(_), _) => RunResult::Asked,
+            (_, _, Some(_)) => RunResult::Failed,
+            _ => RunResult::Passed,
+        };
+        self.block = self.block.take().or(block);
+        self.ask = self.ask.take().or(ask);
+        self.context.extend(said.context);
+        let ignored = said.ignored.iter();
+        self.reports.extend(
+            ignored.map(|what| format!("hook `{label}` asks for {what}: this has no effect")),
+        );
+        let subject = payload.news.subjects()[0];
+        self.runs.push(HookRun {
+            hook: label,
+            event,
+            subject: (!subject.is_empty()).then(|| subject.to_owned()),
+            result,
+            failure,
+            ignored: said.ignored,
+            took_ms: u64::try_from(trial.took.as_millis()).unwrap_or(u64::MAX),
+        });
     }
 }
 
-async fn run_one_hook(
+/// How the program of a hook did.
+struct Trial {
+    finished: Result<Finished, Failure>,
+    took: Duration,
+}
+
+async fn start(hook: &HookCommand, payload: &Payload) -> Trial {
+    let json = serde_json::to_vec(payload).expect("a payload has only text for keys");
+    let started = Instant::now();
+    let finished = process::run(hook, payload.news.event(), &payload.about.cwd, &json).await;
+    Trial {
+        finished,
+        took: started.elapsed(),
+    }
+}
+
+/// Run the hooks that are for this, side by side.
+pub async fn run(config: &HooksConfig, payload: &Payload) -> Verdict {
+    let mut verdict = Verdict::default();
+    let hooks = config.labelled(payload.news.event());
+    let runs = hooks.filter(|(_, hook)| hook.wants(payload));
+    let runs = runs.map(|(label, hook)| async move { (label, hook, start(hook, payload).await) });
+    for (label, hook, trial) in join_all(runs).await {
+        verdict.add(label, hook, payload, &trial);
+    }
+    verdict
+}
+
+/// Run one hook for this, whatever its filters say, to see what comes of it: how its
+/// program ended, if it did, and what Ocean would do.
+pub async fn try_out(
+    label: String,
     hook: &HookCommand,
-    event: HookEvent,
-    context: &HookContext,
-    stop_hook_active: bool,
-) -> anyhow::Result<HookOutcome> {
-    let payload = HookPayload::new(event, context, stop_hook_active);
-    let stdout = process::run(hook, event, &context.cwd, &payload).await?;
-    if stdout.is_empty() {
-        return Ok(HookOutcome::Continue);
-    }
-
-    let parsed: RawHookOutput = serde_json::from_str(&stdout).with_context(|| {
-        format!(
-            "parse hook stdout as JSON (first 200 chars: {:?})",
-            stdout.chars().take(200).collect::<String>()
-        )
-    })?;
-
-    if parsed.decision.as_deref() == Some("block") {
-        let reason = parsed.reason.unwrap_or_default();
-        if !reason.trim().is_empty() {
-            return Ok(HookOutcome::Block { reason });
-        }
-    }
-    Ok(HookOutcome::Continue)
+    payload: &Payload,
+) -> (Option<Finished>, Verdict) {
+    let trial = start(hook, payload).await;
+    let mut verdict = Verdict::default();
+    verdict.add(label, hook, payload, &trial);
+    (trial.finished.ok(), verdict)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::{process::Command, time};
 
-    #[test]
-    fn default_hook_timeout_secs_returns_the_shared_constant() {
-        assert_eq!(default_hook_timeout_secs(), DEFAULT_HOOK_TIMEOUT_SECS);
-        assert!(default_hook_timeout_secs() > 0);
-    }
-
-    #[test]
-    fn default_true_returns_true() {
-        assert!(default_true());
-    }
-
-    #[test]
-    fn hook_event_names_match_config_keys() {
+    fn read(toml: &str) -> HooksConfig {
         #[derive(Deserialize)]
-        struct Wrapper {
+        struct File {
             hooks: HooksConfig,
         }
+        toml::from_str::<File>(toml).unwrap().hooks
+    }
 
+    #[test]
+    fn an_event_has_the_name_of_its_list() {
         for event in HookEvent::ALL {
-            let expected_key = match event {
-                HookEvent::Stop => "Stop",
-                HookEvent::TurnEnd => "TurnEnd",
-                HookEvent::Notification => "Notification",
-            };
-            assert_eq!(event.as_str(), expected_key);
-            assert_eq!(
-                serde_json::to_value(event).unwrap(),
-                serde_json::Value::String(event.as_str().to_string())
-            );
-
-            let parsed: Wrapper = toml_like_parse(&format!(
-                "[hooks]\n[[hooks.{}]]\ncommand = \"node\"\n",
-                event.as_str()
-            ));
-            assert_eq!(parsed.hooks.count_for(event), 1);
-            assert_eq!(parsed.hooks.commands_for(event)[0].command, "node");
-
-            let serialized = serde_json::to_value(&parsed.hooks).unwrap();
-            let hooks_map = serialized
-                .as_object()
-                .expect("HooksConfig serializes as a map");
-            assert!(
-                hooks_map.contains_key(event.as_str()),
-                "HooksConfig serialized keys {:?} missing {}",
-                hooks_map.keys().collect::<Vec<_>>(),
-                event.as_str()
-            );
+            let name = event.as_str();
+            assert_eq!(serde_json::to_value(event).unwrap(), name);
+            let hooks = read(&format!("[[hooks.{name}]]\ncommand = 'node'\n"));
+            assert_eq!(hooks.commands_for(event), [HookCommand::new("node")]);
+            for other in HookEvent::ALL {
+                assert_eq!(hooks.commands_for(other).len(), usize::from(other == event));
+            }
         }
-    }
-
-    #[test]
-    fn commands_and_counts_are_scoped_to_event() {
-        #[derive(Deserialize)]
-        struct Wrapper {
-            hooks: HooksConfig,
-        }
-
-        let first = HookCommand {
-            args: vec!["first.mjs".into()],
-            ..HookCommand::new("node")
-        };
-        let disabled = HookCommand {
-            timeout_secs: 5,
-            enabled: false,
-            ..HookCommand::new("python3")
-        };
-        let config = HooksConfig {
-            stop: vec![first.clone(), disabled.clone()],
-            ..HooksConfig::default()
-        };
-        assert_eq!(config.count_for(HookEvent::Stop), 2);
-        assert_eq!(config.commands_for(HookEvent::Stop), &[first, disabled]);
-
-        let default_config = HooksConfig::default();
-        assert_eq!(default_config.count_for(HookEvent::Stop), 0);
-        assert!(default_config.commands_for(HookEvent::Stop).is_empty());
-
-        let empty_toml: Wrapper = toml_like_parse("[hooks]\n");
-        assert_eq!(empty_toml.hooks.count_for(HookEvent::Stop), 0);
-        assert!(empty_toml.hooks.commands_for(HookEvent::Stop).is_empty());
+        assert_eq!(read("[hooks]\n"), HooksConfig::default());
     }
 
     #[test]
@@ -447,367 +508,105 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_that_could_never_match_is_refused() {
+    fn a_match_that_could_never_fit_is_refused() {
         let matching = |name: &str| HookCommand {
             matches: vec![name.into()],
             ..HookCommand::new("node")
         };
         for (event, good, bad) in [
+            (HookEvent::SessionStart, "startup|resume", "startup|fork"),
+            (HookEvent::PreCompact, "*", "auto"),
+            (HookEvent::PreToolUse, "Bash", "(Bash"),
+            (
+                HookEvent::PostToolUse,
+                "mcp__.*__write.*",
+                "Edit(?!Notebook)",
+            ),
             (HookEvent::TurnEnd, "max_turns", "silent"),
-            (HookEvent::Notification, "silent", "max_turns"),
+            (HookEvent::Notification, "^silent$", "^max"),
+            (HookEvent::SessionEnd, "other", "logout"),
         ] {
             matching(good).validate(event).unwrap();
             let error = matching(bad).validate(event).unwrap_err().to_string();
-            assert!(error.contains(&format!("`{good}`")), "{error}");
+            assert!(error.contains("`match`"), "{error}");
         }
-        for hook in [
-            matching("completed"),
-            HookCommand {
-                kinds: vec![SessionKind::Chat],
-                ..HookCommand::new("node")
-            },
-            HookCommand {
-                min_secs: 1,
-                ..HookCommand::new("node")
-            },
-            HookCommand {
-                env: vec!["TOKEN".into()],
-                ..HookCommand::new("node")
-            },
-        ] {
-            assert!(hook.validate(HookEvent::Stop).is_err(), "{hook:?}");
+        for event in [HookEvent::Stop, HookEvent::UserPromptSubmit] {
+            assert!(matching("Bash").validate(event).is_err());
         }
+    }
+
+    #[test]
+    fn a_setting_that_means_nothing_for_the_event_is_refused() {
+        type Set = fn(&mut HookCommand);
+        let cases: [(Set, &[HookEvent]); 4] = [
+            (
+                |hook| hook.min_secs = 1,
+                &[
+                    HookEvent::PostToolUse,
+                    HookEvent::PostToolUseFailure,
+                    HookEvent::Stop,
+                    HookEvent::TurnEnd,
+                    HookEvent::Notification,
+                ],
+            ),
+            (
+                |hook| hook.on_failure = OnFailure::Block,
+                &[
+                    HookEvent::UserPromptSubmit,
+                    HookEvent::PreToolUse,
+                    HookEvent::PreCompact,
+                ],
+            ),
+            (
+                |hook| hook.native = Some(Native::Allow),
+                &[HookEvent::PreToolUse],
+            ),
+            (|hook| hook.timeout_secs = 1800, &[HookEvent::Stop]),
+        ];
+        for (index, (set, events)) in cases.into_iter().enumerate() {
+            let mut hook = HookCommand::new("node");
+            set(&mut hook);
+            for event in HookEvent::ALL {
+                let valid = hook.validate(event).is_ok();
+                assert_eq!(valid, events.contains(&event), "case {index}, {event:?}");
+            }
+        }
+        let secret = HookCommand {
+            env: vec!["TOKEN".into()],
+            ..HookCommand::new("node")
+        };
+        assert!(secret.validate(HookEvent::Stop).is_err());
+        let relative = HookCommand {
+            projects: vec!["app".into()],
+            ..HookCommand::new("node")
+        };
+        assert!(relative.validate(HookEvent::PreToolUse).is_err());
     }
 
     #[test]
     fn every_setting_of_an_entry_is_known() {
         let entry = serde_json::to_value(HookCommand {
             name: Some("a".into()),
+            command: "a".into(),
             args: vec!["a".into()],
             matches: vec!["completed".into()],
+            projects: vec!["/a".into()],
             kinds: vec![SessionKind::Chat],
             min_secs: 1,
             env: vec!["A".into()],
             timeout_secs: 5,
+            on_failure: OnFailure::Block,
+            native: Some(Native::Allow),
             enabled: false,
-            ..HookCommand::new("a")
         })
         .unwrap();
         let mut written: Vec<_> = entry.as_object().unwrap().keys().collect();
-        let mut known: Vec<_> = HookCommand::SETTINGS
-            .into_iter()
-            .filter(|name| *name != "on_failure")
-            .collect();
+        let mut known = HookCommand::SETTINGS;
         written.sort();
         known.sort();
         assert_eq!(written, known);
 
         let plain = serde_json::to_value(HookCommand::new("a")).unwrap();
         assert_eq!(plain, serde_json::json!({"command": "a"}));
-    }
-
-    #[test]
-    fn parses_stop_hook_config() {
-        #[derive(Deserialize)]
-        struct Wrapper {
-            hooks: HooksConfig,
-        }
-
-        let parsed: Wrapper = toml_like_parse(
-            r#"
-            [hooks]
-            [[hooks.Stop]]
-            command = "node"
-            args = ["adapter.mjs"]
-
-            [[hooks.Stop]]
-            command = "echo"
-            "#,
-        );
-
-        assert_eq!(parsed.hooks.stop.len(), 2);
-        assert_eq!(parsed.hooks.stop[0].command, "node");
-        assert_eq!(parsed.hooks.stop[0].args, vec!["adapter.mjs"]);
-        assert_eq!(parsed.hooks.stop[0].timeout_secs, DEFAULT_HOOK_TIMEOUT_SECS);
-        assert!(parsed.hooks.stop[0].enabled);
-
-        assert_eq!(parsed.hooks.stop[1].command, "echo");
-        assert!(parsed.hooks.stop[1].args.is_empty());
-        assert_eq!(parsed.hooks.stop[1].timeout_secs, DEFAULT_HOOK_TIMEOUT_SECS);
-        assert!(parsed.hooks.stop[1].enabled);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn hook_chain_characterizes_process_context_and_control_flow() {
-        use std::sync::OnceLock;
-
-        static ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        const ENV_KEY: &str = "OCEAN_HOOKS_PHASE0_INHERITED_ENV";
-
-        struct EnvGuard(Option<std::ffi::OsString>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                if let Some(previous) = &self.0 {
-                    std::env::set_var(ENV_KEY, previous);
-                } else {
-                    std::env::remove_var(ENV_KEY);
-                }
-            }
-        }
-
-        let _lock = ENV_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        let previous = std::env::var_os(ENV_KEY);
-        std::env::set_var(ENV_KEY, "inherited-hook-value");
-        let _env = EnvGuard(previous);
-
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = dir.path().join("hook-fixture.sh");
-        let order = dir.path().join("order.txt");
-        let payload = dir.path().join("payload.json");
-        let observed_cwd = dir.path().join("cwd.txt");
-        let observed_env = dir.path().join("env.txt");
-        let disabled = dir.path().join("disabled.txt");
-        let after_block = dir.path().join("after-block.txt");
-        std::fs::write(
-            &fixture,
-            r#"#!/bin/sh
-mode=$1
-order=$2
-case "$mode" in
-  capture)
-    printf '%s\n' capture >> "$order"
-    pwd > "$3"
-    cat > "$4"
-    printf '%s' "$OCEAN_HOOKS_PHASE0_INHERITED_ENV" > "$5"
-    ;;
-  fail)
-    cat >/dev/null
-    printf '%s\n' fail >> "$order"
-    printf '%s\n' 'fixture failure' >&2
-    exit 7
-    ;;
-  block)
-    cat >/dev/null
-    printf '%s\n' block >> "$order"
-    printf '%s' '{"decision":"block","reason":"phase zero block"}'
-    ;;
-  disabled|after-block)
-    cat >/dev/null
-    printf '%s' reached > "$3"
-    ;;
-esac
-"#,
-        )
-        .unwrap();
-        make_executable(&fixture);
-
-        let command = |mode: &str, extra: Vec<String>, enabled: bool| HookCommand {
-            command: fixture.to_string_lossy().into_owned(),
-            args: std::iter::once(mode.to_string())
-                .chain(std::iter::once(order.to_string_lossy().into_owned()))
-                .chain(extra)
-                .collect(),
-            timeout_secs: 5,
-            enabled,
-            ..HookCommand::new("")
-        };
-        let config = HooksConfig {
-            stop: vec![
-                command(
-                    "capture",
-                    vec![
-                        observed_cwd.to_string_lossy().into_owned(),
-                        payload.to_string_lossy().into_owned(),
-                        observed_env.to_string_lossy().into_owned(),
-                    ],
-                    true,
-                ),
-                command(
-                    "disabled",
-                    vec![disabled.to_string_lossy().into_owned()],
-                    false,
-                ),
-                command("fail", vec![], true),
-                command("block", vec![], true),
-                command(
-                    "after-block",
-                    vec![after_block.to_string_lossy().into_owned()],
-                    true,
-                ),
-            ],
-            ..HooksConfig::default()
-        };
-        let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_phase0");
-        context
-            .metadata
-            .insert("source".to_string(), serde_json::json!("fixture"));
-
-        let result = run_hooks(&config, HookEvent::Stop, &context, true).await;
-
-        assert_eq!(
-            result.outcome,
-            HookOutcome::Block {
-                reason: "phase zero block".to_string()
-            }
-        );
-        assert_eq!(result.warnings.len(), 1);
-        assert!(result.warnings[0].contains("exited with status"));
-        assert!(result.warnings[0].contains("fixture failure"));
-        assert_eq!(
-            std::fs::read_to_string(&order).unwrap(),
-            "capture\nfail\nblock\n"
-        );
-        assert!(!disabled.exists(), "disabled hook must not run");
-        assert!(
-            !after_block.exists(),
-            "block must short-circuit later hooks"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&observed_cwd).unwrap().trim(),
-            std::fs::canonicalize(dir.path()).unwrap().to_string_lossy()
-        );
-        assert_eq!(
-            std::fs::read_to_string(&observed_env).unwrap(),
-            "inherited-hook-value"
-        );
-        let observed_payload: HookPayload =
-            serde_json::from_slice(&std::fs::read(&payload).unwrap()).unwrap();
-        assert_eq!(
-            observed_payload,
-            HookPayload {
-                version: 1,
-                hook_event_name: "Stop".to_string(),
-                cwd: dir.path().to_string_lossy().into_owned(),
-                session_id: "ses_phase0".to_string(),
-                stop_hook_active: true,
-                metadata: BTreeMap::from([("source".to_string(), serde_json::json!("fixture"))]),
-            }
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn hook_timeout_kills_and_reaps_sleeping_child() {
-        assert_timed_out_hook_is_gone(false).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn hook_timeout_covers_blocked_stdin_write() {
-        assert_timed_out_hook_is_gone(true).await;
-    }
-
-    #[cfg(unix)]
-    async fn assert_timed_out_hook_is_gone(block_stdin: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = dir.path().join("sleeping-hook.sh");
-        let pid_file = dir.path().join("pid");
-        // Record the direct child's PID, then replace the shell with sleep so
-        // cleanup does not depend on descendant/process-group semantics.
-        let script = if block_stdin {
-            "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 30\n"
-        } else {
-            "#!/bin/sh\necho $$ > \"$1\"\ncat >/dev/null\nexec sleep 30\n"
-        };
-        std::fs::write(&fixture, script).unwrap();
-        make_executable(&fixture);
-        let config = HooksConfig {
-            stop: vec![HookCommand {
-                args: vec![pid_file.to_string_lossy().into_owned()],
-                timeout_secs: 1,
-                ..HookCommand::new(fixture.to_string_lossy())
-            }],
-            ..HooksConfig::default()
-        };
-        let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_timeout");
-        if block_stdin {
-            context.metadata.insert(
-                "large".to_string(),
-                serde_json::json!("x".repeat(2 * 1024 * 1024)),
-            );
-        }
-
-        let result = time::timeout(
-            Duration::from_secs(4),
-            run_hooks(&config, HookEvent::Stop, &context, false),
-        )
-        .await
-        .expect("hook deadline must bound stdin writes and output collection");
-
-        assert_eq!(result.outcome, HookOutcome::Continue);
-        assert_eq!(result.warnings.len(), 1);
-        assert!(result.warnings[0].contains("timed out after 1s"));
-        let pid = std::fs::read_to_string(pid_file).unwrap();
-        let probe = Command::new("kill")
-            .args(["-0", pid.trim()])
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            !probe.status.success(),
-            "timed-out hook PID {} must be killed and reaped before returning",
-            pid.trim()
-        );
-    }
-
-    /// Such as a test suite that decides whether the turn may end.
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_hook_gets_all_the_time_it_asks_for() {
-        let hook = HookCommand {
-            args: vec!["60".into()],
-            timeout_secs: 1800,
-            ..HookCommand::new("sleep")
-        };
-        hook.validate(HookEvent::Stop).unwrap();
-        let config = HooksConfig {
-            stop: vec![hook],
-            ..HooksConfig::default()
-        };
-        let context = HookContext::new("/", "ses_long");
-        let result = run_hooks(&config, HookEvent::Stop, &context, false).await;
-        assert_eq!(result.warnings.len(), 1);
-        assert!(result.warnings[0].contains("timed out after 1800s"));
-    }
-
-    #[tokio::test]
-    async fn hook_failures_are_warnings_not_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = HooksConfig {
-            stop: vec![HookCommand::new(
-                dir.path().join("missing").to_string_lossy(),
-            )],
-            ..HooksConfig::default()
-        };
-
-        let result = run_hooks(
-            &config,
-            HookEvent::Stop,
-            &HookContext::new(dir.path().to_string_lossy(), "ses_test"),
-            false,
-        )
-        .await;
-
-        assert_eq!(result.outcome, HookOutcome::Continue);
-        assert_eq!(result.warnings.len(), 1);
-    }
-
-    #[cfg(unix)]
-    fn make_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).unwrap();
-    }
-
-    #[cfg(not(unix))]
-    fn make_executable(_path: &Path) {}
-
-    fn toml_like_parse<T: serde::de::DeserializeOwned>(text: &str) -> T {
-        toml::from_str(text).unwrap()
     }
 }

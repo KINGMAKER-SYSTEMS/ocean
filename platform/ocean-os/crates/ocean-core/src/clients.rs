@@ -5,7 +5,8 @@
 //! name is a field of its [`Client`]: add a field, never a second list.
 //!
 //! A name is only what the sender calls itself. It decides how a chat is shown
-//! and which tools suit it, never what the sender may do.
+//! and which tools suit it, never what the sender may do. Before a person's client
+//! goes ahead of a program, the daemon wants proof (`people.rs` there).
 
 use self::HarnessProfile::{Acp, Cli, Tui, Voice, Web};
 use crate::SessionKind::{self, Chat, Foreman, Headless};
@@ -54,6 +55,9 @@ pub struct Client {
     /// Its commands may go on in the background when their call or turn is over.
     /// Only where a person comes back to the chat and reads how they ended.
     pub jobs: bool,
+    /// Its turns are offered the actions of the owner's machines. Only screens of
+    /// Ocean itself, where the person sees all of a question before they answer.
+    pub machines: bool,
     /// Its turns only carry on the chat they arrive in. See [`turn_client`].
     pub wakes: bool,
     /// What the agent is told about it: who reads the chat, on what screen, and
@@ -70,6 +74,7 @@ const PERSON: Client = Client {
     harness: Cli,
     answers: true,
     jobs: false,
+    machines: false,
     wakes: false,
     text: "This client is new to Ocean. Use plain text.",
 };
@@ -95,12 +100,12 @@ const UNNAMED: Client = Client {
 /// Every client Ocean knows. A row holds what sets it apart from its group.
 #[rustfmt::skip]
 pub const CLIENTS: &[Client] = &[
-    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, text: include_str!("clients/tui.md"), ..PERSON },
+    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, machines: true, text: include_str!("clients/tui.md"), ..PERSON },
     Client { name: "acp-zed", flag: "ACP", harness: Acp, jobs: true, text: include_str!("clients/acp-zed.md"), ..PERSON },
     Client { name: "agentsworld-chat", harness: Tui, jobs: true, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
-    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, text: include_str!("clients/surface-web.md"), ..PERSON },
-    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
-    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
+    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-web.md"), ..PERSON },
+    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
+    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, machines: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
     Client { name: "surface-mobile", flag: "MOBL", text: include_str!("clients/surface-mobile.md"), ..PERSON },
     Client { name: "surface-canvas", flag: "CNVS", text: include_str!("clients/surface-canvas.md"), ..PERSON },
     Client { name: "surface-slack", flag: "SLACK", text: include_str!("clients/surface-slack.md"), ..PERSON },

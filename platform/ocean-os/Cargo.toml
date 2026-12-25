@@ -17,6 +17,7 @@ members = [
   "crates/ocean-spawn",
   "crates/ocean-providers",
   "crates/ocean-longhouse",
+  "crates/ocean-skills",
   "crates/ocean-heartbeat",
   "crates/ocean-daemon",
   "crates/ocean-dap",
@@ -57,6 +58,7 @@ default-members = [
   "crates/ocean-agent-sdk",
   "crates/ocean-providers",
   "crates/ocean-longhouse",
+  "crates/ocean-skills",
   "crates/ocean-heartbeat",
   "crates/ocean-daemon",
   "crates/ocean-dap",
@@ -129,6 +131,7 @@ ocean-call = { path = "crates/ocean-call" }
 chromiumoxide = { version = "0.9" }
 base64 = "0.22"
 ocean-longhouse = { path = "crates/ocean-longhouse" }
+ocean-skills = { path = "crates/ocean-skills" }
 ocean-store = { path = "crates/ocean-store" }
 # Bundled SQLite (no system libsqlite3 dependency). Sync, no async-runtime
 # coupling — matches the daemon's std::sync::Mutex room registry style.

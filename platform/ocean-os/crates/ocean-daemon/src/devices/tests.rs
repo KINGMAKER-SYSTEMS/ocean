@@ -527,7 +527,7 @@ fn a_yes_that_cannot_be_saved_can_be_given_again() {
 fn what_this_ocean_does_not_know_is_saved_again_as_it_was() {
     let (folder, devices) = fixture();
     let (device, _) = join(&devices, "iPhone", true);
-    let machine = json!({"id": "m1", "kind": "machine", "host": "machine.example", "port": 22});
+    let machine = json!({"id": "m1", "kind": "speaker", "host": "speaker.example", "port": 22});
     let mut list = saved(&folder);
     list["note"] = json!("kept");
     list["devices"][0]["colour"] = json!({"name": "blue"});
@@ -765,7 +765,9 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
             "ok": true,
             "access": access,
             "devices": [],
-            "waiting": {"id": knock.id, "sign_in": ANA, "label": "iPhone"},
+            "machines": [],
+            "joining": null,
+            "waiting": {"id": knock.id, "sign_in": ANA, "label": "iPhone", "machine": null},
             "code_ends_at": made["ends_at"],
         })
     );
@@ -798,6 +800,8 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
             "ok": true,
             "access": access,
             "devices": [device],
+            "machines": [],
+            "joining": null,
             "waiting": null,
             "code_ends_at": null,
         })

@@ -186,7 +186,7 @@ async fn a_command_without_a_limit_of_its_own_goes_on_after_two_minutes() {
         let args = json!({"command": "sleep 60", "timeout_ms": limit});
         let result = bash.execute("call", args).await.unwrap();
         let expected = format!(
-            "\n[still running after 2 minutes; it goes on in the background as job {number}; "
+            "[still running after 2 minutes; it goes on in the background as job {number}; "
         );
         assert!(text(&result).starts_with(&expected), "{}", text(&result));
         assert!(result.goes_on.unwrap().cut_off);
@@ -201,7 +201,7 @@ async fn a_job_runs_from_the_start_when_it_is_asked_to_and_keeps_its_limit() {
     let bash = BashTool::new().with_jobs(host.clone());
     let args = json!({"command": "sleep 0.5; echo done", "background": true});
     let result = bash.execute("call", args).await.unwrap();
-    assert!(text(&result).starts_with("\n[job 1 runs in the background; "));
+    assert!(text(&result).starts_with("[job 1 runs in the background; "));
     assert!(!result.goes_on.unwrap().cut_off);
     in_time("the end", host.ended(1).cancelled()).await;
     let end = host.folder(1).exit().unwrap();

@@ -198,7 +198,11 @@ impl Jobs {
     /// Take over the jobs that earlier daemons left. Call this before serving, once
     /// the session files are reconciled.
     pub(crate) fn adopt(self: &Arc<Self>, runtime: &AgentRuntime) -> StoreResult<()> {
-        let left = lock(&self.store).running_jobs()?;
+        let left = {
+            let store = lock(&self.store);
+            store.reopen_jobs()?;
+            store.running_jobs()?
+        };
         let Some(place) = &self.place else {
             return Ok(());
         };
@@ -220,11 +224,8 @@ impl Jobs {
                 // Nobody could ever read what it prints.
                 Ok(None) => (Whose::Nobody, true),
                 _ if job.background => {
-                    // An older Ocean takes the row for a turn that was cut off, and ends
-                    // it with any stop that it finds above. That stop is not for the job.
                     let message = lock(&self.store).get(job.id)?;
-                    let stop = message
-                        .is_some_and(|row| row.cancel_ms.is_some() && row.finished_ms.is_none());
+                    let stop = message.is_some_and(|message| message.cancel_ms.is_some());
                     (Whose::Chat, stop)
                 }
                 Ok(Some(true)) if running.folder.exit().is_some() => (Whose::Nobody, false),
@@ -457,13 +458,14 @@ impl Jobs {
     }
 }
 
-/// End what connected devices have in the background once they are gone. Removing one
-/// ends its turn, and this ends what that left; the first look is for what happened
-/// while no daemon ran.
+/// End what connected devices have in the background once they are gone, and delete the
+/// keys of machines that never got connected. Removing a device ends its turn, and this
+/// ends what that left; the first look is for what happened while no daemon ran.
 pub(crate) async fn end_with_devices(state: AppState) {
     loop {
         let jobs = &state.session_messages.jobs;
         jobs.stop_without(|device| state.devices.is_connected(device));
+        state.devices.delete_left_keys();
         tokio::select! {
             () = state.shutdown.cancelled() => return,
             () = state.devices.removed_or_later() => {}
@@ -547,12 +549,12 @@ impl runtime_jobs::Job for SavedJob {
         let (jobs, running) = (Arc::clone(&self.jobs), Arc::clone(&self.running));
         self.starting = true;
         // It hangs in a folder on a disk that does not answer.
-        let started = spawn_blocking(move || {
+        let start = ocean_spawn::on_another_thread(move || {
             let error = jobs.start(&running, &command, limit).err()?;
             tracing::warn!(%error, "no runner for a job; its command runs without one");
             Some(command)
         });
-        let started = started.await;
+        let started = spawn_blocking(start).await;
         self.starting = false;
         started.map_err(|error| error.to_string())
     }

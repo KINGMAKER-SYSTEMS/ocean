@@ -42,11 +42,15 @@ ocean-hooks.workspace = true
 # (OCEAN-118). ocean-longhouse depends UP on ocean-runtime, not on ocean-agent,
 # so there is no cycle.
 ocean-longhouse.workspace = true
+ocean-skills.workspace = true
 ocean-protocol.workspace = true
+ocean-spawn = { path = "../ocean-spawn" }
 # Consuming the provider's `AssistantMessageEventStream` in the one-shot
 # `complete_once` advisor path needs `StreamExt::next` (same 0.3 line the
 # protocol crate already pulls in).
 futures = "0.3"
+# Reads a project's .gitignore files for one path (`src/folder_rules.rs`).
+ignore.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -63,9 +67,6 @@ rusqlite.workspace = true
 [target.'cfg(unix)'.dependencies]
 # Safe descriptor-relative contributed-folder reads; already in the lockfile.
 rustix = { version = "1.1.4", features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

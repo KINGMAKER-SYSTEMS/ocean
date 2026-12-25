@@ -1,13 +1,14 @@
-//! Public, read-only GitHub REST projections for registered Ocean projects.
+//! Read-only GitHub REST projections for Ocean projects.
 //!
 //! This module deliberately owns no credentials and exposes no aggregate or
-//! mutation route. Repository identity is derived only from the registered
-//! workspace's `origin`, then all upstream JSON is deserialized into minimal
+//! mutation route. Without `[github] use_gh = true` it sees public repositories
+//! only. Repository identity is derived only from the project
+//! folder's `origin`, then all upstream JSON is deserialized into minimal
 //! typed inputs and projected into bounded outward structs.
 
 use std::{
     future::Future,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,6 +31,8 @@ use tokio::{
 };
 
 use crate::AppState;
+
+mod gh;
 
 const GITHUB_ORIGIN: &str = "https://api.github.com";
 const USER_AGENT: &str = "ocean-daemon/0.1";
@@ -54,6 +57,8 @@ const X_OUTWARD_RATE_RESET: HeaderName = HeaderName::from_static("x-github-ratel
 #[derive(Clone)]
 pub(super) struct GitHubService {
     client: Client,
+    /// Asked instead of `origin` when the owner has switched that on.
+    gh: Option<Arc<FsPath>>,
     origin: Arc<str>,
     responses: Cache<CacheKey, CachedResponse>,
     remotes: Cache<PathBuf, RepoIdentity>,
@@ -62,9 +67,10 @@ pub(super) struct GitHubService {
 }
 
 impl GitHubService {
-    pub(super) fn new() -> anyhow::Result<Self> {
+    pub(super) fn new(settings: &ocean_agent::GithubSection) -> anyhow::Result<Self> {
         Ok(Self {
             client: github_client()?,
+            gh: settings.use_gh.then(|| FsPath::new("gh").into()),
             origin: Arc::from(GITHUB_ORIGIN),
             responses: response_cache(CACHE_TTL),
             remotes: remote_cache(CACHE_TTL),
@@ -82,6 +88,7 @@ impl GitHubService {
     fn with_test_config(origin: &str, request_timeout: Duration, cache_ttl: Duration) -> Self {
         Self {
             client: github_client().expect("loopback GitHub fixture client"),
+            gh: None,
             origin: Arc::from(origin.trim_end_matches('/')),
             responses: response_cache(cache_ttl),
             remotes: remote_cache(cache_ttl),
@@ -102,9 +109,11 @@ impl GitHubService {
                 "Invalid project id",
             )
         })?;
-        let project = state
-            .runtime
-            .find_project(project_id)
+        let runtime = state.runtime.clone();
+        // It can walk the session store, so it stays off the async workers.
+        let project = tokio::task::spawn_blocking(move || runtime.find_project(project_id))
+            .await
+            .map_err(|_| ApiError::internal())?
             .map_err(|_| ApiError::internal())?
             .ok_or_else(ApiError::not_found)?;
         let root = PathBuf::from(project.workspace_root);
@@ -137,11 +146,11 @@ impl GitHubService {
         Ok((value, CacheDisposition::Miss))
     }
 
-    async fn request<T: DeserializeOwned>(
+    async fn get(
         &self,
         path: &str,
         query: &[(&str, String)],
-    ) -> Result<Upstream<T>, ApiError> {
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), ApiError> {
         let request = self
             .client
             .get(format!("{}{path}", self.origin))
@@ -149,21 +158,33 @@ impl GitHubService {
             .header(header::ACCEPT, ACCEPT)
             .header("X-GitHub-Api-Version", API_VERSION)
             .query(query);
-        let (status, headers, bytes) = timeout(self.request_timeout, async {
-            let response = request.send().await.map_err(|error| {
-                if error.is_timeout() {
-                    ApiError::github_timeout()
-                } else {
-                    ApiError::github_error()
-                }
-            })?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let bytes = read_bounded_response(response).await?;
-            Ok::<_, ApiError>((status, headers, bytes))
-        })
-        .await
-        .map_err(|_| ApiError::github_timeout())??;
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                ApiError::github_timeout()
+            } else {
+                ApiError::github_error()
+            }
+        })?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = read_bounded_response(response).await?;
+        Ok((status, headers, bytes))
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Upstream<T>, ApiError> {
+        let answer = async {
+            match &self.gh {
+                Some(program) => gh::get(program, path, query).await,
+                None => self.get(path, query).await,
+            }
+        };
+        let (status, headers, bytes) = timeout(self.request_timeout, answer)
+            .await
+            .map_err(|_| ApiError::github_timeout())??;
         let rate = RateLimitMeta::from_headers(&headers);
         if status == StatusCode::NOT_FOUND {
             return Err(ApiError::upstream(
@@ -1451,6 +1472,7 @@ struct CommitsEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::process_env_guard_async;
     use axum::{body::Body, http::Request, routing::any, Router};
     use http_body_util::BodyExt;
     use ocean_core::{Project, ProjectConfig};
@@ -1845,6 +1867,8 @@ mod tests {
         }
     }
 
+    /// Hold `process_env_guard_async` while Git runs: other tests put a stand-in for
+    /// it into the PATH of this process.
     fn init_git_project(state: &AppState, root: &std::path::Path) -> uuid::Uuid {
         std::fs::create_dir_all(root).unwrap();
         assert!(std::process::Command::new("git")
@@ -1875,6 +1899,7 @@ mod tests {
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -1884,6 +1909,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_remote_resolution_maps_failures_and_caches_identity() {
+        let _git = process_env_guard_async().await;
         let temp = tempfile::tempdir().unwrap();
         let state = crate::tests::fake_convene_state(&temp);
         let root = temp.path().join("workspace");
@@ -1940,6 +1966,7 @@ mod tests {
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -2007,6 +2034,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_success_shapes_headers_queries_and_cache_are_frozen() {
+        let _git = process_env_guard_async().await;
         let handler = Arc::new(|uri: &str| {
             let body = if uri.contains("check-runs") {
                 json!({"check_runs":[{"id":12345,"name":"cargo build (wasm)","status":"completed","conclusion":"success","details_url":"https://github.com/x/actions/runs/1","started_at":"2026-07-17T07:56:00Z","completed_at":"2026-07-17T07:58:30Z"}]})
@@ -2108,6 +2136,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_owns_all_extractor_and_admission_errors() {
+        let _git = process_env_guard_async().await;
         let upstream = fixture(Arc::new(|_| (StatusCode::OK, b"[]".to_vec(), None))).await;
         let temp = tempfile::tempdir().unwrap();
         let state = crate::tests::fake_convene_state(&temp);
@@ -2185,6 +2214,7 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_byte_bound_accepts_exactly_two_mib_and_rejects_plus_one_uncached() {
+        let _git = process_env_guard_async().await;
         let mut exact_body = Vec::with_capacity(MAX_UPSTREAM_BYTES);
         exact_body.push(b'[');
         exact_body.resize(MAX_UPSTREAM_BYTES - 1, b' ');
@@ -2224,6 +2254,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_error_statuses_take_precedence_over_status_mapping() {
+        let _git = process_env_guard_async().await;
         let huge = Arc::new(vec![b's'; MAX_UPSTREAM_BYTES + 1]);
         let upstream = fixture({
             let huge = huge.clone();
@@ -2259,6 +2290,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_decode_timeout_and_error_refetch_are_sanitized() {
+        let _git = process_env_guard_async().await;
         for (upstream_status, expected_status, expected_code) in [
             (
                 StatusCode::NOT_FOUND,
@@ -2325,6 +2357,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_upstream_full_shas_fail_closed_without_echo() {
+        let _git = process_env_guard_async().await;
         let upstream = fixture(Arc::new(|uri| {
             let body = if uri.contains("/commits?") {
                 json!([{"sha":"malformed-secret-sha","commit":{"message":"m","author":{"name":"a","date":"d"}},"author":null}])
@@ -2354,6 +2387,7 @@ mod tests {
 
     #[tokio::test]
     async fn short_test_ttl_expires_and_refetches() {
+        let _git = process_env_guard_async().await;
         let upstream = fixture(Arc::new(|_| {
             (
                 StatusCode::OK,
@@ -2383,6 +2417,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_identical_misses_singleflight() {
+        let _git = process_env_guard_async().await;
         let upstream = fixture(Arc::new(|_| {
             (
                 StatusCode::OK,
