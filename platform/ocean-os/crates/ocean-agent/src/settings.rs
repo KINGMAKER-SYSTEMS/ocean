@@ -27,10 +27,10 @@ use toml_edit::{
 
 use crate::{
     config::{
-        AlertsSection, BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection,
-        GithubSection, McpSection, OffshoreSection, ProjectCompatibility, ProjectMcpApproval,
-        StorageSection, TitlesSection, VoiceSection, VoiceSttConfig, VoiceTtsConfig,
-        WebSearchConfig,
+        AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
+        DeleteGuardSection, GithubSection, McpSection, OffshoreSection, ProjectCompatibility,
+        ProjectMcpApproval, StorageSection, TitlesSection, VoiceSection, VoiceSttConfig,
+        VoiceTtsConfig, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -38,9 +38,10 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 17] = [
+const SECTIONS: [&str; 18] = [
     "alerts",
     "browser",
+    "code",
     "copies",
     "delete_guard",
     "github",
@@ -359,6 +360,9 @@ impl<'d> Reader<'d> {
                 None
             },
             alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
+            code: self
+                .table("code", |_: &CodeSection| Ok(()))
+                .unwrap_or_default(),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -635,6 +639,7 @@ fn plain(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StartingPack;
 
     const GOOD: &str = r#"
 [[hooks.Stop]]
@@ -827,6 +832,7 @@ match = ["silent"]
             ("[titles]\nautomatic = 'no'", "titles"),
             ("[storage]\nlimit_gb = 0", "storage"),
             ("[alerts]\nbel = false", "alerts"),
+            ("[code]\nstarting_pack = 'sometimes'", "code"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -847,6 +853,13 @@ match = ["silent"]
         let off = parsed("[titles]\nautomatic = false\n");
         assert!(!off.config.titles.unwrap().automatic);
         assert!(!off.config.github.use_gh);
+        let pack = |text| parsed(text).config.code.starting_pack;
+        assert_eq!(pack(""), StartingPack::Off);
+        assert_eq!(pack("[code]\nstarting_pack = 'yes'\n"), StartingPack::Off);
+        assert_eq!(
+            pack("[code]\nstarting_pack = 'trial'\n"),
+            StartingPack::Trial
+        );
         assert!(parsed("[github]\nuse_gh = true\n").config.github.use_gh);
         // A limit that Ocean cannot read may have been meant to be higher.
         let limit = |text| Some(parsed(text).config.storage?.limit_bytes());

@@ -62,6 +62,11 @@ fn copies(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "copies", config)
 }
 
+/// What was learned of the code of repositories. All Oceans with this state folder share it.
+pub fn code_indexes(state: &Path) -> PathBuf {
+    state.join("code")
+}
+
 /// Where the commands of one Ocean leave their output.
 pub fn jobs(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "jobs", config)

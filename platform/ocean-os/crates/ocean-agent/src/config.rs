@@ -75,6 +75,25 @@ pub struct DaemonConfig {
     /// `None` → the terminal is quiet, because the table is broken. The daemon
     /// itself does not use it.
     pub alerts: Option<AlertsSection>,
+    pub code: CodeSection,
+}
+
+/// The `[code]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeSection {
+    pub starting_pack: StartingPack,
+}
+
+/// Which chats begin with the code that their task names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartingPack {
+    #[default]
+    Off,
+    /// Half of the factory jobs, to compare them with the others.
+    Trial,
+    On,
 }
 
 /// The `[github]` table.

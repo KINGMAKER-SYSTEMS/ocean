@@ -47,6 +47,7 @@ pub enum Part {
     Other,
     Copies,
     Undo,
+    Code,
     Jobs,
     Downloads,
     PrivateBrowsers,
@@ -94,6 +95,11 @@ impl Part {
             Self::Other => ("settings and everything else", "you", false),
             Self::Copies => ("copies of Ocean's data", "Ocean, after 14 days", true),
             Self::Undo => ("the undo record", "Ocean, after 14 days", true),
+            Self::Code => (
+                "what Ocean learned of your code",
+                "Ocean, after 30 days without use",
+                true,
+            ),
             Self::Jobs => (
                 "output of commands in the background",
                 "Ocean, after 7 days",
@@ -274,6 +280,7 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
         (Part::OtherOceans, state.join("copies")),
         (Part::OtherOceans, state.join("jobs")),
         (Part::Undo, state.join("undo")),
+        (Part::Code, places::code_indexes(state)),
         (Part::Downloads, state.join("browser-files")),
         (Part::Logs, state.join("logs")),
     ];
@@ -385,6 +392,7 @@ mod tests {
         }
         for name in [
             "undo/project.git/objects/pack",
+            "code/0a1b2c3d.db",
             "browser-files/chat-a/film",
             "browser-files/ocean-chrome-1-2-3/half",
             "logs/daemon.log",
@@ -427,6 +435,7 @@ mod tests {
             (Part::BrowserPool, 2),
             (Part::Build, 2),
             (Part::Chats, 2),
+            (Part::Code, 1),
             (Part::Copies, if cfg!(unix) { 1 } else { 2 }),
             (Part::Downloads, 1),
             (Part::Jobs, 1),

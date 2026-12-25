@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use ocean_runtime::undo::UndoStore;
-use ocean_store::places::Places;
+use ocean_store::places::{self, Places};
 use ocean_store::snapshot;
 use ocean_store::storage::{self, Part, Space, BUILD, LOW_DISK, PROGRAMS, TARGETS};
 use serde::Serialize;
@@ -283,6 +283,12 @@ impl Keeper {
             Ok(older(&config, age)?)
         };
         warn("tool results", blocking(results).await);
+        let code = places::code_indexes(&self.places.state);
+        let unused = move || {
+            ocean_code::remove_unused(&code, age, None);
+            Ok(())
+        };
+        warn("code indexes", blocking(unused).await);
         self.jobs.clean_up_read(age).await;
         let (places, stop) = (Arc::clone(&self.places), self.stop.clone());
         let cutoff = Utc::now() - age;

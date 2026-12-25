@@ -55,6 +55,7 @@ pub use config::{
 };
 mod settings;
 mod shaped_answer;
+mod starting_pack;
 pub use settings::{Settings, SettingsProblem};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -717,6 +718,8 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_code_indexes`].
+    code_indexes: Option<starting_pack::Indexes>,
     /// See [`Self::with_meter`].
     meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
@@ -830,6 +833,7 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            code_indexes: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3618,17 +3622,22 @@ impl AgentRuntime {
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
         // keeps the message, and the goal in it, that was already accepted. What
-        // an undo changed since the last turn comes next, once. Where the turn
-        // works comes last, on every turn: any older message can be hidden.
+        // an undo changed since the last turn comes next, once. The code that the
+        // task names is only in the first message. Where the turn works comes last,
+        // on every turn: any older message can be hidden.
+        let asked = display_title.as_deref().unwrap_or(&req.prompt);
         let notes = if carried.is_some() {
             String::new()
         } else {
+            let model = &snapshot.model;
+            let code = self.starting_pack(&session, &control, model, &req.cwd, asked);
+            let code = code.await;
             session.next_goal_block()
                 + &session.next_undone_block()
                 + &hook_context_of(&control)
+                + &code
                 + &session.workspace_line()
         };
-        let asked = display_title.as_deref().unwrap_or(&req.prompt);
         let is_asked = carried.is_none() && !req.prompt.is_empty();
         let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
@@ -5509,11 +5518,23 @@ impl PromptControl {
 
     /// Whether this turn's agent can open what a hint names.
     fn wants_skill_hints(&self) -> bool {
+        self.skill_hints && self.has_read()
+    }
+
+    fn has_read(&self) -> bool {
         let named = [&self.tool_allowlist, &self.strict_tool_allowlist];
         let mut named = named.into_iter().flatten();
-        self.skill_hints
-            && !self.tools_disabled
-            && named.all(|names| names.iter().any(|name| name == "read"))
+        !self.tools_disabled && named.all(|names| names.iter().any(|name| name == "read"))
+    }
+
+    /// Whether this turn's agent may see the files of the project without a call. What
+    /// a Room may see is for its own tools to say, and a hook decides call by call.
+    fn may_read_the_project(&self) -> bool {
+        let hooks = self.hooks.as_ref();
+        self.has_read()
+            && !hooks.is_some_and(|hooks| hooks.check_reads())
+            && self.authorized_capabilities.is_none()
+            && !matches!(self.memory, PromptMemory::Room(_))
     }
 
     /// Whether this turn is about the operator's work and not a Room's.
@@ -6696,6 +6717,7 @@ mod tests {
     mod session_goal;
     mod session_inspect;
     mod skills;
+    mod starting_pack;
     mod steady_prompt;
     #[cfg(unix)]
     mod step_hooks;
@@ -12237,6 +12259,7 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            code_indexes: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
