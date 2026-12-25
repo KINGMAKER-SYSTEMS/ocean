@@ -244,8 +244,20 @@ def start_turn(seat, turn):
     return ("nobody can tell whether the turn runs: " if sent else "") + str(r.get("error"))
 
 
+def stop_turn(seat, turn_id):
+    """Stop a turn. Returns whether the seat knows it."""
+    for pause in (*PAUSES, None):
+        s, _ = ask_seat(seat, "POST", f"/v1/requests/{turn_id}/cancel", {})
+        if s == 200:
+            return True
+        if pause is not None:
+            time.sleep(pause)
+    return False
+
+
 def run_on_seat(seat, msg, mid, timeout, default_cwd):
-    """One turn on a local seat daemon. Returns a dict of result fields.
+    """One turn on a local seat daemon. Returns a dict of result fields, or None when the time is up
+    and the seat is away: it goes on with the turn when it is back.
 
     The daemon refuses a turn with no working directory, so one is always sent: the message's,
     else the seat's, else the device's scratch directory.
@@ -276,7 +288,8 @@ def run_on_seat(seat, msg, mid, timeout, default_cwd):
         elif s is not None and 400 <= s < 500:
             return {"status": "error", "error": f"the seat does not know the turn any more: {m.get('error')}"}
         time.sleep(next(pauses, PAUSES[-1]))
-    ask_seat(seat, "POST", f"/v1/requests/{turn['message_id']}/cancel", {})
+    if not stop_turn(seat, turn["message_id"]):
+        return None
     return {"status": "error", "session": turn["session_id"],
             "error": f"no answer after {timeout}s, so the turn was stopped"}
 
@@ -315,7 +328,7 @@ class Agent:
         os.makedirs(self.default_cwd, exist_ok=True)
         self.started = iso()
         self.busy = {}          # seat name -> message id being run
-        self.owed = []          # turns of an earlier agent whose seat has not answered yet
+        self.owed = []          # claimed turns that go on once their seat answers
         self.handled = set()    # message ids this process has claimed or skipped
         self.lock = threading.Lock()
         self.last_beat = 0.0
@@ -345,6 +358,10 @@ class Agent:
             fields = run_on_seat(self.seats[seat_name], msg, mid, self.turn_timeout, self.default_cwd)
         except Exception as e:
             fields = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        if fields is None:
+            self.log(f"{mid} out of time, but {seat_name} is away")
+            self.owed.append((day, mid, msg, claim, seat_name))
+            return  # the seat stays occupied
         with self.lock:
             self.busy.pop(seat_name, None)
         try:
@@ -378,19 +395,16 @@ class Agent:
                 self.handled.add(r["id"])
 
     def take_up(self):
-        """Go on with what recover() found, once its seat answers."""
-        waiting = []
-        for owed in self.owed:
-            day, mid, msg, claim, seat_name = owed
-            if probe_seat(seat_name, self.seats[seat_name], self.device)["ok"] and self.occupy(seat_name, mid):
+        """Go on with the owed turns whose seat answers. The others keep their seat occupied."""
+        for owed in list(self.owed):
+            _, mid, _, _, seat_name = owed
+            if self.occupy(seat_name, mid) and probe_seat(seat_name, self.seats[seat_name], self.device)["ok"]:
                 self.log(f"{mid} taken up again on {seat_name}")
-                self.start(day, mid, msg, claim, seat_name)
-            else:
-                waiting.append(owed)
-        self.owed = waiting
+                self.owed.remove(owed)
+                self.start(*owed)
 
     def occupy(self, seat_name, mid):
-        """One turn per seat at a time. Returns whether the seat was free."""
+        """One turn per seat at a time. Returns whether the seat was free or has this turn already."""
         with self.lock:
             return self.busy.setdefault(seat_name, mid) == mid
 
@@ -453,7 +467,7 @@ class Agent:
             except Exception as e:
                 self.log(f"poll error: {type(e).__name__}: {e}")
             if once:
-                while self.busy:
+                while set(self.busy.values()) - {owed[1] for owed in self.owed}:
                     time.sleep(0.5)
                 return
             time.sleep(self.cfg["poll_seconds"])

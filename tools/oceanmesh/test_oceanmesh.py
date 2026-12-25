@@ -92,7 +92,7 @@ class FakeOcean:
     """Runs each message id once, like the daemon. A test says what gets lost."""
 
     def __init__(self, test):
-        self.up = True
+        self.up = True           # otherwise nothing gets an answer
         self.level = 4
         self.lose = set()        # (method, how many-th request of this kind): no answer
         self.refusal = None      # (status, error)
@@ -110,6 +110,9 @@ class FakeOcean:
             def handle_one(self):
                 size = int(self.headers.get('content-length') or 0)
                 body = json.loads(self.rfile.read(size) or 'null')
+                if not fake.up:
+                    self.close_connection = True
+                    return
                 status, answer = fake.answer(self.command, self.path.split('?')[0], body)
                 fake.requests.append((self.command, self.path, body))
                 same = [r for r in fake.requests if r[0] == self.command and '/health' not in r[1]]
@@ -132,7 +135,7 @@ class FakeOcean:
 
     def answer(self, method, path, body):
         if path == '/health':
-            return 200 if self.up else 503, {'ok': self.up, 'session_messages': self.level}
+            return 200, {'ok': True, 'session_messages': self.level}
         if path == '/v1/agent/turns':
             ids = {'turn_id': body['message_id'], 'session_id': body['session_id']}
             if self.refusal:
@@ -216,9 +219,11 @@ class RunOnSeatTests(unittest.TestCase):
 
     def test_a_turn_that_takes_too_long_is_stopped(self):
         self.ocean.end = {"state": "running"}
+        self.ocean.lose = {("POST", 2)}
         self.assertIn("was stopped", self.handle(timeout=0.2)["error"])
         turn, = self.ocean.turns
-        self.assertEqual(self.ocean.requests[-1][:2], ("POST", f"/v1/requests/{turn}/cancel"))
+        self.assertEqual([r[:2] for r in self.ocean.requests[-2:]],
+                         [("POST", f"/v1/requests/{turn}/cancel")] * 2)
 
 
 class FakeBedrock:
@@ -250,9 +255,13 @@ class AgentTests(unittest.TestCase):
             patched.start()
             self.addCleanup(patched.stop)
         self.day = oceanmesh.scan_days()[0]
-        self.mid = f"{self.day}-020304-abcdef"
-        self.bedrock.put(f"inbox/here/{self.day}/{self.mid}.json",
-                         {"id": self.mid, "to": "seat@here", "from": "somebody", "prompt": "hello"})
+        self.mid = self.send("020304-abcdef", "hello")
+
+    def send(self, name, prompt):
+        mid = f"{self.day}-{name}"
+        self.bedrock.put(f"inbox/here/{self.day}/{mid}.json",
+                         {"id": mid, "to": "seat@here", "from": "somebody", "prompt": prompt})
+        return mid
 
     def agent(self, started, cwd):
         """An agent of this device, with its own idea of where a prompt runs."""
@@ -269,8 +278,11 @@ class AgentTests(unittest.TestCase):
             self.assertLess(time.monotonic(), until, "it did not happen")
             time.sleep(0.01)
 
-    def result(self):
-        return self.bedrock.get(f"results/{self.day}/{self.mid}.json")
+    def result(self, mid=None):
+        return self.bedrock.get(f"results/{self.day}/{mid or self.mid}.json")
+
+    def prompts(self):
+        return [turn["prompt"] for turn in self.ocean.turns.values()]
 
     def test_the_next_agent_gets_the_answer_of_a_turn_that_goes_on(self):
         end, self.ocean.end = self.ocean.end, {"state": "running"}
@@ -284,11 +296,13 @@ class AgentTests(unittest.TestCase):
 
         # After a reboot the agent can be there before its seat.
         self.ocean.up = False
+        following = self.send("020305-abcdef", "the next one")
         after = self.agent("second", "b")
         after.recover()
         after.take_up()
         after.poll()
-        self.assertEqual((after.busy, self.result()["status"]), ({}, "claimed"))
+        self.assertEqual((after.busy, self.result()["status"]), ({"seat": self.mid}, "claimed"))
+        self.assertIsNone(self.result(following))
         self.ocean.up = True
         after.take_up()
         self.wait(lambda: not after.busy and self.result()["status"] != "claimed")
@@ -296,8 +310,47 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((result["status"], result["stdout"]), ("done", "the answer\n"))
         self.assertEqual(result["session"], session)
         self.assertEqual([turn["session_id"] for turn in self.ocean.turns.values()], [session])
-        after.take_up()
         self.assertEqual(after.owed, [])
+        after.poll()
+        self.wait(lambda: not after.busy)
+        self.assertEqual(self.prompts(), ["hello", "the next one"])
+
+    def test_a_turn_whose_seat_is_away_when_the_time_is_up_goes_on_later(self):
+        end, self.ocean.end = self.ocean.end, {"state": "running"}
+        agent = self.agent("first", "a")
+        agent.turn_timeout = 0.1
+        self.ocean.lose = {("POST", n) for n in range(2, 5)}
+        agent.poll()
+        self.wait(lambda: agent.owed)
+        self.ocean.up = False
+        following = self.send("020305-abcdef", "the next one")
+        agent.take_up()
+        agent.poll()
+        self.assertEqual(self.result()["status"], "claimed")
+        self.assertIsNone(self.result(following))
+
+        self.ocean.up, self.ocean.end = True, end
+        agent.turn_timeout = 30
+        agent.take_up()
+        self.wait(lambda: not agent.busy and self.result()["status"] != "claimed")
+        self.assertEqual((self.result()["status"], self.result()["stdout"]), ("done", "the answer\n"))
+        agent.poll()
+        self.wait(lambda: not agent.busy)
+        self.assertEqual(self.prompts(), ["hello", "the next one"])
+
+    def test_one_pass_does_not_wait_for_a_seat_that_is_away(self):
+        self.bedrock.put(f"results/{self.day}/{self.mid}.json",
+                         {"id": self.mid, "to": "seat@here", "by": "here", "agent": "older", "status": "claimed",
+                          "session": "s-1"})
+        self.ocean.up = False
+        agent = self.agent("newer", "a")
+        once = threading.Thread(target=agent.run, kwargs={"once": True}, daemon=True)
+        with patch.object(oceanmesh, "tailnet_name", lambda: "here"), \
+                patch.object(oceanmesh, "other_instances", dict):
+            once.start()
+            once.join(20)
+        self.assertFalse(once.is_alive())
+        self.assertEqual(self.result()["status"], "claimed")
 
     def test_a_turn_without_an_id_is_not_sent_again(self):
         # As an agent before 0.2.0 claimed it.

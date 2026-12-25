@@ -33,7 +33,7 @@ python3 oceanmesh.py result <id>
 
 `send` takes `--cwd` (working directory on the target device) and `--session` (continue a session on that seat). A seat runs one turn at a time; extra messages wait in the inbox.
 
-The agent makes the id of the turn from the id of the message, and Ocean starts one id once. So a lost answer, or a message that is handled twice, never runs a prompt twice, and a restart of the seat's daemon does not lose the turn. The seat's daemon has to report `session_messages` of 3 or more in `/health`; an older one gets no prompts. A turn that takes longer than `turn_timeout_seconds` (default 1800) is stopped.
+The agent makes the id of the turn from the id of the message, and Ocean starts one id once. So a lost answer, or a message that is handled twice, never runs a prompt twice, and a restart of the seat's daemon does not lose the turn. The seat's daemon has to report `session_messages` of 3 or more in `/health`; an older one gets no prompts. A turn that takes longer than `turn_timeout_seconds` (default 1800) is stopped. If the seat is away at that moment, its turn would go on later: the result stays `claimed`, the seat gets no other message, and the agent takes the turn up again when the seat answers.
 
 ## What it stores in Bedrock
 
@@ -62,7 +62,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 
 ## When things go wrong
 
-- **Agent killed or stopped mid-turn:** the seat goes on with the turn, and its result stays `claimed`. The next agent on that device takes the turn up again once its seat answers and writes the answer; the time limit starts anew. Do not send the message again. The claim names the session, where you can look meanwhile. Only a turn that an agent before 0.2.0 had claimed, or whose seat is gone from the config, is marked as an error.
+- **Agent killed or stopped mid-turn:** the seat goes on with the turn, and its result stays `claimed`. The next agent on that device takes the turn up again once its seat answers and writes the answer; the time limit starts anew. Until then the seat gets no other message. Do not send the message again. The claim names the session, where you can look meanwhile. Only a turn that an agent before 0.2.0 had claimed, or whose seat is gone from the config, is marked as an error.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
 ## Not done yet
