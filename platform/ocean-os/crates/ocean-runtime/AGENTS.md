@@ -136,8 +136,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
-  `requires_permission` classification, and only explicit skip-all may suppress
-  checks.
+  classification, and only explicit skip-all may suppress checks. The loop asks
+  `AgentTool::permission_for` for each call; without an override that is the name of
+  the tool if `requires_permission`. The answer is both what the policy and the person
+  are asked about and what a yes for the rest of the run covers, so a tool whose calls
+  can do different things, such as `lsp`, says which one it is. A tool that wraps
+  another one must forward both. Verify with
+  `cargo test --locked -p ocean-lsp --test servers a_yes_to_a_start`.
 - `src/tools/save.rs` is the only way in which a tool writes files of a project:
   `edit`, `write`, `hashline_edit`, `ast_edit_apply` and the rename of `lsp`. A new
   tool that writes them uses it too. `Found::at` follows links once and reads the file,

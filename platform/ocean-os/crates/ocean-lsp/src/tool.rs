@@ -5,12 +5,14 @@
 //! `file` + `line` (1-based) + `symbol` substring on that line — never by
 //! character column, which models reliably get wrong.
 //!
-//! Clients are shared process-wide per `(server, root)` so ten sessions on one
-//! repo share one rust-analyzer instead of spawning ten.
+//! Starting a server needs permission, because it can run build scripts of the
+//! project, and so does a rename that writes. Whether a server runs is known when
+//! permission is asked for and can change before the call, so a call starts one only
+//! if its own question said so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,27 +21,19 @@ use ocean_runtime::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 use ocean_runtime::ToolProgress;
 use serde_json::{json, Value};
 
-use crate::client::{byte_col_from_utf16, path_from_uri, uri_for, utf16_col, LspClient};
+use crate::client::{byte_col_from_utf16, path_from_uri, uri_for, utf16_col, LspClient, STOPPED};
 use crate::ledger::DiagnosticsLedger;
-use crate::servers::{detect, server_for_file, ServerDef};
+use crate::running::{key, Key, Servers, AT_ONCE};
+use crate::servers::{server_for_file, ServerDef};
 
 /// How long a `diagnostics` action waits for the server to publish before
 /// answering with what is known.
 const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(4);
-/// How long a query waits for a freshly-started server to finish indexing
-/// (rust-analyzer answers `null` to questions asked mid-index). Once a server
-/// has settled once this returns instantly.
+/// How long a query waits for a server to finish indexing (rust-analyzer answers
+/// `null` to questions asked mid-index).
 const QUIESCENT_WAIT: Duration = Duration::from_secs(45);
 /// Cap on locations/symbols/diagnostics rendered into one result.
 const MAX_ROWS: usize = 50;
-
-/// Process-global client registry: `(server, root)` → live client. Ten
-/// sessions on one repo share one rust-analyzer.
-type ClientMap = HashMap<(String, PathBuf), Arc<LspClient>>;
-fn clients() -> &'static tokio::sync::Mutex<ClientMap> {
-    static CLIENTS: OnceLock<tokio::sync::Mutex<ClientMap>> = OnceLock::new();
-    CLIENTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
 
 /// Session-scoped diagnostics ledgers. Keyed by session id so dedupe never
 /// bleeds across sessions (a new session sees the full picture again).
@@ -49,30 +43,110 @@ fn ledgers() -> &'static Mutex<HashMap<String, DiagnosticsLedger>> {
 }
 
 pub struct LspTool {
+    servers: Arc<Servers>,
     cwd: PathBuf,
     /// Ledger key; "adhoc" when the turn has no session.
     session_key: String,
+    /// The servers that the calls whose permission was asked for last may start.
+    may_start: Mutex<HashSet<Key>>,
 }
 
 impl LspTool {
     pub fn new(cwd: PathBuf, session_id: Option<String>) -> Self {
+        Self::among(Servers::shared(), cwd, session_id)
+    }
+
+    pub fn among(servers: Arc<Servers>, cwd: PathBuf, session_id: Option<String>) -> Self {
         Self {
+            servers,
             cwd,
             session_key: session_id.unwrap_or_else(|| "adhoc".into()),
+            may_start: Mutex::default(),
         }
     }
 
-    async fn client_for_file(&self, path: &Path) -> Result<Arc<LspClient>, String> {
-        let detected = detect(&self.cwd);
-        let (def, root) = server_for_file(&detected, path)
-            .ok_or_else(|| format!("no language server available for {}", path.display()))?;
-        get_or_start(def, root).await
+    fn server_for(&self, path: &Path) -> Result<(&'static ServerDef, PathBuf), String> {
+        let detected = self.servers.detect(&self.cwd);
+        server_for_file(&detected, path)
+            .cloned()
+            .ok_or_else(|| format!("no language server available for {}", path.display()))
+    }
+
+    /// The servers that a symbol search asks, and those for which there is no room.
+    fn servers_for_symbols(&self) -> (Vec<(&'static ServerDef, PathBuf)>, Vec<&'static str>) {
+        let mut asked = self.servers.detect(&self.cwd);
+        asked.sort_by_key(|(def, root)| self.servers.find(def, root).is_none());
+        let left_out = asked.split_off(AT_ONCE.min(asked.len()));
+        let left_out = left_out.iter().map(|(def, _)| def.name).collect();
+        (asked, left_out)
+    }
+
+    /// The servers that a call needs.
+    fn needed_by(&self, action: &str, args: &Value) -> Vec<(&'static ServerDef, PathBuf)> {
+        match action {
+            "symbols" => self.servers_for_symbols().0,
+            "diagnostics" | "definition" | "references" | "hover" | "rename" => {
+                let server = self.resolve_file(args);
+                let server = server.and_then(|path| self.server_for(&path));
+                server.into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn may_start(&self) -> MutexGuard<'_, HashSet<Key>> {
+        self.may_start.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    async fn client(&self, def: &'static ServerDef, root: &Path) -> Result<Arc<LspClient>, String> {
+        if let Some(client) = self.servers.find(def, root) {
+            return Ok(client);
+        }
+        if let Some(why) = self.servers.refusal(def, root) {
+            return Err(why);
+        }
+        if !self.may_start().remove(&key(def, root)) {
+            return Err(format!(
+                "{} has stopped; repeat the call to start it again",
+                def.name
+            ));
+        }
+        self.servers.get_or_start(def, root).await
+    }
+
+    /// A client that knows its open files as they are now, and what to say if it has not
+    /// loaded the project.
+    async fn ready(
+        &self,
+        def: &'static ServerDef,
+        root: &Path,
+    ) -> Result<(Arc<LspClient>, String), String> {
+        let client = self.client(def, root).await?;
+        let doubt = match client.wait_quiescent(QUIESCENT_WAIT).await {
+            true => String::new(),
+            false => format!(
+                "\n({} is still loading the project, so this may be incomplete)",
+                client.server
+            ),
+        };
+        client.refresh_open().await.map_err(|e| e.to_string())?;
+        Ok((client, doubt))
+    }
+
+    /// The same for a question about `path`.
+    async fn ready_for(&self, path: &Path) -> Result<(Arc<LspClient>, String), String> {
+        let (def, root) = self.server_for(path)?;
+        let (client, doubt) = self.ready(def, &root).await?;
+        client.ensure_open(path).await.map_err(|e| e.to_string())?;
+        Ok((client, doubt))
     }
 
     /// Resolve `{file, line, symbol, occurrence}` args to (path, 0-based line,
     /// utf16 col at the symbol).
     async fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
         let path = self.resolve_file(args)?;
+        // An error shows the line, so only a file of a server is read.
+        self.server_for(&path)?;
         let line_no = args
             .get("line")
             .and_then(|v| v.as_u64())
@@ -130,19 +204,9 @@ impl LspTool {
     }
 }
 
-async fn get_or_start(def: &'static ServerDef, root: &Path) -> Result<Arc<LspClient>, String> {
-    let key = (def.name.to_string(), root.to_path_buf());
-    let mut map = clients().lock().await;
-    if let Some(c) = map.get(&key) {
-        return Ok(c.clone());
-    }
-    let args: Vec<String> = def.args.iter().map(|s| s.to_string()).collect();
-    let client = LspClient::start(def.name, def.command, &args, root)
-        .await
-        .map_err(|e| format!("starting {}: {e}", def.name))?;
-    let client = Arc::new(client);
-    map.insert(key, client.clone());
-    Ok(client)
+/// Whether a rename writes, or only shows what it would change.
+fn applies(args: &Value) -> bool {
+    args["apply"].as_bool().unwrap_or(false)
 }
 
 #[async_trait]
@@ -159,9 +223,31 @@ impl AgentTool for LspTool {
          symbols: pass query for a workspace symbol search."
     }
     fn requires_permission(&self) -> bool {
-        // `rename` with apply:true rewrites files across the workspace; the
-        // whole tool is gated rather than special-casing one action.
         true
+    }
+    fn permission_for(&self, args: &Value) -> Option<String> {
+        let action = args["action"].as_str()?;
+        let mut starts = Vec::new();
+        for (def, root) in self.needed_by(action, args) {
+            let key = key(def, &root);
+            // A server that gets no other try answers with why.
+            let runs = self.servers.find(def, &root).is_some();
+            if runs || self.servers.refusal(def, &root).is_some() {
+                self.may_start().remove(&key);
+            } else {
+                self.may_start().insert(key);
+                starts.push(def.name);
+            }
+        }
+        let start = (!starts.is_empty()).then(|| format!("start {}", starts.join(" and ")));
+        let other = match action {
+            "rename" if applies(args) => Some("rename".to_owned()),
+            // Other chats use the servers too.
+            "reload" => Some("reload".to_owned()),
+            _ => None,
+        };
+        let asked: Vec<_> = start.into_iter().chain(other).collect();
+        (!asked.is_empty()).then(|| format!("lsp {}", asked.join(" and ")))
     }
     fn parameters(&self) -> Value {
         json!({
@@ -207,46 +293,41 @@ impl LspTool {
             .ok_or("missing 'action'")?;
         match action {
             "status" => {
-                let detected = detect(&self.cwd);
+                let detected = self.servers.detect(&self.cwd);
                 if detected.is_empty() {
                     return Ok(AgentToolResult::text(
                         "no language servers detected (no root marker + binary pair found)",
                     ));
                 }
-                let running = clients().lock().await;
-                let mut out = String::new();
-                for (def, root) in &detected {
-                    let live = running.contains_key(&(def.name.to_string(), root.clone()));
-                    out.push_str(&format!(
-                        "{}\troot={}\t{}\n",
-                        def.name,
-                        root.display(),
-                        if live { "running" } else { "available" }
-                    ));
-                }
-                Ok(AgentToolResult::text(out))
+                let rows = detected.iter().map(|(def, root)| {
+                    let status = self.servers.status(def, root);
+                    format!("{}\troot={}\t{status}\n", def.name, root.display())
+                });
+                Ok(AgentToolResult::text(rows.collect::<String>()))
             }
             "reload" => {
-                let mut map = clients().lock().await;
-                let keys: Vec<_> = map
-                    .keys()
-                    .filter(|(_, root)| root.starts_with(&self.cwd) || self.cwd.starts_with(root))
-                    .cloned()
-                    .collect();
-                let removed: Vec<_> = keys.iter().filter_map(|key| map.remove(key)).collect();
-                drop(map);
-                let count = removed.len();
-                LspClient::shutdown_all(removed).await;
+                let count = self.servers.close_in(&self.cwd).await;
                 Ok(AgentToolResult::text(format!(
-                    "dropped {count} client(s); they restart on next use"
+                    "closed {count} server(s); the next call that needs one starts it"
                 )))
             }
             "diagnostics" => {
                 let path = self.resolve_file(&args)?;
-                let client = self.client_for_file(&path).await?;
-                client.wait_quiescent(QUIESCENT_WAIT).await;
-                client.ensure_open(&path).await.map_err(|e| e.to_string())?;
+                let (client, mut doubt) = self.ready_for(&path).await?;
                 let diags = client.wait_for_diagnostics(&path, DIAGNOSTICS_WAIT).await;
+                if client.fresh_report(&path).is_none() {
+                    if client.stopped_at().is_some() {
+                        return Err(STOPPED.into());
+                    }
+                    if client.last_report(&path).is_none() {
+                        return Ok(AgentToolResult::text(format!(
+                            "{} has reported nothing on this file yet, neither that it is fine \
+                             nor that it is not{doubt}",
+                            client.server
+                        )));
+                    }
+                    doubt.push_str("\n(the last report, there is none on the present text yet)");
+                }
                 let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut ledgers = ledgers().lock().unwrap_or_else(|p| p.into_inner());
                 let ledger = ledgers.entry(self.session_key.clone()).or_default();
@@ -259,10 +340,10 @@ impl LspTool {
                 };
                 if shown.is_empty() {
                     return Ok(AgentToolResult::text(if diags.is_empty() {
-                        "no diagnostics".to_string()
+                        format!("no diagnostics{doubt}")
                     } else {
                         format!(
-                            "no NEW diagnostics ({} known problem(s) already reported; pass all:true to see them)",
+                            "no NEW diagnostics ({} known problem(s) already reported; pass all:true to see them){doubt}",
                             diags.len()
                         )
                     }));
@@ -274,13 +355,12 @@ impl LspTool {
                 if shown.len() > MAX_ROWS {
                     out.push_str(&format!("[+{} more]\n", shown.len() - MAX_ROWS));
                 }
+                out.push_str(doubt.trim_start());
                 Ok(AgentToolResult::text(out))
             }
             "definition" | "references" | "hover" => {
                 let (path, line, col) = self.resolve_position(&args).await?;
-                let client = self.client_for_file(&path).await?;
-                client.wait_quiescent(QUIESCENT_WAIT).await;
-                client.ensure_open(&path).await.map_err(|e| e.to_string())?;
+                let (client, doubt) = self.ready_for(&path).await?;
                 let method = match action {
                     "definition" => "textDocument/definition",
                     "references" => "textDocument/references",
@@ -294,39 +374,66 @@ impl LspTool {
                     params["context"] = json!({ "includeDeclaration": true });
                 }
                 let result = client.request(method, params).await?;
-                Ok(AgentToolResult::text(match action {
+                let answer = match action {
                     "hover" => render_hover(&result),
                     _ => render_locations(&result),
-                }))
+                };
+                Ok(AgentToolResult::text(answer + &doubt))
             }
             "symbols" => {
                 let query = args
                     .get("query")
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'query'")?;
-                // Any detected server can answer workspace/symbol; prefer the
-                // first. (Per-language routing needs a file context we don't
-                // have for a workspace-wide query.)
-                let detected = detect(&self.cwd);
-                let (def, root) = detected
-                    .first()
-                    .ok_or("no language server available in this workspace")?;
-                let client = get_or_start(def, root).await?;
-                let result = client
-                    .request("workspace/symbol", json!({ "query": query }))
-                    .await?;
-                Ok(AgentToolResult::text(render_symbols(&result)))
+                let (asked, left_out) = self.servers_for_symbols();
+                if asked.is_empty() {
+                    return Err("no language server available in this workspace".into());
+                }
+                let (mut found, mut notes) = (Vec::new(), String::new());
+                let mut failures = 0;
+                for (def, root) in &asked {
+                    let answer = async {
+                        let (client, doubt) = self.ready(def, root).await?;
+                        let params = json!({ "query": query });
+                        let symbols = client.request("workspace/symbol", params).await?;
+                        Ok::<_, String>((symbols, doubt))
+                    };
+                    match answer.await {
+                        Ok((symbols, doubt)) => {
+                            found.extend(symbols.as_array().into_iter().flatten().cloned());
+                            notes.push_str(&doubt);
+                        }
+                        Err(error) => {
+                            failures += 1;
+                            notes.push_str(&format!("\n({} did not answer: {error})", def.name));
+                        }
+                    }
+                }
+                if failures == asked.len() {
+                    return Err(notes.trim_start().to_owned());
+                }
+                if !left_out.is_empty() {
+                    let names = left_out.join(", ");
+                    notes.push_str(&format!(
+                        "\n(not asked: {names}; only {AT_ONCE} servers run at once)"
+                    ));
+                }
+                let rows = render_symbols(&Value::Array(found));
+                Ok(AgentToolResult::text(rows.trim_end().to_owned() + &notes))
             }
             "rename" => {
                 let new_name = args
                     .get("new_name")
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'new_name'")?;
-                let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+                let apply = applies(&args);
                 let (path, line, col) = self.resolve_position(&args).await?;
-                let client = self.client_for_file(&path).await?;
-                client.wait_quiescent(QUIESCENT_WAIT).await;
-                client.ensure_open(&path).await.map_err(|e| e.to_string())?;
+                let (client, doubt) = self.ready_for(&path).await?;
+                if apply && !doubt.is_empty() {
+                    return Err(format!(
+                        "nothing was renamed, because some places could be missing{doubt}"
+                    ));
+                }
                 let edit = client
                     .request(
                         "textDocument/rename",
@@ -349,6 +456,7 @@ impl LspTool {
                         out.push_str(&format!("{}: {} edit(s)\n", file.display(), edits.len()));
                     }
                     out.push_str("(pass apply:true to write)");
+                    out.push_str(&doubt);
                     return Ok(AgentToolResult::text(out));
                 }
                 let prepared = prepare_workspace_edit(&per_file).await?;
@@ -364,7 +472,7 @@ impl LspTool {
                 for (file, count) in edit_counts {
                     // The server's view of the file is now stale; re-sync once
                     // per committed target, including all repeated entries.
-                    let _ = client.ensure_open(file).await;
+                    let _ = client.saved(file).await;
                     out.push_str(&format!("\n{}: {count} edit(s) applied", file.display()));
                 }
                 Ok(AgentToolResult::text(with_notes(out, &notes)))

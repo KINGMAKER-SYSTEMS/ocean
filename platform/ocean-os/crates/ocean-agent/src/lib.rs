@@ -4104,6 +4104,9 @@ impl AgentRuntime {
         let rules_of_folders =
             folder_rules::FolderRules::listener(&req.cwd, &self.config_dir, window);
         cfg.listeners.push(rules_of_folders);
+        if cfg.tools.iter().any(|tool| tool.name() == "lsp") {
+            cfg.listeners.push(ocean_lsp::NewErrors::listener(&req.cwd));
+        }
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -6702,6 +6705,8 @@ mod tests {
     mod failover;
     mod folder_rules;
     mod git_projects;
+    #[cfg(unix)]
+    mod language_errors;
     mod lessons;
     mod local_only;
     mod logins;

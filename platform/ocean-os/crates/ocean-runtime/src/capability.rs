@@ -974,6 +974,9 @@ impl AgentTool for SpillingTool {
     fn requires_permission(&self) -> bool {
         self.inner.requires_permission()
     }
+    fn permission_for(&self, args: &Value) -> Option<String> {
+        self.inner.permission_for(args)
+    }
     fn explicit_permission_preview(&self, args: &Value) -> Result<Option<Value>, String> {
         self.inner.explicit_permission_preview(args)
     }

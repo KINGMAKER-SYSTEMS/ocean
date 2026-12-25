@@ -133,6 +133,15 @@ answers, without the sentence.
 
 While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
 
+#### Language servers
+
+The tool `lsp` asks a language server such as rust-analyzer about the code. Starting one
+needs approval, because it can run build scripts of the project, and so does a rename
+that writes. Questions to a running server need none. All chats share the servers. Two
+run at once, one that has nothing to do for ten minutes is closed, and one that ended by
+itself gets three more tries within ten minutes. While a server runs, an agent is told
+the errors that its changes brought.
+
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
@@ -1659,7 +1668,8 @@ and live events, mark a room as read, get alerts, stop work and answer approvals
 for work that was started anywhere, room agents included: allow once, always allow
 or deny, with `POST /v1/permissions/{id}/decision` and no `decision_token`. "Always
 allow" (`allow_session`) covers that tool until the run ends or the device is
-removed. In `manual` mode, and for each launch of a native command-line agent, it
+removed. The tool `lsp` asks for each kind of its calls: a yes to starting a language
+server is no yes to a rename. In `manual` mode, and for each launch of a native command-line agent, it
 counts once, on every screen. A [call that needs a person](#calls-that-need-a-person)
 has no "always". The other screens show which device answered.
 

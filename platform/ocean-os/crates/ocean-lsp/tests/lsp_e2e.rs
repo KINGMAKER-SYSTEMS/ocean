@@ -166,24 +166,25 @@ async fn real_rust_analyzer_smoke() {
     .unwrap();
 
     let tool = LspTool::new(root.clone(), Some("smoke".into()));
+    // The loop asks for permission before each call.
+    let call = async |id: &str, args: serde_json::Value| {
+        tool.permission_for(&args);
+        tool.execute(id, args).await
+    };
 
     // status: rust-analyzer detected for this root.
-    let status = tool
-        .execute("1", json!({ "action": "status" }))
-        .await
-        .unwrap();
+    let status = call("1", json!({ "action": "status" })).await.unwrap();
     let status_text = status.content[0].as_text().unwrap();
     assert!(status_text.contains("rust-analyzer"), "{status_text}");
 
     // hover the `add` symbol (RA needs a beat to index even a tiny crate; the
     // client's 30s request deadline covers it).
-    let hover = tool
-        .execute(
-            "2",
-            json!({ "action": "hover", "file": "src/lib.rs", "line": 1, "symbol": "add" }),
-        )
-        .await
-        .unwrap();
+    let hover = call(
+        "2",
+        json!({ "action": "hover", "file": "src/lib.rs", "line": 1, "symbol": "add" }),
+    )
+    .await
+    .unwrap();
     let hover_text = hover.content[0].as_text().unwrap();
     assert!(
         hover_text.contains("fn add"),
@@ -191,26 +192,24 @@ async fn real_rust_analyzer_smoke() {
     );
 
     // definition of the `missing_fn` callsite's neighbour `broken` resolves.
-    let defn = tool
-        .execute(
-            "3",
-            json!({ "action": "definition", "file": "src/lib.rs", "line": 2, "symbol": "broken" }),
-        )
-        .await
-        .unwrap();
+    let defn = call(
+        "3",
+        json!({ "action": "definition", "file": "src/lib.rs", "line": 2, "symbol": "broken" }),
+    )
+    .await
+    .unwrap();
     let defn_text = defn.content[0].as_text().unwrap();
     assert!(defn_text.contains("lib.rs:2"), "definition: {defn_text}");
 
     // diagnostics: the missing_fn error surfaces.
     let mut found = String::new();
     for _ in 0..10 {
-        let diags = tool
-            .execute(
-                "4",
-                json!({ "action": "diagnostics", "file": "src/lib.rs", "all": true }),
-            )
-            .await
-            .unwrap();
+        let diags = call(
+            "4",
+            json!({ "action": "diagnostics", "file": "src/lib.rs", "all": true }),
+        )
+        .await
+        .unwrap();
         found = diags.content[0].as_text().unwrap().to_string();
         if found.contains("missing_fn") || found.contains("cannot find") {
             break;
@@ -221,32 +220,23 @@ async fn real_rust_analyzer_smoke() {
         found.contains("missing_fn") || found.contains("cannot find"),
         "diagnostics should flag the unresolved call, got: {found}"
     );
-    let reload = tool
-        .execute("5", json!({ "action": "reload" }))
-        .await
-        .unwrap();
+    let reload = call("5", json!({ "action": "reload" })).await.unwrap();
     assert!(reload.content[0]
         .as_text()
         .unwrap()
-        .contains("dropped 1 client(s)"));
-    let status = tool
-        .execute("6", json!({ "action": "status" }))
-        .await
-        .unwrap();
-    assert!(status.content[0].as_text().unwrap().contains("available"));
-    let hover = tool
-        .execute(
-            "7",
-            json!({
-                "action": "hover", "file": "src/lib.rs", "line": 1, "symbol": "add"
-            }),
-        )
-        .await
-        .unwrap();
+        .contains("closed 1 server(s)"));
+    let status = call("6", json!({ "action": "status" })).await.unwrap();
+    assert!(status.content[0].as_text().unwrap().contains("not running"));
+    let hover = call(
+        "7",
+        json!({
+            "action": "hover", "file": "src/lib.rs", "line": 1, "symbol": "add"
+        }),
+    )
+    .await
+    .unwrap();
     assert!(hover.content[0].as_text().unwrap().contains("fn add"));
-    tool.execute("8", json!({ "action": "reload" }))
-        .await
-        .unwrap();
+    call("8", json!({ "action": "reload" })).await.unwrap();
 }
 
 // Process assertions use kill -0 without sending a signal. Keep these fixtures

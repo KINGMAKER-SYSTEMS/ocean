@@ -4005,9 +4005,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
+ "ocean-protocol",
  "ocean-runtime",
+ "ocean-spawn",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "url",

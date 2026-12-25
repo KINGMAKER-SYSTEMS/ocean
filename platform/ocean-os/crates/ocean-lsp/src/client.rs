@@ -14,13 +14,15 @@
 //! caller so post-edit diagnostics can be awaited with a bounded timeout.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use ocean_spawn::{Group, Purpose};
 use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::{Child, Command};
@@ -72,7 +74,8 @@ type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
 struct PublishedDiagnostics {
     /// Latest document version queued while holding this store's lock.
     synced_version: Option<i64>,
-    diagnostics: Vec<Diagnostic>,
+    /// `None` until the server has published any.
+    diagnostics: Option<Vec<Diagnostic>>,
     fresh_since_sync: bool,
 }
 
@@ -86,18 +89,49 @@ type DiagStore = Arc<Mutex<HashMap<PathBuf, PublishedDiagnostics>>>;
 struct Progress {
     /// Tokens currently between a `begin` and an `end`.
     active: usize,
-    /// Whether any progress cycle has been observed at all.
-    seen_any: bool,
-    /// Set only by rust-analyzer's `experimental/serverStatus quiescent:true` —
-    /// the authoritative "fully loaded" signal when the server provides one.
-    quiescent_signal: bool,
+    /// The latest `experimental/serverStatus quiescent` of rust-analyzer, the
+    /// authoritative word when the server gives one. It turns false again when the
+    /// server loads the project once more.
+    quiescent: Option<bool>,
     /// Instant of the last active-count change, for the sustained-idle check.
-    last_change: Option<std::time::Instant>,
+    last_change: Option<Instant>,
+}
+
+impl Progress {
+    /// Whether a server that `started` then has nothing left to load.
+    fn is_settled(&self, started: Instant) -> bool {
+        // How long `active == 0` must HOLD before we call the server settled.
+        // Progress cycles have gaps (metadata-fetch ends before indexing
+        // begins); returning in a gap hands the caller a server that still
+        // answers `null`. rust-analyzer's explicit signal skips this.
+        const SETTLE: Duration = Duration::from_millis(750);
+        // A fresh server needs a beat to BEGIN reporting progress: none right after
+        // initialize usually means "not started", not "already done".
+        const GRACE: Duration = Duration::from_millis(500);
+        self.quiescent.unwrap_or_else(|| {
+            let (from, long) = match self.last_change {
+                Some(changed) => (changed, SETTLE),
+                None => (started, GRACE),
+            };
+            self.active == 0 && from.elapsed() >= long
+        })
+    }
+}
+
+/// What the server has heard of a file.
+struct Document {
+    version: i64,
+    /// The hash of its text.
+    text: u64,
+    /// Whether it was told that this text was saved.
+    saved: bool,
 }
 
 struct Lifecycle {
-    child: Mutex<Option<Child>>,
-    stopped: AtomicBool,
+    /// The server, and what it started. Both end together.
+    child: Mutex<Option<(Child, Group)>>,
+    /// When it stopped, by itself or not.
+    stopped: OnceLock<Instant>,
     pending: Pending,
     tasks: Mutex<Vec<AbortHandle>>,
 }
@@ -106,20 +140,32 @@ impl Lifecycle {
     fn register_task(&self, task: AbortHandle) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         // A terminal reader/writer can stop before its handle is registered.
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stopped.get().is_some() {
             task.abort();
         } else {
             tasks.push(task);
         }
     }
 
+    /// Whether the server itself has ended. What it started can still be there.
+    fn has_ended(&self) -> bool {
+        let mut running = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        running.as_mut().is_none_or(|(child, group)| {
+            // Asking the child would reap it before its group is killed.
+            group.leader_has_ended() || (cfg!(not(unix)) && !matches!(child.try_wait(), Ok(None)))
+        })
+    }
+
     fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
+        if self.stopped.set(Instant::now()).is_err() {
             return;
         }
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = child.start_kill();
-            // Dropping the kill-on-drop handle also hands reaping to Tokio.
+        let running = self.child.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some((child, group)) = running {
+            // The group kills by the id of the child, so the child is reaped after it.
+            // Dropping the kill-on-drop handle hands that to Tokio.
+            drop(group);
+            drop(child);
         }
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
         for task in tasks {
@@ -131,10 +177,13 @@ impl Lifecycle {
             .unwrap_or_else(|p| p.into_inner())
             .drain()
         {
-            let _ = slot.send(Err("language server stopped".into()));
+            let _ = slot.send(Err(STOPPED.into()));
         }
     }
 }
+
+pub(crate) const STOPPED: &str =
+    "the language server has stopped; repeat the call to start it again";
 
 struct StopOnDrop<'a>(&'a LspClient);
 
@@ -149,6 +198,8 @@ pub struct LspClient {
     pub server: String,
     /// Workspace root the server was initialized against.
     pub root: PathBuf,
+    /// The same folder with all links followed.
+    pub(crate) real_root: PathBuf,
     outbound: mpsc::UnboundedSender<String>,
     lifecycle: Arc<Lifecycle>,
     next_id: AtomicU64,
@@ -157,23 +208,27 @@ pub struct LspClient {
     diag_notify: Arc<Notify>,
     progress: Arc<Mutex<Progress>>,
     progress_notify: Arc<Notify>,
-    /// Files we have `didOpen`-ed, with their current version counter.
-    open_docs: Mutex<HashMap<PathBuf, i64>>,
+    /// Files we have `didOpen`-ed.
+    open_docs: Mutex<HashMap<PathBuf, Document>>,
+    /// When it was ready to begin with the project.
+    started: Instant,
+    /// When it was last sent something.
+    last_used: Mutex<Instant>,
 }
 
 impl LspClient {
     /// Spawn `command args…` in `root`, run the handshake, and return a live
-    /// client. The child dies with the client handle (`kill_on_drop`).
+    /// client. The child and all that it started die with the client handle.
     pub async fn start(server: &str, command: &str, args: &[String], root: &Path) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut program = Command::from(ocean_spawn::command(command, Purpose::LanguageServer));
+        program
             .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("spawning {server} ({command})"))?;
+            .stderr(Stdio::null());
+        let (mut child, group) =
+            Group::start(&mut program).with_context(|| format!("spawning {server} ({command})"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
 
@@ -185,8 +240,8 @@ impl LspClient {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
         let lifecycle = Arc::new(Lifecycle {
-            child: Mutex::new(Some(child)),
-            stopped: AtomicBool::new(false),
+            child: Mutex::new(Some((child, group))),
+            stopped: OnceLock::new(),
             pending: pending.clone(),
             tasks: Mutex::new(Vec::new()),
         });
@@ -255,9 +310,10 @@ impl LspClient {
         };
         lifecycle.register_task(reader_task.abort_handle());
 
-        let client = Self {
+        let mut client = Self {
             server: server.to_string(),
             root: root.to_path_buf(),
+            real_root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
             outbound: out_tx,
             lifecycle,
             next_id: AtomicU64::new(1),
@@ -267,6 +323,8 @@ impl LspClient {
             progress,
             progress_notify,
             open_docs: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            last_used: Mutex::new(Instant::now()),
         };
 
         // Handshake. Minimal client capabilities: we consume publishDiagnostics
@@ -281,6 +339,7 @@ impl LspClient {
                     "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }],
                     "capabilities": {
                         "textDocument": {
+                            "synchronization": { "didSave": true },
                             "publishDiagnostics": { "relatedInformation": false },
                             "hover": { "contentFormat": ["plaintext", "markdown"] }
                         },
@@ -297,6 +356,7 @@ impl LspClient {
             .await
             .map_err(|e| anyhow!("initialize failed: {e}"))?;
         client.notify("initialized", json!({}))?;
+        client.started = Instant::now();
         Ok(client)
     }
 
@@ -309,14 +369,7 @@ impl LspClient {
         let _ = self.notify("exit", Value::Null);
         let _ = timeout(GRACE, async {
             loop {
-                let exited = self
-                    .lifecycle
-                    .child
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_mut()
-                    .map(|child| child.try_wait());
-                if !matches!(exited, Some(Ok(None))) {
+                if self.lifecycle.has_ended() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -342,11 +395,12 @@ impl LspClient {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             // Check under the registry lock so stop() cannot drain just before
             // a retained client registers a new waiter on the aborted reader.
-            if self.lifecycle.stopped.load(Ordering::SeqCst) {
-                return Err("language server stopped".into());
+            if self.stopped_at().is_some() {
+                return Err(STOPPED.into());
             }
             pending.insert(id, tx);
         }
+        self.touch();
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.outbound.send(frame.to_string()).is_err() {
             self.pending
@@ -374,34 +428,57 @@ impl LspClient {
 
     /// Send a notification (no response expected).
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
-        if self.lifecycle.stopped.load(Ordering::SeqCst) {
-            return Err(anyhow!("language server stopped"));
+        if self.stopped_at().is_some() {
+            return Err(anyhow!(STOPPED));
         }
+        self.touch();
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         self.outbound
             .send(frame.to_string())
             .map_err(|_| anyhow!("language server connection closed"))
     }
 
+    /// When the server stopped, by itself or because somebody stopped it.
+    pub fn stopped_at(&self) -> Option<Instant> {
+        self.lifecycle.stopped.get().copied()
+    }
+
+    /// When the server was last sent something.
+    pub fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+    }
+
     /// Ensure `path` is open on the server (LSP requires `didOpen` before
     /// document requests). Re-opening after an on-disk change bumps the version
-    /// via `didChange` with full content, so the server sees current bytes.
+    /// via `didChange` with full content, so the server sees current bytes. What it
+    /// sees always comes from the disk, so a new text is also told as saved.
     pub async fn ensure_open(&self, path: &Path) -> Result<()> {
+        self.sync(path, false).await
+    }
+
+    /// Tell the server that a tool has written `path`. Servers run their slow checks,
+    /// such as `cargo check`, when they hear this.
+    pub async fn saved(&self, path: &Path) -> Result<()> {
+        self.sync(path, true).await
+    }
+
+    async fn sync(&self, path: &Path, written: bool) -> Result<()> {
         let text = tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("read {}", path.display()))?;
+        let hash = hash_of(&text);
         let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
         let uri = uri_for(path);
         // Hold the store lock through queueing the sync so a fast publish cannot
         // race with invalidation. Keep the old value only as a timeout fallback.
         let mut store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
         let published = store.entry(path.to_path_buf()).or_default();
-        published.fresh_since_sync = false;
-        match docs.get_mut(&path.to_path_buf()) {
+        let tell_saved = match docs.get_mut(path) {
             None => {
-                docs.insert(path.to_path_buf(), 1);
-                published.synced_version = Some(1);
-                drop(docs);
                 self.notify(
                     "textDocument/didOpen",
                     json!({ "textDocument": {
@@ -411,63 +488,95 @@ impl LspClient {
                         "text": text
                     }}),
                 )?;
+                let document = Document {
+                    version: 1,
+                    text: hash,
+                    saved: written,
+                };
+                docs.insert(path.to_path_buf(), document);
+                published.synced_version = Some(1);
+                written
             }
-            Some(version) => {
-                *version += 1;
-                let v = *version;
-                published.synced_version = Some(v);
-                drop(docs);
+            Some(document) => {
+                let is_new = document.text != hash;
+                if written && document.saved && !is_new {
+                    return Ok(());
+                }
+                document.version += 1;
                 self.notify(
                     "textDocument/didChange",
                     json!({
-                        "textDocument": { "uri": uri, "version": v },
+                        "textDocument": { "uri": uri, "version": document.version },
                         "contentChanges": [{ "text": text }]
                     }),
                 )?;
+                document.text = hash;
+                document.saved |= is_new || written;
+                published.synced_version = Some(document.version);
+                is_new || written
+            }
+        };
+        published.fresh_since_sync = false;
+        if tell_saved {
+            self.notify(
+                "textDocument/didSave",
+                json!({ "textDocument": { "uri": uri } }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Tell the server what has changed on the disk in the files that it has open. It
+    /// takes our word for those, so a rename could otherwise count its places in a
+    /// text that a shell command has changed since.
+    pub async fn refresh_open(&self) -> Result<()> {
+        let open: Vec<(PathBuf, u64)> = {
+            let docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+            docs.iter()
+                .map(|(path, document)| (path.clone(), document.text))
+                .collect()
+        };
+        for (path, known) in open {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(text) if hash_of(&text) == known => {}
+                Ok(_) => self.ensure_open(&path).await?,
+                // It is gone, or no text any more.
+                Err(_) => {
+                    let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+                    if docs.remove(&path).is_some() {
+                        self.notify(
+                            "textDocument/didClose",
+                            json!({ "textDocument": { "uri": uri_for(&path) } }),
+                        )?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
+    /// Whether the server has loaded the project, so that its answers are whole.
+    pub fn is_settled(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_settled(self.started)
+    }
+
     /// Wait until the server reports no active `$/progress` work, or `wait`
-    /// elapses. Real servers (rust-analyzer) answer `null` to queries that
-    /// arrive mid-indexing, so callers should settle a FRESH server before its
-    /// first real question. Returns immediately once the server has been
-    /// quiescent at least once. Servers that never emit progress (the fake
-    /// test server, simple servers) pass through after a short grace period.
-    pub async fn wait_quiescent(&self, wait: Duration) {
-        // How long `active == 0` must HOLD before we call the server settled.
-        // Progress cycles have gaps (metadata-fetch ends before indexing
-        // begins); returning in a gap hands the caller a server that still
-        // answers `null`. rust-analyzer's explicit quiescent signal skips this.
-        const SETTLE: Duration = Duration::from_millis(750);
-        let deadline = tokio::time::Instant::now() + wait;
-        // Grace: give a fresh server a beat to BEGIN reporting progress —
-        // "no progress yet" right after initialize usually means "not started",
-        // not "already done".
-        let grace = tokio::time::Instant::now() + Duration::from_millis(500);
+    /// elapses, and say whether it has settled. Real servers (rust-analyzer) answer
+    /// `null` to queries that arrive mid-indexing, so callers should settle a FRESH
+    /// server before its first real question. Servers that never emit progress (the
+    /// fake test server, simple servers) pass through after a short grace period.
+    pub async fn wait_quiescent(&self, wait: Duration) -> bool {
+        let asked = Instant::now();
         loop {
             let notified = self.progress_notify.notified();
-            {
-                let p = self.progress.lock().unwrap_or_else(|p| p.into_inner());
-                let now = tokio::time::Instant::now();
-                if p.quiescent_signal {
-                    return;
-                }
-                if p.active == 0 {
-                    let idle_long_enough = match p.last_change {
-                        Some(t) => t.elapsed() >= SETTLE,
-                        // No progress ever seen: settled only after the grace
-                        // window (simple servers that never report progress).
-                        None => now >= grace,
-                    };
-                    if idle_long_enough && (p.seen_any || now >= grace) {
-                        return;
-                    }
-                }
-                if now >= deadline {
-                    return;
-                }
+            if self.is_settled() {
+                return true;
+            }
+            if asked.elapsed() >= wait || self.stopped_at().is_some() {
+                return false;
             }
             // Wake on the next progress event or a short poll tick, whichever
             // comes first — the settle check is time-based, so we must re-check
@@ -479,14 +588,24 @@ impl LspClient {
         }
     }
 
+    /// The last report on `path`, or `None` when the server has never made one. An
+    /// empty report says that the file is fine; none says nothing.
+    pub fn last_report(&self, path: &Path) -> Option<Vec<Diagnostic>> {
+        let store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        store.get(path)?.diagnostics.clone()
+    }
+
+    /// The report on the text of `path` that the server was sent last, once it came.
+    pub fn fresh_report(&self, path: &Path) -> Option<Vec<Diagnostic>> {
+        let store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        let published = store.get(path)?;
+        let fresh = published.fresh_since_sync;
+        fresh.then(|| published.diagnostics.clone()).flatten()
+    }
+
     /// Diagnostics currently known for `path` (may be empty).
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(path)
-            .map(|entry| entry.diagnostics.clone())
-            .unwrap_or_default()
+        self.last_report(path).unwrap_or_default()
     }
 
     /// Wait up to `wait` for a publish since the latest document sync for
@@ -499,13 +618,8 @@ impl LspClient {
             // Register before checking the store: notify_waiters does not save
             // a permit for a future that has not yet been polled or enabled.
             notified.as_mut().enable();
-            {
-                let store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(entry) = store.get(path) {
-                    if entry.fresh_since_sync {
-                        return entry.diagnostics.clone();
-                    }
-                }
+            if let Some(report) = self.fresh_report(path) {
+                return report;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return self.diagnostics_for(path);
@@ -610,7 +724,7 @@ fn route_incoming(
                     return;
                 }
             }
-            published.diagnostics = diags;
+            published.diagnostics = Some(diags);
             published.fresh_since_sync = true;
             drop(store);
             diag_notify.notify_waiters();
@@ -619,17 +733,9 @@ fn route_incoming(
         // serverStatusNotification client capability). quiescent:true means
         // "everything loaded, answers are real now".
         "experimental/serverStatus" => {
-            let quiescent = msg
-                .get("params")
-                .and_then(|p| p.get("quiescent"))
-                .and_then(|q| q.as_bool())
-                .unwrap_or(false);
-            if quiescent {
-                let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
-                p.active = 0;
-                p.seen_any = true;
-                p.quiescent_signal = true;
-                drop(p);
+            let quiescent = msg["params"]["quiescent"].as_bool();
+            if quiescent.is_some() {
+                progress.lock().unwrap_or_else(|p| p.into_inner()).quiescent = quiescent;
                 progress_notify.notify_waiters();
             }
         }
@@ -644,12 +750,11 @@ fn route_incoming(
             match kind {
                 "begin" => {
                     p.active += 1;
-                    p.seen_any = true;
-                    p.last_change = Some(std::time::Instant::now());
+                    p.last_change = Some(Instant::now());
                 }
                 "end" => {
                     p.active = p.active.saturating_sub(1);
-                    p.last_change = Some(std::time::Instant::now());
+                    p.last_change = Some(Instant::now());
                 }
                 _ => {}
             }
@@ -658,6 +763,12 @@ fn route_incoming(
         }
         _ => {}
     }
+}
+
+fn hash_of(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `file://` URI for an absolute filesystem path.
@@ -777,7 +888,7 @@ mod tests {
     async fn terminal_cleanup_before_task_registration_aborts_late_task() {
         let lifecycle = Lifecycle {
             child: Mutex::new(None),
-            stopped: AtomicBool::new(false),
+            stopped: OnceLock::new(),
             pending: Arc::new(Mutex::new(HashMap::new())),
             tasks: Mutex::new(Vec::new()),
         };
@@ -794,10 +905,11 @@ mod tests {
             LspClient {
                 server: "diagnostics-fixture".into(),
                 root: root.to_path_buf(),
+                real_root: root.to_path_buf(),
                 outbound,
                 lifecycle: Arc::new(Lifecycle {
                     child: Mutex::new(None),
-                    stopped: AtomicBool::new(false),
+                    stopped: OnceLock::new(),
                     pending: pending.clone(),
                     tasks: Mutex::new(Vec::new()),
                 }),
@@ -808,6 +920,8 @@ mod tests {
                 progress: Arc::new(Mutex::new(Progress::default())),
                 progress_notify: Arc::new(Notify::new()),
                 open_docs: Mutex::new(HashMap::new()),
+                started: Instant::now(),
+                last_used: Mutex::new(Instant::now()),
             },
             received,
         )

@@ -236,8 +236,10 @@ pub enum PermissionDecision {
 /// consult a static allow-list.
 #[async_trait]
 pub trait PermissionPolicy: Send + Sync {
-    /// Decide whether this call should enter the approval path. The runtime
-    /// supplies the tool's conservative `requires_permission` classification;
+    /// Decide whether this call should enter the approval path. `tool_name` is what the
+    /// tool's [`permission_for`](AgentTool::permission_for) says, here and in `check`, and
+    /// the name of the tool for a call that needs no permission. The runtime
+    /// supplies the tool's conservative classification;
     /// interactive policies may broaden it (manual/always-ask) or narrow it
     /// only under an explicit operator bypass. Keeping this on the policy makes
     /// approval mode daemon-owned instead of a client-side event race.
@@ -301,6 +303,13 @@ pub trait AgentTool: Send + Sync + Any {
     /// tools (`bash`, `write`, `edit`) return `true`.
     fn requires_permission(&self) -> bool {
         false
+    }
+    /// What this call needs permission for, in the words that a person is asked with,
+    /// or `None` if it needs none. A yes for the rest of the run covers the later calls
+    /// that answer the same, so a tool whose calls can do different things says here
+    /// which one it is.
+    fn permission_for(&self, _args: &Value) -> Option<String> {
+        self.requires_permission().then(|| self.name().to_owned())
     }
     /// Supply a one-use, tool-owned preview for explicit approval. It replaces
     /// model arguments in the permission prompt only.

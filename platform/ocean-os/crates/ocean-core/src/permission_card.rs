@@ -123,7 +123,30 @@ fn title(
                 None => format!("Open {host}"),
             })
         }
-        _ => None,
+        _ => lsp_title(tool.strip_prefix("lsp ")?, args),
+    }
+}
+
+/// `asked` is what the tool `lsp` needs permission for in this call.
+fn lsp_title(asked: &str, args: &Value) -> Option<String> {
+    let text = |name| args.get(name).and_then(Value::as_str);
+    let (servers, rename) = match asked.strip_suffix("rename") {
+        Some(rest) => (rest.strip_suffix(" and "), true),
+        None => (Some(asked), false),
+    };
+    let start = servers.and_then(|servers| servers.strip_prefix("start "));
+    let start = start.map(|servers| {
+        let servers = visible(servers);
+        format!("Start {servers}, which may run build scripts of the project")
+    });
+    let rename = rename.then(|| {
+        let (old, new) = (text("symbol")?, text("new_name")?);
+        let (old, new) = (visible(old), visible(new));
+        Some(format!("Rename {old} to {new} in every file that names it"))
+    });
+    match (start, rename.flatten()) {
+        (Some(start), Some(rename)) => Some(format!("{rename}. {start}")),
+        (start, rename) => start.or(rename),
     }
 }
 
@@ -280,6 +303,32 @@ mod tests {
             assert_eq!(title("web_fetch", args).as_deref(), shown, "{url}");
         }
         assert_eq!(title("land_pr", json!({ "url": "https://a.b" })), None);
+    }
+
+    #[test]
+    fn a_language_server_says_what_its_start_can_do() {
+        let args = json!({ "action": "rename", "symbol": "foo", "new_name": "bar" });
+        for (asked, shown) in [
+            (
+                "lsp start gopls",
+                Some("Start gopls, which may run build scripts of the project"),
+            ),
+            (
+                "lsp rename",
+                Some("Rename foo to bar in every file that names it"),
+            ),
+            (
+                "lsp start gopls and rename",
+                Some(
+                    "Rename foo to bar in every file that names it. \
+                     Start gopls, which may run build scripts of the project",
+                ),
+            ),
+            ("lsp reload", None),
+            ("lsp", None),
+        ] {
+            assert_eq!(title(asked, args.clone()).as_deref(), shown, "{asked}");
+        }
     }
 
     #[test]

@@ -39,6 +39,15 @@ impl DiagnosticsLedger {
             .collect()
     }
 
+    /// Return those of `diags` that `path` did not have at the last call, and remember
+    /// only `diags`. So a problem that went away and came back is new again.
+    pub fn replace(&mut self, path: &Path, diags: &[Diagnostic]) -> Vec<Diagnostic> {
+        let new = self.reduce(path, diags);
+        self.reset(path);
+        self.reduce(path, diags);
+        new
+    }
+
     /// Forget a file (e.g. the model asked for the full picture via a fresh
     /// `diagnostics` action).
     pub fn reset(&mut self, path: &Path) {
@@ -106,6 +115,21 @@ mod tests {
         // A genuinely new problem still surfaces.
         let fresh = ledger.reduce(path, &[diag(9, "mismatched types")]);
         assert_eq!(fresh.len(), 1);
+    }
+
+    #[test]
+    fn replace_reports_what_was_not_there_the_last_time() {
+        let mut ledger = DiagnosticsLedger::new();
+        let path = Path::new("/w/src/main.rs");
+        let (old, new) = (diag(3, "old"), diag(4, "new"));
+        ledger.replace(path, std::slice::from_ref(&old));
+        let found = ledger.replace(path, &[old.clone(), new.clone()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message, "new");
+        assert!(ledger.replace(path, &[new.clone(), old.clone()]).is_empty());
+        // It went away and came back.
+        assert!(ledger.replace(path, &[old]).is_empty());
+        assert_eq!(ledger.replace(path, &[new]).len(), 1);
     }
 
     #[test]

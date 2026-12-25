@@ -1990,16 +1990,14 @@ pub async fn run_agent_with_history(
                 };
                 said = hooks.before(call).await;
             }
+            let permission = tool_obj
+                .as_ref()
+                .and_then(|tool| tool.permission_for(&args));
+            let requires = context_tool || permission.is_some();
+            let permission = permission.unwrap_or_else(|| name.clone());
             let needs_perm = exists
-                && config.permission.should_check(
-                    &name,
-                    &args,
-                    context_tool
-                        || tool_obj
-                            .as_ref()
-                            .is_some_and(|tool| tool.requires_permission()),
-                )
-                && !session_allowed.contains(&name);
+                && config.permission.should_check(&permission, &args, requires)
+                && !session_allowed.contains(&permission);
             let for_person = match said.ask.take() {
                 Some(why) => {
                     let mut action = explicit_preview.unwrap_or_else(|| args.clone());
@@ -2013,13 +2011,13 @@ pub async fn run_agent_with_history(
             } else if for_person.is_some() || needs_perm {
                 let decision = match &for_person {
                     Some(action) => config.permission.check_explicit(&name, action).await,
-                    None => config.permission.check(&name, &args).await,
+                    None => config.permission.check(&permission, &args).await,
                 };
                 match decision {
                     PermissionDecision::Allow => None,
                     PermissionDecision::AllowSession => {
                         if for_person.is_none() {
-                            session_allowed.insert(name.clone());
+                            session_allowed.insert(permission);
                         }
                         None
                     }
