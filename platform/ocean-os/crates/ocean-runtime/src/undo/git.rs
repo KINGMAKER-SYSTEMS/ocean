@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -35,7 +36,7 @@ pub(super) struct Output {
 
 impl Git {
     fn new(program: &Program, folder: &Path) -> Self {
-        let mut command = Command::new(&program.path);
+        let mut command = Command::from(command(&program.path, Purpose::Record));
         // Variables such as `GIT_DIR` would point Git somewhere else.
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
@@ -114,15 +115,19 @@ impl Git {
         Ok(text.lines().next().unwrap_or_default().to_string())
     }
 
-    pub(super) async fn run(mut self) -> Result<Output, UndoError> {
-        let mut child = self
-            .command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| match error.kind() {
+    pub(super) async fn run(self) -> Result<Output, UndoError> {
+        let result = self.run_to_the_end().await;
+        // A daemon that is ending kills its Git, and no turn may take the next step
+        // after that.
+        stay_if_the_process_ends().await;
+        result
+    }
+
+    async fn run_to_the_end(mut self) -> Result<Output, UndoError> {
+        self.command.stdin(Stdio::piped());
+        self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, mut group) =
+            Group::start(&mut self.command).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => UndoError::NoGit,
                 _ => UndoError::from(error),
             })?;
@@ -143,6 +148,7 @@ impl Git {
         let (stdout, stderr, status) = tokio::time::timeout(self.time_limit, work)
             .await
             .map_err(|_| UndoError::Failed("Git took too long".into()))??;
+        group.disarm();
         let stderr = String::from_utf8_lossy(&stderr).into_owned();
         if status.success() {
             return Ok(Output { stdout, stderr });

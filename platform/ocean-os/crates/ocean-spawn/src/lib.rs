@@ -39,6 +39,8 @@ pub enum Purpose {
     Program,
     /// A question that Ocean itself has, such as where a program is.
     Probe,
+    /// Git for the undo record: it reads a project and writes to Ocean's own data.
+    Record,
 }
 
 /// A command that will run `program`. Start it with [`Group::start`].
