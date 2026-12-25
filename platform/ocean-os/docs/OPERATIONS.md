@@ -587,7 +587,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 
 | Copied | Not copied |
 |---|---|
-| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `operator.key`, `*.pem` and `*.env` |
+| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `mcp-logins.json`, `operator.key`, `*.pem` and `*.env` |
 | `skills`, and `assistants` with what each client tells the model | Extensions and their settings |
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |

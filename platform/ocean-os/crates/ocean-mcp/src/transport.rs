@@ -28,6 +28,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::backoff::Backoff;
 use crate::client::McpUnavailable;
 use crate::jsonrpc::{parse_frame, Incoming};
+use crate::login::{Grant, Login};
 
 /// Transport-level failures, modeled explicitly so callers can fail fast on a
 /// connection problem instead of swallowing it as a generic warning. Today the
@@ -75,7 +76,7 @@ fn check_response_size(size: u64) -> Result<()> {
     Ok(())
 }
 
-async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
+pub(crate) async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -449,8 +450,14 @@ impl Transport for StdioTransport {
 /// ## Redirects
 ///
 /// Followed only within the configured origin, and never with a login in the
-/// address or in a header: arguments, the session id and the login are for that
-/// server alone.
+/// address, in a header or from a sign-in: arguments, the session id and the
+/// login are for that server alone.
+///
+/// ## Login
+///
+/// Every request takes the login of the sign-in as it is then. After a `401`,
+/// which says that the server did not run the request, the login is renewed and
+/// the request sent once more. A second `401` stands.
 ///
 /// ## Session id
 ///
@@ -478,6 +485,10 @@ struct HttpPoster {
     endpoint: reqwest::Url,
     /// See [`private_words`].
     private: Arc<[String]>,
+    /// Whether the address or the headers hold a login.
+    has_login: bool,
+    /// From a sign-in; see [`crate::login`].
+    login: Option<Login>,
     session: Arc<Mutex<Session>>,
     inbound_tx: mpsc::UnboundedSender<String>,
 }
@@ -503,14 +514,15 @@ impl HttpTransport {
     /// dead endpoint surfaces there as a POST error, which folds into the
     /// provider's unavailable path.
     pub async fn connect(endpoint: &str) -> Result<Self, McpTransportError> {
-        Self::open(endpoint, HeaderMap::new(), true)
+        Self::open(endpoint, HeaderMap::new(), None, true)
     }
 
-    /// Connect with `headers` on every request. They hold a login, so then no
-    /// redirect is followed.
+    /// Connect with `headers`, or with the login of a sign-in, on every request.
+    /// With either no redirect is followed.
     pub(crate) fn open(
         endpoint: &str,
         headers: HeaderMap,
+        login: Option<Login>,
         follow_redirects: bool,
     ) -> Result<Self, McpTransportError> {
         let failed = |reason: String| McpTransportError::HttpConnectionFailed { reason };
@@ -526,11 +538,13 @@ impl HttpTransport {
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .ok_or_else(|| failed("endpoint must be an http:// or https:// URL".into()))?;
         let private = private_words(&url, &headers);
+        let has_login =
+            !headers.is_empty() || !url.username().is_empty() || url.password().is_some();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(redirect_policy(
                 &url,
-                follow_redirects && headers.is_empty(),
+                follow_redirects && !has_login && login.is_none(),
             ))
             .default_headers(headers)
             .build()
@@ -542,6 +556,8 @@ impl HttpTransport {
                 client,
                 endpoint: url,
                 private,
+                has_login,
+                login,
                 session: Arc::default(),
                 inbound_tx,
             },
@@ -569,6 +585,12 @@ impl HttpTransport {
                     .await
                     .unwrap_or_else(|error| {
                         Err(anyhow::Error::new(error).context("MCP HTTP POST timed out"))
+                    })
+                    .map_err(|error| {
+                        if poster.has_login || http_failure_status(&error) != Some(401) {
+                            return error;
+                        }
+                        error.context(SignInNeeded)
                     })?;
                 let is_request =
                     sent.is_some_and(|sent| sent.id.is_some() && sent.method.is_some());
@@ -610,8 +632,7 @@ impl HttpTransport {
 /// See the redirect rules on [`HttpTransport`].
 fn redirect_policy(endpoint: &reqwest::Url, allow: bool) -> reqwest::redirect::Policy {
     use reqwest::redirect::Policy;
-    let login = !endpoint.username().is_empty() || endpoint.password().is_some();
-    if login || !allow {
+    if !allow {
         return Policy::none();
     }
     let origin = endpoint.origin();
@@ -654,6 +675,19 @@ impl std::fmt::Display for SessionEnded {
 }
 
 impl std::error::Error for SessionEnded {}
+
+/// The server refused a request, its settings hold no login, and there is none from
+/// a sign-in that still counts.
+#[derive(Debug)]
+pub(crate) struct SignInNeeded;
+
+impl std::fmt::Display for SignInNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server needs a sign-in")
+    }
+}
+
+impl std::error::Error for SignInNeeded {}
 
 #[derive(Debug)]
 struct HttpResponseStatus(reqwest::StatusCode);
@@ -701,6 +735,33 @@ impl HttpPoster {
         request
     }
 
+    /// Send a request, with the login if there is one, and give back the login
+    /// that went with it. See the rules on [`HttpTransport`].
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::Response, Option<Grant>)> {
+        let sent = |request: reqwest::RequestBuilder| async {
+            request.send().await.map_err(reqwest::Error::without_url)
+        };
+        let grant = match &self.login {
+            Some(login) => login.current().await?.map(|grant| (login, grant)),
+            None => None,
+        };
+        let Some((login, grant)) = grant else {
+            return Ok((sent(request).await?, None));
+        };
+        let again = request.try_clone();
+        let response = sent(grant.sign(request)?).await?;
+        let (reqwest::StatusCode::UNAUTHORIZED, Some(again)) = (response.status(), again) else {
+            return Ok((response, Some(grant)));
+        };
+        match login.renew(grant.clone()).await? {
+            Some(renewed) => Ok((sent(renewed.sign(again)?).await?, Some(renewed))),
+            None => Ok((response, Some(grant))),
+        }
+    }
+
     /// POST one JSON-RPC line and route every JSON-RPC message in the response
     /// onto the inbound queue. Handles both response shapes the spec permits:
     /// a single `application/json` body, or a `text/event-stream` (SSE) of one
@@ -722,17 +783,17 @@ impl HttpPoster {
         };
         let session = self.session();
 
-        let resp = self
+        let request = self
             .in_session(self.client.post(self.endpoint.clone()), &session)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
-            .body(line.to_string())
-            .send()
+            .body(line.to_string());
+        let (resp, grant) = self
+            .send(request)
             .await
-            .map_err(reqwest::Error::without_url)
             .context("the request to the MCP server failed")?;
 
         let status = resp.status();
@@ -772,6 +833,9 @@ impl HttpPoster {
                 .with_context(|| HttpResponseStatus(status))?;
             for word in self.private.iter() {
                 body = body.replace(word, "***");
+            }
+            if let Some(grant) = &grant {
+                body = grant.hide_in(body);
             }
             return Err(anyhow::anyhow!("{body}").context(HttpResponseStatus(status)));
         }
@@ -866,7 +930,7 @@ impl HttpPoster {
             // The server may send what we missed since then.
             request = request.header("Last-Event-ID", id);
         }
-        let resp = request.send().await.map_err(reqwest::Error::without_url)?;
+        let (resp, _) = self.send(request).await?;
         let status = resp.status();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             bail!(HttpResponseStatus(status));
@@ -958,12 +1022,9 @@ impl Transport for HttpTransport {
         let session = self.poster.session();
         if session.id.is_some() {
             let request = self.poster.client.delete(self.poster.endpoint.clone());
-            let _ = self
-                .poster
-                .in_session(request, &session)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
+            let request = self.poster.in_session(request, &session);
+            let request = self.poster.send(request.timeout(Duration::from_secs(5)));
+            let _ = request.await;
         }
         Ok(())
     }
