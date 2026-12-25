@@ -894,7 +894,8 @@ execution context while retaining the original durable prompt.
   brings a third one. The rules hold for every change here: only a chat whose
   client is a person's, never one that a Room used; only the provider that has
   just answered, checked again on the resolved route; one call at a time, 20
-  seconds, sent once. Neither a title nor the error of such a call may reach a log
+  seconds, sent once to one login, and its refusal is recorded nowhere, because
+  the small model can have limits of its own. Neither a title nor the error of such a call may reach a log
   line, because both can hold the words of a chat. Saving never queues for the
   session lane: it would get the lane just when the person's next message comes.
   That message in turn waits out a short save (`session_operation_soon`).

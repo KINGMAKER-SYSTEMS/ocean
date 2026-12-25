@@ -314,7 +314,8 @@ one that began before Ocean had titles.
   cheapest model that is ready, and to no other provider. A chat on a local model
   asks that same model. When the provider is not ready, and in a chat on the Grok,
   Cursor or Antigravity CLI, the first words stay.
-- A call that fails, or takes longer than 20 seconds, is not repeated.
+- A call that fails, or takes longer than 20 seconds, is not repeated. A refusal
+  does not change which providers and logins count as ready.
 - A title that you give is never replaced, nor is one that came with a turn (the
   `title` of `POST /v1/agent/turns`).
 

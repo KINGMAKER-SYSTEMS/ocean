@@ -26,8 +26,7 @@ use super::{
     TitleSource,
 };
 use crate::{
-    account_pool::{shared_cooldowns, AccountPoolProvider},
-    read_reply, AgentRuntime, RuntimeState, SessionOperationLease,
+    account_pool::shared_cooldowns, read_reply, AgentRuntime, RuntimeState, SessionOperationLease,
 };
 
 /// The chat gets its second and last title once this many messages were typed.
@@ -273,6 +272,9 @@ impl AgentRuntime {
             ..Default::default()
         };
         let mut options = self.request_options(state);
+        // The small model has limits of its own. Its refusal must not make the
+        // provider or a login look unready to the turns of any chat.
+        options.readiness_observer = None;
         options.max_tokens = Some(MAX_TOKENS.min(state.model.max_tokens));
         options.reasoning = state.model.thinking.nearest(ThinkingLevel::Off);
         options.send_once();
@@ -281,26 +283,17 @@ impl AgentRuntime {
         if let Some(provider) = &self.test_turn_provider {
             return read_reply(provider.0.stream(&state.model, &context, &options).await?).await;
         }
-        // As for a turn: a login whose plan is used up is not asked first.
         let provider = &state.provider_config.selection.provider;
         let logins = match state.provider_config.hub {
             Some(_) => Vec::new(),
             None => ocean_providers::provider_accounts(&self.turn_env(), provider),
         };
-        let pool = AccountPoolProvider::for_turn(
-            provider.as_str(),
-            logins,
-            shared_cooldowns(),
-            None,
-            None,
-        );
-        let stream = match &pool {
-            Some(pool) => {
-                ocean_protocol::Provider::stream(pool, &state.model, &context, &options).await?
-            }
-            None => ocean_protocol::stream_simple(&state.model, &context, &options).await?,
-        };
-        read_reply(stream).await
+        if logins.len() > 1 {
+            options = shared_cooldowns()
+                .options_for_ready(provider.as_str(), logins, &options)
+                .ok_or_else(|| anyhow::anyhow!("no login is ready"))?;
+        }
+        read_reply(ocean_protocol::stream_simple(&state.model, &context, &options).await?).await
     }
 
     /// Save the title once no turn holds the chat. This looks again now and then

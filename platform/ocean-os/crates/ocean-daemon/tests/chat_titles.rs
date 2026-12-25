@@ -7,6 +7,7 @@ mod fixture_daemon;
 use std::{path::Path, sync::Arc, sync::Mutex, time::Duration};
 
 use axum::{
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
     Json, Router,
@@ -18,13 +19,14 @@ use serde_json::{json, Value};
 const TITLE: &str = "Repaint the lighthouse";
 const PROMPT: &str = "could you have a look at this";
 
-/// A provider that answers every request, and what a title call sent to it.
-async fn provider() -> (String, Arc<Mutex<Vec<Value>>>) {
+/// A provider that answers every turn, and every title call with a title or a
+/// refusal. Also what the title calls sent to it.
+async fn provider(refuses_titles: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let calls = asked.clone();
     let answer = move |Json(request): Json<Value>| {
         let calls = calls.clone();
-        async move { reply(request, &calls) }
+        async move { reply(request, &calls, refuses_titles) }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -33,10 +35,13 @@ async fn provider() -> (String, Arc<Mutex<Vec<Value>>>) {
     (base, asked)
 }
 
-fn reply(request: Value, calls: &Mutex<Vec<Value>>) -> Response {
+fn reply(request: Value, calls: &Mutex<Vec<Value>>, refuses_titles: bool) -> Response {
     let system = request["messages"][0]["content"].to_string();
     let words = if system.contains("You write titles") {
         calls.lock().unwrap().push(request);
+        if refuses_titles {
+            return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+        }
         TITLE
     } else {
         "done"
@@ -112,7 +117,7 @@ async fn told(daemon: &Daemon, chat: &str) -> Value {
 
 #[tokio::test]
 async fn a_new_title_reaches_every_list_and_no_log() {
-    let (base, asked) = provider().await;
+    let (base, asked) = provider(false).await;
     let home = tempfile::tempdir().unwrap();
     let root = fixture_root(&home);
     let hook = format!(
@@ -188,6 +193,40 @@ async fn a_new_title_reaches_every_list_and_no_log() {
             let words = title.as_bytes();
             assert!(!file.windows(words.len()).any(|part| part == words));
         }
+    }
+}
+
+/// The small model has limits of its own, and the chat's model works.
+#[tokio::test]
+async fn a_refused_title_leaves_the_provider_and_its_logins_ready() {
+    let (base, asked) = provider(true).await;
+    let home = tempfile::tempdir().unwrap();
+    let root = fixture_root(&home);
+    let spare = json!({"glm#spare": {"api_key": "spare-key"}});
+    std::fs::write(root.join("auth.json"), spare.to_string()).unwrap();
+    let daemon = start(&root, |command| {
+        command
+            .env("OCEAN_MODEL", "glm/glm-5.4")
+            .env("OCEAN_GLM_API_KEY", "fixture-key")
+            .env("OCEAN_GLM_BASE_URL", &base);
+    })
+    .await;
+
+    let chat = send(&daemon, &root, json!({"client_type": "tui"})).await;
+    until("the refused title call", async || {
+        let log = std::fs::read_to_string(root.join("daemon.log")).unwrap();
+        log.contains("the title call failed").then_some(())
+    })
+    .await;
+    assert_eq!(asked.lock().unwrap().len(), 1, "no second login is asked");
+    assert_eq!(title(&daemon, &chat).await.0, PROMPT);
+    let ready = daemon.get("/ready").await.unwrap();
+    assert_eq!(ready["ok"], true, "{ready}");
+    let models = daemon.get("/v1/models").await.unwrap();
+    let logins = &models["provider_accounts"]["glm"];
+    assert_eq!(logins.as_array().unwrap().len(), 2, "{logins}");
+    for login in logins.as_array().unwrap() {
+        assert_eq!(login["status"], "ready", "{logins}");
     }
 }
 
