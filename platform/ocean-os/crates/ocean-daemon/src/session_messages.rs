@@ -1569,6 +1569,7 @@ mod tests {
         },
         turn_continuation::{take_up, CONTINUATION_MARKER, TURN_CONTINUED_EXTENSION},
         turn_limiter::TurnLimiter,
+        yolo_settings::YoloEnvHere,
         ORPHANED_TURN_ERROR,
     };
     use axum::{response::IntoResponse, routing::post, Router};
@@ -1592,6 +1593,7 @@ mod tests {
     struct Fixture {
         state: AppState,
         dir: tempfile::TempDir,
+        approvals_on: Option<YoloEnvHere>,
         _env: TestEnvRestore,
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
@@ -1610,6 +1612,7 @@ mod tests {
             Self {
                 state,
                 dir,
+                approvals_on: None,
                 _env: env,
                 _guard: guard,
             }
@@ -1619,7 +1622,7 @@ mod tests {
         /// they are, as in a crash. Returns what the next one has to continue.
         async fn restart(&mut self) -> Owed {
             self.state = isolated_room_fixture_state(&self.dir);
-            std::env::set_var("OCEAN_YOLO", "0");
+            self.turn_approvals_on();
             let runtime = &self.state.runtime;
             runtime.interrupt_unfinished_turns();
             let path = self.dir.path().join("m.db");
@@ -1630,10 +1633,16 @@ mod tests {
             owed
         }
 
+        /// Other tests switch approvals off in the environment at any time.
+        fn turn_approvals_on(&mut self) {
+            self.approvals_on
+                .get_or_insert_with(|| YoloEnvHere::set("0"));
+        }
+
         /// From now on a turn asks to write a file, and waits for the answer.
         fn need_permission(&mut self) {
             std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
-            std::env::set_var("OCEAN_YOLO", "0");
+            self.turn_approvals_on();
             let runtime = AgentRuntime::with_config_dir(self.dir.path().to_path_buf());
             self.state.runtime = Arc::new(runtime.unwrap());
         }
