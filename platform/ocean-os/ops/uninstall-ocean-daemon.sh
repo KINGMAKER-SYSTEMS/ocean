@@ -28,6 +28,7 @@ rm -f "$UPDATE_PLIST_DST"
 
 echo "==> done. The daemon is no longer supervised."
 echo "    Verify it stopped:  lsof -nP -iTCP:4780 -sTCP:LISTEN   (should print nothing)"
+echo "    Commands that chats left in the background go on, for six hours at most."
 echo "    Hand-launch again only from a NEUTRAL directory (the daemon refuses to"
 echo "    start inside a git repo):"
 echo "    cd ~ && OCEAN_YOLO=1 <repo>/target/release/ocean-daemon"

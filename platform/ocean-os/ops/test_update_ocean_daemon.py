@@ -1297,6 +1297,17 @@ class SystemdTemplates(unittest.TestCase):
         self.assertEqual(units["timer"]["Timer"]["Unit"], "ocean-daemon-update.service")
         self.assertEqual(units["timer"]["Install"]["WantedBy"], "timers.target")
 
+    def test_the_daemons_unit_fits_the_updater_and_leaves_commands_in_the_background(self):
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.optionxform = str
+        unit.read_string((SOURCE.parent.parent / "deploy/ocean-daemon.service").read_text())
+        service = unit["Service"]
+        self.assertEqual(service["ExecStart"], "%h/.local/libexec/ocean-daemon/current")
+        self.assertEqual(service["WorkingDirectory"], "%h")
+        self.assertEqual(service["Restart"], "always")
+        self.assertEqual(service["KillMode"], "process")
+        self.assertEqual(unit["Install"]["WantedBy"], "default.target")
+
 
 class PortableTimeout(unittest.TestCase):
     """The updater must run where no GNU `timeout` is installed (stock macOS)."""

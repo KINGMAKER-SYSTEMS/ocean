@@ -420,7 +420,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 # headful = false                     # per_session: open a visible window
 # max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
 # idle_secs = 900                     # close a browser unused this long
-# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished
+# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished; shared: end the session's network capture
 # takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
 # phones = false                      # remote: offer the phone_* tools (the pool must run a phone runtime)
 ```
@@ -1495,8 +1495,10 @@ own there. `out` and `err` have the first 64 MiB, and files such as `out-6710886
 last one or two MiB. They are deleted after seven days, or sooner once the chat has read
 the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space).
 
-Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
-systemd otherwise kills everything that a service started; launchd leaves them alone.
+Jobs outlive the daemon, also when you stop or uninstall it: see how to
+[end them all](../ops/README.md#commands-in-the-background-after-the-daemon-has-stopped).
+A systemd unit needs `KillMode=process` for that, as in `deploy/ocean-daemon.service`,
+because systemd otherwise kills everything that a service started; launchd leaves them alone.
 A command that is still running when the computer shuts down is `lost`.
 
 ### Helpers

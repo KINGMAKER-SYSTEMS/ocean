@@ -1074,6 +1074,18 @@ launchctl bootout gui/$(id -u)/dev.risingtides.ocean-daemon-update
 rm ~/Library/LaunchAgents/dev.risingtides.ocean-daemon-update.plist
 ```
 
+#### Commands in the background after the daemon has stopped
+
+They go on after `systemctl --user stop`, `launchctl bootout` and an uninstall, as after a
+restart. Each ends by itself, after its own limit or six hours. To end them all at once,
+do this before you stop the daemon:
+
+```bash
+curl -s http://127.0.0.1:4780/v1/jobs |
+  python3 -c 'import json, sys; [print(j["job"]) for j in json.load(sys.stdin)["jobs"] if j["state"] == "running"]' |
+  while read -r job; do curl -s -X POST "http://127.0.0.1:4780/v1/jobs/$job/stop"; done
+```
+
 #### Linux user-service updater
 
 The same source updater auto-detects Linux `systemd --user` and exactly one
@@ -1090,12 +1102,12 @@ for a fully unreachable daemon, but disabled labels remain untouched.
 For an existing Linux daemon, first provision the shared installation layout:
 `~/.local/libexec/ocean-daemon/ocean-daemon-<full-40-character-sha>` must be an
 executable artifact whose `--version` reports that revision, and `current` must
-be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
-`ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
-checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Give the unit
-`KillMode=process`: commands that go on in the background outlive a restart of the
-daemon, and with the default systemd kills them. Migrating an ad-hoc
+be a symlink to it. Preserve the previous binary for rollback.
+`deploy/ocean-daemon.service` is a unit for the daemon. One of your own must have
+its `ExecStart`, not an ad-hoc checkout binary, its `WorkingDirectory` (neutral cwd)
+and its `KillMode=process`: with the default, systemd kills the commands that go on in
+the background at every restart of the daemon. Retain the existing
+arguments, environment, credentials and permission posture. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks
