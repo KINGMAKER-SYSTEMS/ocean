@@ -472,9 +472,11 @@ starting_pack = "trial"  # or "on" for every chat, or "off"
   runs for `Read`: such a hook decides about each file, and it cannot see this code.
 - A message waits 0.3 seconds at most. The first chat in a repository has no code,
   because Ocean then learns behind it what the repository defines. In a large one
-  the tests and the related files can be missing. The functions come after about 0.1
+  the tests and the related files can be missing. The functions come after about 0.15
   seconds in a repository with 50,000 source files, so a chat on a busy computer or in
-  a much larger repository can get no code at all.
+  a much larger repository can get no code at all. Git reads every file of a checkout
+  that was just copied, which takes too long in a large one: run `git status` there
+  once, and it saves that they are unchanged.
 - The code goes to the model and is saved with the chat. No client shows it, and it
   is no part of a title or a search. Only an Ocean from before this setting shows it
   as a part of the message. The daemon log has a line `the first message has the code`
