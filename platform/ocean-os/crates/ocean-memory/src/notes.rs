@@ -168,10 +168,27 @@ impl SqliteMemoryStore {
         Ok(NoteReach(shelves))
     }
 
-    /// Whether a chat has used the notes of a project since Ocean keeps its place.
-    pub fn knows_places(&self) -> Result<bool> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM memory_homes)";
-        Ok(self.conn.query_row(sql, [], |row| row.get(0))?)
+    /// Let a chat also use what an Ocean without places saved for these projects, and
+    /// nothing that was saved for them since.
+    pub fn add_older(&self, reach: &mut NoteReach, projects: &[Uuid]) -> Result<()> {
+        let mut older = self
+            .conn
+            .prepare("SELECT until_seq FROM memories_before_places WHERE partition = ?1")?;
+        for project in projects {
+            let mut shelf = Shelf::all(SessionMemoryScope::for_project(*project));
+            let until = older.query_row([shelf.partition()?], |row| row.get(0));
+            let Some(until) = until.optional()? else {
+                continue;
+            };
+            match reach.0.iter_mut().find(|it| it.scope == shelf.scope) {
+                Some(kept) => kept.until = kept.until.map(|kept| kept.max(until)),
+                None => {
+                    shelf.until = Some(until);
+                    reach.0.push(shelf);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The chats that could use each of these have that project and place now, and keep

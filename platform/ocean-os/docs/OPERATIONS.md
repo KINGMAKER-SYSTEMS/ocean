@@ -1018,9 +1018,8 @@ another one without an address in the same folder has the same notes.
 
 For some folders an Ocean from before 2026-12-25 took another project: the newest one when
 several are registered for the same folder, and that of a folder above a linked worktree
-before that of its main checkout. The first start of a newer Ocean lets the chats of these
-folders, and all that share a project with them, keep the notes from then. That needs a
-saved chat in the worktree; otherwise only `/memory` finds them.
+before that of its main checkout. The chats in these folders still find what those projects
+had when a newer Ocean first opened the file, as long as the projects are registered.
 
 An older Ocean opens the file, and what it saves or changes is found later, unless it is
 in one of these folders. It shows a chat only your own notes and those of registered

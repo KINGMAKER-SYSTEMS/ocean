@@ -49,7 +49,7 @@ impl AgentRuntime {
 
         let mut store = self.note_store()?.lock();
         let reach = match project {
-            Some(project) => store.project_reach(project.id, project.place.as_deref())?,
+            Some(project) => project.reach(&mut store)?,
             None => SessionMemoryScope::Operator.into(),
         };
         let kind = MemoryKind::Fact;

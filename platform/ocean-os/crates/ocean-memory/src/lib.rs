@@ -751,7 +751,13 @@ impl SqliteMemoryStore {
                 project BLOB NOT NULL,
                 until_seq INTEGER,
                 PRIMARY KEY (place, project)
-             );",
+             );
+             -- What projects had when this store got the table above. It is filled as
+             -- it is made and never again; see `add_older`.
+             CREATE TABLE IF NOT EXISTS memories_before_places AS
+                SELECT partition, MAX(seq) AS until_seq FROM memories
+                WHERE partition LIKE 'project:v1:%' AND owner = 'operator'
+                GROUP BY partition;",
         )?;
         text_index::keep(conn)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;

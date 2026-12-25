@@ -62,8 +62,7 @@ impl MemoryToolsFactory {
         let Some(project) = project else {
             return Ok(SessionMemoryScope::Operator.into());
         };
-        self.with_store(move |store| store.project_reach(project.id, project.place.as_deref()))
-            .await
+        self.with_store(move |store| project.reach(store)).await
     }
 
     pub(crate) fn local_tools(&self, reach: NoteReach, chat: NoteChat) -> Vec<SharedTool> {

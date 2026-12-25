@@ -322,41 +322,69 @@ async fn a_clone_uses_the_notes_of_the_registered_copy() {
 #[tokio::test]
 async fn notes_that_an_older_ocean_saved_for_another_project_are_found() {
     let mut fixture = Fixture::new();
-    for folder in ["twice", "dev"] {
+    for folder in ["twice", "dev", "dev/trees"] {
         std::fs::create_dir(fixture.path(folder)).unwrap();
     }
     fixture.repository("dev/app", None);
-    fixture.worktree("dev/app", "dev/linked");
-    fixture.chat("dev/linked", 1);
+    fixture.worktree("dev/app", "dev/trees/one");
+    fixture.chat("dev/trees/one", 1);
+    let first = fixture.register("twice");
     let newest = Project {
         id: uuid::Uuid::new_v4(),
-        ..fixture.register("twice")
+        ..first.clone()
     };
     let newest = fixture.runtime.upsert_project(newest, 2).unwrap();
     let above = fixture.register("dev");
     fixture.register("dev/app");
     open_store(&mut fixture.runtime);
-    let store = fixture.runtime.memory_factory.as_ref().unwrap();
-    for (project, text) in [(&newest, "A sour lemon."), (&above, "Lemons are yellow.")] {
-        let old = ocean_memory::SessionMemoryScope::for_project(project.id).into();
+    let save = |runtime: &AgentRuntime, project: &Project, text: &str| {
+        let theirs = ocean_memory::SessionMemoryScope::for_project(project.id).into();
         let (kind, chat) = (ocean_memory::MemoryKind::Fact, uuid::Uuid::nil().into());
-        let mut store = store.lock();
-        store.retain_note(&old, false, text, kind, chat, 0).unwrap();
-    }
+        let mut store = runtime.memory_factory.as_ref().unwrap().lock();
+        store
+            .retain_note(&theirs, false, text, kind, chat, 0)
+            .unwrap();
+    };
+    save(&fixture.runtime, &newest, "A sour lemon.");
+    save(&fixture.runtime, &above, "Lemons are yellow.");
+    fixture.runtime.memory_factory = None;
+    // An older Ocean has neither table.
+    let file = fixture.runtime.config_dir.join("memory.sqlite");
+    let file = rusqlite::Connection::open(file).unwrap();
+    file.execute_batch("DROP TABLE memory_homes; DROP TABLE memories_before_places;")
+        .unwrap();
 
-    // Only the first start hands them over.
-    for _ in 0..2 {
-        fixture.runtime = fixture.runtime.with_extensions(None).await;
-        for (folder, note) in [("twice", "sour"), ("dev/linked", "yellow")] {
-            let found = Agent::of(&fixture.runtime, &fixture.path(folder)).await;
-            let found = found.recall("lemon").await;
+    let found = async |fixture: &Fixture, expected: &[(&str, &str)]| {
+        for (folder, note) in expected {
+            let agent = Agent::of(&fixture.runtime, &fixture.path(folder)).await;
+            let found = agent.recall("lemon").await;
             assert!(found.contains(note), "{folder}: {found}");
             assert_eq!(found.lines().count(), 1, "{folder}: {found}");
         }
-        let agent = Agent::of(&fixture.runtime, &fixture.path("dev")).await;
-        let text = json!({ "text": "Later a lemon fell." });
-        agent.call(0, text).await;
-    }
+    };
+    fixture.runtime = fixture.runtime.with_extensions(None).await;
+    // One folder that does not answer would keep the daemon from its first answer.
+    assert_eq!(fixture.runtime.git_projects.seen(), []);
+    fixture.worktree("dev/app", "dev/two");
+    let expected = [
+        ("twice", "sour"),
+        ("dev/trees/one", "yellow"),
+        ("dev/two", "yellow"),
+        ("dev/app", "(no memories match)"),
+    ];
+    found(&fixture, &expected).await;
+
+    // What the other projects save from now on stays theirs, also after a new start.
+    save(&fixture.runtime, &above, "Later a lemon fell.");
+    save(&fixture.runtime, &newest, "Later a lemon rolled.");
+    fixture.runtime = fixture.runtime.with_extensions(None).await;
+    found(&fixture, &expected).await;
+
+    // Which one is the newest changes with every edit, and a registration takes no note.
+    fixture.runtime.upsert_project(first, 3).unwrap();
+    fixture.register("dev/trees");
+    fixture.register("dev/two");
+    found(&fixture, &expected[..3]).await;
 }
 
 /// The owner reads names in the list and never the id of a project.

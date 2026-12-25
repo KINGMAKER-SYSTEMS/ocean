@@ -15,6 +15,7 @@ use std::{
 };
 
 use ocean_core::{Project, ProjectConfig, ProjectId, SessionSummary};
+use ocean_memory::{NoteReach, SqliteMemoryStore};
 use uuid::Uuid;
 
 use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page};
@@ -220,12 +221,29 @@ pub(crate) struct NoteProject {
     /// repository when the project stands for all of it. A project of one folder in it,
     /// of one worktree or of a folder above is named as well.
     pub(crate) place: Option<String>,
+    /// The other projects that an Ocean from before 2026-12-25 may have taken for this
+    /// folder. A chat there keeps the notes from then.
+    pub(crate) older: Vec<ProjectId>,
+}
+
+impl NoteProject {
+    pub(crate) fn reach(&self, store: &mut SqliteMemoryStore) -> ocean_memory::Result<NoteReach> {
+        let mut reach = store.project_reach(self.id, self.place.as_deref())?;
+        store.add_older(&mut reach, &self.older)?;
+        Ok(reach)
+    }
+
+    fn has_all_of(&self, before: &Self) -> bool {
+        let is_same = self.id == before.id && self.place == before.place;
+        is_same && before.older.iter().all(|it| self.older.contains(it))
+    }
 }
 
 /// Answers which project a folder belongs to, for many folders from one reading
 /// of `projects.json`.
 pub struct ProjectIndex<'a> {
-    registered: HashMap<String, Project>,
+    /// By folder, each with at least one. The first owns it.
+    registered: HashMap<String, Vec<Project>>,
     git: &'a GitProjects,
     /// See [`Self::registered_copy`].
     copies: OnceLock<HashMap<ProjectId, HashSet<ProjectId>>>,
@@ -236,8 +254,8 @@ impl ProjectIndex<'_> {
     /// same working copy, else for its main checkout, else for the nearest folder
     /// above. Otherwise the repository itself.
     pub fn project_of(&self, folder: &str) -> Option<Project> {
-        if let Some(project) = self.registered.get(folder) {
-            return Some(project.clone());
+        if let Some(projects) = self.registered.get(folder) {
+            return projects.first().cloned();
         }
         let place = self.git.kept(folder);
         match self.registered_for(&place) {
@@ -257,9 +275,27 @@ impl ProjectIndex<'_> {
         let homes = checkout.iter().flat_map(Checkout::homes);
         let mut folders = inside.chain(homes).chain(real.ancestors());
         folders.find_map(|folder| {
-            let project = self.registered.get(&*folder.to_string_lossy())?;
+            let project = self.registered_at(folder).first()?;
             Some((folder, project))
         })
+    }
+
+    fn registered_at(&self, folder: &Path) -> &[Project] {
+        let projects = self.registered.get(&*folder.to_string_lossy());
+        projects.map_or(&[], Vec::as_slice)
+    }
+
+    /// The projects that an Ocean from before 2026-12-25 may have taken for this place
+    /// in place of `now`. Of several for one folder it took the newest, and for a linked
+    /// worktree that of a folder above before that of its main checkout.
+    fn older(&self, place: &Place, now: ProjectId) -> Vec<ProjectId> {
+        let main = place.checkout.iter().map(|it| it.holder.as_path());
+        let folders = place.real.ancestors().chain(main);
+        let projects = folders
+            .map(|folder| self.registered_at(folder))
+            .find(|projects| !projects.is_empty());
+        let ids = projects.into_iter().flatten().map(|project| project.id);
+        ids.filter(|id| *id != now).collect()
     }
 
     fn notes_of(&self, folder: &str) -> Option<NoteProject> {
@@ -270,22 +306,25 @@ impl ProjectIndex<'_> {
             return Some(NoteProject {
                 id: project.id,
                 place: Some(project.id.to_string()),
+                older: self.older(&place, project.id),
             });
         };
         let mark = checkout.mark();
-        Some(match registered {
-            Some((at, project)) if at != checkout.holder => NoteProject {
-                id: project.id,
-                place: mark.map(|mark| format!("{mark} {}", project.id)),
-            },
-            Some((_, project)) => NoteProject {
-                id: project.id,
-                place: mark,
-            },
-            None => NoteProject {
-                id: self.registered_copy(checkout.id).unwrap_or(checkout.id),
-                place: mark,
-            },
+        let (id, name) = match registered {
+            Some((at, project)) if at != checkout.holder => (
+                project.id,
+                mark.map(|mark| format!("{mark} {}", project.id)),
+            ),
+            Some((_, project)) => (project.id, mark),
+            None => {
+                let copy = self.registered_copy(checkout.id);
+                (copy.unwrap_or(checkout.id), mark)
+            }
+        };
+        Some(NoteProject {
+            id,
+            place: name,
+            older: self.older(&place, id),
         })
     }
 
@@ -294,10 +333,10 @@ impl ProjectIndex<'_> {
     fn registered_copy(&self, repository: ProjectId) -> Option<ProjectId> {
         let copies = self.copies.get_or_init(|| {
             let mut copies: HashMap<_, HashSet<_>> = HashMap::new();
-            for (folder, project) in &self.registered {
+            for (folder, projects) in &self.registered {
                 let checkout = Checkout::at(Path::new(folder));
                 if let Some(copy) = checkout.filter(|it| it.holder == Path::new(folder)) {
-                    copies.entry(copy.id).or_default().insert(project.id);
+                    copies.entry(copy.id).or_default().insert(projects[0].id);
                 }
             }
             copies
@@ -342,21 +381,19 @@ impl AgentRuntime {
     /// kept, so that a list of chats does not wait for the disk.
     pub fn project_index(&self) -> anyhow::Result<ProjectIndex<'_>> {
         let projects = project::load_all(&self.config_dir)?;
-        let canonical: Vec<_> = projects
+        let as_named = projects
             .iter()
-            .map(|project| Path::new(&project.workspace_root).canonicalize().ok())
-            .collect();
-        let mut registered = HashMap::new();
-        for project in projects.iter().filter(|it| !it.workspace_root.is_empty()) {
-            registered
-                .entry(project.workspace_root.clone())
-                .or_insert_with(|| project.clone());
-        }
-        for (project, root) in projects.into_iter().zip(canonical) {
-            if let Some(root) = root {
-                registered
-                    .entry(root.to_string_lossy().into_owned())
-                    .or_insert(project);
+            .filter(|project| !project.workspace_root.is_empty())
+            .map(|project| (project.workspace_root.clone(), project));
+        let canonical = projects.iter().filter_map(|project| {
+            let root = Path::new(&project.workspace_root).canonicalize().ok()?;
+            Some((root.to_string_lossy().into_owned(), project))
+        });
+        let mut registered: HashMap<String, Vec<Project>> = HashMap::new();
+        for (folder, project) in as_named.chain(canonical) {
+            let here = registered.entry(folder).or_default();
+            if here.iter().all(|other| other.id != project.id) {
+                here.push(project.clone());
             }
         }
         Ok(ProjectIndex {
@@ -406,8 +443,10 @@ impl AgentRuntime {
         {
             return Ok(Vec::new());
         }
-        let mut folders = self.folders_of_chats()?;
-        folders.insert(root.clone());
+        let mut folders = HashSet::from([root.clone()]);
+        for chat in self.list_sessions(None)? {
+            folders.extend(chat.cwd.or(chat.workspace_root));
+        }
         let index = self.project_index()?;
         let root = self.git_projects.read(root).real;
         let folders = folders.into_iter().filter(|folder| {
@@ -422,55 +461,11 @@ impl AgentRuntime {
             .collect())
     }
 
-    fn folders_of_chats(&self) -> anyhow::Result<HashSet<String>> {
-        let chats = self.list_sessions(None)?.into_iter();
-        Ok(chats
-            .filter_map(|chat| chat.cwd.or(chat.workspace_root))
-            .collect())
-    }
-
-    /// An Ocean from before 2026-12-25 kept no places, and took another project for some
-    /// folders: of several for one folder the newest, and for a linked worktree that of
-    /// a folder above before that of its main checkout. The chats there keep the notes
-    /// that they could use. Only before anything else uses the store, and only once:
-    /// later this would hand them newer notes of a project that is not theirs.
-    pub(crate) fn keep_older_notes(&self) -> anyhow::Result<()> {
-        let Some(store) = &self.memory_factory else {
-            return Ok(());
-        };
-        let projects = self.list_projects()?;
-        if projects.is_empty() || store.lock().knows_places()? {
-            return Ok(());
-        }
-        let mut newest = HashMap::new();
-        for project in &projects {
-            if let Ok(root) = Path::new(&project.workspace_root).canonicalize() {
-                newest.entry(root).or_insert(project);
-            }
-        }
-        let mut folders = self.folders_of_chats()?;
-        folders.extend(projects.iter().map(|it| it.workspace_root.clone()));
-        let chats = folders.into_iter().filter_map(|folder| {
-            let place = self.git_projects.read(&folder);
-            let above = place.real.ancestors();
-            let main = place.checkout.iter().map(|it| it.holder.as_path());
-            let named = projects.iter().find(|it| it.workspace_root == folder);
-            let project =
-                named.or_else(|| above.chain(main).find_map(|it| newest.get(it).copied()))?;
-            let notes = NoteProject {
-                id: project.id,
-                place: None,
-            };
-            Some((folder, notes))
-        });
-        self.keep_notes(chats.collect())
-    }
-
     fn keep_notes(&self, chats: Vec<(String, NoteProject)>) -> anyhow::Result<()> {
         let index = self.project_index()?;
         let moved = chats.into_iter().filter_map(|(folder, before)| {
             let now = index.notes_of(&folder)?;
-            (now != before).then_some((before, now))
+            (!now.has_all_of(&before)).then_some((before, now))
         });
         let moved: HashSet<_> = moved.collect();
         if moved.is_empty() {
@@ -480,7 +475,7 @@ impl AgentRuntime {
         let mut kept = Vec::new();
         for (before, now) in &moved {
             if let Some(place) = &now.place {
-                let before = store.project_reach(before.id, before.place.as_deref())?;
+                let before = before.reach(&mut store)?;
                 kept.push((before, now.id, place.as_str()));
             }
         }

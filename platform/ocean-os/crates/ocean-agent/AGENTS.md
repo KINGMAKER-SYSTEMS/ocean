@@ -504,9 +504,11 @@ transcripts by session id.
   the one copy that is registered. Several projects can be in one repository, so the
   `place` of `NoteProject` is the mark of the repository only for the project of the
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
-  notes that they could use, and `keep_older_notes` does it once for the chats that had
-  another project before 2026-12-25. Extension scope and the folder of a voice conversation use registered
-  projects only (`list_projects`, `owning_project_for_root`). Verify with
+  notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
+  before 2026-12-25 may have taken for the folder; it is found when a chat asks. Never read
+  the folders of chats or projects at the start: one on a disk that does not answer would
+  keep the daemon from its first answer. Extension scope and the folder of a voice
+  conversation use registered projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
