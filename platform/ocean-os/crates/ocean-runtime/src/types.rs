@@ -775,9 +775,12 @@ impl RetryScope {
     }
 }
 
-/// What a local-route turn is waiting on, for [`AgentEvent::ProviderWaiting`].
+/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first are
+/// about a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
+    /// The disk with the folder of the turn does not answer.
+    Folder,
     /// Loading an idle model, before the request can be fitted to its window.
     Load,
     /// Queued at the local model gate for a free slot.
@@ -789,6 +792,7 @@ pub enum WaitPhase {
 impl WaitPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Folder => "folder",
             Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
@@ -944,9 +948,9 @@ pub enum AgentEvent {
         reason: String,
         scope: RetryScope,
     },
-    /// A local-route turn is waiting at the gate or for its first token. Sent
-    /// when the wait starts and again on an interval while it lasts. Transient
-    /// status: never written to the durable session log.
+    /// A turn is waiting for its folder, or on a local route at the gate or for its
+    /// first token. Sent when the wait starts and again on an interval while it lasts.
+    /// Transient status: never written to the durable session log.
     ProviderWaiting {
         session_id: Option<String>,
         phase: WaitPhase,
