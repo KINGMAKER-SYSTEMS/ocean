@@ -66,6 +66,6 @@ async fn a_message_whose_answer_got_lost_goes_again_under_its_id() {
     assert!(first["message_id"].is_string(), "{first}");
     assert_eq!(first, &requests[3].1);
     // The turn has ended, so its session is read.
-    let read = format!("get /v1/sessions/{session_id}/sync http/1.1");
+    let read = format!("get /v1/sessions/{session_id}/sync?limit=200 http/1.1");
     assert_eq!(requests[4].0, read);
 }

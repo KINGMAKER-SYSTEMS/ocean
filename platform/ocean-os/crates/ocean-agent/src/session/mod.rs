@@ -10,6 +10,7 @@ mod autotitle;
 mod edits;
 mod goal;
 mod index;
+mod notices;
 mod search;
 mod undone;
 mod window;
@@ -163,6 +164,9 @@ pub struct Session {
     /// Files that an undo changed since the last turn. The next prompt names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) undone: Vec<String>,
+    /// What people were told between the messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<notices::Notice>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -231,6 +235,8 @@ struct SessionWire {
     room_session: bool,
     #[serde(default)]
     undone: Vec<String>,
+    #[serde(default, deserialize_with = "read_stored")]
+    notices: Option<Vec<notices::Notice>>,
     #[serde(default)]
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
@@ -333,6 +339,7 @@ impl From<SessionWire> for Session {
             rows_dropped,
             edits,
             undone: raw.undone,
+            notices: raw.notices.unwrap_or_default(),
         };
         session.settle_room_use();
         session
@@ -404,6 +411,7 @@ impl Session {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -1623,6 +1631,7 @@ pub(crate) fn session_sync_snapshot(session: &Session) -> ocean_core::SessionSyn
             tool_call_id: None,
             tool_name: None,
             is_error,
+            call: None,
         });
         if omitted > 0 {
             break;
@@ -1671,6 +1680,7 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: None,
+                call: None,
             }
         }
         Message::Assistant(assistant) => SessionTranscriptEntry {
@@ -1681,6 +1691,7 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
             tool_call_id: None,
             tool_name: None,
             is_error: assistant.error_message.as_ref().map(|_| true),
+            call: None,
         },
         Message::ToolResult(tool) => SessionTranscriptEntry {
             role: "tool".into(),
@@ -1690,6 +1701,7 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
             tool_call_id: Some(tool.tool_call_id.clone()),
             tool_name: Some(tool.tool_name.clone()),
             is_error: Some(tool.is_error),
+            call: None,
         },
     }
 }
@@ -1849,6 +1861,7 @@ mod history_search_tests {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            notices: Vec::new(),
         }
     }
 

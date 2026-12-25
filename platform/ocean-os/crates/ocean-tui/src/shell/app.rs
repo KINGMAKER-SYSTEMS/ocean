@@ -22,6 +22,7 @@
 mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
+mod open_chat;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,13 +49,15 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use open_chat::Opening;
+
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
     client::{DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
-        chat::{sanitize_line, ChatComponent},
+        chat::{sanitize_line, ChatComponent, Story},
         editor::EditorComponent,
         file_tree::FileTreeComponent,
         flow::FlowComponent,
@@ -753,6 +756,7 @@ pub struct App {
     /// could not be refreshed. New turns for this session are rejected so the
     /// local transcript cannot race or lie about the daemon's replacement.
     compacting_session: Option<AgentSessionId>,
+    opening: Opening,
     /// The request is no longer in flight, but the matching authoritative
     /// transcript still must be reloaded before that session may submit.
     compact_refresh_required: bool,
@@ -1080,6 +1084,7 @@ impl App {
             installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
+            opening: Opening::default(),
             compact_refresh_required: false,
             compact_request_in_flight: false,
             compact_invalidation_pending: false,
@@ -1250,17 +1255,6 @@ impl App {
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
-    }
-
-    /// Load what session `id` holds and follow it from there. Without its file
-    /// on this machine, the daemon replays the events it still has.
-    fn show_session(&mut self, id: AgentSessionId) {
-        let file = crate::shell::sessions::find_session_path(&id.to_string());
-        let history = file.as_deref().map(crate::shell::sessions::load_transcript);
-        self.chat.load_history(history.unwrap_or_default());
-        self.bind_session_with(id, file.is_none());
-        self.client.refresh_permissions();
-        self.see_chat(id);
     }
 
     /// Somebody looked at this chat, so its failure needs nobody any more.
@@ -2789,8 +2783,9 @@ impl App {
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
-                if *source == HealthSource::Daemon {
-                    self.request_project_commands();
+                match source {
+                    HealthSource::Daemon => self.request_project_commands(),
+                    HealthSource::Sse => self.ask_again(),
                 }
             }
             Action::ObservatorySnapshot(snapshot) => {
@@ -3110,8 +3105,11 @@ impl App {
                     && self.compacting_session != Some(*session_id)
                     && !self.sessions_requiring_sync.contains(session_id)
                 {
+                    if result.is_err() {
+                        self.settle_opening();
+                    }
                     match result {
-                        Ok(sync) => {
+                        Ok(sync) if sync.ok => {
                             let (installed, model_follow_up) =
                                 match sync.snapshot.as_ref().zip(sync.fence.as_ref()) {
                                     Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3119,10 +3117,12 @@ impl App {
                                         *binding_generation,
                                         snapshot,
                                         fence,
+                                        sync.window.as_deref(),
                                         true,
                                     ),
                                     None => (false, None),
                                 };
+                            self.settle_opening();
                             if installed {
                                 settle_interrupt_send_after_update = true;
                                 self.herdr.resolve_activity();
@@ -3137,17 +3137,13 @@ impl App {
                                 });
                             }
                         }
+                        Ok(running) => {
+                            self.install_running_session(running);
+                            self.settle_opening();
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
+                        }
                         Err(error) if error.message.contains("session has an active operation") => {
-                            self.chat.adopt_active_turn();
-                            self.herdr.adopt_activity();
-                            self.set_notice("session is still working — input locked".into());
-                            self.spawn_session_activity_probe(
-                                *session_id,
-                                *binding_generation,
-                                1_000,
-                                *after_busy_rejection,
-                                true,
-                            );
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
                         }
                         Err(_) if *active_was_observed => {
                             // Once activity was authoritatively observed, keep
@@ -3276,6 +3272,12 @@ impl App {
                 note,
                 result,
             } => follow_up = self.handed_over(*session_id, note, result),
+            Action::LoadOlder(before) => self.load_older(*before),
+            Action::OlderLoaded {
+                session_id,
+                before,
+                result,
+            } => self.older_loaded(*session_id, *before, result),
             Action::CompactSession => {
                 let recovery = self.compacting_session.filter(|session_id| {
                     self.compact_refresh_required
@@ -3356,6 +3358,7 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    None,
                                     !follow_with_sync,
                                 ),
                                 None => (false, None),
@@ -3445,10 +3448,12 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    sync.window.as_deref(),
                                     true,
                                 ),
                                 None => (false, None),
                             };
+                        self.settle_opening();
                         if installed {
                             settle_interrupt_send_after_update = true;
                             self.clear_compact_hold();
@@ -3464,6 +3469,7 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        self.settle_opening();
                         self.compact_refresh_required = true;
                         let message = errfmt::humanize(&error.message);
                         self.set_notice(format!(
@@ -3567,7 +3573,7 @@ impl App {
                 }
                 // Failover honesty (OCEAN-275): the daemon announces a reroute
                 // on the stream; paint it in the status line too (the chat
-                // renders the full concern card in the transcript).
+                // says it in the transcript).
                 if let AgentTurnEvent::ModelRerouted {
                     requested,
                     effective,
@@ -3822,6 +3828,7 @@ impl App {
             } => {
                 let synchronization_pending = self.session_id.is_some_and(|session_id| {
                     self.compacting_session == Some(session_id)
+                        || self.opening == Opening::Asked
                         || self.sessions_requiring_sync.contains(&session_id)
                         || self
                             .sessions_with_unknown_turn_outcome
@@ -3997,6 +4004,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -4154,6 +4162,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -8263,6 +8272,7 @@ impl App {
         binding_generation: u64,
         snapshot: &ocean_core::SessionSyncSnapshot,
         fence: &ocean_core::SessionEventFence,
+        window: Option<&ocean_core::SessionDetail>,
         retire_model_pin: bool,
     ) -> (bool, Option<Action>) {
         if self.session_id != Some(session_id)
@@ -8275,7 +8285,6 @@ impl App {
             return (false, None);
         };
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        let stream_generation = self.stream_generation;
         if let Some(task) = self.stream_task.take() {
             task.abort();
         }
@@ -8283,6 +8292,7 @@ impl App {
         let Ok(history) = crate::shell::sessions::history_from_sync_snapshot(snapshot) else {
             return (false, None);
         };
+        let story = window.map_or_else(|| history.into(), Story::of_session);
         let route = crate::shell::client::model_route_id(&snapshot.model, Some(&snapshot.provider));
         let authority_applied =
             self.apply_authoritative_session_model(session_id, &route, snapshot.config_revision);
@@ -8296,18 +8306,12 @@ impl App {
         self.active_request_id = None;
         self.pending_permission_submit = None;
         self.interrupt_pending = false;
-        self.chat.load_synchronized_history(history);
+        self.chat.load_synchronized_history(story);
+        self.opening = Opening::Done;
         self.chat.resolve_interrupt_after_idle_sync();
         let model_follow_up = model_release_generation
             .and_then(|generation| self.chat.release_model_queued_prompt(generation));
-        self.stream_task = Some(self.client.spawn_event_stream(
-            session_id,
-            self.actions_tx.clone(),
-            false,
-            Some(event_id.to_string()),
-            binding_generation,
-            stream_generation,
-        ));
+        self.follow_after(session_id, event_id);
         self.sessions_requiring_sync.remove(&session_id);
         self.sessions_with_unknown_turn_outcome.remove(&session_id);
         (true, model_follow_up)
@@ -8326,13 +8330,18 @@ impl App {
         let probe_generation = self.session_activity_probe_generation;
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
+        let opening = self.opening == Opening::Asked;
         tokio::spawn(async move {
             if delay_ms > 0 {
                 // Let a concurrently queued TurnFinished win before asking for
                 // an authoritative post-turn snapshot.
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            let result = client.refresh_compacted_session(session_id).await;
+            let result = if opening {
+                client.open_session(session_id).await
+            } else {
+                client.refresh_compacted_session(session_id).await
+            };
             let _ = tx.send(Action::SessionActivityProbeFinished {
                 session_id,
                 binding_generation,
@@ -11065,6 +11074,7 @@ mod tests {
     mod goal;
     mod inspect;
     mod model_pull;
+    mod open_chat;
     mod rename;
     mod rewind;
 
@@ -15178,7 +15188,7 @@ mod tests {
         };
 
         let (installed, follow_up) =
-            app.install_synchronized_session(current, 3, &snapshot, &fence, true);
+            app.install_synchronized_session(current, 3, &snapshot, &fence, None, true);
 
         assert!(installed);
         assert!(app.pending_model_pin.is_none());
@@ -15601,6 +15611,7 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: None,
+                call: None,
             }],
             truncated_messages: 0,
             truncated_text_bytes: 0,
@@ -15640,6 +15651,7 @@ mod tests {
             session_id: session_id.0,
             snapshot: Some(synchronized_snapshot(session_id, text)),
             fence: Some(synchronized_fence(fence_index)),
+            window: None,
             error: None,
         }
     }

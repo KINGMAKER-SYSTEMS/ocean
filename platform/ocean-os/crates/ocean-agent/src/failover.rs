@@ -207,6 +207,17 @@ impl PromptControl {
         self.requested_provider = Some(provider);
         self.reroute_reason = Some(reason.to_string());
     }
+
+    /// What [`Self::note_reroute`] told the clients about the move to `to`.
+    pub(crate) fn reroute_notice(&self, to: &ocean_providers::ModelSelection) -> Option<String> {
+        let (model, provider) = (self.requested_model.as_ref()?, &self.requested_provider);
+        let provider = provider.as_deref().unwrap_or_default();
+        Some(ocean_agent_sdk::notices::model_rerouted(
+            &reroute_event_route(model, provider, &to.model),
+            &reroute_event_route(&to.model, to.provider.as_str(), model),
+            self.reroute_reason.as_deref().unwrap_or_default(),
+        ))
+    }
 }
 
 /// Renew the logins of the routes that may go on with the turn. Only a turn that

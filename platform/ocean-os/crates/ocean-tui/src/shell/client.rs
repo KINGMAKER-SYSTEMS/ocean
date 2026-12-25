@@ -664,9 +664,42 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE)])
+            .await
+    }
+
+    /// What a chat holds that is being opened. While a turn runs in it, the answer
+    /// is not `ok` and has a `window` and no snapshot.
+    pub async fn open_session(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE), ("running", "true")])
+            .await
+    }
+
+    /// The messages of a session before the one that `before` names.
+    pub async fn session_page(
+        &self,
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+    ) -> Result<ocean_core::SessionDetail, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/sessions/{}", self.base, session_id.0))
+            .query(&[("limit", SESSION_PAGE), ("before", &String::from(before))]);
+        self.ask("PageUp", request, "/session").await
+    }
+
+    async fn synchronize(
+        &self,
+        session_id: AgentSessionId,
+        query: &[(&str, &str)],
+    ) -> Result<SessionSyncResponse, CompactFailure> {
         let response = self
             .http
             .get(format!("{}/v1/sessions/{}/sync", self.base, session_id.0))
+            .query(query)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -682,11 +715,15 @@ impl DaemonClient {
                 message: format!("session sync failed: {error}"),
                 transcript_may_have_changed: true,
             })?;
-        if sync.session_id != session_id.0 {
+        let window = sync.window.as_ref().map(|window| window.id);
+        if sync.session_id != session_id.0 || window.is_some_and(|id| id != session_id.0) {
             return Err(CompactFailure {
                 message: "session sync response named a different session".into(),
                 transcript_may_have_changed: true,
             });
+        }
+        if status == reqwest::StatusCode::CONFLICT && window.is_some() {
+            return Ok(sync);
         }
         if !status.is_success() || !sync.ok {
             return Err(CompactFailure {
@@ -1505,6 +1542,8 @@ fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubm
     })
 }
 
+/// How many messages a chat opens with, and reads back at a time.
+const SESSION_PAGE: &str = "200";
 const UNREADABLE: &str = "could not read the daemon's answer";
 
 fn too_old(command: &str) -> String {

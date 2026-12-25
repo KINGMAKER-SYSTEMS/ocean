@@ -15,7 +15,7 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{
-    live_output::LiveOutput, AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel,
+    live_output::LiveOutput, notices, AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel,
     ToolCallId,
 };
 use ocean_core::{
@@ -32,13 +32,17 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod story;
+
+pub use story::Story;
+
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
     app::{connect::ConnectAction, devices::DevicesAction, rewind::RewindAction},
     client::SteerError,
     component::Component,
-    diff::{self, DiffKind, DiffRow},
+    diff::{DiffKind, DiffRow},
     errfmt,
     flow_panel::elapsed_label,
     history::PromptHistory,
@@ -161,6 +165,8 @@ enum Turn {
     /// text but is not a model reply, so `/copy` skips it and streamed deltas
     /// never append to it.
     Notice(String),
+    /// One line of `ocean_agent_sdk::notices`, such as a switch to another login.
+    Aside(String),
     /// Extended-thinking text (accumulates deltas).
     Thinking(String),
     /// A tool call: keyed by call id, with name + lossless raw args + streamed
@@ -228,6 +234,8 @@ enum ToolStatus {
     Running,
     Ok,
     Err,
+    /// The saved session has the call and no result.
+    NotKept,
 }
 
 /// One visible tool-drawer header row on screen, built per frame for mouse
@@ -607,8 +615,12 @@ pub struct ChatComponent {
     /// Wrapped transcript and viewport heights from the prior frame. While
     /// detached from the live tail, their combined delta keeps the same top row
     /// visible across streaming growth, composer resize, and pinned cards.
-    last_wrapped_rows: Option<u16>,
+    last_wrapped_rows: Option<usize>,
     last_viewport_rows: Option<u16>,
+    /// What comes before `turns`, when only the newest messages are loaded.
+    older: Option<story::Older>,
+    /// See [`Story`]. A running call that began before is already in `turns`.
+    calls_until: Option<u64>,
     /// Prompts entered while a turn is active, submitted FIFO after a clean
     /// completion. Cancellation, turn failure, or an in-flight model switch
     /// pauses the queue so control actions cannot accidentally start more work.
@@ -2306,22 +2318,16 @@ impl ChatComponent {
     /// Replace the transcript with a resumed or synchronized session history.
     /// A synchronized fence is authoritative for everything before it; replay
     /// strictly after the fence re-establishes any newer active turn.
-    pub fn load_history(&mut self, msgs: Vec<crate::shell::sessions::HistoryMsg>) {
+    pub fn load_history(&mut self, story: impl Into<Story>) {
+        let story = story.into();
         self.reset_session_usage();
         self.reset_session_steer_state();
-        self.turns = msgs
-            .into_iter()
-            .map(|m| {
-                if m.role == "user" {
-                    Turn::User(m.text)
-                } else {
-                    Turn::Assistant(m.text)
-                }
-            })
-            .collect();
+        self.turns = story.turns;
+        self.older = story.older;
+        self.calls_until = story.calls_until;
         self.md.clear();
         self.clear_tool_ui_state();
-        self.pinned = None;
+        self.pinned = story.pinned;
         self.pinned_visible = true;
         self.clear_answer_tracking();
         self.pending_submission_id = None;
@@ -2343,12 +2349,12 @@ impl ChatComponent {
     /// Replace same-session history from a fenced authoritative snapshot while
     /// retaining follow-ups that never belonged to that snapshot. Session
     /// switches use `load_history` directly and intentionally drop this queue.
-    pub fn load_synchronized_history(&mut self, msgs: Vec<crate::shell::sessions::HistoryMsg>) {
+    pub fn load_synchronized_history(&mut self, story: impl Into<Story>) {
         let queued = std::mem::take(&mut self.queued_prompts);
         let queue_was_paused = self.queued_prompts_paused;
         let queue_pause_owner = self.queued_prompts_pause_owner;
         let queue_model_generation = self.queued_prompts_model_generation;
-        self.load_history(msgs);
+        self.load_history(story);
         self.queued_prompts = queued;
         self.queued_prompts_paused = queue_was_paused;
         self.queued_prompts_pause_owner = queue_pause_owner;
@@ -2970,8 +2976,7 @@ impl ChatComponent {
             Press::Show(row) => {
                 let wrapped = self.last_wrapped_rows.unwrap_or_default();
                 let viewport = self.last_viewport_rows.unwrap_or_default();
-                self.scroll_back =
-                    usize::from(wrapped.saturating_sub(viewport)).saturating_sub(row);
+                self.scroll_back = wrapped.saturating_sub(viewport.into()).saturating_sub(row);
                 None
             }
             Press::Wait => Some(Action::Status(
@@ -3499,6 +3504,7 @@ impl ChatComponent {
                     self.queued_prompts.clear();
                     self.clear_queue_pause();
                 }
+                self.older = None;
                 self.prune_answer_tracking();
                 self.md.clear();
                 self.clear_tool_ui_state();
@@ -3941,6 +3947,7 @@ impl ChatComponent {
         self.reset_session_usage();
         self.reset_session_steer_state();
         self.turns.clear();
+        self.older = None;
         self.md.clear();
         self.clear_tool_ui_state();
         self.pinned = None;
@@ -4650,6 +4657,7 @@ impl Component for ChatComponent {
                 KeyCode::Char('l') => {
                     if !self.busy {
                         self.turns.clear();
+                        self.older = None;
                         self.md.clear();
                         self.clear_tool_ui_state();
                         self.queued_prompts.clear();
@@ -4783,10 +4791,7 @@ impl Component for ChatComponent {
             }
             (KeyCode::Esc, _) if self.busy => Some(Action::InterruptTurn),
             (KeyCode::Enter, m) if self.busy && m.contains(KeyModifiers::CONTROL) => None,
-            (KeyCode::PageUp, _) => {
-                self.scroll_back += 10;
-                None
-            }
+            (KeyCode::PageUp, _) => self.reach_back(10),
             (KeyCode::PageDown, _) => {
                 self.scroll_back = self.scroll_back.saturating_sub(10);
                 None
@@ -4873,7 +4878,7 @@ impl Component for ChatComponent {
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_back += 3,
+            MouseEventKind::ScrollUp => return self.reach_back(3),
             MouseEventKind::ScrollDown => self.scroll_back = self.scroll_back.saturating_sub(3),
             // Left click on a rendered drawer header focuses and toggles that
             // one call. `drawer_hits` is rebuilt every draw from the exact
@@ -5393,9 +5398,9 @@ impl Component for ChatComponent {
                     self.busy = true;
                 }
                 // Failover honesty (OCEAN-275): the daemon rerouted this turn to
-                // a different model than requested. Render it as a concern card
-                // in the transcript (the status line alone is easy to miss) and
-                // update the pill to the model actually answering.
+                // a different model than requested. Say so in the transcript (the
+                // status line alone is easy to miss) and update the pill to the
+                // model actually answering.
                 AgentTurnEvent::ModelRerouted {
                     requested,
                     effective,
@@ -5403,13 +5408,18 @@ impl Component for ChatComponent {
                     ..
                 } => {
                     self.model = Some(effective.clone());
-                    self.turns.push(Turn::Advisor {
-                        note: format!(
-                            "{requested} unavailable — turn running on {effective}. {reason}"
-                        ),
-                        severity: "concern".into(),
-                        model: effective.clone(),
-                    });
+                    let line = notices::model_rerouted(requested, effective, reason);
+                    self.turns.push(Turn::Aside(line));
+                }
+                AgentTurnEvent::AccountSwitched {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    ..
+                } => {
+                    let line = notices::account_switched(provider, from, to, reason);
+                    self.turns.push(Turn::Aside(line));
                 }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
@@ -5457,29 +5467,21 @@ impl Component for ChatComponent {
                     // A tool call is progress too, and often a model's first output.
                     self.retry_status = None;
                     self.waiting_status = None;
-                    // A new connection starts with the calls that are running.
-                    if self.tool_by_id(&call.id).is_some() {
+                    // A new connection starts with the calls that are running, and
+                    // events that are replayed can tell of one that was read.
+                    let was_read = started_at_ms
+                        .zip(self.calls_until)
+                        .is_some_and(|(started, until)| started <= until);
+                    if was_read || self.tool_by_id(&call.id).is_some() {
                         return None;
                     }
-                    let name = call.name.to_string();
-                    // Edit tools render as diff cards; a malformed payload yields
-                    // `None` and falls back to the plain output card.
-                    let diff = diff::is_edit_tool(&name)
-                        .then(|| diff::edit_tool_diff(&name, &call.args_json))
-                        .flatten();
-                    self.turns.push(Turn::Tool {
-                        id: call.id.clone(),
-                        name,
-                        args_json: call.args_json.clone(),
-                        output: String::new(),
-                        status: ToolStatus::Running,
-                        diff,
-                        expanded: false,
-                        live: Some(LiveCall {
-                            started_at_ms: *started_at_ms,
-                            output: LiveOutput::default(),
-                        }),
-                    });
+                    let live = LiveCall {
+                        started_at_ms: *started_at_ms,
+                        output: LiveOutput::default(),
+                    };
+                    let (name, args) = (call.name.to_string(), call.args_json.clone());
+                    let card = Turn::tool(call.id.clone(), name, args, Some(live));
+                    self.turns.push(card);
                 }
                 AgentTurnEvent::ToolCallChunk {
                     call_id,
@@ -5612,16 +5614,7 @@ impl Component for ChatComponent {
                     if cancelled {
                         self.turns.push(Turn::Interrupted);
                     } else if failed {
-                        let note = if let Some(e) = error {
-                            format!(
-                                "{} turn failed — {}",
-                                g("✗", "X"),
-                                errfmt::humanize_confirmed_turn_failure(e)
-                            )
-                        } else {
-                            format!("{} turn failed — no error detail", g("✗", "X"))
-                        };
-                        self.turns.push(Turn::ErrorNotice { note });
+                        self.turns.push(story::failed(error.as_deref()));
                     }
                     if cancelled || failed {
                         self.pause_queued_prompts_for_terminal();
@@ -5844,6 +5837,9 @@ impl Component for ChatComponent {
                     Style::default().fg(theme::YELLOW),
                 )));
             }
+        }
+        if let Some(older) = &self.older {
+            lines.extend([older.line(), Line::from("")]);
         }
         for (ti, turn) in self.turns.iter().enumerate() {
             if let Some(group_index) = tool_group_for_turn[ti] {
@@ -6127,6 +6123,7 @@ impl Component for ChatComponent {
                         // fatal session state. Keep the explicit word while
                         // reserving persistent red for turn-level failures.
                         ToolStatus::Err => ("failed", theme::ORANGE),
+                        ToolStatus::NotKept => ("result not kept", theme::COMMENT),
                     };
                     let status_word = format!("{status_word}{elapsed}");
                     // One NON-wrapping header row:
@@ -6348,6 +6345,13 @@ impl Component for ChatComponent {
                         )));
                     }
                 }
+                Turn::Aside(text) => lines.push(Line::from(Span::styled(
+                    clamp_line(
+                        &format!("  {}", sanitize_line(text)),
+                        usize::from(body.width),
+                    ),
+                    Style::default().fg(theme::COMMENT),
+                ))),
                 Turn::Interrupted => lines.push(Line::from(Span::styled(
                     "  interrupted",
                     Style::default()
@@ -6406,35 +6410,27 @@ impl Component for ChatComponent {
                 .line_count(body.width);
             first_rows.push(first_rows[first_rows.len() - 1] + rows);
         }
-        let para = Paragraph::new(lines.clone())
-            .style(Style::default().bg(theme::SLATE))
-            .wrap(Wrap { trim: false });
-        // Paragraph scrolls by u16, so rows past that cannot be shown.
-        let wrapped = u16::try_from(first_rows[lines.len()]).unwrap_or(u16::MAX);
+        let wrapped = first_rows[lines.len()];
+        let height = usize::from(body.height);
+        let max_back = wrapped.saturating_sub(height);
         if self.scroll_back > 0 {
             if let (Some(previous_wrapped), Some(previous_viewport)) =
                 (self.last_wrapped_rows, self.last_viewport_rows)
             {
-                let previous_max_back = previous_wrapped.saturating_sub(previous_viewport);
-                let previous_top = previous_max_back
-                    .saturating_sub(self.scroll_back.min(u16::MAX as usize) as u16);
-                let next_max_back = wrapped.saturating_sub(body.height);
-                self.scroll_back = usize::from(next_max_back.saturating_sub(previous_top));
+                let previous_max_back = previous_wrapped.saturating_sub(previous_viewport.into());
+                let previous_top = previous_max_back.saturating_sub(self.scroll_back);
+                self.scroll_back = max_back.saturating_sub(previous_top);
             }
         }
         self.last_wrapped_rows = Some(wrapped);
         self.last_viewport_rows = Some(body.height);
-        let max_back = wrapped.saturating_sub(body.height) as usize;
         self.scroll_back = self.scroll_back.min(max_back);
-        let scroll = wrapped
-            .saturating_sub(body.height)
-            .saturating_sub(self.scroll_back as u16);
         // Apply the scroll window and body origin to the wrapped header rows,
         // yielding absolute screen rows for the mouse hit map. Only headers
         // inside the visible wrapped-row window are clickable; the vec is
         // always reassigned so stale entries from a prior frame never linger.
-        let top = usize::from(scroll);
-        let on_screen = top..top + usize::from(body.height);
+        let top = max_back - self.scroll_back;
+        let on_screen = top..top + height;
         self.transcript_rect = body;
         self.transcript_top = top;
         self.drawer_hits = drawer_header_lines
@@ -6462,9 +6458,25 @@ impl Component for ChatComponent {
                 body.width,
             );
         }
-        self.link_hits = project_link_hits(&lines, &logical_links, body, scroll);
+        // Only the lines in the window are drawn. Paragraph counts rows in u16,
+        // and a long chat has more of them.
+        let end = first_rows[..lines.len()].partition_point(|row| *row < top + height);
+        let drawn = (first_rows.partition_point(|row| *row <= top) - 1).min(end)..end;
+        let scroll = u16::try_from(top - first_rows[drawn.start]).unwrap_or(u16::MAX);
+        let lines = &lines[drawn.clone()];
+        logical_links.retain_mut(|link| {
+            let is_drawn = drawn.contains(&link.line);
+            link.line = link.line.saturating_sub(drawn.start);
+            is_drawn
+        });
+        logical_images.retain_mut(|image| {
+            let is_drawn = drawn.contains(&image.line);
+            image.line = image.line.saturating_sub(drawn.start);
+            is_drawn
+        });
+        self.link_hits = project_link_hits(lines, &logical_links, body, scroll);
         self.image_placements = kitty::project_visible(
-            &lines,
+            lines,
             &logical_images,
             body,
             scroll,
@@ -6472,7 +6484,10 @@ impl Component for ChatComponent {
             body.x.saturating_add(1),
             body.width.saturating_sub(2),
         );
-        frame.render_widget(para.scroll((scroll, 0)), body);
+        let transcript = Paragraph::new(lines.to_vec())
+            .style(Style::default().bg(theme::SLATE))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(transcript.scroll((scroll, 0)), body);
         if let Some(row) = self.approvals.marked_row() {
             frame.render_widget(
                 Span::styled(g("❯", ">"), Style::default().fg(theme::YELLOW)),
@@ -6638,7 +6653,11 @@ mod tests {
             ..Default::default()
         }
     }
-    fn render_chat_to_string(chat: &mut ChatComponent, width: u16, height: u16) -> String {
+    pub(super) fn render_chat_to_string(
+        chat: &mut ChatComponent,
+        width: u16,
+        height: u16,
+    ) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
         terminal
@@ -9593,7 +9612,7 @@ mod tests {
 
     // ── turn-terminal paths ──────────────────────────────────────────────────
 
-    fn turn_finished(status: AgentTurnStatus, error: Option<&str>) -> Action {
+    pub(super) fn turn_finished(status: AgentTurnStatus, error: Option<&str>) -> Action {
         turn_finished_for(AgentTurnId(Uuid::nil()), status, error)
     }
 
@@ -11834,7 +11853,7 @@ mod tests {
                     role: "assistant".into(),
                     text: format!("Historical reply {i}\n\n```rust\nlet previous = {i};\n```"),
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         chat.busy = true;
         chat.turns.push(Turn::User("next".into()));

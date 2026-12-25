@@ -234,6 +234,14 @@ pub enum Action {
         note: String,
         result: Result<Option<HandoffFile>, String>,
     },
+    /// The chat came near the first message that is loaded.
+    LoadOlder(ocean_core::TranscriptCursor),
+    /// The messages before the one it names, or why there are none.
+    OlderLoaded {
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+        result: Result<Box<ocean_core::SessionDetail>, String>,
+    },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
     /// Async completion of compaction. Session id plus binding/operation

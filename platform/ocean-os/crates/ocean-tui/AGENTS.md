@@ -178,6 +178,20 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
   message or a history row. A message that carries
   `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
+- A chat that is opened, found again after a gap or read back page by page is
+  rebuilt by one function, `Story::of_session` (`shell/components/chat/story.rs`),
+  from the `window` of the daemon's answer, and looks like the live chat did: each
+  call and its result are one closed card, an edit has its change, and a line of
+  `ocean_agent_sdk::notices` is a `Turn::Aside`, live and later. Give a new kind of
+  turn a place in both. `shell/app/open_chat.rs` asks for the window and holds back
+  prompts until it is there. In a running chat the rows come first and the events
+  after them; a call that began before the newest saved result is not added again.
+  Only without an answer from the daemon is the text of the session file shown
+  (`load_transcript`), until the stream connects. The first line counts the messages
+  that are not loaded; PageUp and the wheel load them at the top.
+  Verify with `cargo test --locked -p ocean-tui -- story open_chat` and
+  `cargo test --locked -p ocean-tui --test open_chat_terminal`, which runs the program
+  in a terminal (`tests/terminal`).
 - `--session` (`resolve`) matches an id or its prefix against the names of the
   session files and reads only the files that match.
 - Those files are the daemon's own store: `sessions_dir()` is the daemon config
@@ -527,13 +541,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   wholly on screen (`approval: 12 more lines above`).
   Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
-  its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
+  its viewport anchored when live content grows. Rows are counted in `usize`, and
+  only the lines in the window go to Ratatui, whose offset has 16 bits. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
   `SessionSyncSnapshot`, then restart the scoped SSE stream strictly after its
   `SessionEventFence`; never bridge compact with an independent raw-session GET.
   Binding, stream, operation, activity-probe, and local submission generations
   must reject A→B→A, finish-before-ack, and queued stale completions. Resuming a
-  session probes the same bounded `/sync` surface: an active-operation conflict
+  session probes the same `/sync` surface: an active-operation conflict
   latches the composer until authoritative `TurnFinished` or a fenced snapshot;
   an idle fenced snapshot replaces history. A busy turn-submit 409 is a typed UX
   state, never raw HTTP: remove only the tagged rejected optimistic user row,

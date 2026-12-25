@@ -2481,7 +2481,8 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
         let lease = self.session_operation(id).await;
-        self.sync_session_with_lease(&lease)
+        let synced = self.sync_session_with_lease(&lease, None)?;
+        Ok(synced.map(|(snapshot, _)| snapshot))
     }
 
     /// Persist admission for an existing session before handing off execution.
@@ -2893,15 +2894,22 @@ impl AgentRuntime {
             .unwrap_or(0))
     }
 
-    /// Read a synchronized public snapshot while the caller retains the
-    /// matching operation lease across daemon-side fence capture.
+    /// Read a synchronized public snapshot, and a window of the same state if
+    /// asked, while the caller retains the matching operation lease across
+    /// daemon-side fence capture.
     pub fn sync_session_with_lease(
         &self,
         lease: &SessionOperationLease,
-    ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
-        Ok(session::load_resumable(&self.config_dir, lease.id)?
-            .as_ref()
-            .map(session::session_sync_snapshot))
+        window: Option<SessionWindow>,
+    ) -> anyhow::Result<Option<(ocean_core::SessionSyncSnapshot, Option<SessionDetail>)>> {
+        let session = session::load_resumable(&self.config_dir, lease.id)?;
+        Ok(session.map(|session| {
+            let snapshot = session::session_sync_snapshot(&session);
+            (
+                snapshot,
+                window.map(|window| session::session_window(session, window)),
+            )
+        }))
     }
 
     /// Let a model-written summary stand for the older messages of a session in
@@ -3687,6 +3695,9 @@ impl AgentRuntime {
         }
 
         session.mark_request_accepted();
+        if let Some(notice) = control.reroute_notice(&snapshot.provider_config.selection) {
+            session.add_notice(notice);
+        }
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -4179,6 +4190,20 @@ impl AgentRuntime {
                 AgentEvent::RequestMeasured { request, .. } => {
                     session.context =
                         Some(context_record::measured(&request, rules, &snapshot.model));
+                }
+                AgentEvent::AccountSwitched {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    ..
+                } => {
+                    use ocean_agent_sdk::notices::account_switched;
+                    session.add_notice(account_switched(&provider, &from, &to, &reason));
+                    // The round can still fail, and then nothing else saves it.
+                    if let Err(error) = session::save(&self.config_dir, &session) {
+                        tracing::warn!(%session_id, %error, "a switch of login was not saved");
+                    }
                 }
                 AgentEvent::NativeUsage { usage, .. } => {
                     // A program that used tokens has worked, seen or not.

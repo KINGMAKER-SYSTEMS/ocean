@@ -1054,8 +1054,14 @@ target.
   session-scoped replay fence while holding the lease, and delegates model work
   to `AgentRuntime::compact_session_with_lease`. Successful/no-op responses
   include the lease-protected visible transcript snapshot plus that fence.
-  `GET /v1/sessions/{id}/sync` is refresh-only, returns the same bounded public
-  snapshot/fence, and rejects a busy lease with 409. Only genuine absence maps
+  `GET /v1/sessions/{id}/sync` (`session_sync.rs`) is refresh-only, returns the
+  same bounded public snapshot/fence, and rejects a busy lease with 409. With
+  `?limit=` it adds `window`, the session of the same moment as
+  `GET /v1/sessions/{id}?limit=` shows it. With `&running=true` the 409 has it
+  too, and a fence taken before the read, so that a client can open a chat in the
+  middle of a turn. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_sync`.
+  Only genuine absence maps
   to 404; unreadable/internal errors are sanitized 500s and provider failures
   remain `200 ok:false`. No model compaction logic belongs in the daemon.
 - `POST /v1/agent/sessions` accepts an optional catalog model and persists that
@@ -1120,6 +1126,8 @@ target.
   the ones before it, `from` a cursor to read a window again from where it began.
   A windowed answer leaves `messages` empty and adds `transcript_start`,
   `has_older` and `components` (what is still on screen but was drawn earlier).
+  A tool result in it names its call by `call`, a place in `tool_context`, and
+  entries with the role `notice` stand between the messages.
   An unreadable cursor is a 400. Session files are read on the blocking pool.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon session_detail_http`
   and `cargo test --locked -p ocean-daemon --bin ocean-daemon session_lists_can_be_scoped`.
