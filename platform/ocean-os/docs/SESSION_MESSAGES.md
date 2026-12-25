@@ -7,7 +7,9 @@ A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
 table, `session_messages`, and delivers it. So far this works for programs and
 for the web app: a turn that is sent with a `message_id` is such a message.
-Sessions cannot send each other messages yet.
+Ocean can also queue work for a session, and stop a message with everything
+beneath it. Sessions cannot send each other messages yet, so nothing uses the
+queue so far.
 
 ## The decision
 
@@ -68,15 +70,16 @@ whoever was told that a turn started finds its message again after a power cut.
 | `started_ms` | When its newest turn started | `built` |
 | `finished_ms` | When it ended | `built` |
 | `result` | The text and how the turn ended | `built` |
-| `body` | The request, only while a restart may still run it | `built` |
-| `cancel_ms` | When somebody first asked to cancel it | `built` |
-| `kind` | Task, question or note | `planned` |
-| `from_session` | The session that sent it, filled in by Ocean and never by the sender | `planned` |
-| `from_turn` | The turn that sent it | `planned` |
-| `parent_id` | The message that the sender was working on | `planned` |
-| `origin` | The first message of the chain | `planned` |
-| `depth` | How many messages are above it | `planned` |
-| `deadline_ms` | When it has to be finished | `planned` |
+| `body` | The request, only while Ocean may still run it | `built` |
+| `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
+| `kind` | Task, question or note. So far everything is a `task` | `built` |
+| `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
+| `from_turn` | The turn that sent it | `built` |
+| `parent_id` | The message that the sender was working on | `built` |
+| `origin` | The first message of the chain | `built` |
+| `depth` | How many messages are above it | `built` |
+| `deadline_ms` | When it has to be finished | `built` |
+| `not_before_ms` | When it may start. Until then it keeps its place, and what was queued later for its session waits behind it. Nothing sets it yet | `built` |
 | `reply` | Whether its result has reached the sending session | `planned` |
 | `reply_turn` | The turn that carries the result there | `planned` |
 | `reply_tries` | How often Ocean has tried | `planned` |
@@ -86,11 +89,11 @@ whoever was told that a turn started finds its message again after a power cut.
 
 | State | Meaning | Status |
 | --- | --- | --- |
-| `queued` | Saved, not started | `planned` |
+| `queued` | Saved, not started | `built` |
 | `running` | The turn in `turn_id` works on it | `built` |
-| `waiting` | That turn has ended, but the task is still open | `planned` |
+| `waiting` | That turn has ended, but the task is still open. Its session takes no queued message, and a cancel or a deadline ends it. Nothing brings a message into this state yet | `built` |
 | `done` | Finished. The `stop_reason` in its result tells whether the turn reached its round limit (`max_turns`) or kept repeating a step (`repeat`). What that is worth is up to the sender | `built` |
-| `failed` | Finished with an error | `built` |
+| `failed` | Finished with an error, or never started because Ocean cannot run it. Out of time, the reason is `deadline` | `built` |
 | `cancelled` | Stopped on request, or by Ocean itself with the reason `by_ocean` | `built` |
 | `interrupted` | A restart cut it off, and Ocean does not run it again | `built` |
 
@@ -106,9 +109,9 @@ has the full contract of what is `built`.
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
 | `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked | `built` |
-| `POST /v1/requests/{id}/cancel` | Stops the turn of a message, by the id of either | `built` |
-| `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it | `planned` |
-| `POST /v1/messages/cancel` | Stops everything that one session has running or waiting | `planned` |
+| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting | `built` |
+| `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
+| `POST /v1/messages/cancel` | Stops everything that one session has running or waiting | `built` |
 | `POST /v1/messages/{id}/answer` | Answers a question | `planned` |
 
 There will be no `POST /v1/messages`, because a second way to start work is what
@@ -144,6 +147,8 @@ room.
 | A task gets one result. It is saved while the turn still holds the session | `built` |
 | A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that or a person wrote it | `built` |
 | Only a saved request to cancel counts as somebody's wish | `built` |
+| The messages queued for a session start one after the other, oldest first, also after a restart | `built` |
+| A message that ends cancelled, interrupted or out of time takes everything beneath it along. That is saved at once for all of them | `built` |
 | A result reaches the sending session at least once, or is marked `undelivered`. After a crash it can come twice, under the same id | `planned` |
 
 Ocean does not promise that something outside it happens only once. A resumed
@@ -151,14 +156,22 @@ turn could repeat a push, so it is told to check first what is already done.
 
 ## Delivery
 
-All of this is `planned`. One task in the daemon, the dispatcher, starts and wakes
-sessions from the rows. It sleeps until a message is saved, a turn ends, a
-deadline or another try is due, or the daemon starts. Then it
+One task in the daemon, the dispatcher, acts on the rows. It sleeps until a message
+is queued, is stopped or ends, a deadline or a start is due, a session or a turn
+slot that a message waits for is free, or the daemon starts. Then it
 
-1. ends messages that are past their deadline;
-2. wakes each idle session that is owed results, with all of them in one turn;
+1. ends messages that are past their deadline (`built`);
+2. wakes each idle session that is owed results, with all of them in one turn
+   (`planned`);
 3. starts the oldest queued message of each idle session, and keeps some turn
-   slots free for people.
+   slots free for people (`built`);
+4. tells the turns of messages that were stopped (`built`).
+
+A queued message starts like any other turn, with the settings that were saved
+with it. A person who is faster takes the session, and the message goes on
+waiting. When its agent or its model is gone, it ends as `failed` with that
+reason, and the next one has its chance. A chat that a restart cut off first goes
+on with its own turn. The rest of this section is `planned`.
 
 A wake goes on with the same task and the settings that its sender saved. A result
 has arrived once the model has answered the wake. When the model cannot be
@@ -167,7 +180,7 @@ reached, Ocean tries again a few times and then marks the result `undelivered`;
 
 What a person types into a waiting session is an ordinary turn and does not
 finish the task. When a person stops a session, everything that it has running or
-waiting stops too, with all tasks beneath.
+waiting stops too, with all tasks beneath (`built`).
 
 This is what a woken session reads. A closing tag inside the text is escaped.
 
@@ -183,9 +196,11 @@ Still open: 1
 
 | Rule | Status |
 | --- | --- |
-| A turn that Ocean resumes for a program has nobody to ask, so whatever needs an approval is denied at once. What a person wrote asks that person | `built` |
+| A turn that Ocean resumes for a program or starts from the queue has nobody to ask, so whatever needs an approval is denied at once. What a person wrote asks that person | `built` |
 | The same holds for a wake | `planned` |
-| A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device cancels its turn, and a restart does not resume it | `built` |
+| A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device while a turn of the message runs cancels it with everything beneath it. After that Ocean neither resumes the message nor starts it from the queue, where it ends as `failed` with `device_not_connected` | `built` |
+| Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
+| Work can be queued with a list of tools. It holds for the first turn and a resume, whatever the agent lists by then, and what the agent has lost since is lost. No call over HTTP can set it | `built` |
 | Tasks go down only, to a new helper or to one of the sender's own. Questions go up only. So two sessions can never wait for each other | `planned` |
 | Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
 | The tools exist only where a person is present: for `tui`, `surface-web`, `surface-tauri`, `surface-extension` and `acp-zed`. A named agent gets only those that it lists | `planned` |
@@ -205,16 +220,16 @@ guesses. The time that a task waits for an answer does not count against it.
 | Messages in one list | 200 | `built` |
 | A result is kept | 7 days | `built` |
 | A message is kept | 90 days | `built` |
+| Queued messages for one session | 16 | `built` |
+| Turn slots kept free for people | 4 | `built` |
 | Depth of a chain | 2 | `planned` |
 | Open tasks of one sender | 8 | `planned` |
-| Queued messages for one session | 16 | `planned` |
 | Tasks and questions in one chain | 50 | `planned` |
 | Text of a message from an agent | 32 KiB | `planned` |
 | Time for a task from an agent | 1 h, at most 4 h | `planned` |
 | Time to answer a question | 24 h | `planned` |
 | Time for a queued room mention | 1 h | `planned` |
 | Time for a note to be read | 7 days | `planned` |
-| Turn slots kept free for people | 4 | `planned` |
 | More tries to wake a session | after 1, 5 and 15 min | `planned` |
 
 ## When things go wrong
@@ -232,8 +247,12 @@ guesses. The time that a task waits for an answer does not count against it.
 | Ocean stops while it wakes a session | The results are owed again and come with the next wake | `planned` |
 | The model cannot be reached for any wake | The results become `undelivered`. If the sender has a task of its own, that ends as `failed` with `wake_failed` | `planned` |
 | The turn that sent helpers fails | Its task stays `waiting`. The helpers go on and wake it | `planned` |
-| A task is cancelled, runs out of time or is interrupted | Everything beneath it is cancelled | `planned` |
+| A task is cancelled, runs out of time or is interrupted | Everything beneath it is cancelled | `built` |
+| Ocean stops while messages are queued | The next start goes on with them. What ran out of time meanwhile ends as `failed` with `deadline` | `built` |
+| A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `planned` |
+| A message ends without a turn, or its deadline stops its turn | Its sender is told, or it stands among what needs a person in `GET /v1/running` | `planned` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
 | A session sends new helpers at every wake | The chain stops at its limit | `planned` |
 
 Before a daemon accepts requests, it decides about every message that the one
@@ -291,6 +310,9 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 - The limits and rules bind the session tools. They do not contain an agent with
   a shell, which acts as the user that runs the daemon.
+- The clock of a deadline stands still while the computer sleeps. Ocean notices a
+  deadline that passed meanwhile when the rest of the time is over, or as soon as
+  it has something else to do.
 - Two helpers that write in the same folder can get in each other's way.
 - A session cannot send a message to a session on another machine. Rooms carry those.
 
@@ -300,6 +322,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | --- | --- | --- |
 | Table, states, clean-up | [`ocean-store/src/session_messages.rs`](../crates/ocean-store/src/session_messages.rs) | `cargo test --locked -p ocean-store --lib session_messages` |
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
+| Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |
 
 The daemon's test `the_document_says_what_is_built` compares this document with

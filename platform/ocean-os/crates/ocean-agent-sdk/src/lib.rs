@@ -91,6 +91,7 @@ pub mod surface;
 /// agent edit the same canvas concurrently without clobbering (OCEAN-258, E10-P3).
 /// See [`surface_merge`] for the version-vector / Lamport-clock merge types.
 pub mod surface_merge;
+pub mod turn_notes;
 
 /// Slack canvas protocol — the shared contract for the agent's Slack-canvas-as-
 /// playground tool (OCEAN-214). See [`slack_canvas`] for the op/result wire types.

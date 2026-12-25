@@ -13,6 +13,7 @@ use ocean_context::{
     TreeSitterResolver, Velocity, WORKTREE,
 };
 use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
+use ocean_protocol::call_tool::with_targets;
 use ocean_protocol::{Content, Message};
 use ocean_runtime::context_checkpoint::summary_of_deleted_rows;
 
@@ -323,13 +324,16 @@ fn requests(session: &Session) -> String {
 }
 
 /// The unfinished items of the session's to-do list, as the tool last gave it.
-fn open_tasks(messages: &[Message]) -> String {
-    let list = messages.iter().rev().find_map(|message| match message {
-        Message::ToolResult(result) if result.tool_name == "todo" && !result.is_error => {
-            Some(text(message))
-        }
-        _ => None,
-    });
+pub(crate) fn open_tasks(messages: &[Message]) -> String {
+    let list = with_targets(messages)
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::ToolResult(result) if result.tool_name == "todo" && !result.is_error => {
+                Some(text(message))
+            }
+            _ => None,
+        });
     list.unwrap_or_default()
         .lines()
         .filter_map(|line| line.split_once(" [ ] "))

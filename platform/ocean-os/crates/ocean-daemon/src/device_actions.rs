@@ -1890,7 +1890,7 @@ mod tests {
             room: RoomKey,
             admission: Arc<RoomAgentAdmission>,
             fake: FakeSsh,
-            _permit: tokio::sync::OwnedSemaphorePermit,
+            _permit: crate::turn_limiter::TurnPermit,
             _tmp: tempfile::TempDir,
             _restore: crate::tests::TestEnvRestore,
             _env: tokio::sync::MutexGuard<'static, ()>,

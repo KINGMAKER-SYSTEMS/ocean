@@ -4,6 +4,7 @@
 use super::{session_head, tool_context_entries, transcript_entry, Session};
 use crate::{clamp_list_limit, MAX_LIST_LIMIT};
 use ocean_core::{SessionDetail, SessionToolContext, TranscriptCursor};
+use ocean_protocol::call_tool::show_targets;
 use ocean_protocol::{Content, Message, ToolResultMessage};
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,7 +32,8 @@ pub struct SessionWindow {
 /// The parts of two windows that meet can be joined without a trace: a window
 /// never starts with a tool result, whose call would be in the older one, and
 /// it holds only component calls that no later call replaced or undid.
-pub(crate) fn session_window(session: Session, window: SessionWindow) -> SessionDetail {
+pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> SessionDetail {
+    show_targets(&mut session.messages);
     let end = match window.before {
         Some(cursor) => row_of(&session, cursor).unwrap_or(0),
         None => session.messages.len(),

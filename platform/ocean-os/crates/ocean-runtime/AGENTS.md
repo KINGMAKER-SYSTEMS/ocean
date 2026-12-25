@@ -16,7 +16,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
   synthesis, rather than transcript rows.
-- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
+- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. The newest `[workspace: ...]` line stays in every request, too: when the message that holds it is dropped (a steered turn, a long request), the line alone goes to the front of the request copy, because the system prompt names no folder (`--test agent_loop_e2e workspace_line`). On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
   `AgentEvent::ProviderRetrying` with their respective scopes.
@@ -85,6 +85,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   was pushed out again, the line says that it was not kept. `src/tool_files.rs`
   owns this and reduces the foreign file name to a label. Tests: `--lib
   tool_files` and `--test artifact_spill_wiring files_beside`.
+- `AgentConfig::artifacts` is the store for tools added after the registry
+  (project MCP, plugins, extra and Room tools), which no `SpillingTool` wraps.
+  The loop puts their files there, and the whole of any text over the 32 KiB
+  transcript cap; the marker then names `artifact://<id>` and the `byte_offset`
+  of the cut. Without a store, over its quota, or when the producer showed only
+  a part, the marker stays as it was. Do not wrap these tools in `SpillingTool`:
+  it shows whole lines only, and their results are often one line of JSON.
+  Tests: `--lib agent_loop::tests::a_cut_result`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
@@ -447,32 +455,53 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   do not reintroduce or blend the two designs.)
 - Runtime events must remain compatible with `ocean-core` event contracts and daemon SSE streaming.
 - `within_picture_side` (`pictures.rs`) scales a PNG or JPEG over 3,000 pixels a side down in its own format. The agent runs it once on each attached picture before it saves the message, so the picture stays visible to Claude in a chat with more than 20 (`ocean-protocol/src/pictures.rs`). A full-page `browser_screenshot` is at most 2,560 pixels tall for the same reason; desktop and phone boxes have small screens and keep their exact size, since taps are read off it.
-- `ToolExecutionEnd` intentionally sends full live content/details while only the transcript copy is capped (32 KiB text / 256 KiB image). The per-turn event sink remains unbounded; changes to this ownership seam require the finite queue/RSS characterization test and daemon replay review.
+- `ToolExecutionEnd` intentionally sends full live content/details while only the transcript copy is capped (32 KiB text / 256 KiB image); a cut text can be read on in the artifact store (`AgentConfig::artifacts`). The per-turn event sink remains unbounded; changes to this ownership seam require the finite queue/RSS characterization test and daemon replay review.
 - Keep provider concerns outside runtime unless mediated through the protocol/provider layers.
 - A tool-call batch runs through the concurrency scheduler (`agent_loop.rs`): consecutive `Concurrency::Shared` (read-only) tools run in one concurrent segment; a `Concurrency::Exclusive` tool (the default) is a full barrier. A new tool defaults to `Exclusive` — only override `concurrency()` to `Shared` when the tool is genuinely side-effect-free. Live `ToolExecutionEnd` + side-effect events must emit in completion order as each segment member finishes; persisted `ToolResult`s must remain in original batch order for provider pairing.
 - Blocking await boundaries in the agent loop (provider stream read, tool execution, retry backoff) must race the cancel token pre-yield via a biased `tokio::select!` on `cancelled(config)`. At a tool cancellation boundary, checkpoint the entire assistant tool-call batch with ordered real or conservative results, including not-yet-started barrier calls; completed side effects must never disappear into replayable history. However a cancel surfaces, the run ends as `AgentError::Cancelled`: `AgentError::from` tells the provider's own `Error::Cancelled` apart from a failure, so never wrap a provider error in `AgentError::Provider` directly, and a permission denied because of the cancel is one too. The daemon resumes or reports a turn by this.
 - Every provider round in a bound agent session must copy `AgentConfig::session_id` into `StreamOptions::session_id`; providers use that stable identity for cross-round prompt caching and request correlation.
 - Standard model routes can use bounded `search_tools` when Agent enables
-  discovery, the permitted catalog has 9–4,096 definitions, and the turn has
-  a budget of at least three rounds. Keep permitted
-  `read`, `bash`, `edit`, `write`, `glob`, and `grep` visible, and rank
-  deferred tools by name, description, and top-level argument keys. Search
-  metadata is cached only for the run's schema snapshot. Activation appends
-  definitions in selection order, takes effect in the following round, and
-  persists through clean round retries. The next turn builds a fresh catalog.
-  The exact offered set gates calls before the normal permission check.
-  Each search returns up to eight matches and shares the schema budgets below.
-  When the list is full, a new match replaces the loaded tools that were called
-  or found longest ago (of one search, the weakest match first), never another
-  match of the same search; the result names them in `unloaded`. A match that
-  scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
-  transcript, where loaded tools stay declared.
-  A search requires one more tool-use round before final synthesis; a later one
-  gets an error that says so. The search hint in the system prompt is there for
-  the whole turn, or not at all in a turn of one or two rounds.
-  When `query` is missing or blank, search the newest user message instead,
-  with the tools it names first; the result says so in `note` and never copies
-  the message. Only already permitted tools can match.
+  discovery, the permitted catalog has 9–4,096 definitions, no real tool is named
+  `search_tools` or `call_tool`, and the turn has a budget of at least three
+  rounds. `tool_discovery` decides for the turn (`Discovery`).
+  The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
+  `edit`, `write`, `glob` and `grep`, and nothing is ever added: the list and the
+  system prompt come before the conversation in what a provider caches.
+  - A search ranks deferred tools by name, description, and top-level argument
+    keys, from the run's schema snapshot, and returns up to eight matches with
+    their whole definitions (`called_tools.rs`). It stays under 24 KiB: a match that
+    does not fit gets `loaded:false` and `excluded_reason:"result_budget"`. Only the
+    best match may be longer (up to 128 KiB), or no search could give it.
+  - Nothing is remembered beside the conversation. Each round reads from the
+    messages it sends which definitions the model can see. A tool counts while the
+    newest definition there equals the current one, in this turn or a later one, and
+    a visible one comes back as `already_loaded` without its definition. Never keep
+    a second record of loaded tools.
+  - Phase 1 turns a `call_tool` call into its target, after the last-round refusal
+    and the check for unreadable arguments. The visible definitions, the required
+    arguments, approval, events, live output, hooks and the undo record all see the
+    target. Only the saved call and its `ToolResult.tool_name` keep `call_tool`:
+    Gemini pairs them by name. A direct call by the name of a visible tool runs too.
+    Read saved messages through `ocean_protocol::call_tool::with_targets`.
+  - A context window under `MIN_CALL_TOOL_WINDOW` (64K tokens) lists what a search
+    found in the next round instead (`Discovery::Listed`): a few tool results there
+    push the definitions out of the request, or have them cut. The two OpenAI routes
+    do the same at any size until a live call has shown that arguments arrive whole
+    there and `CALL_TOOL_ON_OPENAI` is turned on. There is no `call_tool` then, and
+    a call to it is answered with what to do instead. Activation appends
+    definitions in selection order and persists through clean round retries, and
+    each search shares the schema budgets below. When the list is full, a new match
+    replaces the loaded tools that were called or found longest ago (of one search,
+    the weakest match first), never another match of the same search; the result
+    names them in `unloaded`. A match that scores under half of the best one only
+    takes a free place. Kimi K3 never drops one: its list is rebuilt from the
+    transcript, where loaded tools stay declared.
+  - A search requires one more tool-use round before final synthesis; a later one
+    gets an error that says so. The search hint in the system prompt is there for
+    the whole turn, or not at all in a turn of one or two rounds.
+  - When `query` is missing or blank, search the newest user message instead,
+    with the tools it names first; the result says so in `note` and never copies
+    the message. Only already permitted tools can match.
 - Turns on a model of the `kimi` K3 series use bounded dynamic tool discovery:
   expose only the synthetic permission-free `search_tools` globally and return at
   most eight deterministic matches per search. Durable search results persist
@@ -579,7 +608,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
-  declarations.
+  declarations. `cargo test --locked -p ocean-runtime --test call_tool` covers the
+  constant tool list and calls through `call_tool`.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
   streams, idle stalls, mid-body socket drops, errors sent inside a stream, and
   waits for a limit or an outage to pass, with checkpointed tool results carried

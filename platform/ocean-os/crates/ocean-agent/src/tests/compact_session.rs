@@ -141,7 +141,8 @@ async fn compact_session_hides_older_rows_behind_a_summary_and_keeps_them_all() 
     let messages = &requests[0].messages;
     assert_eq!(messages.len(), view.len() + 1);
     assert_eq!(bytes(&messages[..view.len()]), bytes(&view));
-    assert_eq!(texts(messages.last().unwrap()), ["[TUI] and then?"]);
+    let latest = session_goal::latest_user_text(&requests[0]);
+    assert_eq!(latest, "[TUI] and then?");
 }
 
 #[tokio::test]

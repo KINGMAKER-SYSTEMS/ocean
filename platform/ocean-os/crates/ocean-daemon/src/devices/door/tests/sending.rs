@@ -684,27 +684,51 @@ async fn what_a_device_sends_comes_from_the_web_app_whatever_it_says() {
 
 #[tokio::test]
 async fn removing_a_device_stops_its_turns_and_nobody_elses() {
-    let work = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&[write(work.path(), "a")]).await;
-    let devices = &fixture.ocean.state.devices;
-    let (device, phone) = join(devices, "Ana's phone", true);
-    let (_, tablet) = join(devices, "Ana's tablet", true);
-    let route = TURNS;
-    let own = fixture.start().await;
-    let (_, sent) = fixture.device(&phone, route, fixture.turn()).await;
-    let (_, other) = fixture.device(&tablet, route, fixture.turn()).await;
-    for turn in [&own, &sent, &other] {
-        fixture.question(turn).await;
+    for message in [None, Some(Uuid::new_v4().to_string())] {
+        let work = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(&[write(work.path(), "a")]).await;
+        let devices = &fixture.ocean.state.devices;
+        let (device, phone) = join(devices, "Ana's phone", true);
+        let (_, tablet) = join(devices, "Ana's tablet", true);
+        let route = TURNS;
+        let own = fixture.start().await;
+        let mut turn = fixture.turn();
+        turn["message_id"] = json!(message);
+        let (_, sent) = fixture.device(&phone, route, turn).await;
+        let (_, other) = fixture.device(&tablet, route, fixture.turn()).await;
+        for turn in [&own, &sent, &other] {
+            fixture.question(turn).await;
+        }
+        // The chat that the phone writes in also waits for work of its own, and
+        // another one works on what the phone's message sent.
+        let table = rusqlite::Connection::open(fixture.ocean.folder.path().join("messages.db"));
+        let table = table.unwrap();
+        let waits = |session: &str, parent: Option<&String>| {
+            let id = Uuid::new_v4().to_string();
+            let row = "INSERT INTO session_messages (id, origin, turn_id, body_hash,
+                from_label, to_session, parent_id, state, created_ms)
+                VALUES (?1, ?1, ?1, '', 'tui', ?2, ?3, 'waiting', 1)";
+            table.execute(row, (&id, session, parent)).unwrap();
+            id
+        };
+        let task = waits(sent["session_id"].as_str().unwrap(), None);
+        let beneath = waits(&Uuid::new_v4().to_string(), message.as_ref());
+
+        let remove = format!("DELETE /v1/devices/{}", device.id);
+        let (status, _) = fixture.ocean.owner(&remove, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        fixture.stops(&sent).await;
+        let ended = message.as_ref().map_or("waiting", |_| "cancelled");
+        for (id, state) in [(task, "waiting"), (beneath, ended)] {
+            let seen = fixture.message_after(&json!(id), &Value::Null).await;
+            assert_eq!(seen["state"], state, "{seen}");
+        }
+        let route = "DELETE /v1/devices/self";
+        assert_eq!(fixture.device(&tablet, route, json!({})).await.0, 200);
+        fixture.stops(&other).await;
+        fixture.question(&own).await;
+        assert!(!work.path().join("a").exists());
     }
-    let remove = format!("DELETE /v1/devices/{}", device.id);
-    let (status, _) = fixture.ocean.owner(&remove, json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    fixture.stops(&sent).await;
-    let route = "DELETE /v1/devices/self";
-    assert_eq!(fixture.device(&tablet, route, json!({})).await.0, 200);
-    fixture.stops(&other).await;
-    fixture.question(&own).await;
-    assert!(!work.path().join("a").exists());
 }
 
 #[tokio::test]

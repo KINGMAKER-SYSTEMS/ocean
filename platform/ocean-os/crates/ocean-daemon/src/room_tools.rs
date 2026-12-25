@@ -1240,7 +1240,7 @@ mod tests {
         state: AppState,
         key: RoomKey,
         admission: RoomAgentAdmission,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        _permit: crate::turn_limiter::TurnPermit,
         _tmp: tempfile::TempDir,
     }
 
