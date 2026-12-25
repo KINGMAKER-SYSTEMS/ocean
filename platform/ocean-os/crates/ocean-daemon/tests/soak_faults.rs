@@ -434,6 +434,149 @@ async fn message_id_of_a_turn_that_is_shut_down_between_model_rounds_is_resumed(
     }
 }
 
+/// The table of messages, as another program of the same user could open it.
+fn message_table(harness: &Harness) -> ocean_store::SessionMessageStore {
+    ocean_store::SessionMessageStore::open(harness.root.join("config/rooms.db")).unwrap()
+}
+
+/// Work for a session, saved the way Ocean saves what it queues itself. No route
+/// of the daemon does that.
+fn queue_message(
+    harness: &Harness,
+    session: uuid::Uuid,
+    n: usize,
+    deadline_ms: Option<i64>,
+) -> String {
+    let id = uuid::Uuid::new_v4();
+    let body = serde_json::json!({
+        "config_dir": harness.root.join("config").canonicalize().unwrap(),
+        "request": {
+            "session_id": session,
+            "create_if_missing": true,
+            "on_restart": "resume",
+            "prompt": format!("soak-turn-{n}"),
+            "cwd": harness.root,
+            "client_type": "test",
+        },
+    });
+    let message = ocean_store::SessionMessage {
+        body: Some(body.to_string()),
+        deadline_ms,
+        ..ocean_store::SessionMessage::new(id, Some(session), now_ms())
+    };
+    let queued = message_table(harness).enqueue(&message, 16).unwrap();
+    assert_eq!(queued, ocean_store::Enqueued::Saved);
+    id.to_string()
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Queued messages survive a kill, also one that comes while the first of them
+/// runs. They run in order, each once, and only the one that was cut off is
+/// resumed.
+#[tokio::test]
+async fn message_id_of_a_queued_message_survives_kills_and_runs_in_order() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    env.daemon.kill();
+    let session = uuid::Uuid::new_v4();
+    let ids: Vec<_> = (1..=3)
+        .map(|n| queue_message(&harness, session, n, None))
+        .collect();
+    env.stub.set(StubMode::Paused);
+    env.daemon.respawn().await;
+    env.stub.wait_hits(1).await;
+    assert_eq!(harness.get_message(&ids[0]).await.1["state"], "running");
+    assert_eq!(harness.get_message(&ids[1]).await.1["state"], "queued");
+    env.daemon.kill();
+    env.stub.set(StubMode::Normal);
+    env.daemon.respawn().await;
+
+    let mut last_end = 0;
+    for (n, id) in (1..).zip(&ids) {
+        let message = harness.ended_message(id).await;
+        assert_eq!(message["state"], "done", "{message}");
+        assert_eq!(message["attempt"], if n == 1 { 2 } else { 1 }, "{message}");
+        let reply = format!("reply:soak-turn-{n}\n");
+        assert_eq!(message["result"]["text"], reply, "{message}");
+        assert!(message["started_ms"].as_i64().unwrap() >= last_end);
+        last_end = message["finished_ms"].as_i64().unwrap();
+    }
+    assert_eq!(env.stub.hits(), 4);
+}
+
+/// The time of two messages runs out while no daemon runs: of one that waited,
+/// and of one that a restart would otherwise resume.
+#[tokio::test]
+async fn message_id_of_a_message_whose_deadline_passed_while_the_daemon_was_down_fails() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    env.daemon.kill();
+    let deadline = now_ms() + 4_000;
+    let session = uuid::Uuid::new_v4();
+    let ids = [1, 2].map(|n| queue_message(&harness, session, n, Some(deadline)));
+    env.stub.set(StubMode::Paused);
+    env.daemon.respawn().await;
+    env.stub.wait_hits(1).await;
+    env.daemon.kill();
+    env.stub.set(StubMode::Normal);
+    let left = u64::try_from(deadline - now_ms()).unwrap_or_default();
+    tokio::time::sleep(Duration::from_millis(left + 50)).await;
+    env.daemon.respawn().await;
+    for id in &ids {
+        let message = harness.ended_message(id).await;
+        assert_eq!(message["state"], "failed", "{message}");
+        assert_eq!(message["reason"], "deadline", "{message}");
+    }
+    tokio::time::sleep(WINDOW).await;
+    assert_eq!(env.stub.hits(), 1, "neither goes on");
+}
+
+/// Messages are cancelled just as they end. Each gets one of the two ends, for
+/// good, and the messages behind them still run.
+#[tokio::test]
+async fn message_id_of_a_message_that_is_cancelled_as_it_ends_has_one_end() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    env.daemon.kill();
+    let mut pairs = Vec::new();
+    for n in 0..12 {
+        let session = uuid::Uuid::new_v4();
+        let first = queue_message(&harness, session, n, None);
+        pairs.push((first, queue_message(&harness, session, 100 + n, None)));
+    }
+    env.daemon.respawn().await;
+    let cancels = pairs.iter().enumerate().map(|(n, (first, _))| {
+        let harness = &harness;
+        async move {
+            tokio::time::sleep(Duration::from_millis(15 * n as u64)).await;
+            harness.post(&format!("/v1/messages/{first}/cancel")).await
+        }
+    });
+    let answers = futures::future::join_all(cancels).await;
+    for ((first, second), answer) in pairs.iter().zip(answers) {
+        let end = harness.ended_message(first).await;
+        match end["state"].as_str().unwrap() {
+            "done" => assert_eq!(end["reason"], serde_json::Value::Null, "{end}"),
+            "cancelled" => assert_eq!(end["reason"], "cancelled", "{end}"),
+            other => panic!("{other}: {end}, after {answer}"),
+        }
+        let next = harness.ended_message(second).await;
+        assert_eq!(next["state"], "done", "{next}");
+        let again = harness.post(&format!("/v1/messages/{first}/cancel")).await;
+        assert_eq!(again, end);
+    }
+    env.daemon.kill();
+    env.daemon.respawn().await;
+    for (first, second) in &pairs {
+        let end = harness.get_message(first).await.1;
+        assert!(["done", "cancelled"].contains(&end["state"].as_str().unwrap()));
+        assert_eq!(harness.get_message(second).await.1["state"], "done");
+    }
+}
+
 /// The turn Ocean carries on after a restart, and a report that arrives later,
 /// run as the person's own chat: the model gets the same system prompt and
 /// tools, and the chat stays in the list under its own client.

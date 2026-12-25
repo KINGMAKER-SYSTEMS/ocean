@@ -1,14 +1,13 @@
 //! Tells the model which files an undo has changed behind its back. Like the
 //! session goal, the note is one framed block in the next user message.
 
+use ocean_agent_sdk::turn_notes::{strip_goal, UNDONE_FOOTER as FOOTER, UNDONE_HEADER as HEADER};
 use ocean_protocol::{Content, Message};
 
-use super::goal::{quoted, strip_goal_block};
+use super::goal::quoted;
 use super::{strip_surface_flag, strip_surface_switch_notice, Session};
 
-const HEADER: &str = "[undone changes]\n";
 const FILES: &str = "\nFiles: ";
-const FOOTER: &str = "\n[end undone changes]\n\n";
 /// More files are only counted.
 const NAMED: usize = 50;
 
@@ -55,17 +54,8 @@ pub(crate) fn undone_files_in(message: &Message) -> Option<&str> {
     };
     let text = content.iter().find_map(Content::as_text)?;
     let text = strip_surface_flag(strip_surface_switch_notice(text));
-    let (note, _) = strip_goal_block(text)
-        .strip_prefix(HEADER)?
-        .split_once(FOOTER)?;
+    let (note, _) = strip_goal(text).strip_prefix(HEADER)?.split_once(FOOTER)?;
     note.split_once(FILES).map(|(_, files)| files)
-}
-
-/// Drops a leading note, for display. See [`super::strip_injected_turn_prep`].
-pub(super) fn strip_undone_block(text: &str) -> &str {
-    text.strip_prefix(HEADER)
-        .and_then(|rest| rest.split_once(FOOTER))
-        .map_or(text, |(_, rest)| rest)
 }
 
 #[cfg(test)]

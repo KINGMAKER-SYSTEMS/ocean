@@ -155,6 +155,34 @@ async fn every_tool_that_may_write_is_recorded() {
 }
 
 #[tokio::test]
+async fn a_call_through_call_tool_is_recorded_as_the_tool_that_ran() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    let write = json!({"path": "a.txt", "content": "two\n"});
+    let replies = vec![
+        vec![call(
+            "1",
+            "call_tool",
+            json!({"name": "write", "arguments": write}),
+        )],
+        vec![Content::text("done")],
+    ];
+    let mut config = world
+        .config(Some(world.turn(chat)), replies)
+        .with_tool_discovery(true);
+    let own: Vec<_> = config.tools.iter().map(|t| t.name().to_owned()).collect();
+    let others = default_tools().into_iter();
+    let others = others.filter(|tool| !own.iter().any(|name| name == tool.name()));
+    config.tools.extend(others);
+    assert!(config.tools.len() > 8);
+    run_agent(&config, Message::user_text("go"), None)
+        .await
+        .unwrap();
+    let expected = recorded(&[("1", "write", &["a.txt"])]);
+    assert_eq!(world.recorded(chat).await, expected);
+}
+
+#[tokio::test]
 async fn a_turn_that_only_reads_copies_nothing() {
     let world = World::new(&[("a.txt", "one\n")]);
     let replies = vec![

@@ -166,13 +166,6 @@ impl Session {
     }
 }
 
-/// Drop a leading goal block, for display. See [`super::strip_injected_turn_prep`].
-pub(super) fn strip_goal_block(text: &str) -> &str {
-    text.strip_prefix(HEADER)
-        .and_then(|rest| rest.split_once(FOOTER))
-        .map_or(text, |(_, rest)| rest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
