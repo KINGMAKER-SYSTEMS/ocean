@@ -250,6 +250,8 @@ guesses. The time that a task waits for an answer does not count against it.
 | Ocean stops while messages are queued | The next start goes on with them. What ran out of time meanwhile ends as `failed` with `deadline` | `built` |
 | A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `planned` |
+| A message ends without a turn, or its deadline stops its turn | Its sender is told, or it stands among what needs a person in `GET /v1/running` | `planned` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
 | A session sends new helpers at every wake | The chain stops at its limit | `planned` |
 
 Before a daemon accepts requests, it decides about every message that the one
