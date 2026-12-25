@@ -75,6 +75,9 @@ pub struct NativeRun {
     pub shortened_messages: usize,
     /// How many it did not get at all.
     pub removed_messages: usize,
+    /// Even without those, the text was longer than the program reads at once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub too_long: bool,
     /// What a failed program said about it, without keys.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
@@ -162,6 +165,32 @@ impl NativeRun {
              oldest first:\n{earlier}{}]",
             lines.join("\n")
         ))
+    }
+
+    /// What `program` did not get of the chat, in one line for people.
+    pub fn left_out(&self, program: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        for (count, what, happened) in [
+            (self.removed_messages, "older message", "left out"),
+            (self.shortened_messages, "older tool result", "shortened"),
+        ] {
+            let plural = if count == 1 { "" } else { "s" };
+            parts.extend((count > 0).then(|| format!("{count} {what}{plural} {happened}")));
+        }
+        let mut lines = Vec::new();
+        if !parts.is_empty() {
+            let parts = parts.join(" and ");
+            lines.push(format!(
+                "{parts}: this chat is longer than {program} reads at once"
+            ));
+        }
+        if self.too_long {
+            lines.push(format!(
+                "The newest message and its instructions alone are too long for {program}, \
+                 which may cut them"
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join(". "))
     }
 
     /// How many steps the run took: every tool that it started, and its answer.

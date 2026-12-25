@@ -201,6 +201,63 @@ async fn a_finished_run_is_saved_with_its_answer_only() {
     assert_eq!(chat.asked().1.matches(LIST).count(), 1);
 }
 
+#[tokio::test]
+async fn a_chat_says_again_what_the_program_did_not_get() {
+    let mut events = three_steps();
+    events.extend(answers(vec![Content::text("All done.")]));
+    let chat = native(vec![events]);
+    assert!(chat.say("go").await.ok);
+    let mut session = chat.session();
+    let Some(Message::Assistant(answer)) = session.messages.last_mut() else {
+        panic!("an answer");
+    };
+    answer.native_run.as_mut().unwrap().removed_messages = 3;
+    session::save(&chat.runtime.config_dir, &session).unwrap();
+    let shown = chat.shown();
+    let line = "3 older messages left out: this chat is longer than grok reads at once";
+    assert_eq!(shown[1], row(NOTICE_ROLE, line));
+    assert_eq!(shown[2].0, "tool", "it was said when the run began");
+}
+
+/// The rules of a big project do not take the room of the chat, and the person hears
+/// once which files the program has to read itself.
+#[tokio::test]
+async fn long_rules_are_named_by_their_path_and_the_person_is_told_once() {
+    let chat = native(Vec::new());
+    let project = chat.folder.path("project");
+    let nested = format!("{project}/in");
+    std::fs::create_dir_all(format!("{project}/.git")).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let far = "far ".repeat(12_000);
+    std::fs::write(format!("{project}/AGENTS.md"), &far).unwrap();
+    std::fs::write(format!("{nested}/AGENTS.md"), "near rules").unwrap();
+    let mut told = Vec::new();
+    for prompt in ["go", "go on"] {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let control = PromptControl::yolo(true).with_event_sink(sink);
+        let mut request = chat.request(prompt);
+        request.cwd = nested.clone();
+        assert!(chat.send(request, control).await.ok);
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::Notice { message, .. } = event {
+                told.push(message);
+            }
+        }
+    }
+    let line = "grok has to read AGENTS.md itself: there was no room for that in its instructions";
+    assert_eq!(told, [line]);
+    let shown = chat.shown();
+    assert_eq!(shown[1], row(NOTICE_ROLE, line));
+    assert_eq!(shown.iter().filter(|(_, text)| text == line).count(), 1);
+
+    let seen = chat.script.seen.lock().unwrap();
+    for request in seen.iter() {
+        let system = request.system_prompt.as_deref().unwrap();
+        assert!(system.contains("near rules") && !system.contains("far far"));
+        assert!(system.contains("Read this first: /") && !system.contains("recall"));
+    }
+}
+
 /// Nothing to tell: the person has the error of the turn.
 #[tokio::test]
 async fn a_run_without_a_step_or_a_word_leaves_no_answer() {

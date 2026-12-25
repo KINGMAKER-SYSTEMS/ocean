@@ -981,6 +981,12 @@ pub enum AgentEvent {
         result: String,
         message: String,
     },
+    /// One line for the person about this turn. The chat has the same line when it is
+    /// opened again.
+    Notice {
+        session_id: Option<String>,
+        message: String,
+    },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
     Render {
@@ -1050,6 +1056,7 @@ impl AgentEvent {
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::HookRan { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -1093,6 +1100,7 @@ impl AgentEvent {
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
             | AgentEvent::HookRan { session_id, .. }
+            | AgentEvent::Notice { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }

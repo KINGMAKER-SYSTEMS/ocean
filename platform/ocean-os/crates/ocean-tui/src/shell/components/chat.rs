@@ -5562,6 +5562,9 @@ impl Component for ChatComponent {
                 AgentTurnEvent::HookRan { message, .. } => {
                     self.push_line(message);
                 }
+                AgentTurnEvent::Notice { message, .. } => {
+                    self.turns.push(Turn::Aside(sanitize_line(message)));
+                }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
                 // degraded link look like a hung agent.

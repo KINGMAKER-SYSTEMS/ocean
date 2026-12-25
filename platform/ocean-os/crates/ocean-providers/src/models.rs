@@ -539,7 +539,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             "auto",
             "Antigravity",
             &["antigravity", "antigravity-auto"],
-            ANTIGRAVITY,
+            ANTIGRAVITY.thinks(LOW_TO_MAX).can_stop_thinking(),
         )],
     ),
     // https://api-docs.deepseek.com/quick_start/pricing. The prices are the ones off

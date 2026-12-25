@@ -50,6 +50,15 @@ impl Session {
         });
     }
 
+    /// [`Self::add_notice`], unless the chat has said the same before.
+    pub(crate) fn add_new_notice(&mut self, text: &str) -> bool {
+        let is_new = !self.notices.iter().any(|notice| notice.text == text);
+        if is_new {
+            self.add_notice(text.to_owned());
+        }
+        is_new
+    }
+
     /// Save the user message `content` for people, who see it after the newest one. No
     /// model reads it.
     pub(super) fn add_unsent(&mut self, mut content: Vec<Content>) {

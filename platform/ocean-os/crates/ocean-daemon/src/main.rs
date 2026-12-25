@@ -7812,6 +7812,13 @@ pub(crate) async fn agent_turn_admission(
                         message,
                     });
                 }
+                AgentEvent::Notice { message, .. } => {
+                    bridge_bus.emit(AgentTurnEvent::Notice {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        message,
+                    });
+                }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     if delta.is_empty() {
                         continue;
@@ -11928,6 +11935,7 @@ mod tests {
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::HookRan { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }

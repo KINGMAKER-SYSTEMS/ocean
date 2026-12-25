@@ -965,6 +965,13 @@ pub enum AgentEvent {
         turn_id: String,
         message: String,
     },
+    /// A line about the turn, such as how much of a long chat the model did not get.
+    Notice {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1022,6 +1029,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "provider_retrying",
     "provider_waiting",
     "hook_ran",
+    "notice",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -1107,7 +1115,8 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
-            | AgentEvent::HookRan { session_id, .. } => session_id.as_str(),
+            | AgentEvent::HookRan { session_id, .. }
+            | AgentEvent::Notice { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -7678,6 +7687,9 @@ fn apply_event(
             }
         }
         AgentEvent::HookRan {
+            turn_id, message, ..
+        }
+        | AgentEvent::Notice {
             turn_id, message, ..
         } => {
             turns.update(|t| {
@@ -15823,7 +15835,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_that_stopped_something_gets_a_line_where_it_happened() {
+    fn a_hook_and_a_notice_get_a_line_where_they_happened() {
         let daemon = Daemon::dummy();
         daemon.session_id.set(Some("s1".into()));
         let delta = |text: &str| {
@@ -15840,6 +15852,13 @@ mod tests {
                 "message": "Hook `block-rm` stopped Bash"
             })),
         );
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "notice", "session_id": "s1", "turn_id": "t1",
+                "message": "3 older messages left out"
+            })),
+        );
         apply_test_event(&daemon, delta("After."));
 
         let turns = daemon.turns.get_untracked();
@@ -15849,9 +15868,10 @@ mod tests {
         assert!(
             matches!(
                 &turn.blocks[..],
-                [Block::Text(before), Block::Notice(line), Block::Text(after)]
+                [Block::Text(before), Block::Notice(line), Block::Notice(left_out), Block::Text(after)]
                     if before == "Before."
                         && line == "Hook `block-rm` stopped Bash"
+                        && left_out == "3 older messages left out"
                         && after == "After."
             ),
             "{turn:?}"

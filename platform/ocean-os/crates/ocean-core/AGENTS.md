@@ -39,6 +39,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   answered. Whether to ask, and which tool to use, is said by the base prompt and
   the tools. Change a text together with the client it describes. The terminal's
   list of components has a test in `ocean-tui`; the other lists are kept by hand.
+  Sentences about components or the browser tools stand on a line of their own, because
+  `Client::text_without_tools` leaves such lines out for a native CLI.
 - `src/private_files.rs` says which files and folders hold credentials by their names, for every
   crate that serves, copies or indexes files and for the walls of ocean-spawn.
   Whether a path leads into such a folder is the business of

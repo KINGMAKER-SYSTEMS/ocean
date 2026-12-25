@@ -1032,6 +1032,14 @@ pub enum AgentTurnEvent {
         result: String,
         message: String,
     },
+    /// One line for the person about this turn, such as how many older messages did
+    /// not fit in what the model got. Show `message` as it is, where it comes. A chat
+    /// that is read again has the same line, with the role `notice`.
+    Notice {
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        message: String,
+    },
     /// Catch-all for unexpected or extension events (e.g. Longhouse council
     /// events). Includes the raw payload and an optional session scope.
     ///
@@ -1085,6 +1093,7 @@ impl AgentTurnEvent {
             | AgentTurnEvent::SurfacePatch { session_id, .. }
             | AgentTurnEvent::SlackCanvas { session_id, .. }
             | AgentTurnEvent::HookRan { session_id, .. }
+            | AgentTurnEvent::Notice { session_id, .. }
             | AgentTurnEvent::SteeringDelivered { session_id, .. } => Some(*session_id),
             AgentTurnEvent::Extension { scope, .. } => *scope,
         }
@@ -1781,6 +1790,11 @@ mod tests {
                 result: "blocked".into(),
                 message: "Hook `block-rm` stopped Bash".into(),
             },
+            AgentTurnEvent::Notice {
+                session_id: sid,
+                turn_id: tid,
+                message: "3 older messages left out".into(),
+            },
             // Session-config RPC v1: a config pin announced on the session's
             // stream — scoped like every other session-bearing event.
             AgentTurnEvent::SessionConfigChanged {
@@ -1822,6 +1836,7 @@ mod tests {
                 | AgentTurnEvent::SlackCanvas { .. }
                 | AgentTurnEvent::SteeringDelivered { .. }
                 | AgentTurnEvent::HookRan { .. }
+                | AgentTurnEvent::Notice { .. }
                 | AgentTurnEvent::Extension { .. } => {}
             }
         }

@@ -386,6 +386,16 @@ do not limit them. There only the `max_turns` of a request does:
 - A person's own chat is never stopped at a count, also if its client sends `max_turns`.
   The status line of the terminal says `82 steps so far`.
 
+### What Grok, Cursor and Antigravity get of a chat
+
+These programs cut a text that is too long for them, so Ocean sends at most 98,000 bytes
+(150,000 to Antigravity) and chooses what goes. Instructions take at most half of that. The
+`AGENTS.md` files nearest to the turn's folder come first, and one without room is named by
+its path for the program to read. Then come the newest messages. A line in the chat says
+how many older ones were left out, and once which `AGENTS.md` files the program has to read
+itself. If it often leaves out what you need, move such rules nearer to where they apply or
+use another route for that chat.
+
 ### Mistakes in `ocean.toml`
 
 One mistake switches off one thing. The daemon reads every section on its own,

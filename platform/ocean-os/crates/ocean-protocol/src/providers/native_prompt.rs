@@ -32,6 +32,16 @@ const TOOL_RESULT_HEAD: usize = 2_000;
 const TOOL_RESULT_NOTE: &str =
     "\n[Ocean: tool result shortened to fit this provider's prompt limit]";
 
+/// The most that a native CLI is sent, in bytes of one JSON document. A caller that
+/// writes the system text has to leave room for the conversation.
+pub fn native_cli_prompt_limit(provider: &str) -> usize {
+    match provider {
+        "antigravity" => ANTIGRAVITY_LIMIT,
+        "grok" => GROK_LIMIT,
+        _ => CURSOR_LIMIT,
+    }
+}
+
 pub(super) struct Prompt {
     /// The one JSON document that the provider receives.
     pub text: String,
@@ -39,15 +49,12 @@ pub(super) struct Prompt {
     pub shortened: usize,
     /// How many are not in it.
     pub removed: usize,
+    /// It is over the limit without them too, so the program may cut it.
+    pub too_long: bool,
 }
 
 pub(super) fn build(provider: &str, context: &Context) -> Result<Prompt> {
-    let limit = match provider {
-        "antigravity" => ANTIGRAVITY_LIMIT,
-        "grok" => GROK_LIMIT,
-        _ => CURSOR_LIMIT,
-    };
-    build_within(provider, context, limit)
+    build_within(provider, context, native_cli_prompt_limit(provider))
 }
 
 fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Prompt> {
@@ -127,7 +134,7 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Promp
     }
     let shortened = shortened.iter().filter(|index| kept[**index]).count();
     if before > limit {
-        // Native CLIs have no user notice path. Sizes and counts only, never message text.
+        // Sizes and counts only, never message text.
         let outcome = if fits {
             "native prompt trimmed to fit the provider limit"
         } else {
@@ -158,6 +165,7 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Promp
         text,
         shortened,
         removed,
+        too_long: !fits,
     })
 }
 
@@ -857,6 +865,7 @@ mod tests {
                 serde_json::from_str::<Value>(&prompt).unwrap()["system"],
                 "system"
             );
+            assert!(super::build(provider, &context).unwrap().too_long);
         }
     }
 
@@ -920,6 +929,8 @@ mod tests {
                 .count();
             assert_eq!(calls, results, "{provider}");
             assert!((1..10).contains(&results), "{provider} kept {results}");
+            let fitted = super::build_within(provider, &context, 6_000).unwrap();
+            assert!(fitted.removed > 0 && !fitted.too_long);
         }
     }
 

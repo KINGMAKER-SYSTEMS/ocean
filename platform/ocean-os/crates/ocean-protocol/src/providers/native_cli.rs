@@ -6,6 +6,7 @@
 //! unasked inside it, because headless grok cancels the whole run on any
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
+pub use super::native_prompt::native_cli_prompt_limit;
 use crate::{
     native_run::{error_text, some_of, NativeRun, NativeRunEnd, NativeRunLog},
     types::*,
@@ -772,7 +773,8 @@ pub(crate) fn antigravity_reset(error: &str) -> Option<Duration> {
 /// `agy` names one model per effort (`gemini-4-neon-high`). Ocean lists each
 /// model once and carries the effort as the turn's thinking level, so swap the
 /// listed suffix for the picked one. Levels `agy` has no suffix for (`off`,
-/// `minimal`, `max`) and ids without an effort suffix run as listed.
+/// `minimal`, `max`) and ids without an effort suffix run as listed. Nobody has
+/// measured that `--effort` alone does the same, so a run gets both.
 fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> String {
     use ThinkingLevel::{High, Low, Medium, Xhigh};
     match (split_antigravity_effort(id), level) {
@@ -784,9 +786,13 @@ fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> Strin
 }
 
 /// The effort that a CLI's own option takes, `None` for its default. It refuses
-/// a level that the model does not list.
-fn effort_option(model: &Model, options: &StreamOptions) -> Option<&'static str> {
-    super::thinking_level(model, options).map(ThinkingLevel::as_str)
+/// a level that the model does not list. `model_id` is the name that the CLI gets.
+fn effort_option(model: &Model, model_id: &str, options: &StreamOptions) -> Option<&'static str> {
+    // The option and a name that holds an effort have to say the same.
+    let named = split_antigravity_effort(model_id).filter(|_| model.provider == "antigravity");
+    let level = named.map(|(_, effort)| effort);
+    let level = level.or_else(|| super::thinking_level(model, options));
+    level.map(super::effort_name)
 }
 
 /// Bounded stderr head. The drain task fills it as bytes arrive, so a diagnostic
@@ -889,6 +895,7 @@ fn stream_with_executable(
         text: prompt,
         shortened: shortened_messages,
         removed: removed_messages,
+        too_long,
     } = super::native_prompt::build(&model.provider, context)?;
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
@@ -931,25 +938,26 @@ fn stream_with_executable(
     } else {
         model.id.clone()
     };
-    let effort = effort_option(model, options);
+    // Not every version of `agy` has the option.
+    let has_option = !antigravity || abilities.as_ref().is_some_and(|installed| installed.effort);
+    let effort = effort_option(model, &model_id, options);
     let args = args(
         &model.provider,
         &model_id,
-        effort,
+        effort.filter(|_| has_option),
         options.native_cli_steps,
         cwd,
         prompt_path,
         abilities.as_ref(),
     )?;
-    let effort = match split_antigravity_effort(&model_id).filter(|_| antigravity) {
-        Some((_, effort)) => Some(effort.as_str()),
-        None => effort.filter(|_| args.iter().any(|arg| arg == "--effort")),
-    };
+    let is_in_name = antigravity && split_antigravity_effort(&model_id).is_some();
+    let effort = effort.filter(|_| is_in_name || args.iter().any(|arg| arg == "--effort"));
     let run = NativeRun {
         version: abilities.and_then(|abilities| abilities.version),
         effort: effort.map(str::to_owned),
         shortened_messages,
         removed_messages,
+        too_long,
         ..NativeRun::default()
     };
     cmd.args(args)
@@ -1118,6 +1126,7 @@ mod tests {
     use super::*;
 
     mod step_limit;
+    mod what_is_sent;
 
     /// Serializes the tests that write a stub CLI and run it. A fork that runs
     /// while another test still holds its stub open for writing makes that
@@ -1273,14 +1282,16 @@ mod tests {
                 reasoning: level,
                 ..Default::default()
             };
-            assert_eq!(effort_option(&model, &options), expected, "{id} {level:?}");
+            let effort = effort_option(&model, id, &options);
+            assert_eq!(effort, expected, "{id} {level:?}");
         }
     }
 
     #[test]
     fn every_offered_effort_changes_the_command() {
-        super::super::assert_offered_efforts_differ(&["grok"], |model, _, options| {
-            serde_json::json!(effort_option(model, options))
+        let providers = ["grok", "antigravity"];
+        super::super::assert_offered_efforts_differ(&providers, |model, _, options| {
+            serde_json::json!(effort_option(model, &model.id, options))
         });
     }
 

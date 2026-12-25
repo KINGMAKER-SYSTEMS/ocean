@@ -486,6 +486,15 @@ transcripts by session id.
   workspace root. `ocean_agent_sdk::turn_notes` defines the frames of these notes
   and drops them for every reader of saved messages. Verify with
   `cargo test --locked -p ocean-agent --lib steady_prompt`.
+- `src/native_instructions.rs` writes the system text of a turn on a native CLI: a base
+  text of its own, the workspace rules, the instruction files, the client and the folder
+  agent. It names no tool of Ocean, because such a program has none, and leaves out what
+  `system_prompt.rs` says about memory and missing tools. It gets at most half of what
+  the program reads. The files nearest to the turn's folder come first; one that has no
+  room, or that Ocean itself did not read whole, becomes its path with "Read this first".
+  Never drop one without that line. The person hears once per chat which files those
+  are. Verify with `cargo test --locked -p ocean-agent --lib native_instructions` and, with
+  the real daemon, `cargo test --locked -p ocean-daemon --test native_prompt`.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the
@@ -914,7 +923,8 @@ transcripts by session id.
   before its answer in a `SessionWindow`, and in the `tool_context` of a whole session.
   After an answer whose program failed a `SessionWindow` has a notice with its exit code
   and the first 400 characters of what it said, and one that was cut off or never said that
-  it was done has a notice about that. Models read neither: `sent_history::shape`
+  it was done has a notice about that. One before its steps says how many older messages
+  the program did not get. Models read none of them: `sent_history::shape`
   prepares the rows of a chat for a request. Verify with
   `cargo test --locked -p ocean-agent --lib native_runs`.
 - `SessionDetail.transcript` of a whole session has one entry for each saved

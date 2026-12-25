@@ -230,3 +230,35 @@ fn a_record_that_cannot_be_read_does_not_cost_the_answer() {
     assert!(answer.native_run.is_none());
     assert_eq!(answer.content, [Content::text("half")]);
 }
+
+#[test]
+fn people_hear_what_the_program_did_not_get() {
+    let left_out = |removed_messages, shortened_messages, too_long| {
+        let run = NativeRun {
+            removed_messages,
+            shortened_messages,
+            too_long,
+            ..NativeRun::default()
+        };
+        let read: NativeRun = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert_eq!(read, run);
+        run.left_out("grok")
+    };
+    let long = "this chat is longer than grok reads at once";
+    let cut = "The newest message and its instructions alone are too long for grok, which may cut \
+               them";
+    assert_eq!(left_out(0, 0, false), None);
+    assert_eq!(
+        left_out(41, 3, false).unwrap(),
+        format!("41 older messages left out and 3 older tool results shortened: {long}")
+    );
+    assert_eq!(
+        left_out(0, 1, false).unwrap(),
+        format!("1 older tool result shortened: {long}")
+    );
+    assert_eq!(
+        left_out(1, 0, true).unwrap(),
+        format!("1 older message left out: {long}. {cut}")
+    );
+    assert_eq!(left_out(0, 0, true).unwrap(), cut);
+}

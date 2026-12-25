@@ -67,6 +67,7 @@ pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> Ses
         let mut entry = transcript_entry(message);
         match message {
             Message::Assistant(_) => {
+                transcript.extend(native_steps::left_out(message).map(notices::entry));
                 for (call, result) in native_steps::steps(row, message) {
                     transcript.push(native_steps::entry(result, message, tool_context.len()));
                     tool_context.push(call);

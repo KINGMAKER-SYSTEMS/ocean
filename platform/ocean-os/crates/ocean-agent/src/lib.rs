@@ -86,6 +86,7 @@ pub use hook_log::{Hooks, NotedRun};
 pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod meter;
+mod native_instructions;
 mod notes;
 mod own_notes;
 mod provenance;
@@ -3572,13 +3573,13 @@ impl AgentRuntime {
             .map(|old| clients::client(Some(&old)).flag)
             .filter(|old| *old != flag_now);
         let client = clients::client(req.client_type.as_deref());
+        let native_cli = snapshot.model.api == "native-cli";
         let (client_text, client_profile) =
-            client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+            client_text::load(req.client_type.as_deref(), !native_cli, &self.config_dir).unzip();
         let client_file = client_profile
             .as_ref()
             .is_some_and(|told| told.source == ProfileSource::File);
         session.client_profile = client_profile;
-        let native_cli = snapshot.model.api == "native-cli";
         if native_cli {
             // Its requests are not measured, so the record would go stale.
             session.context = None;
@@ -4050,34 +4051,61 @@ impl AgentRuntime {
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             _ => PromptMemoryContext::None,
         };
-        let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
-            &req.cwd,
-            client_text.as_deref(),
-            &self.config_dir,
-            prompt_memory,
-            snapshot,
-        );
         let selection = &snapshot.provider_config.selection;
-        system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
-        // A retained handle is not an advertised capability when the caller
-        // selected the stronger fail-closed `without_tools()` boundary.
-        if room_history.is_some() && !tools_disabled {
-            system_prompt::append_room_history_context(&mut system_prompt);
-        }
-        if room_resources.is_some() && !tools_disabled {
-            system_prompt::append_room_resources_context(&mut system_prompt);
-        }
-        if room_mail.is_some() && !tools_disabled {
-            system_prompt::append_room_mail_context(&mut system_prompt);
-        }
-        system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
-        if let Some(instructions) = agent_instructions.as_deref() {
-            system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
-            rules += instructions.len();
-        }
-        if client_file {
-            rules += client_text.as_ref().map_or(0, String::len);
-        }
+        let (system_prompt, rules) = if native_cli {
+            let told = native_instructions::build(
+                &req.cwd,
+                client_text.as_deref(),
+                agent_instructions.as_deref(),
+                &self.config_dir,
+                snapshot,
+            );
+            let program = &snapshot.model.provider;
+            let events = event_sink.as_ref();
+            let config_dir = &self.config_dir;
+            native_instructions::tell_person(
+                &mut session,
+                program,
+                &told.to_read,
+                events,
+                config_dir,
+            );
+            // Nobody measures the request of such a turn.
+            (told.text, 0)
+        } else {
+            let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
+                &req.cwd,
+                client_text.as_deref(),
+                &self.config_dir,
+                prompt_memory,
+                snapshot,
+            );
+            system_prompt::append_turn_model_context(
+                &mut system_prompt,
+                &snapshot.model,
+                selection,
+            );
+            // A retained handle is not an advertised capability when the caller
+            // selected the stronger fail-closed `without_tools()` boundary.
+            if room_history.is_some() && !tools_disabled {
+                system_prompt::append_room_history_context(&mut system_prompt);
+            }
+            if room_resources.is_some() && !tools_disabled {
+                system_prompt::append_room_resources_context(&mut system_prompt);
+            }
+            if room_mail.is_some() && !tools_disabled {
+                system_prompt::append_room_mail_context(&mut system_prompt);
+            }
+            system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
+            if let Some(instructions) = agent_instructions.as_deref() {
+                system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
+                rules += instructions.len();
+            }
+            if client_file {
+                rules += client_text.as_ref().map_or(0, String::len);
+            }
+            (system_prompt, rules)
+        };
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
             &self.settings.config.provider_round_timeout_secs,

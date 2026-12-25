@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
-use ocean_protocol::native_run::NativeRunEnd;
+use ocean_protocol::native_run::{NativeRunEnd, NativeRunLog};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
@@ -1218,7 +1218,13 @@ pub async fn run_agent_with_history(
             .as_ref()
             .map_or(messages.as_slice(), |history| history.messages.as_slice());
         let tools_estimate = local_trim.tools_estimate(&round_tools);
-        let (trim_window, trim_reply) = local_trim.budget(&config.model, tools_estimate);
+        let (trim_window, trim_reply) = if config.model.api == "native-cli" {
+            // Its limit is lower than any window, and whoever fits the text to that also
+            // counts what is left out.
+            (u32::MAX, 0)
+        } else {
+            local_trim.budget(&config.model, tools_estimate)
+        };
         let mut kept = trim_indices_to_context_window(
             provider_history,
             &system_prompt,
@@ -1516,7 +1522,21 @@ pub async fn run_agent_with_history(
                                 },
                             );
                         }
-                        AssistantMessageEvent::NativeRun => native_started = true,
+                        AssistantMessageEvent::NativeRun => {
+                            native_started = true;
+                            let run = options.native_run.as_ref().and_then(NativeRunLog::read);
+                            let left_out = run.and_then(|run| run.left_out(&config.model.provider));
+                            if let Some(message) = left_out {
+                                let session_id = sid.clone();
+                                emit(
+                                    &events,
+                                    AgentEvent::Notice {
+                                        session_id,
+                                        message,
+                                    },
+                                );
+                            }
+                        }
                         AssistantMessageEvent::NativeToolStart {
                             id,
                             name,
@@ -5214,6 +5234,52 @@ mod tests {
                 .any(|event| matches!(event, AgentEvent::RequestMeasured { .. }));
             assert_eq!(measured, !native);
         }
+    }
+
+    /// Begins a run whose program did not get three messages.
+    struct LeavesOut(std::sync::Mutex<usize>);
+
+    #[async_trait]
+    impl Provider for LeavesOut {
+        async fn stream(
+            &self,
+            _: &Model,
+            context: &Context,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            *self.0.lock().unwrap() = context.messages.len();
+            let run = ocean_protocol::native_run::NativeRun {
+                removed_messages: 3,
+                ..Default::default()
+            };
+            options.native_run.as_ref().unwrap().begin(run);
+            let events = [AssistantMessageEvent::NativeRun, native_done()];
+            Ok(Box::pin(stream::iter(events.map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_run_says_once_what_was_left_out_and_nothing_goes_before() {
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        (model.api, model.provider) = ("native-cli".into(), "grok".into());
+        (model.context_window, model.max_tokens) = (8_000, 1_000);
+        let program = Arc::new(LeavesOut(std::sync::Mutex::new(0)));
+        let mut cfg = AgentConfig::new(model, "test").with_provider(program.clone());
+        cfg.stream_options.native_run = Some(NativeRunLog::default());
+        let history = (0..40).map(|_| Message::user_text("x".repeat(2_000)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let run = run_agent_with_history(&cfg, history.collect(), Some(tx)).await;
+        run.expect("run should finish");
+        let got = *program.0.lock().unwrap();
+        assert_eq!(got, 40, "whoever fits the text to the program counts it");
+        let notices = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
+            AgentEvent::Notice { message, .. } => Some(message),
+            _ => None,
+        });
+        assert_eq!(
+            notices.collect::<Vec<_>>(),
+            ["3 older messages left out: this chat is longer than grok reads at once"]
+        );
     }
 
     struct TimedNativeProvider(Vec<(u64, AssistantMessageEvent)>);

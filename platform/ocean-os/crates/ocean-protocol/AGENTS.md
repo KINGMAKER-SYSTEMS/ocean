@@ -137,7 +137,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   are left out; without any other the program does not start, since a missing
   `--sandbox` must never mean a run without one. While the help is not read yet, the
   options go out as they always did. A new option that Ocean can do without belongs
-  in the arguments only when the help is known and names it.
+  in the arguments only when the help is known and names it, like the `--effort` of
+  Antigravity. `agy` also lists a model once for each effort (`gemini-4-neon-high`), so
+  Ocean swaps that name and sends the same level as the option. A listed name without
+  an effort gets no option. Verify with
+  `cargo test --locked -p ocean-protocol --lib what_is_sent`.
 - A native parser skips an event it does not know and logs its cleaned name once.
   A run that prints something else than events, ends without a result, or exits
   with an error Ocean cannot explain lists those names and what the CLI's
@@ -204,9 +208,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   text, the instruction and everything from the newest user message on are never cut,
   and a call whose result follows that message stays. If those alone are over the
   limit, Antigravity returns an error, and Grok and Cursor send them whole, where the
-  CLI itself may cut them. Native CLI providers have no user notice path, so a trimmed
-  prompt and one sent over the limit are logged (`tracing::warn`) with sizes and counts
-  only, never message text. Verify with
+  CLI itself may cut them. The record of the run holds both counts and whether it was
+  too long, and `NativeRun::left_out` says so in one line for people. The runtime sends
+  that line as `AgentEvent::Notice` when the program starts, and does not trim such a
+  request itself, or the counts would be wrong. The log has sizes and counts only, never
+  message text. The system text is the caller's: `native_cli_prompt_limit` tells it how
+  much there is room for. Verify with
   `cargo test --locked -p ocean-protocol --lib native_`.
 
 - Native stdout lines (including heartbeat/init metadata) emit `NativeProgress`

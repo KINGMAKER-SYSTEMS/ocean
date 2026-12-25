@@ -63,6 +63,12 @@ pub(super) fn entry(
     }
 }
 
+/// What the program did not get of the chat, as it was said when it started.
+pub(super) fn left_out(message: &Message) -> Option<String> {
+    let (answer, run) = run_of(message)?;
+    run.left_out(&answer.provider)
+}
+
 /// How the program ended, if there is something to say, for the person who started it. A
 /// run that was stopped says so in its answer.
 pub(super) fn ending(message: &Message) -> Option<String> {
