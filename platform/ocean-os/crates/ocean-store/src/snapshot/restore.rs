@@ -178,7 +178,7 @@ impl<'a> Restore<'a> {
                 })?;
             }
         }
-        // Only the plan and an empty folder are left.
+        // Only the plan and what this Ocean does not know are left.
         Work::new(&self.places.copies)?.remove(&folder)?;
         Ok(Restored {
             copy: plan.copy,
