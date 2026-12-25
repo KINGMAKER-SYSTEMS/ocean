@@ -132,6 +132,7 @@ use crate::room_federation::{
     AgentRegistrationInput, FederatedTriggerDispatch, FederatedTriggerKind, IntentError,
 };
 use crate::room_summary;
+use crate::turn_limiter::TurnPermit;
 use crate::yolo_settings::turn_permission_mode;
 
 fn canonical_submitted_workspace_root(
@@ -4145,7 +4146,7 @@ async fn watch_room_request(
 pub(super) async fn spawn_room_agent_turn(
     state: AppState,
     admission: RoomAgentAdmission,
-    turn_permit: tokio::sync::OwnedSemaphorePermit,
+    turn_permit: TurnPermit,
     agent: RoomParticipant,
     triggered_by_seq: u64,
     federated_member_id: Option<String>,
@@ -4709,7 +4710,7 @@ pub(super) async fn spawn_room_agent_turn(
 pub(super) async fn complete_room_memory_lifetime_fixture(
     state: &AppState,
     admission: RoomAgentAdmission,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: TurnPermit,
 ) {
     let room = admission.room.clone();
     let token = admission.operation_cancel.clone();
@@ -5802,7 +5803,7 @@ pub(super) async fn spawn_scheduled_room_agent_turn(
     agent_member_id: &str,
     every_minutes: u32,
     admission: RoomAgentAdmission,
-    turn_permit: tokio::sync::OwnedSemaphorePermit,
+    turn_permit: TurnPermit,
     agent: RoomParticipant,
 ) -> Result<(), &'static str> {
     // A federated bound agent replies through the outbox, like any federated
@@ -15546,7 +15547,7 @@ env = { FIXTURE = "1" }
         state: &AppState,
         tmp: &tempfile::TempDir,
         key: &RoomKey,
-    ) -> (RoomAgentAdmission, tokio::sync::OwnedSemaphorePermit) {
+    ) -> (RoomAgentAdmission, TurnPermit) {
         let agents = tmp.path().join("agents");
         write_agent_fixture(&agents, "helper", "", None);
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);

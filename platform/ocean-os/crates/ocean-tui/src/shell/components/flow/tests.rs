@@ -137,7 +137,15 @@ fn a_used_up_plan_says_when_it_is_back_and_has_no_chat_to_open() {
 
 #[test]
 fn an_older_daemon_is_named_once_and_the_rest_still_works() {
-    let mut flow = FlowComponent::default();
+    let mut flow = FlowComponent {
+        factory: Some(FactoryCounts {
+            working: 1,
+            ci_wait: 0,
+            queued: 0,
+            needs_you: 0,
+        }),
+        ..FlowComponent::default()
+    };
     assert!(!flow.set_running(Err(NoList::Older)));
     let screen = drawn(&mut flow, 30, 20).join("\n");
     assert_eq!(
@@ -145,7 +153,7 @@ fn an_older_daemon_is_named_once_and_the_rest_still_works() {
         1,
         "{screen}"
     );
-    assert!(screen.contains("HOST"), "{screen}");
+    assert!(screen.contains("FACTORY"), "{screen}");
     // The next poll says the same, so there is nothing to draw again.
     assert!(!flow.differs(&Err(NoList::Older)));
     assert!(press(&mut flow, KeyCode::Enter).is_none());

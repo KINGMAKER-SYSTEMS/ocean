@@ -26,6 +26,16 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are an Ocean agent: a local-first coding
 
 Project instructions loaded for the current workspace override or extend this baseline."#;
 
+/// Where a turn works is in its user message, see
+/// [`ocean_agent_sdk::turn_notes::workspace_line`]. Nothing that differs between
+/// two worktrees of a repository may enter the system prompt: it stays the same
+/// bytes after a commit, and two chats can share a provider's cache of it.
+const ENVIRONMENT: &str = "## Environment\n\
+- The `[workspace: cwd ... | root ... | branch ... @ ...]` line in the user's message says \
+where this turn works. It names the workspace root only if that is another folder.\n\
+- Treat the newest such line as ground truth; never guess or fabricate absolute paths outside it.\n\
+- Instruction files below are named relative to the workspace root.\n";
+
 pub(crate) enum PromptMemoryContext {
     None,
     Operator(PathBuf),
@@ -222,9 +232,9 @@ fn assemble_system_prompt(
         .unwrap_or_default();
 
     let mut prompt = String::from(BASE_SYSTEM_PROMPT);
-    if let Some(dir) = explicit_cwd {
+    if explicit_cwd.is_some() {
         prompt.push('\n');
-        prompt.push_str(&environment_block(dir));
+        prompt.push_str(ENVIRONMENT);
     }
     if let Some(line) = serving_route {
         prompt.push('\n');
@@ -301,44 +311,6 @@ fn compact_memory_text(text: &str) -> String {
     compact
 }
 
-/// Build the compact grounded-environment block for `cwd`: the working
-/// directory, the workspace root (`git rev-parse --show-toplevel`, or the
-/// cwd itself when not in a repo / git is absent), and — only when git
-/// actually reports them — the branch and short commit. Closes with one
-/// directive: treat this directory as ground truth, never fabricate paths
-/// outside it. This is what stops the model from inventing paths like
-/// `/home/ubuntu/agent-0` in a session whose real cwd is elsewhere.
-///
-/// Reuses `session::workspace_root` / `session::probe_git` so the
-/// git-probing logic lives in exactly one place — the same helpers
-/// `Session::bind_workspace` uses to tag the session. The git line is
-/// gated on having a branch or commit value (not on `root != cwd`) so a
-/// session started at the repo toplevel still surfaces its branch.
-fn environment_block(cwd: &Path) -> String {
-    let root = crate::session::workspace_root(cwd);
-    let (branch, commit) = crate::session::probe_git(cwd);
-    let mut block = String::from("## Environment\n");
-    block.push_str(&format!("- Working directory: {}\n", cwd.display()));
-    block.push_str(&format!("- Workspace root: {}\n", root.display()));
-    match (branch.as_deref(), commit.as_deref()) {
-        (Some(branch), Some(commit)) => {
-            block.push_str(&format!("- Git branch: {branch} @ {commit}\n"));
-        }
-        (Some(branch), None) => {
-            block.push_str(&format!("- Git branch: {branch}\n"));
-        }
-        (None, Some(commit)) => {
-            block.push_str(&format!("- Git commit: {commit} (detached HEAD)\n"));
-        }
-        (None, None) => {}
-    }
-    block.push_str(
-        "- Treat the working directory above as ground truth; never guess or \
-             fabricate absolute paths outside it.\n",
-    );
-    block
-}
-
 /// An instruction file, and what it adds to the prompt.
 pub(super) struct Instructions {
     pub(super) file: RulesFile,
@@ -407,6 +379,9 @@ fn load_project_instruction(
         return Ok(None);
     };
     let path = opened.path.display().to_string();
+    // From the root, so that every worktree of a repository gets the same prompt.
+    let label = opened.path.strip_prefix(&workspace.root);
+    let label = label.unwrap_or(opened.path.as_path()).display().to_string();
     let bytes = opened.size()?;
     let (mut body, truncated) = opened.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
     let mut file = RulesFile {
@@ -437,7 +412,7 @@ fn load_project_instruction(
             MAX_PROJECT_PROMPT_TOTAL_BYTES / 1024
         ));
     }
-    let text = format!("\n\n----- {} -----\n{body}", file.path);
+    let text = format!("\n\n----- {label} -----\n{body}");
     Ok(Some(Instructions { file, text }))
 }
 
@@ -701,7 +676,8 @@ mod tests {
 
         let mut read = 0;
         for file in files.iter().filter(|file| file.file.loaded_bytes > 0) {
-            let header = format!("----- {} -----", file.file.path);
+            let path = Path::new(&file.file.path).strip_prefix(&root).unwrap();
+            let header = format!("----- {} -----", path.display());
             read += prompt[read..].find(&header).expect("in the same order");
         }
     }
@@ -1050,185 +1026,18 @@ mod tests {
         assert!(prompt.contains("OCEAN PROJECT CONTRACT FROM DOT OCEAN"));
     }
 
-    // --- Grounded environment block ---------------------------------------
-    //
-    // The daemon's system prompt historically never stated the session's
-    // working directory, so models hallucinated paths (observed live: a
-    // provider ran `cd /home/ubuntu/agent-0 && ...` in a session whose
-    // real cwd was elsewhere). `build_system_prompt_from` now appends a
-    // grounded Environment block whenever the caller passes an explicit,
-    // non-empty cwd. These four tests pin that contract.
-
-    /// (a) With an explicit cwd and no project instructions, the prompt
-    /// MUST contain the exact cwd path. Against the pre-fix prompt — a
-    /// static `BASE_SYSTEM_PROMPT` with no cwd baked in and no instruction
-    /// files to load — this assertion fails, which is the bug.
     #[test]
-    fn environment_block_states_explicit_cwd() {
-        // No AGENTS.md / CLAUDE.md here, so `load_project_prompt`
-        // contributes nothing — the only way cwd can appear is the
-        // Environment block.
-        let project = TempDir::new().expect("project tempdir");
-        let cwd_str = project.path().to_string_lossy().into_owned();
-
-        let prompt = build_system_prompt_from(Some(&cwd_str), None);
-
-        assert!(
-            prompt.contains(&cwd_str),
-            "prompt must state the working directory; got a prompt without `{cwd_str}`"
-        );
-        assert!(prompt.contains("## Environment"));
-        assert!(prompt.contains("Working directory:"));
-    }
-
-    /// (b) Inside a git repo the workspace-root label and the real branch
-    /// name appear. The branch is queried from git (not hardcoded main /
-    /// master — git's default differs by config and version), and the
-    /// workspace-root path is never compared to the tempdir: `git
-    /// rev-parse --show-toplevel` canonicalizes through symlinks
-    /// (`/var` -> `/private/var` on macOS), so a path-equality check
-    /// flakes locally while passing on Linux CI.
-    #[test]
-    fn environment_block_reports_git_branch_in_repo() {
-        if std::process::Command::new("git")
-            .arg("--version")
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
-            // No git on this box (some CI images) — not a regression.
-            return;
+    fn the_environment_block_needs_a_folder_and_does_not_name_it() {
+        let project = TempDir::new().unwrap();
+        let cwd = project.path().to_str().unwrap();
+        let prompt = build_system_prompt_from(Some(cwd), None);
+        assert!(prompt.contains(super::ENVIRONMENT));
+        assert!(!prompt.contains(cwd), "{prompt}");
+        for no_folder in [None, Some("")] {
+            assert!(!build_system_prompt_from(no_folder, None).contains("## Environment"));
         }
-
-        let repo = TempDir::new().expect("repo tempdir");
-        let repo_path = repo.path();
-        let ok = |cmd: &mut std::process::Command, label: &str| {
-            let status = cmd.status().expect(label);
-            assert!(status.success(), "{label} failed with status {status}");
-        };
-
-        ok(
-            std::process::Command::new("git")
-                .args(["init", "-q"])
-                .arg(repo_path),
-            "git init",
-        );
-        // Pin the unborn branch up front so the first commit lands on a
-        // known name regardless of `init.defaultBranch`.
-        ok(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo_path)
-                .args(["symbolic-ref", "HEAD", "refs/heads/ocean-env-test"]),
-            "git symbolic-ref HEAD",
-        );
-        std::fs::write(repo_path.join("README.md"), "ocean\n").expect("write seed file");
-        ok(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo_path)
-                .args(["add", "README.md"]),
-            "git add",
-        );
-        ok(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo_path)
-                .args([
-                    "-c",
-                    "user.name=Ocean Test",
-                    "-c",
-                    "user.email=ocean-test@example.invalid",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "initial",
-                ]),
-            "git commit",
-        );
-
-        // Read the branch git actually reports (not the one we requested)
-        // so the assertion is robust to any local git quirk.
-        let branch = String::from_utf8(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo_path)
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .output()
-                .expect("git rev-parse HEAD")
-                .stdout,
-        )
-        .expect("branch utf8")
-        .trim()
-        .to_string();
-
-        let cwd_str = repo_path.to_string_lossy().into_owned();
-        let prompt = build_system_prompt_from(Some(&cwd_str), None);
-
-        assert!(!branch.is_empty(), "test setup must produce a branch");
-        assert!(
-            prompt.contains(&format!("Git branch: {branch}")),
-            "prompt must name the git branch ({branch})"
-        );
-        assert!(
-            prompt.contains("Workspace root:"),
-            "workspace-root line must be present inside a repo"
-        );
-        // Branch + short commit render as `branch @ <short>`.
-        assert!(prompt.contains(" @ "));
     }
 
-    /// (c) Outside any git repo, no git line appears — but the working
-    /// directory line still does. `TMPDIR` can point inside a checkout
-    /// (agent scratch dirs), so the fixture is isolated from its enclosing
-    /// worktree by setting `GIT_CEILING_DIRECTORIES` to its parent while the
-    /// prompt is built; git then cannot discover the surrounding repo.
-    #[test]
-    fn environment_block_omits_git_lines_outside_repo() {
-        let outside = TempDir::new().expect("non-repo tempdir");
-        let cwd_str = outside.path().to_string_lossy().into_owned();
-        let ceiling = outside
-            .path()
-            .parent()
-            .expect("tempdir has a parent")
-            .to_string_lossy()
-            .into_owned();
-
-        let previous_ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES");
-        std::env::set_var("GIT_CEILING_DIRECTORIES", &ceiling);
-        let prompt = build_system_prompt_from(Some(&cwd_str), None);
-        match previous_ceiling {
-            Some(value) => std::env::set_var("GIT_CEILING_DIRECTORIES", value),
-            None => std::env::remove_var("GIT_CEILING_DIRECTORIES"),
-        }
-
-        assert!(prompt.contains("Working directory:"));
-        assert!(
-            !prompt.contains("Git branch:"),
-            "no git branch line outside a repo"
-        );
-        assert!(
-            !prompt.contains("Git commit:"),
-            "no git commit line outside a repo"
-        );
-    }
-
-    /// (d) With no cwd at all there is NO Environment block — we never
-    /// invent a workspace by falling back to the process cwd. Deterministic
-    /// regardless of where the test process happens to run.
-    #[test]
-    fn environment_block_absent_when_no_cwd() {
-        let prompt = build_system_prompt_from(None, None);
-
-        assert!(
-            !prompt.contains("## Environment"),
-            "no Environment block when cwd is None"
-        );
-        assert!(
-            !prompt.contains("Working directory:"),
-            "no working-directory line when cwd is None"
-        );
-    }
     fn seed_memory(path: &Path, text: &str, kind: MemoryKind) {
         let mut store = SqliteMemoryStore::open(path).expect("open temp memory db");
         store
