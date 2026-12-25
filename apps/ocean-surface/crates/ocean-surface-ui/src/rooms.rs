@@ -5102,6 +5102,7 @@ pub(crate) fn invocation_error_text(code: &str) -> String {
         // Definitive for this (agent, message): `may_invoke` blocks any
         // repeat attempt, so the text promises no retry (#102).
         "room_turn_capacity" => "Ocean is busy.",
+        "room_connecting" => "This room is not connected yet.",
         code if code.starts_with("agent_package_") => "Ocean could not load that agent folder.",
         _ => "Ocean could not invoke the agent.",
     }

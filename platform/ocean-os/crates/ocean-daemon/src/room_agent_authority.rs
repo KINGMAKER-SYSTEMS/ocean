@@ -423,6 +423,9 @@ struct StatusDecisionDigestInput<'a> {
     target_status: &'a str,
 }
 
+/// A shared room that has not reached its relay since this Ocean started.
+const ROOM_CONNECTING: &str = "room_connecting";
+
 fn capture_permit(state: &AppState) -> Result<TurnPermit, ApiError> {
     state
         .turn_limiter
@@ -1518,11 +1521,11 @@ pub(super) fn binding_projection(
 /// outbound tools and device actions backed by the registry. A grant exists
 /// only once an operator decides it.
 fn package_preview_projection(
-    state: Option<&AppState>,
     registry: &DeviceRegistry,
     package: &ResolvedPackage,
     proof: Option<&TargetProof>,
     binding: Option<&RoomAgentBinding>,
+    profile: Option<&RoomProfile>,
 ) -> Value {
     let mut grantable: Vec<&str> = package
         .requested_capabilities
@@ -1538,10 +1541,9 @@ fn package_preview_projection(
         .map(String::as_str)
         .filter(|capability| !grantable.contains(capability))
         .collect();
-    let projected = binding.map(|binding| match state {
-        Some(state) => binding_projection_for(state, registry, binding),
-        None => binding_projection(registry, binding, None),
-    });
+    let projected = binding.map(|binding| binding_projection(registry, binding, profile));
+    let kept =
+        binding.map(|binding| renewal::Rights::kept(binding, profile, package, registry).grants);
     let requested = package
         .requested_capabilities
         .iter()
@@ -1561,6 +1563,8 @@ fn package_preview_projection(
         // Eligible declarations, not operator-held grants. Held grants live in `binding`.
         "device_action_grants": declared_device_grants(registry, &package.requested_capabilities),
         "grantable_capabilities": grantable,
+        // What stays when the agent is approved again and nothing else is said.
+        "kept_grants": kept.unwrap_or_default(),
         "unavailable_capabilities": unavailable.iter().map(|capability| {
             json!({
                 "capability": capability,
@@ -1589,7 +1593,7 @@ pub(super) async fn room_agent_preview(
     let room = RoomKey::new(key.trim());
     let result = (|| {
         let package = resolve_package(&package_id)?;
-        let (proof, binding) = with_rooms(&state, |store| -> Result<_, ApiError> {
+        let (proof, binding, profile) = with_rooms(&state, |store| -> Result<_, ApiError> {
             let proof = target_proof(store, &room, &package.package_id).map_err(ApiError::from)?;
             let binding = match proof.as_ref() {
                 Some(proof) => store
@@ -1597,15 +1601,15 @@ pub(super) async fn room_agent_preview(
                     .map_err(ApiError::from)?,
                 None => None,
             };
-            Ok((proof, binding))
+            Ok((proof, binding, store.room_profile(&room)?))
         })?;
         let registry = live_device_registry(&state);
         let mut preview = package_preview_projection(
-            Some(&state),
             &registry,
             &package,
             proof.as_ref(),
             binding.as_ref(),
+            profile.as_ref(),
         );
         preview["ok"] = json!(true);
         Ok((StatusCode::OK, preview))
@@ -1637,29 +1641,30 @@ pub(super) async fn room_agent_bootstrap(
         }
         let package = resolve_package(&body.agent_package_id)?;
         let agent_member_id = package.package_id.clone();
-        let (bootstrap, proof, binding) = with_rooms(&state, |store| -> Result<_, ApiError> {
-            let bootstrap = store
-                .bootstrap_local_room_agent(
-                    &room,
-                    &owner_member_id,
-                    RoomParticipant {
-                        id: agent_member_id.clone(),
-                        kind: RoomParticipantKind::Agent,
-                        display_name: package.display_name.clone(),
-                    },
-                    &package.package_id,
-                    principal.id(),
-                    Utc::now(),
-                )
-                .map_err(ApiError::from)?;
-            let proof = target_proof(store, &room, &package.package_id)
-                .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::internal("bootstrap_projection_unavailable"))?;
-            let binding = store
-                .room_agent_binding(&room, &proof.agent_member_id)
-                .map_err(ApiError::from)?;
-            Ok((bootstrap, proof, binding))
-        })?;
+        let (bootstrap, proof, binding, profile) =
+            with_rooms(&state, |store| -> Result<_, ApiError> {
+                let bootstrap = store
+                    .bootstrap_local_room_agent(
+                        &room,
+                        &owner_member_id,
+                        RoomParticipant {
+                            id: agent_member_id.clone(),
+                            kind: RoomParticipantKind::Agent,
+                            display_name: package.display_name.clone(),
+                        },
+                        &package.package_id,
+                        principal.id(),
+                        Utc::now(),
+                    )
+                    .map_err(ApiError::from)?;
+                let proof = target_proof(store, &room, &package.package_id)
+                    .map_err(ApiError::from)?
+                    .ok_or_else(|| ApiError::internal("bootstrap_projection_unavailable"))?;
+                let binding = store
+                    .room_agent_binding(&room, &proof.agent_member_id)
+                    .map_err(ApiError::from)?;
+                Ok((bootstrap, proof, binding, store.room_profile(&room)?))
+            })?;
         if let Some(message) = bootstrap.participant_message.as_ref() {
             publish_room_wake(&state, &room, message);
         }
@@ -1668,11 +1673,11 @@ pub(super) async fn room_agent_bootstrap(
         }
         let registry = live_device_registry(&state);
         let package_preview = package_preview_projection(
-            Some(&state),
             &registry,
             &package,
             Some(&proof),
             binding.as_ref(),
+            profile.as_ref(),
         );
         Ok((
             if bootstrap.created {
@@ -2271,23 +2276,21 @@ pub(super) async fn admit_room_agent(
             return Err(error);
         }
     };
-    let current = with_rooms(state, |store| -> Result<_, RoomStoreError> {
-        let access = store.room_access(room)?;
-        if !matches!(
-            access.state,
-            RoomAccessState::Local | RoomAccessState::Live | RoomAccessState::Recovering
-        ) {
-            return Ok(None);
+    let current = with_rooms(state, |store| -> Result<_, ApiError> {
+        match store.room_access(room)?.state {
+            RoomAccessState::Local | RoomAccessState::Live | RoomAccessState::Recovering => {}
+            // Says nothing about the agent, so the room does not hear of it.
+            RoomAccessState::Connecting => {
+                return Err(ApiError::service_unavailable(ROOM_CONNECTING))
+            }
+            RoomAccessState::Revoked => return Ok(None),
         }
-        let binding = store.room_agent_binding(room, agent_member_id)?;
-        binding
-            .map(|binding| {
-                let owner_eligible = binding_owner_eligible(store, room, &binding)?;
-                Ok((binding, owner_eligible))
-            })
-            .transpose()
-    })
-    .map_err(ApiError::from)?;
+        let Some(binding) = store.room_agent_binding(room, agent_member_id)? else {
+            return Ok(None);
+        };
+        let owner_eligible = binding_owner_eligible(store, room, &binding)?;
+        Ok(Some((binding, owner_eligible)))
+    })?;
     let Some((binding, owner_eligible)) = current else {
         append_admission_audit(
             state,
@@ -2716,12 +2719,14 @@ impl ApiError {
     }
 
     /// Whether the same request can go through a moment later with nothing repaired:
-    /// the daemon was at its limit, or could not read its own store.
+    /// the daemon was at its limit or could not read its own store, or the room does
+    /// not have its connection yet.
     pub(super) fn passes_by_itself(&self) -> bool {
-        matches!(
-            self.status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::INTERNAL_SERVER_ERROR
-        )
+        self.code == ROOM_CONNECTING
+            || matches!(
+                self.status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::INTERNAL_SERVER_ERROR
+            )
     }
 
     pub(super) fn response(self) -> (StatusCode, Json<Value>) {
@@ -3241,7 +3246,7 @@ mod tests {
             "capability_not_grantable"
         );
         assert_eq!(declared_device_grants(&registry, &grants), [device_grant]);
-        let preview = package_preview_projection(None, &registry, &package, None, None);
+        let preview = package_preview_projection(&registry, &package, None, None, None);
         assert_eq!(
             preview["grantable_capabilities"],
             json!([

@@ -1290,8 +1290,8 @@ ships today and are updated slice by slice.
   activation the binding will carry, requested capabilities and digest.
   Decline, expiry or cancellation received natively
   before the dispatch claim sends zero authorization/revoke requests.
-- A reauthorization starts with the grants that the agent holds in the room
-  (`held_grants`), ticked in the sheet, so that approving a changed agent takes
+- A reauthorization starts with the grants that the daemon would keep
+  (`kept_grants` of its preview, `held_grants` in the shell), ticked in the sheet, so that approving a changed agent takes
   nothing away unnoticed. `room_consent/renewal.rs` approves a changed agent in all
   rooms that wait for it: Rust reads what changed, one native dialog shows it with
   the grants each room keeps, and the daemon gets exactly that digest and those rooms.

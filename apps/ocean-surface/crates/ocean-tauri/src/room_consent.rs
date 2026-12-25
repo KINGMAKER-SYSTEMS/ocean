@@ -636,12 +636,11 @@ fn freeze_preview(
         Some(Value::String(raw)) => Activation::parse(raw).ok_or(BAD)?,
         Some(_) => return Err(BAD),
     };
-    // Capabilities the daemon marks grantable, validated like the requested
-    // ones: bounded count and length, no dialog-unsafe characters.
-    let grantable_capabilities = match body.get("grantable_capabilities") {
-        // Older daemon previews (and #1758's local bootstrap) predate this
-        // field: absent grants nothing, it does not invalidate the preview.
-        None | Some(Value::Null) => Vec::new(),
+    // These become dialog text, so they are validated like the requested ones:
+    // bounded count and length, no dialog-unsafe characters. An older daemon does
+    // not send all of them: absent grants nothing, it does not invalidate the preview.
+    let names = |field| match body.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) if items.len() <= 128 => items
             .iter()
             .map(|item| {
@@ -650,41 +649,9 @@ fn freeze_preview(
                     .map(str::to_string)
                     .ok_or(BAD)
             })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Err(BAD),
+            .collect::<Result<Vec<_>, _>>(),
+        _ => Err(BAD),
     };
-    // Device declarations become dialog text through the same grant path, so
-    // they need the same bounds and dialog-safe characters; an absent field
-    // stays the empty default.
-    let device_action_grants = match body.get("device_action_grants") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) if items.len() <= 128 => items
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(dialog_unsafe))
-                    .map(str::to_string)
-                    .ok_or(BAD)
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Err(BAD),
-    };
-    // Approving an agent again keeps what it may do here, unless the page says
-    // otherwise. A grant that the changed folder may not hold any more is left out.
-    let mut room_capability_grants: Vec<String> = binding
-        .and_then(|b| b.get("room_capability_grants"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|held| {
-            let mut may_hold = grantable_capabilities.iter().chain(&device_action_grants);
-            may_hold.any(|grant| grant == held)
-        })
-        .map(str::to_string)
-        .collect();
-    room_capability_grants.sort();
-    room_capability_grants.dedup();
     Ok(Frozen {
         room: room.to_string(),
         package_id: package_id.to_string(),
@@ -694,9 +661,11 @@ fn freeze_preview(
         digest,
         revision,
         requested,
-        grantable_capabilities,
-        device_action_grants,
-        room_capability_grants,
+        grantable_capabilities: names("grantable_capabilities")?,
+        device_action_grants: names("device_action_grants")?,
+        // Approving an agent again keeps what it may do here, unless the page says
+        // otherwise. What that is, the daemon alone decides.
+        room_capability_grants: names("kept_grants")?,
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -1839,11 +1808,15 @@ mod tests {
             "agent_member_id": "agent-scout-1", "status": "stale",
             "activation_policy": "mention", "context_policy": "room_history",
             "memory_scope": "none",
-            "room_capability_grants": ["room_post", "gone", "file_issue"],
+            "room_capability_grants": ["file_issue", "github_read", "room_post"],
         });
-        let grantable = json!(["file_issue", "room_post", "web_fetch"]);
+        // The room names another repository now, so the daemon keeps all but
+        // `github_read`. A person may still tick it.
+        let mut body: Value = serde_json::from_str(&preview_body(true, Some(binding))).unwrap();
+        body["grantable_capabilities"] = json!(["file_issue", "github_read", "room_post"]);
+        body["kept_grants"] = json!(["file_issue", "room_post"]);
         let (port, daemon) = fake_daemon(vec![
-            Some(http("200 OK", &preview_body_with(grantable, Some(binding)))),
+            Some(http("200 OK", &body.to_string())),
             Some(http("200 OK", r#"{"ok":true,"binding":{}}"#)),
         ]);
         let broker = broker(port, &key);

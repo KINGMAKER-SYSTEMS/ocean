@@ -399,10 +399,24 @@ async fn a_renewal_does_not_move_a_grant_to_another_repository() {
     let (_, same) = fixture.call("GET", path, Value::Null, false).await;
     let kept = json!(["github_read", "room_post"]);
     assert_eq!(same["rooms"][0]["kept_grants"], kept);
+    let preview = || async {
+        let path = Path(("one".to_string(), "helper".to_string()));
+        super::super::room_agent_preview(State(fixture.state.clone()), path)
+            .await
+            .1
+             .0
+    };
+    assert_eq!(preview().await["kept_grants"], kept);
 
     repository(2);
     let (_, other) = fixture.call("GET", path, Value::Null, false).await;
     assert_eq!(other["rooms"][0]["dropped_grants"], json!(["github_read"]));
+    let shown = preview().await;
+    assert_eq!(shown["kept_grants"], json!(["room_post"]));
+    assert_eq!(
+        shown["grantable_capabilities"], kept,
+        "a person may tick it"
+    );
     let body = json!({
         "expected_definition_digest": other["definition_digest"],
         "room_ids": ["one"],

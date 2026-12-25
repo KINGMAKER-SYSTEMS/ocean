@@ -41,14 +41,14 @@ pub(super) struct Rights {
     activation: ActivationPolicy,
     context: ContextPolicy,
     memory: MemoryScope,
-    grants: Vec<String>,
+    pub(super) grants: Vec<String>,
 }
 
 impl Rights {
     /// The rights that the binding has, as far as the folder as it is now may still
     /// hold them. A right to read a repository that the room has changed since is not
     /// one to another repository.
-    fn kept(
+    pub(super) fn kept(
         binding: &RoomAgentBinding,
         profile: Option<&RoomProfile>,
         package: &ResolvedPackage,

@@ -42,8 +42,8 @@ pub(super) const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub(super) enum TickSkip {
     /// Not due yet at the pass's clock.
     NotDue,
-    /// The agent already has a live turn in this room, or the daemon has as many
-    /// turns as it may.
+    /// The agent already has a live turn in this room, the daemon has as many turns
+    /// as it may, or the room is still connecting.
     AgentBusy,
     /// The agent is not in the room any more, or its folder does not load.
     Missing,
@@ -573,7 +573,8 @@ mod tests {
         assert_eq!(pass(start + hour * 4).await, (4, start + hour * 4, 0));
     }
 
-    /// Nobody chose a folder for the room, so no later pass can wake the agent.
+    /// A room that is still connecting keeps the wake due and hears nothing of it.
+    /// After that no pass can wake the agent, for nobody chose a folder for the room.
     #[tokio::test]
     async fn a_wake_that_is_refused_says_so_once_per_planned_wake() {
         use crate::tests::{
@@ -608,6 +609,19 @@ mod tests {
 
         run_pass(&state, start).await;
         let outcome = |passed: Vec<(RoomKey, String, TickOutcome)>| passed[0].2;
+        let access = |access| {
+            persistent_rooms::with_rooms(&state, |store| {
+                store.update_room_access_safe(&room, Some(access), None, None)?;
+                store.transcript(&room, None)
+            })
+            .unwrap()
+            .len()
+        };
+        let before = access(ocean_core::RoomAccessState::Connecting);
+        let connecting = outcome(run_pass(&state, start + hour).await);
+        assert_eq!(connecting, TickOutcome::Skipped(TickSkip::AgentBusy));
+        assert_eq!(access(ocean_core::RoomAccessState::Local), before);
+
         let refused = outcome(run_pass(&state, start + hour).await);
         assert_eq!(refused, TickOutcome::Skipped(TickSkip::Refused));
         let next = outcome(run_pass(&state, start + hour).await);

@@ -1630,11 +1630,12 @@ What is in source today, and what is not:
 
    An existing binding is changed with
    `POST .../agents/<agent_member_id>/reauthorize` and a fresh
-   `decision_id`; that issues a new generation. The body takes only
-   `decision_id`, the three policies, and the optional
-   `expected_definition_digest` and `room_capability_grants`: it names the
-   agent in the path and keeps the binding's owner and package, so omit
-   `agent_member_id`, `agent_package_id`, and `owner_member_id`. The route
+   `decision_id`; that issues a new generation. Beside `decision_id` the body
+   takes only the three policies, `room_capability_grants` and
+   `expected_definition_digest`, all optional. A policy or the grants keep their
+   value when they are left out; `"room_capability_grants": []` takes every grant
+   away. The path names the agent and the binding keeps its owner and package, so
+   omit `agent_member_id`, `agent_package_id`, and `owner_member_id`. The route
    rejects unknown fields with HTTP 400 `invalid_request`, so do not forward
    the authorize body unchanged.
 
