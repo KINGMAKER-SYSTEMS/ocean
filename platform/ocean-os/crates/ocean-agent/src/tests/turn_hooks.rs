@@ -249,9 +249,10 @@ fn a_new_mistake_in_a_hook_is_logged_once() {
 async fn a_turn_that_needs_somebody_says_why() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
-    let (lease, _) = admitted(&runtime).await;
+    let (lease, id) = admitted(&runtime).await;
     let silence = Duration::from_millis(50);
-    let notices = runtime.turn_hooks.notices(lease.session_id(), silence);
+    let hooks = &runtime.turn_hooks;
+    let notices = hooks.notices(id, lease.session_id(), silence);
     let (events, mut received) = mpsc::unbounded_channel();
     let kinds = |told: Vec<Value>| -> Vec<String> {
         let kind = |told: &Value| told["notification_type"].as_str().unwrap().to_owned();
@@ -287,6 +288,76 @@ async fn a_turn_that_needs_somebody_says_why() {
     assert_eq!(kinds(told)[2], "question");
 }
 
+fn tool_starts(id: &str, tool: &str) -> AgentEvent {
+    AgentEvent::ToolExecutionStart {
+        session_id: None,
+        tool_call_id: id.into(),
+        tool_name: tool.into(),
+        args: json!({}),
+    }
+}
+
+fn tool_ends(id: &str, tool: &str) -> AgentEvent {
+    AgentEvent::ToolExecutionEnd {
+        session_id: None,
+        tool_call_id: id.into(),
+        tool_name: tool.into(),
+        is_error: false,
+        content: Vec::new(),
+        details: Value::Null,
+    }
+}
+
+/// The list of running turns and the hooks mean the same by a silent turn.
+#[tokio::test(start_paused = true)]
+async fn a_turn_is_silent_later_while_a_tool_works_and_never_while_it_waits() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let fixture = Fixture::new();
+    fixture.settings("");
+    let runtime = fixture.runtime();
+    let turn = RequestId::new_v4();
+    assert_eq!(runtime.turn_signs(turn), None);
+    let notices = runtime.turn_notices(turn, SessionId::new_v4());
+    let (events, mut received) = mpsc::unbounded_channel();
+    let mut hear = async |event| {
+        events.send(event).unwrap();
+        next_event(Some(&notices), &mut received).await.unwrap();
+    };
+    let after = async |minutes: u32| {
+        tokio::time::advance(minutes * MINUTE).await;
+        runtime.turn_signs(turn).unwrap()
+    };
+
+    assert!(!after(9).await.silent);
+    assert!(after(1).await.silent);
+
+    // A long build prints nothing.
+    hear(tool_starts("a", "read")).await;
+    hear(tool_starts("b", "bash")).await;
+    let signs = after(29).await;
+    assert_eq!((signs.silent, signs.tool.as_deref()), (false, Some("bash")));
+    assert!(after(1).await.silent);
+    hear(tool_ends("b", "bash")).await;
+    assert_eq!(after(1).await.tool.as_deref(), Some("read"));
+    hear(tool_ends("a", "read")).await;
+    assert!(after(10).await.silent);
+
+    let asking = notices.ask_permission();
+    assert!(!after(60).await.silent);
+    drop(asking);
+    assert!(!after(9).await.silent, "the answer was a sign of life");
+
+    hear(tool_starts("form", "component_wait")).await;
+    let signs = after(60).await;
+    let (call, _) = signs.question.unwrap();
+    assert_eq!((call.as_str(), signs.silent), ("form", false));
+    hear(tool_ends("form", "component_wait")).await;
+    assert_eq!(after(0).await.question, None);
+
+    drop(notices);
+    assert_eq!(runtime.turn_signs(turn), None);
+}
+
 /// The event loop of a turn uses its notices.
 #[tokio::test]
 async fn a_silent_turn_is_noticed_while_it_runs() {
@@ -309,7 +380,8 @@ async fn a_silent_turn_is_noticed_while_it_runs() {
     let mut runtime = runtime(fixture.0.path().to_owned(), provider);
     runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(Slow)));
     let id = SessionId::new_v4();
-    let notices = runtime.turn_hooks.notices(id, Duration::from_millis(300));
+    let hooks = &runtime.turn_hooks;
+    let notices = hooks.notices(RequestId::new_v4(), id, Duration::from_millis(300));
     let control = PromptControl::yolo(false).with_notices(Some(notices));
     let turn = runtime.prompt(prompt_req("hello", Some(id)), control);
     let told = tokio::select! {

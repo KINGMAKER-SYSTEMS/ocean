@@ -19,7 +19,7 @@ const MIN_COLS: u16 = 8;
 pub struct TermPane {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    _child: Box<dyn Child + Send + Sync>,
+    child: Box<dyn Child + Send + Sync>,
     pub parser: vt100::Parser,
     rx: Receiver<Vec<u8>>,
     rows: u16,
@@ -76,7 +76,7 @@ impl TermPane {
         Ok(Self {
             master: pair.master,
             writer,
-            _child: child,
+            child,
             parser: vt100::Parser::new(rows, cols, 2000),
             rx,
             rows,
@@ -94,6 +94,11 @@ impl TermPane {
             any = true;
         }
         any
+    }
+
+    /// Whether the shell itself is over.
+    pub fn has_ended(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {

@@ -665,7 +665,11 @@ pub fn ago(updated_ms: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(then);
-    let d = now.saturating_sub(then);
+    age(now.saturating_sub(then))
+}
+
+/// The same for a number of seconds.
+pub fn age(d: u64) -> String {
     if d < 60 {
         "now".into()
     } else if d < 3600 {

@@ -9,7 +9,7 @@ use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
-use super::DaemonClient;
+use super::{is_loopback, DaemonClient};
 
 const LIMIT: Duration = Duration::from_secs(20);
 /// The daemon runs `tailscale` up to four times, for at most 20 seconds each.
@@ -121,14 +121,7 @@ impl DaemonClient {
     ) -> Result<reqwest::Response, OwnerError> {
         let url = reqwest::Url::parse(&format!("{}{path}", self.base));
         let url = url.map_err(|_| OwnerError::Elsewhere)?;
-        let here = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !here || !matches!(url.scheme(), "http" | "https") {
+        if !is_loopback(&url) || !matches!(url.scheme(), "http" | "https") {
             return Err(OwnerError::Elsewhere);
         }
         let file = self.owner_key.clone();

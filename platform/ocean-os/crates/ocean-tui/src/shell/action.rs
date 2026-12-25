@@ -58,6 +58,7 @@ impl ComponentAnswer {
 pub enum Nav {
     Sessions,
     Files,
+    Flow,
     Graph,
     Terminal,
 }
@@ -126,13 +127,30 @@ pub enum Action {
     /// Observatory continuity was lost; retain the last graph but mark it stale
     /// until the client obtains a fresh snapshot.
     ObservatoryDisconnected,
+    /// Latest `GET /v1/running` for the FLOW rail.
+    FlowRunning(Result<crate::shell::running::RunningList, crate::shell::running::NoList>),
+    /// Latest `GET /v1/host-sessions` for the FLOW rail.
+    FlowPrograms(Vec<crate::shell::running::ProgramSession>),
     /// Latest `GET /v1/host` sample of the daemon machine for the FLOW rail;
     /// `None` when the daemon did not answer one.
     FlowHost(Option<Box<crate::shell::flow_panel::HostStatus>>),
     /// Latest AgentsWorld counts for the FLOW rail; `None` hides the line.
     FlowFactory(Option<crate::shell::flow_panel::FactoryCounts>),
-    /// Expand the compact workflow graph from the right rail into the center.
-    ExpandWorkflowGraph,
+    /// Open a chat from the FLOW rail. Without a known folder the workspace
+    /// stays where it is.
+    OpenChat {
+        id: AgentSessionId,
+        folder: Option<PathBuf>,
+    },
+    /// Go on with another program's session in the terminal pane.
+    ResumeProgram {
+        folder: PathBuf,
+        command: String,
+    },
+    /// Take one entry off the list of what needs a person.
+    SeeEntry(String),
+    /// Show the workflow graph in the center.
+    OpenWorkflowGraph,
     /// Reader-controlled workflow graph navigation reduced through the Elm loop.
     WorkflowGraphCommand(crate::shell::workflow_graph::WorkflowGraphCommand),
     /// Session was minted/adopted; scope the stream to it.

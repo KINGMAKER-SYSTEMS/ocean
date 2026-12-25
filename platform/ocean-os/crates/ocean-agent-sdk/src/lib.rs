@@ -457,6 +457,12 @@ pub struct AgentTurnRequest {
     /// `session_messages` of 1 or more: older daemons ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<AgentTurnId>,
+    /// What a person called the work of this chat, such as the title of an
+    /// issue. The chat gets it as its title, as if a person had typed it there,
+    /// so no model writes one. It never replaces a title that a person gave
+    /// before, and a blank one changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// What happens to a turn with a `message_id` when the daemon restarts
     /// before it ended. `None` means [`OnRestart::Stop`], so a caller that does
     /// not know the field never gets a second turn that it did not start. A turn
@@ -2178,6 +2184,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/login",
     "/cd",
     "/files",
+    "/flow",
     "/graph",
     "/board",
     "/terminal",

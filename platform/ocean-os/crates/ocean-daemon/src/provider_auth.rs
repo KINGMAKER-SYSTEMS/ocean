@@ -859,6 +859,9 @@ mod tests {
             provider: "openai-codex".into(),
             account: "main".into(),
             resets_in_secs: 42,
+            since_ms: 0,
+            until_ms: 42_000,
+            plan_spent: true,
         }];
 
         let statuses = provider_account_statuses(&logins.provider_env(), &cooling);

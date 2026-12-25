@@ -949,11 +949,13 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
+GET    /v1/running                       the turns that run now, and what needs a person (see Running turns below)
+POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, on_restart, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, on_restart, title, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn; title names the chat unless a person has
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1253,6 +1255,52 @@ Cancel a request:
 ```bash
 curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 ```
+
+### Running turns
+
+`GET /v1/running` answers what is at work and what needs a person:
+
+```json
+{
+  "ok": true,
+  "running": [{
+    "turn": "91be...", "chat": "5f0c...", "title": "Fix the build",
+    "client": "tui", "kind": "chat", "model": "claude-opus-5-5",
+    "folder": "/home/ada/app", "state": "running",
+    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash"
+  }],
+  "needs_you": [{
+    "id": "stuck:5f0c...:91be...:1798152184000", "kind": "stuck",
+    "chat": "5f0c...", "title": "Fix the build", "folder": "/home/ada/app",
+    "since_ms": 1798152184000,
+    "text": "`bash` is still at work, and nothing came from it since."
+  }]
+}
+```
+
+Both lists have the newest entry first. All times are milliseconds since 1970.
+`kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
+of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
+its first words. A field that is not known is `null`; a title that is not known is
+empty.
+
+| `kind` of an entry | Meaning |
+| --- | --- |
+| `question` | A tool waits for a permission, or a form or a choice for its answer. `text` never says what the call would do; `GET /v1/permissions` does. |
+| `failed` | A person's chat failed, was interrupted, used up its model rounds or kept repeating itself in the last seven days. It leaves the list when the chat goes on. |
+| `stuck` | A turn is [silent](HOOKS.md#events). |
+| `plan_empty` | The plan of one of several logins is used up. `title` is the provider, `chat` is `null`, and `until_ms` says when the login is used again. |
+
+`POST /v1/running/seen` with `{"id": "..."}` takes one entry off the list, also
+after a restart. A client sends it when a person opened the chat. The same chat
+appears again when something new happens, because that has another id. Treat an
+id as opaque.
+
+In the terminal, `/flow` shows both lists, with the sessions of Claude Code, Codex
+and Pi on this computer below them. Enter opens a chat, or goes on with the other
+program's session in the terminal pane, and `x` takes an entry off the list. A
+chat that was opened there counts as seen, and so does the chat on screen at the
+next key or click, but its question stays until somebody answers it.
 
 ### Permission decision
 
