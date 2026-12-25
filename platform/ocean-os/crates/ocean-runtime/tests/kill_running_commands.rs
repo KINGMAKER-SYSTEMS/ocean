@@ -3,10 +3,8 @@
 
 use std::{path::Path, time::Duration};
 
-use ocean_runtime::{
-    tools::bash::{kill_running_commands, BashTool},
-    types::AgentTool,
-};
+use ocean_runtime::{tools::bash::BashTool, types::AgentTool, ToolProgress};
+use ocean_spawn::kill_running_commands;
 use serde_json::json;
 
 /// The process id that a command has written to `file`.
@@ -31,7 +29,10 @@ async fn a_process_that_ends_takes_its_commands_along_and_starts_no_more() {
     let folder = tempfile::tempdir().unwrap();
     let run = |command: String| {
         let tool = BashTool::for_cwd(folder.path().to_owned());
-        async move { tool.execute("", json!({ "command": command })).await }
+        let command = json!({ "command": command });
+        // This is what the agent loop calls.
+        let progress = ToolProgress::default();
+        async move { tool.execute_reporting("", command, progress).await }
     };
     run("sleep 60 > /dev/null 2>&1 & echo $! > server".into())
         .await

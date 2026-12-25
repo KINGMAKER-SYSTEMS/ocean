@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{anyhow, ensure};
 use chrono::{NaiveDateTime, TimeDelta, Utc};
-use ocean_runtime::tools::bash::kill_running_commands;
+use ocean_spawn::kill_running_commands;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use crate::{daemon_log, startup};
