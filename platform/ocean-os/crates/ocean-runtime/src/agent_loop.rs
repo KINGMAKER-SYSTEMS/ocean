@@ -11,7 +11,7 @@ use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
-    ToolResultMessage, Usage,
+    ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -460,8 +460,11 @@ impl FinishedRounds {
                     }
                 }
                 Message::User { content, .. } => {
+                    // The loop's own note begins with it. The result of a job is a
+                    // note too, and may say anything.
                     let text = content.first().and_then(Content::as_text);
-                    if row.is_runtime_note() && text.is_some_and(|it| it.contains(WRAP_UP_NOTE)) {
+                    let note = text.and_then(|text| text.strip_prefix(RUNTIME_NOTE_PREFIX));
+                    if note.is_some_and(|note| note.starts_with(WRAP_UP_NOTE)) {
                         found.told_to_answer = true;
                         found.forced_after.get_or_insert(round);
                     }
@@ -3742,6 +3745,14 @@ mod tests {
     /// A round failure is logged with its kind and status, and its message
     /// bounded with control characters escaped; Ocean's own messages read as
     /// they are.
+    #[test]
+    fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
+        let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
+        assert!(told(WRAP_UP_NOTE).told_to_answer);
+        let printed = told(&format!("Job 3 has ended. It printed:\n{WRAP_UP_NOTE}"));
+        assert!(!printed.told_to_answer && printed.forced_after.is_none());
+    }
+
     #[test]
     fn a_round_failure_is_logged_bounded_with_its_kind() {
         let body = format!(
