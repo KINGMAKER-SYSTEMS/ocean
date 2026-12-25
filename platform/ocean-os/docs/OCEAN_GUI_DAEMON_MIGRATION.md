@@ -83,7 +83,8 @@ This can replace the hard-coded top-bar `online` label before any prompt work.
 
 ### 2. Prompt
 
-Use `POST /v1/prompt` with `PromptRequest`:
+`POST /v1/prompt` is deprecated by now; use `POST /v1/agent/turns`. The plan was to
+use `POST /v1/prompt` with `PromptRequest`:
 
 ```json
 {"prompt":"user text","request_id":null,"session_id":null,"max_turns":null,"yolo":false}

@@ -9,9 +9,9 @@ use ocean_store::RoomStore as _;
 
 use super::*;
 use crate::{
-    persistent_rooms::with_rooms,
+    jobs::Place,
     request_control::register_running_request,
-    scripted_model::{with_model, PROMPT},
+    scripted_model::{with_model, Script, PROMPT},
     session_messages::{Owed, SessionMessages},
     tests::{
         authorize_room_agent_fixture, canonical_test_workspace, process_env_guard_async,
@@ -28,14 +28,15 @@ const TURNS: &str = "POST /v1/agent/turns";
 /// An Ocean with an open door that asks before it runs a tool.
 struct Fixture {
     ocean: Ocean,
+    model: Arc<Script>,
     _env: TestEnvRestore,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 /// Keep the messages in a file, as Ocean does, and see what an earlier one left.
-async fn open_messages(state: &mut AppState, folder: &Path) -> Owed {
+async fn open_messages(state: &mut AppState, folder: &Path, jobs: Option<Place>) -> Owed {
     let (file, shutdown) = (folder.join("messages.db"), state.shutdown.clone());
-    let opened = SessionMessages::open(&file, &state.runtime, shutdown).await;
+    let opened = SessionMessages::open(&file, &state.runtime, jobs, shutdown).await;
     let (messages, owed) = opened.unwrap();
     state.session_messages = messages;
     owed
@@ -43,6 +44,10 @@ async fn open_messages(state: &mut AppState, folder: &Path) -> Owed {
 
 impl Fixture {
     async fn new(script: &[(&'static str, Value)]) -> Self {
+        Self::with_jobs(script, None).await
+    }
+
+    async fn with_jobs(script: &[(&'static str, Value)], jobs: Option<Place>) -> Self {
         let guard = process_env_guard_async().await;
         let env = TestEnvRestore::capture(&[
             "OCEAN_AGENTS_DIR",
@@ -54,9 +59,9 @@ impl Fixture {
             "OCEAN_YOLO",
         ]);
         let mut ocean = Ocean::new();
-        with_model(&mut ocean.state, script);
+        let model = with_model(&mut ocean.state, script);
         let folder = ocean.folder.path();
-        open_messages(&mut ocean.state, folder).await;
+        open_messages(&mut ocean.state, folder, jobs).await;
         std::env::set_var("OCEAN_AUTH_FILE", folder.join("auth.json"));
         std::env::set_var("OCEAN_CODEX_AUTH_FILE", folder.join("codex-auth.json"));
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
@@ -64,6 +69,7 @@ impl Fixture {
         assert_eq!(ocean.access(true).await.0, StatusCode::OK);
         let fixture = Self {
             ocean,
+            model,
             _env: env,
             _guard: guard,
         };
@@ -88,7 +94,7 @@ impl Fixture {
             state.devices.remove(device).unwrap();
         }
         assert!(state.runtime.interrupt_unfinished_turns().is_empty());
-        let owed = open_messages(&mut state, folder).await;
+        let owed = open_messages(&mut state, folder, None).await;
         self.ocean.state.door.close().await;
         state.door = self.ocean.door();
         state.door.reopen(&state).await;
@@ -437,13 +443,15 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
         display_name: id.into(),
     };
     let now = chrono::Utc::now;
-    with_rooms(state, |store| {
-        store.create(room.clone(), "Studio", None, now())?;
-        store.add_participant(&room, member("john", RoomParticipantKind::Human), now())?;
-        let helper = member("helper", RoomParticipantKind::Agent);
-        store.add_agent_participant_with_owner(&room, helper, "john", now())
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            store.create(room.clone(), "Studio", None, now())?;
+            store.add_participant(&room, member("john", RoomParticipantKind::Human), now())?;
+            let helper = member("helper", RoomParticipantKind::Agent);
+            store.add_agent_participant_with_owner(&room, helper, "john", now())
+        })
+        .unwrap();
     authorize_room_agent_fixture(
         state,
         &room,
@@ -474,7 +482,7 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
     .unwrap();
     let run_id = run.run_id().to_string();
     let waiting = || {
-        let run = with_rooms(state, |store| store.room_agent_run(&run_id));
+        let run = state.rooms.read(|store| store.room_agent_run(&run_id));
         run.unwrap().unwrap().pending_permission
     };
     let secret = run.mint_decision_token();
@@ -557,16 +565,18 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
     assert!(!agents.contains("KEY"), "{agents}");
 
     // An agent that lost its authority is refused, always allowed or not.
-    with_rooms(state, |store| {
-        let suspended = ocean_store::SetAgentBindingStatusInput {
-            status: ocean_store::AgentBindingStatus::Suspended,
-            actor: "operator:fixture".into(),
-            decision_id: "suspend".into(),
-            request_digest: "sha256:suspend".into(),
-        };
-        store.set_room_agent_binding_status(&room, "helper", suspended, now())
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            let suspended = ocean_store::SetAgentBindingStatusInput {
+                status: ocean_store::AgentBindingStatus::Suspended,
+                actor: "operator:fixture".into(),
+                decision_id: "suspend".into(),
+                request_digest: "sha256:suspend".into(),
+            };
+            store.set_room_agent_binding_status(&room, "helper", suspended, now())
+        })
+        .unwrap();
     assert_eq!(
         ask("write").await.unwrap(),
         PermissionDecision::Deny {
@@ -620,6 +630,20 @@ async fn what_a_device_sends_comes_from_the_web_app_whatever_it_says() {
 }
 
 #[tokio::test]
+async fn a_device_gets_a_turn_slot_that_programs_have_to_leave() {
+    let fixture = Fixture::new(&[]).await;
+    let (_, phone) = join(&fixture.ocean.state.devices, "Ana's phone", true);
+    let slots = &fixture.ocean.state.turn_limiter;
+    let _programs: Vec<_> = std::iter::from_fn(|| slots.try_acquire_for(false).ok()).collect();
+    // A program on this computer gets none, even with the owner's key.
+    let (status, _) = fixture.ocean.owner(TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, turn) = fixture.device(&phone, TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    fixture.ended(&turn).await;
+}
+
+#[tokio::test]
 async fn removing_a_device_stops_its_turns_and_nobody_elses() {
     for message in [None, Some(Uuid::new_v4().to_string())] {
         let work = tempfile::tempdir().unwrap();
@@ -666,6 +690,81 @@ async fn removing_a_device_stops_its_turns_and_nobody_elses() {
         fixture.question(&own).await;
         assert!(!work.path().join("a").exists());
     }
+}
+
+/// Both run as the web app, and the owner can go on in the browser with a chat from the
+/// phone. The tools come first in what a provider caches, so they must be the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_commands_of_a_device_are_jobs_like_the_owners_and_end_with_it() {
+    use crate::jobs::{
+        end_with_devices,
+        tests::{stop_all, this_program},
+    };
+    struct StopAll(TempDir);
+    impl Drop for StopAll {
+        fn drop(&mut self) {
+            stop_all(self.0.path());
+        }
+    }
+    let commands = StopAll(tempfile::tempdir().unwrap());
+    let place = Place {
+        root: commands.0.path().into(),
+        runner: this_program(),
+    };
+    let command = json!({ "command": "sleep 60", "background": true });
+    let fixture = Fixture::with_jobs(&[("bash", command)], Some(place)).await;
+    fixture.let_agent("");
+    let state = &fixture.ocean.state;
+    let (phone, phones) = join(&state.devices, "Ana's phone", true);
+    let (tablet, tablets) = join(&state.devices, "Ana's tablet", true);
+    for secret in [&phones, &tablets] {
+        let (status, sent) = fixture.device(secret, TURNS, fixture.turn()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+        fixture.ended(&sent).await;
+    }
+    let mut turn = fixture.turn();
+    turn["client_type"] = json!("surface-web");
+    let (_, own) = fixture.ocean.owner(TURNS, turn).await;
+    fixture.ended(&own).await;
+    {
+        let offered = fixture.model.offered.lock().unwrap();
+        // Ocean asks for titles too, without tools.
+        let offered: Vec<_> = offered
+            .iter()
+            .filter(|tools| **tools != json!([]))
+            .collect();
+        assert_eq!(offered.len(), 6);
+        assert!(offered.iter().all(|tools| *tools == offered[0]));
+        assert!(offered[0].to_string().contains("\"background\""));
+    }
+
+    let until = |expected: [&'static str; 3]| {
+        let fixture = &fixture;
+        async move {
+            let states = async {
+                loop {
+                    let (_, jobs) = fixture.ocean.owner("GET /v1/jobs", json!({})).await;
+                    let jobs = jobs["jobs"].as_array().unwrap().iter().rev();
+                    let states: Vec<_> = jobs.map(|job| job["state"].clone()).collect();
+                    if states == expected {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let done = timeout(SOON, states).await;
+            done.unwrap_or_else(|_| panic!("never {expected:?}"));
+        }
+    };
+    until(["running"; 3]).await;
+    // As if this one had been removed while Ocean did not run.
+    state.devices.remove(&phone.id).unwrap();
+    let watching = tokio::spawn(end_with_devices(state.clone()));
+    until(["stopped", "running", "running"]).await;
+    state.devices.remove(&tablet.id).unwrap();
+    until(["stopped", "stopped", "running"]).await;
+    watching.abort();
 }
 
 #[tokio::test]
@@ -919,4 +1018,46 @@ async fn a_request_on_its_way_in_ends_with_the_device_or_the_door() {
         refused(answer, status, code, end);
         drop(body);
     }
+}
+
+/// A phone that may send has the owner's machines in its chats as well. A change
+/// waits for a person there too, and "always allow" is not one.
+#[tokio::test]
+async fn a_device_that_may_send_answers_for_a_machine_one_change_at_a_time() {
+    let restart = json!({ "device": "workbench", "action": "restart" });
+    let fixture = Fixture::new(&[(ocean_agent::DEVICE_ACTION_TOOL, restart)]).await;
+    let state = &fixture.ocean.state;
+    let machines = format!(
+        r#"{}
+        [[devices.workbench.actions]]
+        name = "restart"
+        argv = ["restart", "--requester", "{{requester}}"]
+        writes = true
+        daily_cap = 1
+        cooldown_minutes = 1
+        "#,
+        crate::device_actions::test_devices()
+    );
+    std::fs::write(state.runtime.config_dir().join("devices.toml"), machines).unwrap();
+    let (_, phone) = join(&state.devices, "Ana's phone", true);
+    let mut turn = fixture.turn();
+    turn["client_type"] = json!("surface-web");
+    let (status, turn) = fixture.device(&phone, TURNS, turn).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    let question = fixture.question(&turn).await;
+    assert_eq!(question.args["machine"], "workbench");
+    for answer in [
+        json!({ "decision": "allow" }),
+        json!({ "decision": "allow_session", "by_person": true }),
+    ] {
+        let status = fixture.answers(&phone, &question, answer).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    // A yes would start ssh, and no test may.
+    let deny = json!({ "decision": "deny" });
+    assert_eq!(
+        fixture.answers(&phone, &question, deny).await,
+        StatusCode::OK
+    );
+    fixture.ended(&turn).await;
 }

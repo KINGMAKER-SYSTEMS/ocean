@@ -5,7 +5,8 @@
 SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
-participant retirement. One database file (`rooms.db`), one owning crate.
+participant retirement. One database file (`rooms.db`), one owning crate. What
+requests to models used is in a second one, `usage.db`.
 Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
@@ -26,12 +27,50 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ### Schema (private; consumers use APIs, never SQL)
 
+- `RoomReader` has every read of `rooms.db` and `RoomWriter` every change; the
+  writer lends its reader through `Deref`, and `SqliteRoomStore` is another name
+  for it. A method of `RoomReader` takes `&self`, writes nothing and never mints
+  what is missing. A change that looks at the rows first starts with
+  `begin_write`, which takes the write lock before that look. `RoomReader::open`
+  is a connection of its own that SQLite lets read only; two reads that must agree
+  need one `snapshot`, so no method of `RoomReader` begins a transaction itself.
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
   credential, access history or pending redemption, and never replaces an origin.
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `src/room_cards.rs` owns the partial index of messages that carry a board card
+  and `room_cards`, the only read a board needs. The condition of the index is the
+  first check of `ocean_board::decode`, in SQL, so SQLite keeps it for every writer,
+  an older Ocean included. The read names the index and fails without it. `(room_id,
+  seq)` is the primary key of `messages`: do not add a second index on it. Verify
+  with `cargo test --locked -p ocean-store --lib room_cards`.
+- `src/room_damage.rs` owns `step_past_damaged_event`: the System line for a confirmed
+  message that cannot be shown and the new cursor, both or neither. Verify with
+  `cargo test --locked -p ocean-store --lib room_damage`.
+- `src/room_context.rs` owns what a room agent reads besides the newest messages: the
+  end of a thread, and the summary with `covers_seq`, the newest message it covers.
+  `write_room_summary` moves the words and the number in one transaction. It adds
+  `pinned` and `covers_seq` to `room_artifacts` with ALTER; an older Ocean keeps
+  reading and writing the table. Verify with `cargo test --locked -p ocean-store
+  --lib room_context`.
+- `src/agent_definitions.rs` owns `agent_definitions` (the file names and hashes
+  behind an approved digest, kept while a binding names it), the list of rooms that
+  approved one agent folder, and the suspension of a room's agents when it closes.
+  Verify with `cargo test --locked -p ocean-store --lib agent_definitions`.
+- `src/room_message_ids.rs` owns ids that senders give their posts: `room_message_ids`
+  for local rooms, and `client_event_id` within one producer's stream for shared ones.
+  The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked
+  -p ocean-store --lib room_message_ids`.
+- `src/jobs.rs` owns `jobs`: one row per shell command that a turn runs as a job. When
+  the command goes on after its call, `detach_job` adds a row of kind `job` with the
+  same id to `session_messages`, below the message of the turn, and `finish_job` ends
+  both in one transaction and marks the result `owed`. Such a row has no `to_session`,
+  so it never holds up a queued message, and `running`, `list` and the start of the
+  daemon leave it out. `StopMessages` says which stops reach jobs. An older Ocean ends
+  the row of a job that still runs; `reopen_jobs` takes that back when the daemon starts.
+  A number is never given out twice.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
@@ -46,11 +85,19 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
-  result in one update, and the first final state of a row stays. `list` never
+  result in one update, and the first final state of a row stays, but for `reopen_jobs`. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
+  request to a model and keeps it for 90 days, `days` has their sums per UTC day for
+  good. Both change in one transaction. NULL in a row means unknown; `days` counts
+  such rows in `unknown_tokens` and `unknown_cost`. `limits` has the last number of
+  each limit header per login label, and the first reading of another `login_key`
+  under that label removes those of the login before. `src/usage/read.rs` answers from a connection of its own
+  that cannot write. Verify with
+  `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
   Ocean then refuses to start; an added table or column does not need it.

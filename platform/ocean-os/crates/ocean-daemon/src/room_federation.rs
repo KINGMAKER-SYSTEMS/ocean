@@ -16,14 +16,15 @@ use std::{
     time::Duration,
 };
 
-use eventsource_stream::Eventsource;
 use ocean_core::{
     bounded_prose, bounded_quotable, evaluate_trigger_policy, FederatedActorType,
     FederatedRoomMemberProjection, FederatedRoomRole, InviteResponse, MemberPresence,
     PublicAgentDescriptor, RoomAccessProjection, RoomAccessState, RoomKey, RoomMessageKind,
     RoomOutboxItem, RoomParticipantKind, RoomReadCursorProjection, RoomTriggerEvent,
 };
-use ocean_store::{ConfirmedEvent, IngestOutcome, PendingRedemption, RoomCredential, RoomStore};
+use ocean_store::{
+    ConfirmedEvent, DamagedEvent, IngestOutcome, PendingRedemption, RoomCredential, RoomStore,
+};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -35,10 +36,14 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::persistent_rooms::{
-    publish_room_access_wake_on, publish_room_read_cursor_wake_on, publish_room_wake_on,
-    with_rooms_handle, RoomAccessWakeBus, RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
-};
+mod behind;
+mod reading;
+
+use behind::{Retries, RoomsBehind};
+pub(super) use behind::{RoomBehind, Trouble};
+use reading::{Damage, Events, IncomingMessage, Row};
+
+use crate::rooms::Rooms;
 
 /// Resolve human-readable agent names against the current room roster before
 /// persisting the canonical mention IDs. Exact member IDs retain precedence;
@@ -77,9 +82,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(35);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RENAME_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 64 * 1024;
+/// More than a row of the ledger needs around the text of its message.
+const ROW_WITHOUT_BODY: usize = 8 * 1024;
 pub(super) const OUTBOUND_MESSAGE_BODY_LIMIT: usize = 8 * 1024;
 const SENDER_SCAN_INTERVAL: Duration = Duration::from_secs(2);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize)]
 pub(super) struct ConnectionStatus {
@@ -102,6 +108,8 @@ enum BridgeError {
     InvalidConfig,
     Transport,
     Protocol,
+    /// The members of the room could not be read. Says nothing about a message.
+    Roster,
     Store,
     Revoked,
 }
@@ -113,9 +121,39 @@ pub(super) enum IntentError {
     Conflict,
     Forbidden,
     InviteForbidden,
+    /// The id of a post belongs to another message.
+    MessageIdTaken,
+    /// The other members could not read the message.
+    TooLarge,
     Unavailable,
     Protocol,
     Store,
+}
+
+/// A message in the outbox of a shared room.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct QueuedMessage {
+    pub(super) access: RoomAccessProjection,
+    /// It was sent before, with the same id.
+    pub(super) repeated: bool,
+}
+
+impl QueuedMessage {
+    fn put(
+        store: &mut ocean_store::RoomWriter,
+        key: &RoomKey,
+        author_member_id: &str,
+        message_id: Option<uuid::Uuid>,
+        body: &str,
+        mentions: Vec<String>,
+    ) -> Result<Self, ocean_store::RoomStoreError> {
+        let id = message_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
+        let new = store.enqueue_message_once(key, author_member_id, &id, body, mentions)?;
+        Ok(Self {
+            access: store.room_access(key)?,
+            repeated: !new,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,13 +190,13 @@ const READ_CURSOR_MIRROR_CONVERGE_ATTEMPTS: usize = 8;
 /// not actually newer than what's already on disk is also left rejected
 /// rather than forced.
 fn converge_room_read_cursor_mirror(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     key: &RoomKey,
     credential: &RoomCredential,
     mut expected_prior_mirror: Option<u64>,
     sequence: Option<u64>,
 ) -> Result<ocean_store::RoomReadCursorMirrorCas, GuardedMutationError> {
-    with_rooms_handle(rooms, |store| {
+    rooms.write(|store| {
         let current_credential = store
             .room_credential(key)
             .map_err(guarded_cursor_store_error)?;
@@ -346,51 +384,6 @@ struct AgentRegistrationBatch<'a> {
     agents: Vec<AgentRegistrationWire<'a>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RawSseError {
-    Transport,
-    EventTooLarge,
-}
-
-struct RawSseEventBound {
-    limit: usize,
-    event_bytes: usize,
-    line_content_bytes: usize,
-}
-
-impl RawSseEventBound {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            event_bytes: 0,
-            line_content_bytes: 0,
-        }
-    }
-
-    /// Inspect raw chunks BEFORE eventsource-stream appends them to its String
-    /// buffer. A blank SSE line resets the per-event budget; an incomplete
-    /// event can never grow beyond `limit` across chunk boundaries.
-    fn accept(&mut self, bytes: &[u8]) -> Result<(), RawSseError> {
-        for &byte in bytes {
-            self.event_bytes = self.event_bytes.saturating_add(1);
-            if self.event_bytes > self.limit {
-                return Err(RawSseError::EventTooLarge);
-            }
-            match byte {
-                b'\n' => {
-                    if self.line_content_bytes == 0 {
-                        self.event_bytes = 0;
-                    }
-                    self.line_content_bytes = 0;
-                }
-                b'\r' => {}
-                _ => self.line_content_bytes = self.line_content_bytes.saturating_add(1),
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 struct FederationClient {
     base: Url,
@@ -411,8 +404,9 @@ impl FederationClient {
         }
     }
 
-    fn from_saved(rooms: &RoomStoreHandle) -> Result<Option<Self>, BridgeError> {
-        let saved = with_rooms_handle(rooms, |store| store.room_connection())
+    fn from_saved(rooms: &Rooms) -> Result<Option<Self>, BridgeError> {
+        let saved = rooms
+            .read(|store| store.room_connection())
             .map_err(|_| BridgeError::Store)?;
         saved.origin.as_deref().map(Self::new).transpose()
     }
@@ -495,10 +489,7 @@ struct SupervisorInit {
     client: Option<FederationClient>,
     owner_token: Option<String>,
     invalid_config: bool,
-    rooms: RoomStoreHandle,
-    room_wakes: RoomWakeBus,
-    access_wakes: RoomAccessWakeBus,
-    read_cursor_wakes: RoomReadCursorWakeBus,
+    rooms: Rooms,
     trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     shutdown: CancellationToken,
     scan_interval: Duration,
@@ -508,13 +499,11 @@ struct SupervisorInner {
     client: Option<FederationClient>,
     owner_token: Option<String>,
     invalid_config: bool,
-    rooms: RoomStoreHandle,
-    room_wakes: RoomWakeBus,
-    access_wakes: RoomAccessWakeBus,
-    read_cursor_wakes: RoomReadCursorWakeBus,
+    rooms: Rooms,
     trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     shutdown: CancellationToken,
     slots: Mutex<HashMap<RoomKey, Arc<RoomSlot>>>,
+    behind: RoomsBehind,
     /// Owner renames Bedrock has not accepted yet, keyed by credential bearer
     /// token (one Bedrock operator per bearer). Retried on the next epoch of
     /// any room on that credential. In memory: a restart drops it, and the
@@ -617,10 +606,7 @@ struct RunningRoom {
 
 impl FederationSupervisor {
     pub(super) fn from_env(
-        rooms: RoomStoreHandle,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
+        rooms: Rooms,
         trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
         shutdown: CancellationToken,
     ) -> Self {
@@ -644,9 +630,6 @@ impl FederationSupervisor {
             owner_token,
             invalid_config,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval: SENDER_SCAN_INTERVAL,
@@ -659,7 +642,10 @@ impl FederationSupervisor {
         if self.inner.invalid_config {
             return Err(ConnectionError::Unavailable);
         }
-        let saved = with_rooms_handle(&self.inner.rooms, |store| store.room_connection())
+        let saved = self
+            .inner
+            .rooms
+            .read(|store| store.room_connection())
             .map_err(|_| ConnectionError::Unavailable)?;
         let configured = self.inner.client.is_some();
         let restart_required = !configured && saved.origin.is_some();
@@ -699,10 +685,11 @@ impl FederationSupervisor {
         if origin.len() > 2048 {
             return Err(ConnectionError::InvalidOrigin);
         }
-        let result = with_rooms_handle(&self.inner.rooms, |store| {
-            store.initialize_room_connection(&origin)
-        })
-        .map_err(|_| ConnectionError::Unavailable)?;
+        let result = self
+            .inner
+            .rooms
+            .write(|store| store.initialize_room_connection(&origin))
+            .map_err(|_| ConnectionError::Unavailable)?;
         match result {
             ocean_store::InitialRoomConnection::Created
             | ocean_store::InitialRoomConnection::Unchanged => Ok(ConnectionStatus {
@@ -723,34 +710,19 @@ impl FederationSupervisor {
     #[cfg(test)]
     pub(super) fn for_test(
         base: &str,
-        rooms: RoomStoreHandle,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
+        rooms: Rooms,
         shutdown: CancellationToken,
         scan_interval: Duration,
     ) -> Self {
         let (trigger_tx, _) = mpsc::unbounded_channel();
-        Self::for_test_with_trigger(
-            base,
-            rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
-            trigger_tx,
-            shutdown,
-            scan_interval,
-        )
+        Self::for_test_with_trigger(base, rooms, trigger_tx, shutdown, scan_interval)
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn for_test_with_trigger(
         base: &str,
-        rooms: RoomStoreHandle,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
+        rooms: Rooms,
         trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
         shutdown: CancellationToken,
         scan_interval: Duration,
@@ -760,9 +732,6 @@ impl FederationSupervisor {
             owner_token: Some("test-owner-token".into()),
             invalid_config: false,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval,
@@ -770,22 +739,13 @@ impl FederationSupervisor {
     }
 
     #[cfg(test)]
-    pub(super) fn test_disabled(
-        rooms: RoomStoreHandle,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
-        shutdown: CancellationToken,
-    ) -> Self {
+    pub(super) fn test_disabled(rooms: Rooms, shutdown: CancellationToken) -> Self {
         let (trigger_tx, _) = mpsc::unbounded_channel();
         Self::new_inner(SupervisorInit {
             client: None,
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval: SENDER_SCAN_INTERVAL,
@@ -799,12 +759,10 @@ impl FederationSupervisor {
                 owner_token: init.owner_token,
                 invalid_config: init.invalid_config,
                 rooms: init.rooms,
-                room_wakes: init.room_wakes,
-                access_wakes: init.access_wakes,
-                read_cursor_wakes: init.read_cursor_wakes,
                 trigger_tx: init.trigger_tx,
                 shutdown: init.shutdown,
                 slots: Mutex::new(HashMap::new()),
+                behind: RoomsBehind::default(),
                 pending_renames: std::sync::Mutex::new(HashMap::new()),
                 recovery: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
@@ -818,43 +776,33 @@ impl FederationSupervisor {
     /// room. Missing/invalid config downgrades those rooms to Recovering so a
     /// previous process can never leave stale Live chrome behind.
     pub(super) async fn startup(&self) {
-        let credentials =
-            with_rooms_handle(&self.inner.rooms, |store| store.list_credentialed_rooms());
+        let credentials = self
+            .inner
+            .rooms
+            .read(|store| store.list_credentialed_rooms());
         let Ok(credentials) = credentials else {
             tracing::error!("federation startup could not enumerate credentialed rooms");
             return;
         };
         let mut unconfigured = 0usize;
         for credential in credentials {
-            let state = with_rooms_handle(&self.inner.rooms, |store| {
-                store.room_access(&credential.room_id).map(|p| p.state)
-            })
-            .map_err(|_| BridgeError::Store);
-            match startup_should_start(state) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    tracing::warn!(
-                        room = %credential.room_id,
-                        outcome = "startup_projection_read_failed",
-                        "federation room not started"
-                    );
-                    continue;
-                }
+            // A database that does not answer is no reason to leave a room out: the
+            // room's own task asks it again.
+            let state = durable_state(&self.inner.rooms, &credential.room_id);
+            if state == Ok(RoomAccessState::Revoked) {
+                continue;
             }
             if self.inner.client.is_none() {
                 let _ = self.persist_lease_lost(&credential.room_id, RoomAccessState::Recovering);
+                self.inner
+                    .behind
+                    .add(&credential.room_id, Trouble::RelayNotConfigured);
                 unconfigured += 1;
                 continue;
             }
             // A configured client is not an authenticated lease. Atomically
             // clear stale presence while entering pre-subscribe Connecting.
-            if self
-                .persist_lease_lost(&credential.room_id, RoomAccessState::Connecting)
-                .is_err()
-            {
-                continue;
-            }
+            let _ = self.persist_lease_lost(&credential.room_id, RoomAccessState::Connecting);
             self.start_room(credential.room_id).await;
         }
         if self.inner.invalid_config {
@@ -866,8 +814,10 @@ impl FederationSupervisor {
                 "OCEAN_FEDERATION_URL is not set; credentialed rooms set Recovering"
             );
         }
-        let pending =
-            with_rooms_handle(&self.inner.rooms, |store| store.list_pending_redemptions());
+        let pending = self
+            .inner
+            .rooms
+            .read(|store| store.list_pending_redemptions());
         if let Ok(pending) = pending {
             let supervisor = self.clone();
             let recovery = tokio::spawn(async move {
@@ -951,7 +901,8 @@ impl FederationSupervisor {
         let task_cancel = cancel.clone();
         let task_notify = sender_notify.clone();
         let join = tokio::spawn(async move {
-            run_room(inner, task_key, generation, task_notify, task_cancel).await;
+            run_room(&inner, &task_key, generation, task_notify, task_cancel).await;
+            inner.behind.remove(&task_key);
         });
         *state = Some(RunningRoom {
             cancel,
@@ -972,10 +923,16 @@ impl FederationSupervisor {
         }
     }
 
+    /// The shared rooms that do not have their newest messages, and why.
+    pub(super) fn rooms_behind(&self) -> Vec<RoomBehind> {
+        self.inner.behind.list()
+    }
+
     /// P2-C calls this on explicit room teardown/revocation. Start waits on
     /// the same slot lock, so stopping and next-epoch start cannot overlap.
     #[allow(dead_code)]
     pub(super) async fn stop_room(&self, key: &RoomKey) {
+        self.inner.behind.remove(key);
         let slot = { self.inner.slots.lock().await.get(key).cloned() };
         let Some(slot) = slot else { return };
         let mut state = slot.state.lock().await;
@@ -1077,13 +1034,17 @@ impl FederationSupervisor {
         &self,
         key: &RoomKey,
         author_member_id: Option<&str>,
+        message_id: Option<uuid::Uuid>,
         body: &str,
-    ) -> Result<RoomAccessProjection, IntentError> {
+    ) -> Result<QueuedMessage, IntentError> {
+        if Value::from(body).to_string().len() > BODY_LIMIT - ROW_WITHOUT_BODY {
+            return Err(IntentError::TooLarge);
+        }
         let slot = self.slot_for(key).await;
         let result = slot
             .control
             .mutate(|| {
-                with_rooms_handle(&self.inner.rooms, |store| {
+                self.inner.rooms.write(|store| {
                     if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
@@ -1098,21 +1059,13 @@ impl FederationSupervisor {
                     }
                     let author = author_member_id.unwrap_or(&credential.local_human_member_id);
                     let mentions = resolve_federated_mentions(body, &access.members);
-                    let client_event_id = uuid::Uuid::new_v4().to_string();
-                    store.allocate_outbox_pending(
-                        key,
-                        author,
-                        &client_event_id,
-                        "message",
-                        serde_json::json!({"body": body}),
-                        mentions,
-                    )?;
-                    store.room_access(key)
+                    QueuedMessage::put(store, key, author, message_id, body, mentions)
                 })
             })
             .await
             .ok_or(IntentError::Forbidden)?;
-        let projection = result.map_err(|error| match error {
+        let queued = result.map_err(|error| match error {
+            ocean_store::RoomStoreError::MessageIdTaken { .. } => IntentError::MessageIdTaken,
             ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
             ocean_store::RoomStoreError::RoomNotFederated(_) => IntentError::Conflict,
             ocean_store::RoomStoreError::FederationCorruption(ref message)
@@ -1122,9 +1075,9 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
-        Ok(projection)
+        Ok(queued)
     }
 
     pub(super) async fn enqueue_authorized_federated_agent_message(
@@ -1149,7 +1102,7 @@ impl FederationSupervisor {
         let result = slot
             .control
             .mutate(|| {
-                with_rooms_handle(&self.inner.rooms, |store| {
+                self.inner.rooms.write(|store| {
                     if authority.cancel.is_cancelled()
                         || crate::room_agent_authority::current_binding_on(
                             store,
@@ -1225,8 +1178,8 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_wake_on(&self.inner.room_wakes, key, &audit);
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().message(key, &audit);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
         Ok(projection)
     }
@@ -1239,8 +1192,9 @@ impl FederationSupervisor {
         &self,
         key: &RoomKey,
         agent_member_id: &str,
+        message_id: Option<uuid::Uuid>,
         body: &str,
-    ) -> Result<RoomAccessProjection, IntentError> {
+    ) -> Result<QueuedMessage, IntentError> {
         if body.len() > OUTBOUND_MESSAGE_BODY_LIMIT {
             return Err(IntentError::Invalid);
         }
@@ -1248,7 +1202,7 @@ impl FederationSupervisor {
         let result = slot
             .control
             .mutate(|| {
-                with_rooms_handle(&self.inner.rooms, |store| {
+                self.inner.rooms.write(|store| {
                     if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
@@ -1296,21 +1250,13 @@ impl FederationSupervisor {
                         });
                     }
                     let mentions = resolve_federated_mentions(body, &access.members);
-                    let client_event_id = uuid::Uuid::new_v4().to_string();
-                    store.allocate_outbox_pending(
-                        key,
-                        agent_member_id,
-                        &client_event_id,
-                        "message",
-                        serde_json::json!({"body": body}),
-                        mentions,
-                    )?;
-                    store.room_access(key)
+                    QueuedMessage::put(store, key, agent_member_id, message_id, body, mentions)
                 })
             })
             .await
             .ok_or(IntentError::Forbidden)?;
-        let projection = result.map_err(|error| match error {
+        let queued = result.map_err(|error| match error {
+            ocean_store::RoomStoreError::MessageIdTaken { .. } => IntentError::MessageIdTaken,
             ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
             ocean_store::RoomStoreError::RoomNotFederated(_) => IntentError::Conflict,
             ocean_store::RoomStoreError::UnknownAgentBinding { .. }
@@ -1324,9 +1270,9 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
-        Ok(projection)
+        Ok(queued)
     }
 
     pub(super) async fn create_invite(
@@ -1335,28 +1281,34 @@ impl FederationSupervisor {
         recipient_name: Option<String>,
         ttl_minutes: u32,
     ) -> Result<InviteResponse, IntentError> {
-        let open = with_rooms_handle(&self.inner.rooms, |store| store.is_open(key))
+        let open = self
+            .inner
+            .rooms
+            .read(|store| store.is_open(key))
             .map_err(|_| IntentError::Store)?;
         if !open {
             return Err(IntentError::NotFound);
         }
         let slot = self.slot_for(key).await;
         let _credential_guard = slot.credential_lock.lock().await;
-        let (room_name, access, existing) = with_rooms_handle(&self.inner.rooms, |store| {
-            // `inspect_room_identity`, never `get`: only the room's name is
-            // needed to title the register request, and `get` would decode the
-            // oldest MAX_TRANSCRIPT_LIMIT transcript rows to carry it.
-            let room = store
-                .inspect_room_identity(key)?
-                .ok_or_else(|| ocean_store::RoomStoreError::UnknownRoom(key.clone()))?;
-            let access = store.room_access(key)?;
-            let credential = store.room_credential(key)?;
-            Ok::<_, ocean_store::RoomStoreError>((room.name, access, credential))
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
-            _ => IntentError::Store,
-        })?;
+        let (room_name, access, existing) = self
+            .inner
+            .rooms
+            .read(|store| {
+                // `inspect_room_identity`, never `get`: only the room's name is
+                // needed to title the register request, and `get` would decode the
+                // oldest MAX_TRANSCRIPT_LIMIT transcript rows to carry it.
+                let room = store
+                    .inspect_room_identity(key)?
+                    .ok_or_else(|| ocean_store::RoomStoreError::UnknownRoom(key.clone()))?;
+                let access = store.room_access(key)?;
+                let credential = store.room_credential(key)?;
+                Ok::<_, ocean_store::RoomStoreError>((room.name, access, credential))
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+                _ => IntentError::Store,
+            })?;
         if access.state == RoomAccessState::Revoked {
             return Err(IntentError::Forbidden);
         }
@@ -1414,40 +1366,42 @@ impl FederationSupervisor {
                 bearer_token: owner_token,
                 local_human_member_id: envelope.owner.member_id,
             };
-            with_rooms_handle(&self.inner.rooms, |store| {
-                if !store.is_open(key)? {
-                    return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
-                }
-                match store.room_credential(key)? {
-                    None => store.install_room_credential(
-                        key,
-                        &credential.bearer_token,
-                        &credential.local_human_member_id,
-                    )?,
-                    Some(current)
-                        if current.bearer_token == credential.bearer_token
-                            && current.local_human_member_id
-                                == credential.local_human_member_id => {}
-                    Some(_) => {
-                        return Err(ocean_store::RoomStoreError::FederationCorruption(
-                            "credential conflict".into(),
-                        ))
+            self.inner
+                .rooms
+                .write(|store| {
+                    if !store.is_open(key)? {
+                        return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
-                }
-                store.update_room_access_safe(
-                    key,
-                    Some(RoomAccessState::Connecting),
-                    None,
-                    None,
-                )?;
-                Ok::<_, ocean_store::RoomStoreError>(())
-            })
-            .map_err(|error| match error {
-                ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
-                ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
-                _ => IntentError::Store,
-            })?;
-            publish_room_access_wake_on(&self.inner.access_wakes, key);
+                    match store.room_credential(key)? {
+                        None => store.install_room_credential(
+                            key,
+                            &credential.bearer_token,
+                            &credential.local_human_member_id,
+                        )?,
+                        Some(current)
+                            if current.bearer_token == credential.bearer_token
+                                && current.local_human_member_id
+                                    == credential.local_human_member_id => {}
+                        Some(_) => {
+                            return Err(ocean_store::RoomStoreError::FederationCorruption(
+                                "credential conflict".into(),
+                            ))
+                        }
+                    }
+                    store.update_room_access_safe(
+                        key,
+                        Some(RoomAccessState::Connecting),
+                        None,
+                        None,
+                    )?;
+                    Ok::<_, ocean_store::RoomStoreError>(())
+                })
+                .map_err(|error| match error {
+                    ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+                    ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
+                    _ => IntentError::Store,
+                })?;
+            self.inner.rooms.wakes().access(key);
             self.start_room(key.clone()).await;
             credential
         };
@@ -1533,15 +1487,18 @@ impl FederationSupervisor {
         use base64::Engine as _;
         let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let redemption_id = uuid::Uuid::new_v4().to_string();
-        let (pending, _) = with_rooms_handle(&self.inner.rooms, |store| {
-            store.get_or_insert_pending_redemption(
-                code,
-                &redemption_id,
-                &bearer,
-                chrono::Utc::now(),
-            )
-        })
-        .map_err(|_| IntentError::Store)?;
+        let (pending, _) = self
+            .inner
+            .rooms
+            .write(|store| {
+                store.get_or_insert_pending_redemption(
+                    code,
+                    &redemption_id,
+                    &bearer,
+                    chrono::Utc::now(),
+                )
+            })
+            .map_err(|_| IntentError::Store)?;
         self.recover_pending(pending).await
     }
 
@@ -1623,70 +1580,73 @@ impl FederationSupervisor {
         }
         let slot = self.slot_for(&key).await;
         let _guard = slot.credential_lock.lock().await;
-        with_rooms_handle(&self.inner.rooms, |store| {
-            // Two existence probes, not two record loads: neither arm reads a
-            // roster or a transcript, and `get` would have decoded the oldest
-            // MAX_TRANSCRIPT_LIMIT rows into each answer.
-            match (
-                store.is_open(&key)?,
-                store.room_exists_including_closed(&key)?,
-            ) {
-                (false, true) => {
-                    return Err(ocean_store::RoomStoreError::AlreadyExists(key.clone()))
+        // The reply says what was saved here. The room's task, started below, may have
+        // moved it on already.
+        let access = self
+            .inner
+            .rooms
+            .write(|store| {
+                // Two existence probes, not two record loads: neither arm reads a
+                // roster or a transcript, and `get` would have decoded the oldest
+                // MAX_TRANSCRIPT_LIMIT rows into each answer.
+                match (
+                    store.is_open(&key)?,
+                    store.room_exists_including_closed(&key)?,
+                ) {
+                    (false, true) => {
+                        return Err(ocean_store::RoomStoreError::AlreadyExists(key.clone()))
+                    }
+                    (false, false) => {
+                        // Invite responses carry no wake policy. Give a newly joined
+                        // room the standard conversation wakes, without rewriting
+                        // an existing room's explicit owner-local policy on retry.
+                        store.create(
+                            key.clone(),
+                            key.as_str(),
+                            Some(ocean_core::RoomTriggerPolicy {
+                                on_mention: true,
+                                on_thread_reply: true,
+                                ..Default::default()
+                            }),
+                            chrono::Utc::now(),
+                        )?;
+                    }
+                    (true, _) => {}
                 }
-                (false, false) => {
-                    // Invite responses carry no wake policy. Give a newly joined
-                    // room the standard conversation wakes, without rewriting
-                    // an existing room's explicit owner-local policy on retry.
-                    store.create(
-                        key.clone(),
-                        key.as_str(),
-                        Some(ocean_core::RoomTriggerPolicy {
-                            on_mention: true,
-                            on_thread_reply: true,
-                            ..Default::default()
-                        }),
-                        chrono::Utc::now(),
-                    )?;
-                }
-                (true, _) => {}
-            }
-            if store.room_access(&key)?.state == RoomAccessState::Revoked {
-                return Err(ocean_store::RoomStoreError::FederationCorruption(
-                    REVOKED_STORE_SENTINEL.into(),
-                ));
-            }
-            if let Some(current) = store.room_credential(&key)? {
-                if current.bearer_token != pending.bearer_token
-                    || current.local_human_member_id != joined.member.member_id
-                {
+                if store.room_access(&key)?.state == RoomAccessState::Revoked {
                     return Err(ocean_store::RoomStoreError::FederationCorruption(
-                        "credential conflict".into(),
+                        REVOKED_STORE_SENTINEL.into(),
                     ));
                 }
-            }
-            store.promote_pending_redemption(
-                &pending.redemption_id,
-                &key,
-                &pending.bearer_token,
-                &joined.member.member_id,
-            )?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::FederationCorruption(ref message)
-                if message == REVOKED_STORE_SENTINEL =>
-            {
-                IntentError::Forbidden
-            }
-            ocean_store::RoomStoreError::AlreadyExists(_)
-            | ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
-            _ => IntentError::Store,
-        })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, &key);
+                if let Some(current) = store.room_credential(&key)? {
+                    if current.bearer_token != pending.bearer_token
+                        || current.local_human_member_id != joined.member.member_id
+                    {
+                        return Err(ocean_store::RoomStoreError::FederationCorruption(
+                            "credential conflict".into(),
+                        ));
+                    }
+                }
+                store.promote_pending_redemption(
+                    &pending.redemption_id,
+                    &key,
+                    &pending.bearer_token,
+                    &joined.member.member_id,
+                )?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::FederationCorruption(ref message)
+                    if message == REVOKED_STORE_SENTINEL =>
+                {
+                    IntentError::Forbidden
+                }
+                ocean_store::RoomStoreError::AlreadyExists(_)
+                | ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
+                _ => IntentError::Store,
+            })?;
+        self.inner.rooms.wakes().access(&key);
         self.start_room(key.clone()).await;
-        let access = with_rooms_handle(&self.inner.rooms, |store| store.room_access(&key))
-            .map_err(|_| IntentError::Store)?;
         Ok(RedeemedInvite {
             room_key: key,
             access,
@@ -1694,11 +1654,11 @@ impl FederationSupervisor {
     }
 
     fn remove_pending(&self, pending: &PendingRedemption) -> Result<(), IntentError> {
-        with_rooms_handle(&self.inner.rooms, |store| {
-            store.remove_pending_redemption(&pending.redemption_id)
-        })
-        .map(|_| ())
-        .map_err(|_| IntentError::Store)
+        self.inner
+            .rooms
+            .write(|store| store.remove_pending_redemption(&pending.redemption_id))
+            .map(|_| ())
+            .map_err(|_| IntentError::Store)
     }
 
     pub(super) async fn room_get_read_cursor(
@@ -1731,19 +1691,22 @@ impl FederationSupervisor {
             _ = cancel.cancelled() => return Err(IntentError::Unavailable.into()),
             guard = slot.read_cursor_lock.lock() => guard,
         };
-        let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if !store.is_open(key)? {
-                return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
-            }
-            Ok::<_, ocean_store::RoomStoreError>((
-                store.room_credential(key)?,
-                store.room_access(key)?,
-            ))
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
-            _ => IntentError::Store,
-        })?;
+        let (credential, access) = self
+            .inner
+            .rooms
+            .read(|store| {
+                if !store.is_open(key)? {
+                    return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
+                }
+                Ok::<_, ocean_store::RoomStoreError>((
+                    store.room_credential(key)?,
+                    store.room_access(key)?,
+                ))
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+                _ => IntentError::Store,
+            })?;
         let credential = credential.ok_or(if epoch.is_some() {
             IntentError::Forbidden
         } else {
@@ -1773,11 +1736,12 @@ impl FederationSupervisor {
         }
         // The operation lock spans snapshot, authenticated fetch and mirror
         // commit, preserving fresh nullable/backward GET values as well as CAS.
-        let expected_prior_mirror = with_rooms_handle(&self.inner.rooms, |store| {
-            store.room_read_cursor(key, &credential.local_human_member_id)
-        })
-        .map_err(|_| IntentError::Store)?
-        .mirrored_upstream_read_seq;
+        let expected_prior_mirror = self
+            .inner
+            .rooms
+            .read(|store| store.room_read_cursor(key, &credential.local_human_member_id))
+            .map_err(|_| IntentError::Store)?
+            .mirrored_upstream_read_seq;
         let response = match slot
             .control
             .send(
@@ -1861,7 +1825,7 @@ impl FederationSupervisor {
         if applied
             && (epoch.is_none() || projection.mirrored_upstream_read_seq != expected_prior_mirror)
         {
-            publish_room_read_cursor_wake_on(&self.inner.read_cursor_wakes, key);
+            self.inner.rooms.wakes().cursor(key);
         }
         Ok(projection)
     }
@@ -1876,19 +1840,22 @@ impl FederationSupervisor {
             _ = self.inner.shutdown.cancelled() => return Err(IntentError::Unavailable),
             guard = slot.read_cursor_lock.lock() => guard,
         };
-        let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if !store.is_open(key)? {
-                return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
-            }
-            Ok::<_, ocean_store::RoomStoreError>((
-                store.room_credential(key)?,
-                store.room_access(key)?,
-            ))
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
-            _ => IntentError::Store,
-        })?;
+        let (credential, access) = self
+            .inner
+            .rooms
+            .read(|store| {
+                if !store.is_open(key)? {
+                    return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
+                }
+                Ok::<_, ocean_store::RoomStoreError>((
+                    store.room_credential(key)?,
+                    store.room_access(key)?,
+                ))
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+                _ => IntentError::Store,
+            })?;
         let credential = credential.ok_or(IntentError::Conflict)?;
         if access.state != RoomAccessState::Live {
             return Err(IntentError::Conflict);
@@ -1901,11 +1868,12 @@ impl FederationSupervisor {
         // Snapshot the CAS `expected_prior_mirror` (M5) at the same point as
         // `generation`, before the request goes out — see the matching
         // comment in `room_get_read_cursor`.
-        let expected_prior_mirror = with_rooms_handle(&self.inner.rooms, |store| {
-            store.room_read_cursor(key, &credential.local_human_member_id)
-        })
-        .map_err(|_| IntentError::Store)?
-        .mirrored_upstream_read_seq;
+        let expected_prior_mirror = self
+            .inner
+            .rooms
+            .read(|store| store.room_read_cursor(key, &credential.local_human_member_id))
+            .map_err(|_| IntentError::Store)?
+            .mirrored_upstream_read_seq;
         let response = match slot
             .control
             .send(
@@ -1993,7 +1961,7 @@ impl FederationSupervisor {
         let applied = cas.was_applied();
         let projection = cas.into_projection();
         if applied {
-            publish_room_read_cursor_wake_on(&self.inner.read_cursor_wakes, key);
+            self.inner.rooms.wakes().cursor(key);
         }
         Ok(projection)
     }
@@ -2004,19 +1972,22 @@ impl FederationSupervisor {
         agents: Vec<AgentRegistrationInput>,
     ) -> Result<RoomAccessProjection, IntentError> {
         let slot = self.slot_for(key).await;
-        let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if !store.is_open(key)? {
-                return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
-            }
-            Ok::<_, ocean_store::RoomStoreError>((
-                store.room_credential(key)?,
-                store.room_access(key)?,
-            ))
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
-            _ => IntentError::Store,
-        })?;
+        let (credential, access) = self
+            .inner
+            .rooms
+            .read(|store| {
+                if !store.is_open(key)? {
+                    return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
+                }
+                Ok::<_, ocean_store::RoomStoreError>((
+                    store.room_credential(key)?,
+                    store.room_access(key)?,
+                ))
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+                _ => IntentError::Store,
+            })?;
         let credential = credential.ok_or(IntentError::Conflict)?;
         if access.state == RoomAccessState::Revoked {
             return Err(IntentError::Forbidden);
@@ -2090,7 +2061,7 @@ impl FederationSupervisor {
                 if slot.generation.load(Ordering::Acquire) != generation {
                     return Err(GuardedMutationError::Generation);
                 }
-                let result = with_rooms_handle(&self.inner.rooms, |store| {
+                let result = self.inner.rooms.write(|store| {
                     if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
@@ -2131,7 +2102,7 @@ impl FederationSupervisor {
                 if slot.generation.load(Ordering::Acquire) != generation {
                     return Err(GuardedMutationError::Generation);
                 }
-                let result = with_rooms_handle(&self.inner.rooms, |store| {
+                let result = self.inner.rooms.write(|store| {
                     if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
@@ -2154,7 +2125,7 @@ impl FederationSupervisor {
                 GuardedMutationError::NotFound => IntentError::NotFound,
                 GuardedMutationError::Store => IntentError::Store,
             })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         Ok(projection)
     }
 
@@ -2279,20 +2250,21 @@ fn valid_agent_member(member: &ControlEnvelopeMember, owner: &str, name: &str) -
 }
 
 /// Distinct bearer tokens of non-revoked credentialed rooms, in room order.
-fn live_credential_bearers(rooms: &RoomStoreHandle) -> Result<Vec<String>, BridgeError> {
-    with_rooms_handle(rooms, |store| {
-        let mut bearers = Vec::<String>::new();
-        for credential in store.list_credentialed_rooms()? {
-            if store.room_access(&credential.room_id)?.state == RoomAccessState::Revoked
-                || bearers.contains(&credential.bearer_token)
-            {
-                continue;
+fn live_credential_bearers(rooms: &Rooms) -> Result<Vec<String>, BridgeError> {
+    rooms
+        .read(|store| {
+            let mut bearers = Vec::<String>::new();
+            for credential in store.list_credentialed_rooms()? {
+                if store.room_access(&credential.room_id)?.state == RoomAccessState::Revoked
+                    || bearers.contains(&credential.bearer_token)
+                {
+                    continue;
+                }
+                bearers.push(credential.bearer_token);
             }
-            bearers.push(credential.bearer_token);
-        }
-        Ok::<_, ocean_store::RoomStoreError>(bearers)
-    })
-    .map_err(|_| BridgeError::Store)
+            Ok::<_, ocean_store::RoomStoreError>(bearers)
+        })
+        .map_err(|_| BridgeError::Store)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2399,7 +2371,7 @@ async fn retry_pending_rename(
 /// credential so the snapshot shows it before the next roster refresh. The
 /// read-modify-write holds one store lock; presence is left untouched.
 fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name: &str) {
-    let changed = with_rooms_handle(&inner.rooms, |store| {
+    let changed = inner.rooms.write(|store| {
         let mut changed = Vec::new();
         for credential in store.list_credentialed_rooms()? {
             if credential.bearer_token != bearer {
@@ -2434,7 +2406,7 @@ fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name:
     match changed {
         Ok(rooms) => {
             for key in rooms {
-                publish_room_access_wake_on(&inner.access_wakes, &key);
+                inner.rooms.wakes().access(&key);
             }
         }
         Err(_) => tracing::warn!(
@@ -2445,96 +2417,114 @@ fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name:
 }
 
 async fn run_room(
-    inner: Arc<SupervisorInner>,
-    key: RoomKey,
+    inner: &Arc<SupervisorInner>,
+    key: &RoomKey,
     generation: u64,
     sender_notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
-    // Counts consecutive epochs that failed before reaching the event loop.
-    // Only those back off: an epoch that reached the loop proves the service
-    // was reachable, so the next disconnect starts again from the first delay.
-    let mut attempt = 0u32;
+    let mut retries = Retries::new(generation);
     loop {
         if cancel.is_cancelled() || inner.shutdown.is_cancelled() {
             return;
         }
         let Some(client) = inner.client.clone() else {
-            let _ = persist_lease_lost(&inner, &key, RoomAccessState::Recovering);
+            let _ = persist_lease_lost(inner, key, RoomAccessState::Recovering);
             return;
         };
-        let credential = with_rooms_handle(&inner.rooms, |store| {
-            let credential = store.room_credential(&key)?;
-            let state = store.room_access(&key)?.state;
+        let credential = inner.rooms.read(|store| {
+            let credential = store.room_credential(key)?;
+            let state = store.room_access(key)?.state;
             Ok::<_, ocean_store::RoomStoreError>((credential, state))
         });
-        let Ok((Some(credential), state)) = credential else {
+        let began = Instant::now();
+        let report = match credential {
+            Err(_) => EpochReport::failed(Trouble::LocalDatabase),
+            Ok((None, _)) | Ok((_, RoomAccessState::Revoked)) => return,
+            Ok((Some(credential), _)) => {
+                let report = run_epoch(
+                    inner.clone(),
+                    client,
+                    RoomCredential {
+                        room_id: credential.room_id.clone(),
+                        bearer_token: credential.bearer_token.clone(),
+                        local_human_member_id: credential.local_human_member_id.clone(),
+                    },
+                    generation,
+                    sender_notify.clone(),
+                    cancel.child_token(),
+                )
+                .await;
+                match report.outcome {
+                    EpochOutcome::Stopped => return,
+                    EpochOutcome::Revoked => {
+                        revoke_epoch_room(inner, &credential, generation).await;
+                        return;
+                    }
+                    // `false` says that this task has no say in the room any more.
+                    // A database that does not answer says nothing.
+                    EpochOutcome::Recover(_) => {
+                        if persist_epoch_lease_lost(inner, &credential, generation).await
+                            == Ok(false)
+                        {
+                            return;
+                        }
+                    }
+                }
+                report
+            }
+        };
+        let EpochOutcome::Recover(trouble) = report.outcome else {
             return;
         };
-        if state == RoomAccessState::Revoked {
-            return;
+        if let Some(trouble) = trouble {
+            inner.behind.add(key, trouble);
         }
-        let report = run_epoch(
-            inner.clone(),
-            client,
-            RoomCredential {
-                room_id: credential.room_id.clone(),
-                bearer_token: credential.bearer_token.clone(),
-                local_human_member_id: credential.local_human_member_id.clone(),
-            },
-            generation,
-            sender_notify.clone(),
-            cancel.child_token(),
-        )
-        .await;
-        let mut next_attempt = attempt;
-        let delay = next_reconnect_delay(&mut next_attempt, report.reached_loop, generation);
-        match report.outcome {
-            EpochOutcome::Stopped => return,
-            EpochOutcome::Revoked => {
-                revoke_epoch_room(&inner, &credential, generation).await;
-                return;
-            }
-            EpochOutcome::Recover => {
-                if !persist_epoch_lease_lost(&inner, &credential, generation)
-                    .await
-                    .unwrap_or(false)
-                {
-                    return;
-                }
-            }
+        let retry = retries.next(trouble, report.went_on(began.elapsed()));
+        let wait_ms = retry.wait.as_millis() as u64;
+        if retry.news {
+            tracing::warn!(room = %key, reason = ?trouble, wait_ms,
+                "a shared room cannot go on; trying again");
+        } else {
+            tracing::debug!(room = %key, reason = ?trouble, wait_ms,
+                "federation epoch ended; reconnecting");
         }
-        attempt = next_attempt;
-        tracing::debug!(
-            room = %key,
-            attempt,
-            delay_ms = delay.as_millis() as u64,
-            outcome = "epoch_recover",
-            "federation epoch ended; reconnecting"
-        );
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = inner.shutdown.cancelled() => return,
-            _ = sleep(delay) => {}
+            _ = sleep(retry.wait) => {}
+            // Somebody has something to send, so it is worth a try now.
+            _ = sender_notify.notified() => {}
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpochOutcome {
-    Recover,
+    /// Connect again. No trouble: a room that was up to date lost its connection.
+    Recover(Option<Trouble>),
     Revoked,
     Stopped,
 }
 
-/// How one connection epoch ended. `reached_loop` is true once hello was
-/// accepted, the roster was committed and the event loop was entered, so the
-/// service answered and the credential was good; a later disconnect from
-/// there is not a failed connect and must not lengthen the backoff.
+impl From<BridgeError> for EpochOutcome {
+    fn from(error: BridgeError) -> Self {
+        Self::Recover(Some(match error {
+            BridgeError::Revoked => return Self::Revoked,
+            BridgeError::Store => Trouble::LocalDatabase,
+            BridgeError::Roster => Trouble::RosterUnavailable,
+            BridgeError::Protocol => Trouble::UnexpectedEvent,
+            BridgeError::Transport | BridgeError::InvalidConfig => Trouble::RelayUnreachable,
+        }))
+    }
+}
+
+/// How one connection epoch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EpochReport {
     outcome: EpochOutcome,
-    reached_loop: bool,
+    /// The room moved to a later number of the ledger.
+    saved: bool,
 }
 
 impl EpochReport {
@@ -2542,28 +2532,20 @@ impl EpochReport {
     const fn before_loop(outcome: EpochOutcome) -> Self {
         Self {
             outcome,
-            reached_loop: false,
+            saved: false,
         }
     }
 
-    /// An epoch that ran the event loop, whichever way it ended.
-    const fn after_loop(outcome: EpochOutcome) -> Self {
-        Self {
-            outcome,
-            reached_loop: true,
-        }
+    const fn failed(trouble: Trouble) -> Self {
+        Self::before_loop(EpochOutcome::Recover(Some(trouble)))
     }
-}
 
-/// Advances the consecutive-failed-connect counter and returns the delay before
-/// the next connection attempt. An epoch that reached the event loop resets the
-/// counter, so only back-to-back failed connects back off.
-fn next_reconnect_delay(attempt: &mut u32, reached_loop: bool, generation: u64) -> Duration {
-    if reached_loop {
-        *attempt = 0;
+    /// Whether this connection was of use, so that the next failure is a first one.
+    /// Reaching the event loop is not enough: a relay that sends the same thing the
+    /// room cannot take gets that far each time.
+    fn went_on(&self, lasted: Duration) -> bool {
+        self.saved || self.outcome == EpochOutcome::Recover(None) || lasted >= behind::LONGEST_WAIT
     }
-    *attempt = attempt.saturating_add(1);
-    reconnect_delay(*attempt, generation)
 }
 
 async fn run_epoch(
@@ -2578,11 +2560,10 @@ async fn run_epoch(
     let key = credential.room_id.clone();
     let cursor = match cursor_or_zero(durable_cursor(&inner.rooms, &key)) {
         Ok(cursor) => cursor,
-        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
+        Err(_) => return EpochReport::failed(Trouble::LocalDatabase),
     };
-    let url = match client.room_endpoint(&key, "events") {
-        Ok(url) => url,
-        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
+    let Ok(url) = client.room_endpoint(&key, "events") else {
+        return EpochReport::failed(Trouble::RelayUnreachable);
     };
     let response = tokio::select! {
         _ = cancel.cancelled() => return EpochReport::before_loop(EpochOutcome::Stopped),
@@ -2591,42 +2572,33 @@ async fn run_epoch(
             .header("last-event-id", cursor.to_string())
             .send() => response,
     };
-    let response = match response {
-        Ok(response) => response,
-        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
+    let Ok(response) = response else {
+        return EpochReport::failed(Trouble::RelayUnreachable);
     };
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             return EpochReport::before_loop(EpochOutcome::Revoked);
         }
-        _ => return EpochReport::before_loop(EpochOutcome::Recover),
+        _ => return EpochReport::failed(Trouble::RelayUnreachable),
     }
 
-    let mut raw_bound = RawSseEventBound::new(BODY_LIMIT);
-    let bounded_bytes = response.bytes_stream().map(move |chunk| match chunk {
-        Ok(bytes) => raw_bound.accept(&bytes).map(|()| bytes),
-        Err(_) => Err(RawSseError::Transport),
-    });
-    let mut stream = bounded_bytes.eventsource();
+    let mut events = Events::new(response.bytes_stream());
     let hello = tokio::select! {
         _ = cancel.cancelled() => return EpochReport::before_loop(EpochOutcome::Stopped),
-        event = stream.next() => event,
+        event = events.next() => event,
     };
-    let Some(Ok(hello)) = hello else {
-        return EpochReport::before_loop(EpochOutcome::Recover);
+    let Some(hello) = hello else {
+        return EpochReport::failed(Trouble::RelayUnreachable);
     };
-    if hello.event != "hello" {
-        return EpochReport::before_loop(EpochOutcome::Recover);
-    }
-    let Ok(hello) = parse_sse_json::<HelloFrame>(&hello.data) else {
-        return EpochReport::before_loop(EpochOutcome::Recover);
+    let high_water = match hello.json::<HelloFrame>() {
+        Ok(frame) if hello.name() == "hello" && frame.room_id == key.as_str() => {
+            parse_canonical_u64(&frame.snapshot_high_water)
+        }
+        _ => Err(BridgeError::Protocol),
     };
-    if hello.room_id != key.as_str() {
-        return EpochReport::before_loop(EpochOutcome::Recover);
-    }
-    let Ok(high_water) = parse_canonical_u64(&hello.snapshot_high_water) else {
-        return EpochReport::before_loop(EpochOutcome::Recover);
+    let Ok(high_water) = high_water else {
+        return EpochReport::failed(Trouble::UnexpectedEvent);
     };
 
     // A rename Bedrock has not accepted yet goes out first, so the roster
@@ -2637,12 +2609,14 @@ async fn run_epoch(
     let members =
         match fetch_roster(&inner, &client, &credential, &live_human_member_ids, true).await {
             Ok(members) => members,
-            Err(EpochOutcome::Revoked) => return EpochReport::before_loop(EpochOutcome::Revoked),
             Err(outcome) => return EpochReport::before_loop(outcome),
         };
     let state = access_state_for_hello(cursor, high_water);
     if !commit_access(&inner, &key, state, Some(&members), None) {
-        return EpochReport::before_loop(EpochOutcome::Recover);
+        return EpochReport::failed(Trouble::LocalDatabase);
+    }
+    if state == RoomAccessState::Live {
+        inner.behind.remove(&key);
     }
 
     let sender_cancel = cancel.child_token();
@@ -2688,64 +2662,39 @@ async fn run_epoch(
     ));
 
     let mut last_accepted = cursor;
+    let mut saved = false;
+    // The connection ended by itself. That is no trouble for a room that is up to
+    // date.
+    let connection_ended = |last_accepted: u64| {
+        EpochOutcome::Recover((last_accepted < high_water).then_some(Trouble::RelayUnreachable))
+    };
+    let unexpected = EpochOutcome::Recover(Some(Trouble::UnexpectedEvent));
+    let database = EpochOutcome::Recover(Some(Trouble::LocalDatabase));
     let outcome = loop {
         tokio::select! {
             _ = cancel.cancelled() => break EpochOutcome::Stopped,
             fatal = fatal_rx.recv() => {
-                break match fatal {
-                    Some(SenderFatal::Revoke) => EpochOutcome::Revoked,
-                    Some(SenderFatal::Recover) => EpochOutcome::Recover,
-                    Some(SenderFatal::Stop) => EpochOutcome::Stopped,
-                    None => EpochOutcome::Recover,
-                };
+                break fatal.unwrap_or(BridgeError::Transport.into());
             }
-            next = stream.next() => {
-                let Some(Ok(event)) = next else { break EpochOutcome::Recover };
-                match event.event.as_str() {
+            next = events.next() => {
+                let Some(event) = next else { break connection_ended(last_accepted) };
+                match event.name() {
                     "room_event" => {
-                        let Ok(row) = parse_sse_json::<WireLedgerRow>(&event.data) else {
-                            break EpochOutcome::Recover;
+                        // A row that does not say that it is this room's, or that
+                        // goes back, is not passed over: a message could be lost.
+                        let Some(row) = event.row(&key).filter(|row| row.sequence >= last_accepted)
+                        else {
+                            break unexpected;
                         };
-                        let Ok(sequence) = parse_canonical_u64(&row.sequence) else {
-                            break EpochOutcome::Recover;
-                        };
-                        if !wire_row_scope_is_exact(&row, &key)
-                            || event.id != row.sequence
-                            || sequence < last_accepted
-                        {
-                            break EpochOutcome::Recover;
-                        }
-                        let result = if row.event_type == "message" {
-                            ingest_message_row(
-                                &inner,
-                                &client,
-                                &credential,
-                                row,
-                                &live_human_member_ids,
-                            )
+                        let sequence = row.sequence;
+                        match ingest_row(&inner, &client, &credential, row, &live_human_member_ids)
                             .await
-                        } else if workspace_action_is_marker(&row.event_type) {
-                            match ingest_workspace_row(&inner, &key, row) {
-                                // Immutable 0abb steps past protocol-poison rows.
-                                // Restore that bounded behavior only for this
-                                // accepted marker lane, after exact scope/id/
-                                // monotonic sequence validation above. Replaying
-                                // the same invalid payload cannot repair it.
-                                Err(BridgeError::Protocol) => {
-                                    tracing::warn!(room = %key, sequence, outcome = "invalid_workspace_row_skipped",
-                                        "federation stepped past an invalid workspace marker");
-                                    advance_non_message(&inner, &key, sequence)
-                                }
-                                other => other,
-                            }
-                        } else {
-                            advance_non_message(&inner, &key, sequence)
-                        };
-                        match result {
+                        {
                             Ok(IngestDisposition::Committed) => {
                                 last_accepted = sequence;
-                                if last_accepted >= high_water
-                                    && ensure_live_with(
+                                saved = true;
+                                if last_accepted >= high_water {
+                                    if ensure_live_with(
                                         durable_state(&inner.rooms, &key),
                                         || commit_state_only(
                                             &inner,
@@ -2754,50 +2703,48 @@ async fn run_epoch(
                                         ),
                                     )
                                     .is_err()
-                                {
-                                    break EpochOutcome::Recover;
+                                    {
+                                        break database;
+                                    }
+                                    inner.behind.remove(&key);
                                 }
                             }
                             Ok(IngestDisposition::Duplicate) => {
                                 last_accepted = sequence;
                             }
-                            Err(BridgeError::Revoked) => break EpochOutcome::Revoked,
-                            Err(_) => break EpochOutcome::Recover,
+                            Err(error) => break error.into(),
                         }
                     }
                     "heartbeat" => {
-                        let Ok(frame) = parse_sse_json::<HeartbeatFrame>(&event.data) else {
-                            break EpochOutcome::Recover;
-                        };
-                        let Ok(sequence) = parse_canonical_u64(&frame.sequence) else {
-                            break EpochOutcome::Recover;
-                        };
-                        if sequence != last_accepted {
-                            break EpochOutcome::Recover;
+                        let sequence = event
+                            .json::<HeartbeatFrame>()
+                            .and_then(|frame| parse_canonical_u64(&frame.sequence));
+                        if sequence != Ok(last_accepted) {
+                            break unexpected;
                         }
                         match fetch_roster(&inner, &client, &credential, &live_human_member_ids, false)
                             .await
                         {
                             Ok(members) => {
                                 let Ok(current_state) = durable_state(&inner.rooms, &key) else {
-                                    break EpochOutcome::Recover;
+                                    break database;
                                 };
                                 if !commit_presence_snapshot(&inner, &key, current_state, &members) {
-                                    break EpochOutcome::Recover;
+                                    break database;
                                 }
                             }
                             Err(outcome) => break outcome,
                         }
                     }
                     "room_presence" => {
-                        let Ok(frame) = parse_sse_json::<PresenceFrame>(&event.data) else {
-                            break EpochOutcome::Recover;
+                        let Ok(frame) = event.json::<PresenceFrame>() else {
+                            break unexpected;
                         };
                         if frame.room_id != key.as_str() {
-                            break EpochOutcome::Recover;
+                            break unexpected;
                         }
                         let Ok(current_state) = durable_state(&inner.rooms, &key) else {
-                            break EpochOutcome::Recover;
+                            break database;
                         };
                         if !apply_presence_frame(
                             &inner,
@@ -2806,39 +2753,39 @@ async fn run_epoch(
                             &frame.members,
                             &mut live_human_member_ids,
                         ) {
-                            break EpochOutcome::Recover;
+                            break unexpected;
                         }
                     }
                     "room_read_cursor" => {
-                        let Ok(frame) = parse_sse_json::<ReadCursorFrame>(&event.data) else {
-                            break EpochOutcome::Recover;
+                        let Ok(frame) = event.json::<ReadCursorFrame>() else {
+                            break unexpected;
                         };
                         if invalidate_read_cursor(frame, &key, &cursor_notify).is_err() {
-                            break EpochOutcome::Recover;
+                            break unexpected;
                         }
                     }
                     "resync_required" => {
-                        let Ok(frame) = parse_sse_json::<ResyncFrame>(&event.data) else {
-                            break EpochOutcome::Recover;
-                        };
-                        let Ok(frame_cursor) = parse_canonical_u64(&frame.after_sequence) else {
-                            break EpochOutcome::Recover;
+                        let frame_cursor = event
+                            .json::<ResyncFrame>()
+                            .and_then(|frame| parse_canonical_u64(&frame.after_sequence));
+                        let Ok(frame_cursor) = frame_cursor else {
+                            break unexpected;
                         };
                         if durable_cursor(&inner.rooms, &key).ok().flatten() != Some(frame_cursor) {
                             tracing::warn!(room = %key, outcome = "resync_cursor_mismatch", "federation resync uses durable cursor");
                         }
-                        break EpochOutcome::Recover;
+                        break connection_ended(last_accepted);
                     }
                     "revoked" => {
-                        let Ok(frame) = parse_sse_json::<RevokedFrame>(&event.data) else {
-                            break EpochOutcome::Recover;
+                        let Ok(frame) = event.json::<RevokedFrame>() else {
+                            break unexpected;
                         };
                         if frame.reason != "membership_revoked" && frame.reason != "token_invalid" {
-                            break EpochOutcome::Recover;
+                            break unexpected;
                         }
                         break EpochOutcome::Revoked;
                     }
-                    _ => break EpochOutcome::Recover,
+                    _ => break unexpected,
                 }
             }
         }
@@ -2853,7 +2800,7 @@ async fn run_epoch(
         fatal_rx,
     )
     .await;
-    EpochReport::after_loop(outcome)
+    EpochReport { outcome, saved }
 }
 
 async fn finish_room_epoch(
@@ -2862,7 +2809,7 @@ async fn finish_room_epoch(
     cursor_cancel: &CancellationToken,
     sender: JoinHandle<()>,
     cursor_refresh: JoinHandle<()>,
-    fatal_rx: mpsc::Receiver<SenderFatal>,
+    fatal_rx: mpsc::Receiver<EpochOutcome>,
 ) {
     // Stop consuming before joining children. Close their receiver so an
     // existing sender's uncancellable fatal send cannot wait behind a cursor
@@ -2947,8 +2894,6 @@ struct WireLedgerRow {
     id: String,
     sequence: String,
     event_type: String,
-    correlation_id: String,
-    virtual_path: String,
     #[serde(default)]
     actor_id: Option<String>,
     #[serde(default)]
@@ -2961,8 +2906,9 @@ struct WireLedgerRow {
     payload: Value,
 }
 
+/// Fields that a newer Ocean may add are let through: they do not make the message
+/// unreadable.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MessagePayload {
     client_event_id: String,
     author_member_id: String,
@@ -3039,13 +2985,6 @@ struct LedgerPayload<'a> {
     mention_member_ids: &'a Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum SenderFatal {
-    Recover,
-    Revoke,
-    Stop,
-}
-
 struct SenderContext {
     inner: Arc<SupervisorInner>,
     client: FederationClient,
@@ -3054,142 +2993,153 @@ struct SenderContext {
     cancel: CancellationToken,
     admission_open: Arc<AdmissionGate>,
     generation: u64,
-    fatal: mpsc::Sender<SenderFatal>,
+    fatal: mpsc::Sender<EpochOutcome>,
 }
 
+/// How a scan of the outbox ended.
+enum Scan {
+    Done,
+    /// A message could not be handed over. It stays, and so do those behind it.
+    TryAgain,
+    /// The connection is given up.
+    Over,
+}
+
+/// Sends what waits in the outbox. When that fails it waits on its own, longer each
+/// time, and leaves the connection alone: the room still receives.
 async fn sender_loop(context: SenderContext) {
+    let mut awaiting = HashSet::<String>::new();
+    let mut scan_number = 0u64;
+    let mut failed = 0u32;
+    let generation = context.generation;
+    let next_scan = sleep(sender_scan_delay(
+        context.inner.scan_interval,
+        generation,
+        scan_number,
+    ));
+    tokio::pin!(next_scan);
+    loop {
+        tokio::select! {
+            _ = context.cancel.cancelled() => return,
+            _ = context.notify.notified() => {}
+            _ = &mut next_scan => {}
+        }
+        let wait = match send_pending(&context, &mut awaiting).await {
+            Scan::Over => return,
+            Scan::Done => {
+                failed = 0;
+                scan_number = scan_number.saturating_add(1);
+                sender_scan_delay(context.inner.scan_interval, generation, scan_number)
+            }
+            Scan::TryAgain => {
+                failed = failed.saturating_add(1);
+                let wait = behind::reconnect_delay(failed, generation);
+                if failed == 1 {
+                    tracing::warn!(room = %context.credential.room_id,
+                        wait_ms = wait.as_millis() as u64,
+                        "a message to a shared room could not be sent; trying again");
+                }
+                wait
+            }
+        };
+        next_scan.as_mut().reset(Instant::now() + wait);
+    }
+}
+
+async fn send_pending(context: &SenderContext, awaiting: &mut HashSet<String>) -> Scan {
     let SenderContext {
         inner,
         client,
         credential,
-        notify,
         cancel,
         admission_open,
-        generation,
         fatal,
+        ..
     } = context;
-    let mut awaiting = HashSet::<String>::new();
-    let mut scan_number = 0u64;
-    let scan_sleep = sleep(sender_scan_delay(
-        inner.scan_interval,
-        generation,
-        scan_number,
-    ));
-    tokio::pin!(scan_sleep);
-    loop {
-        let periodic = tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = notify.notified() => false,
-            _ = &mut scan_sleep => true,
-        };
-        if periodic {
-            scan_number = scan_number.saturating_add(1);
-            scan_sleep.as_mut().reset(
-                Instant::now() + sender_scan_delay(inner.scan_interval, generation, scan_number),
-            );
-        }
+    let pending = inner
+        .rooms
+        .read(|store| store.pending_outbox(&credential.room_id));
+    let Ok(pending) = pending else {
+        return Scan::TryAgain;
+    };
+    let live_ids: HashSet<_> = pending
+        .iter()
+        .map(|item| item.client_event_id.clone())
+        .collect();
+    awaiting.retain(|id| live_ids.contains(id));
+    for item in pending {
         if cancel.is_cancelled() {
-            return;
+            return Scan::Over;
         }
-        let pending = with_rooms_handle(&inner.rooms, |store| {
-            store.pending_outbox(&credential.room_id)
-        });
-        let Ok(pending) = pending else {
-            let _ = fatal.send(SenderFatal::Recover).await;
-            return;
-        };
-        let live_ids: HashSet<_> = pending
-            .iter()
-            .map(|item| item.client_event_id.clone())
-            .collect();
-        awaiting.retain(|id| live_ids.contains(id));
-        for item in pending {
-            if cancel.is_cancelled() {
-                return;
-            }
-            if awaiting.contains(&item.client_event_id) {
+        if awaiting.contains(&item.client_event_id) {
+            continue;
+        }
+        let body: DurableMessagePayload = match validate_outbox_item(&item) {
+            Ok(body) => body,
+            Err(()) => {
+                let _ = admission_open
+                    .mutate(|| fail_row_and_wake(inner, &credential.room_id, &item.client_event_id))
+                    .await;
                 continue;
             }
-            let body: DurableMessagePayload = match validate_outbox_item(&item) {
-                Ok(body) => body,
-                Err(()) => {
-                    let _ = admission_open
-                        .mutate(|| {
-                            fail_row_and_wake(&inner, &credential.room_id, &item.client_event_id)
-                        })
-                        .await;
-                    continue;
-                }
-            };
-            let post = LedgerPost {
-                event_type: "message",
-                correlation_id: credential.room_id.as_str(),
-                virtual_path: format!("/rooms/{}", credential.room_id.as_str()),
-                actor_member_id: &item.author_member_id,
-                source_id: &item.source_id,
-                source_sequence: item.source_sequence.to_string(),
-                payload: LedgerPayload {
-                    client_event_id: &item.client_event_id,
-                    author_member_id: &item.author_member_id,
-                    body: &body.body,
-                    mention_member_ids: &item.mention_member_ids,
-                },
-            };
-            let url = match client.ledger_endpoint() {
-                Ok(url) => url,
-                Err(_) => {
-                    let _ = fatal.send(SenderFatal::Recover).await;
-                    return;
-                }
-            };
-            let request = client
-                .http
-                .post(url)
-                .timeout(REQUEST_TIMEOUT)
-                .bearer_auth(&credential.bearer_token)
-                .json(&post);
-            let response = match admission_open.send(request, &cancel).await {
-                AdmittedSend::Closed | AdmittedSend::Cancelled => return,
-                AdmittedSend::Response(Ok(response)) => response,
-                AdmittedSend::Response(Err(_)) => {
-                    let _ = fatal.send(SenderFatal::Recover).await;
-                    return;
-                }
-            };
-            let status = response.status();
-            let error = if status == StatusCode::CREATED {
-                None
-            } else {
-                bounded_error_code(response).await
-            };
-            match classify_post_response(status, error.as_deref()) {
-                PostAction::AwaitConfirmation => {
-                    if admission_open
-                        .mutate(|| awaiting.insert(item.client_event_id.clone()))
-                        .await
-                        .is_none()
-                    {
-                        return;
-                    }
-                }
-                PostAction::FailRow => {
-                    let _ = admission_open
-                        .mutate(|| {
-                            fail_row_and_wake(&inner, &credential.room_id, &item.client_event_id)
-                        })
-                        .await;
-                }
-                PostAction::Revoke => {
-                    let _ = fatal.send(SenderFatal::Revoke).await;
-                    return;
-                }
-                PostAction::Recover => {
-                    let _ = fatal.send(SenderFatal::Recover).await;
-                    return;
+        };
+        let post = LedgerPost {
+            event_type: "message",
+            correlation_id: credential.room_id.as_str(),
+            virtual_path: format!("/rooms/{}", credential.room_id.as_str()),
+            actor_member_id: &item.author_member_id,
+            source_id: &item.source_id,
+            source_sequence: item.source_sequence.to_string(),
+            payload: LedgerPayload {
+                client_event_id: &item.client_event_id,
+                author_member_id: &item.author_member_id,
+                body: &body.body,
+                mention_member_ids: &item.mention_member_ids,
+            },
+        };
+        let Ok(url) = client.ledger_endpoint() else {
+            return Scan::TryAgain;
+        };
+        let request = client
+            .http
+            .post(url)
+            .timeout(REQUEST_TIMEOUT)
+            .bearer_auth(&credential.bearer_token)
+            .json(&post);
+        let response = match admission_open.send(request, cancel).await {
+            AdmittedSend::Closed | AdmittedSend::Cancelled => return Scan::Over,
+            AdmittedSend::Response(Ok(response)) => response,
+            AdmittedSend::Response(Err(_)) => return Scan::TryAgain,
+        };
+        let status = response.status();
+        let error = if status == StatusCode::CREATED {
+            None
+        } else {
+            bounded_error_code(response).await
+        };
+        match classify_post_response(status, error.as_deref()) {
+            PostAction::AwaitConfirmation => {
+                if admission_open
+                    .mutate(|| awaiting.insert(item.client_event_id.clone()))
+                    .await
+                    .is_none()
+                {
+                    return Scan::Over;
                 }
             }
+            PostAction::FailRow => {
+                let _ = admission_open
+                    .mutate(|| fail_row_and_wake(inner, &credential.room_id, &item.client_event_id))
+                    .await;
+            }
+            PostAction::Revoke => {
+                let _ = fatal.send(EpochOutcome::Revoked).await;
+                return Scan::Over;
+            }
+            PostAction::TryAgain => return Scan::TryAgain,
         }
     }
+    Scan::Done
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3197,7 +3147,7 @@ enum PostAction {
     AwaitConfirmation,
     FailRow,
     Revoke,
-    Recover,
+    TryAgain,
 }
 
 fn classify_post_response(status: StatusCode, error: Option<&str>) -> PostAction {
@@ -3213,9 +3163,9 @@ fn classify_post_response(status: StatusCode, error: Option<&str>) -> PostAction
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return PostAction::Revoke;
     }
-    // Includes unexpected 2xx, 429, 5xx, and unknown statuses: preserve the
-    // durable Pending row, mark the room Recovering, and retry by epoch.
-    PostAction::Recover
+    // Includes unexpected 2xx, 429, 5xx, and unknown statuses: the durable row
+    // stays Pending. What the room receives does not depend on it.
+    PostAction::TryAgain
 }
 
 fn validate_outbox_item(item: &RoomOutboxItem) -> Result<DurableMessagePayload, ()> {
@@ -3261,9 +3211,10 @@ async fn fetch_roster(
     // credential warning fires once per epoch, not on every heartbeat refresh.
     diagnose_caller: bool,
 ) -> Result<Vec<FederatedRoomMemberProjection>, EpochOutcome> {
+    let unavailable = EpochOutcome::from(BridgeError::Roster);
     let url = client
         .room_endpoint(&credential.room_id, "members")
-        .map_err(|_| EpochOutcome::Recover)?;
+        .map_err(|_| unavailable)?;
     let response = client
         .http
         .get(url)
@@ -3271,23 +3222,23 @@ async fn fetch_roster(
         .bearer_auth(&credential.bearer_token)
         .send()
         .await
-        .map_err(|_| EpochOutcome::Recover)?;
+        .map_err(|_| unavailable)?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(EpochOutcome::Revoked),
-        _ => return Err(EpochOutcome::Recover),
+        _ => return Err(unavailable),
     }
     let envelope: MembersEnvelope = match read_bounded_json(response, BODY_LIMIT).await {
         Ok(envelope) => envelope,
         Err(error) => {
             if error != BridgeError::Transport {
-                tracing::warn!(
+                tracing::debug!(
                     room = %credential.room_id,
                     outcome = "roster_rejected",
                     "federation roster did not match the Bedrock contract; room stays recovering"
                 );
             }
-            return Err(EpochOutcome::Recover);
+            return Err(unavailable);
         }
     };
     if diagnose_caller && caller_lacks_credential_member(&envelope, credential) {
@@ -3298,17 +3249,17 @@ async fn fetch_roster(
         );
     }
     project_roster(inner, credential, envelope, live_human_member_ids).map_err(|error| {
-        let outcome = if error == BridgeError::Store {
-            "roster_store_failed"
+        let (outcome, end) = if error == BridgeError::Store {
+            ("roster_store_failed", error.into())
         } else {
-            "roster_rejected"
+            ("roster_rejected", unavailable)
         };
-        tracing::warn!(
+        tracing::debug!(
             room = %credential.room_id,
             outcome,
             "federation roster could not be projected; room stays recovering"
         );
-        EpochOutcome::Recover
+        end
     })
 }
 
@@ -3329,11 +3280,11 @@ fn project_roster(
             return Err(BridgeError::Protocol);
         }
         let binding = if member.actor_type == FederatedActorType::Agent {
-            with_rooms_handle(&inner.rooms, |store| {
-                store.resolve_room_agent(&credential.room_id, &member.member_id)
-            })
-            .map_err(|_| BridgeError::Store)?
-            .is_some()
+            inner
+                .rooms
+                .read(|store| store.resolve_room_agent(&credential.room_id, &member.member_id))
+                .map_err(|_| BridgeError::Store)?
+                .is_some()
         } else {
             false
         };
@@ -3369,35 +3320,86 @@ enum IngestDisposition {
     Duplicate,
 }
 
-async fn ingest_message_row(
+async fn ingest_row(
     inner: &Arc<SupervisorInner>,
     client: &FederationClient,
     credential: &RoomCredential,
-    row: WireLedgerRow,
+    row: Row,
     live_human_member_ids: &HashSet<String>,
 ) -> Result<IngestDisposition, BridgeError> {
-    let sequence = parse_canonical_u64(&row.sequence)?;
-    let source_id = row.source_id.ok_or(BridgeError::Protocol)?;
-    let source_sequence = parse_canonical_u64(
-        row.source_sequence
-            .as_deref()
-            .ok_or(BridgeError::Protocol)?,
-    )?;
-    let actor_member_id = row.actor_member_id.ok_or(BridgeError::Protocol)?;
-    let origin_principal_id = row.actor_id.ok_or(BridgeError::Protocol)?;
-    let payload: MessagePayload =
-        serde_json::from_value(row.payload).map_err(|_| BridgeError::Protocol)?;
-    let unique_mentions: HashSet<_> = payload.mention_member_ids.iter().collect();
-    if row.id.is_empty()
-        || source_id.is_empty()
-        || actor_member_id.is_empty()
-        || origin_principal_id.is_empty()
-        || payload.client_event_id.is_empty()
-        || payload.author_member_id != actor_member_id
-        || unique_mentions.len() != payload.mention_member_ids.len()
-    {
-        return Err(BridgeError::Protocol);
+    let key = &credential.room_id;
+    let Row {
+        sequence,
+        event_type,
+        sent_at,
+        producer,
+        content,
+    } = row;
+    if event_type == "message" {
+        return match content.and_then(IncomingMessage::read) {
+            Ok(message) => {
+                ingest_message(inner, client, credential, message, live_human_member_ids).await
+            }
+            Err(damage) => step_past_message(inner, key, sequence, sent_at, producer, damage),
+        };
     }
+    if workspace_action_is_marker(&event_type) {
+        // Immutable 0abb steps past protocol-poison rows. Restore that bounded
+        // behavior only for this accepted marker lane. Replaying the same invalid
+        // payload cannot repair it.
+        let ingested = content
+            .map_err(|_| BridgeError::Protocol)
+            .and_then(|row| ingest_workspace_row(inner, key, row));
+        if ingested != Err(BridgeError::Protocol) {
+            return ingested;
+        }
+        tracing::warn!(room = %key, sequence, outcome = "invalid_workspace_row_skipped",
+            "federation stepped past an invalid workspace marker");
+    }
+    advance_non_message(inner, key, sequence)
+}
+
+/// Puts a line in the place of a message that cannot be shown.
+fn step_past_message(
+    inner: &Arc<SupervisorInner>,
+    key: &RoomKey,
+    global_sequence: u64,
+    sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    producer: Option<(String, u64)>,
+    damage: Damage,
+) -> Result<IngestDisposition, BridgeError> {
+    let now = chrono::Utc::now();
+    let event = DamagedEvent {
+        global_sequence,
+        producer,
+        note: format!(
+            "A message from {} could not be shown: {damage}.",
+            sent_at.unwrap_or(now).format("%Y-%m-%d %H:%M UTC")
+        ),
+    };
+    let line = inner
+        .rooms
+        .write(|store| store.step_past_damaged_event(key, &event, now))
+        .map_err(|_| BridgeError::Store)?;
+    let Some(line) = line else {
+        return Ok(IngestDisposition::Duplicate);
+    };
+    tracing::info!(room = %key, global_sequence, reason = %damage, "a message could not be shown");
+    inner.rooms.wakes().message(key, &line);
+    inner.rooms.wakes().access(key);
+    Ok(IngestDisposition::Committed)
+}
+
+/// Saves a message that was read. Every error here is about something else than the
+/// message, which stays to be read again.
+async fn ingest_message(
+    inner: &Arc<SupervisorInner>,
+    client: &FederationClient,
+    credential: &RoomCredential,
+    message: IncomingMessage,
+    live_human_member_ids: &HashSet<String>,
+) -> Result<IngestDisposition, BridgeError> {
+    let payload = message.payload;
     let (author_kind, author_kind_verified, refreshed_roster) =
         match author_kind(inner, &credential.room_id, &payload.author_member_id)? {
             Some(kind) => (kind, true, None),
@@ -3414,7 +3416,7 @@ async fn ingest_message_row(
                     .await
                     .map_err(|outcome| match outcome {
                         EpochOutcome::Revoked => BridgeError::Revoked,
-                        _ => BridgeError::Protocol,
+                        _ => BridgeError::Roster,
                     })?;
                 let mapped = author_kind_from_members(&members, &payload.author_member_id);
                 let kind = mapped.unwrap_or(RoomParticipantKind::Human);
@@ -3426,10 +3428,10 @@ async fn ingest_message_row(
         // same transaction as the claims. The dispatcher still owns admission.
         payload.mention_member_ids.clone()
     } else if author_kind_verified {
-        let policy = with_rooms_handle(&inner.rooms, |store| {
-            store.trigger_policy(&credential.room_id)
-        })
-        .map_err(|_| BridgeError::Store)?;
+        let policy = inner
+            .rooms
+            .read(|store| store.trigger_policy(&credential.room_id))
+            .map_err(|_| BridgeError::Store)?;
         payload
             .mention_member_ids
             .iter()
@@ -3448,13 +3450,13 @@ async fn ingest_message_row(
         Vec::new()
     };
     let event = ConfirmedEvent {
-        ledger_event_id: row.id,
-        global_sequence: sequence,
-        source_id,
-        source_sequence,
+        ledger_event_id: message.ledger_event_id,
+        global_sequence: message.sequence,
+        source_id: message.source_id,
+        source_sequence: message.source_sequence,
         client_event_id: payload.client_event_id,
-        origin_principal_id,
-        origin_member_id: actor_member_id,
+        origin_principal_id: message.origin_principal_id,
+        origin_member_id: payload.author_member_id.clone(),
         author_id: payload.author_member_id,
         author_kind,
         author_kind_verified,
@@ -3463,10 +3465,16 @@ async fn ingest_message_row(
         mention_member_ids: payload.mention_member_ids,
         trigger_targets,
     };
-    let outcome = with_rooms_handle(&inner.rooms, |store| {
-        store.ingest_confirmed_event(&credential.room_id, &event, chrono::Utc::now())
-    })
-    .map_err(|_| BridgeError::Store)?;
+    let outcome = inner
+        .rooms
+        .write(|store| {
+            store.ingest_confirmed_event(&credential.room_id, &event, chrono::Utc::now())
+        })
+        .map_err(|error| match error {
+            // The relay contradicts what it has sent before.
+            ocean_store::RoomStoreError::FederationCorruption(_) => BridgeError::Protocol,
+            _ => BridgeError::Store,
+        })?;
     match outcome {
         IngestOutcome::Duplicate => Ok(IngestDisposition::Duplicate),
         IngestOutcome::Ingested(commit) => {
@@ -3475,15 +3483,17 @@ async fn ingest_message_row(
                 // here: one access wake below covers both committed changes; if
                 // the roster write fails, a heartbeat retries it without hiding
                 // or replaying the committed message.
-                if with_rooms_handle(&inner.rooms, |store| {
-                    store.update_room_access_safe(
-                        &credential.room_id,
-                        Some(state),
-                        Some(&members),
-                        None,
-                    )
-                })
-                .is_err()
+                if inner
+                    .rooms
+                    .write(|store| {
+                        store.update_room_access_safe(
+                            &credential.room_id,
+                            Some(state),
+                            Some(&members),
+                            None,
+                        )
+                    })
+                    .is_err()
                 {
                     tracing::warn!(
                         room = %credential.room_id,
@@ -3492,8 +3502,11 @@ async fn ingest_message_row(
                     );
                 }
             }
-            publish_room_wake_on(&inner.room_wakes, &credential.room_id, &commit.message);
-            publish_room_access_wake_on(&inner.access_wakes, &credential.room_id);
+            inner
+                .rooms
+                .wakes()
+                .message(&credential.room_id, &commit.message);
+            inner.rooms.wakes().access(&credential.room_id);
             for target_member_id in commit.claimed_trigger_targets {
                 if inner
                     .trigger_tx
@@ -4158,11 +4171,15 @@ fn ingest_workspace_row(
         _ => None,
     };
     let (trigger_targets, trigger_reason) = if let Some(trigger_event) = trigger_event {
-        let policy = with_rooms_handle(&inner.rooms, |store| store.trigger_policy(key))
+        let policy = inner
+            .rooms
+            .read(|store| store.trigger_policy(key))
             .map_err(|_| BridgeError::Store)?;
         let decision = evaluate_trigger_policy(policy.as_ref(), &trigger_event);
         let targets = if decision.should_convene {
-            with_rooms_handle(&inner.rooms, |store| store.room_access(key))
+            inner
+                .rooms
+                .read(|store| store.room_access(key))
                 .map_err(|_| BridgeError::Store)?
                 .members
                 .into_iter()
@@ -4199,18 +4216,18 @@ fn ingest_workspace_row(
         mention_member_ids: Vec::new(),
         trigger_targets,
     };
-    let outcome = with_rooms_handle(&inner.rooms, |store| {
-        store.ingest_confirmed_event(key, &event, chrono::Utc::now())
-    })
-    .map_err(|_| BridgeError::Store)?;
+    let outcome = inner
+        .rooms
+        .write(|store| store.ingest_confirmed_event(key, &event, chrono::Utc::now()))
+        .map_err(|_| BridgeError::Store)?;
     match outcome {
         IngestOutcome::Duplicate => Ok(IngestDisposition::Duplicate),
         IngestOutcome::Ingested(commit) => {
             // Same post-commit wake pair as a message: the transcript wake is
             // what lets an open client repaint on workspace activity instead
             // of polling for it.
-            publish_room_wake_on(&inner.room_wakes, key, &commit.message);
-            publish_room_access_wake_on(&inner.access_wakes, key);
+            inner.rooms.wakes().message(key, &commit.message);
+            inner.rooms.wakes().access(key);
             // Same dispatch loop as the message path: a claim recorded in the
             // store without a matching send here would consume the row's
             // one convene and wake nobody.
@@ -4246,11 +4263,11 @@ fn advance_non_message(
         Some(current) if sequence == current => return Ok(IngestDisposition::Duplicate),
         _ => {}
     }
-    with_rooms_handle(&inner.rooms, |store| {
-        store.update_room_access_safe(key, None, None, Some(sequence))
-    })
-    .map_err(|_| BridgeError::Store)?;
-    publish_room_access_wake_on(&inner.access_wakes, key);
+    inner
+        .rooms
+        .write(|store| store.update_room_access_safe(key, None, None, Some(sequence)))
+        .map_err(|_| BridgeError::Store)?;
+    inner.rooms.wakes().access(key);
     Ok(IngestDisposition::Committed)
 }
 
@@ -4259,7 +4276,9 @@ fn author_kind(
     key: &RoomKey,
     member_id: &str,
 ) -> Result<Option<RoomParticipantKind>, BridgeError> {
-    let projection = with_rooms_handle(&inner.rooms, |store| store.room_access(key))
+    let projection = inner
+        .rooms
+        .read(|store| store.room_access(key))
         .map_err(|_| BridgeError::Store)?;
     Ok(author_kind_from_members(&projection.members, member_id))
 }
@@ -4284,11 +4303,11 @@ fn commit_access(
     members: Option<&[FederatedRoomMemberProjection]>,
     cursor: Option<u64>,
 ) -> bool {
-    let committed = with_rooms_handle(&inner.rooms, |store| {
-        store.update_room_access_safe(key, Some(state), members, cursor)
-    });
+    let committed = inner
+        .rooms
+        .write(|store| store.update_room_access_safe(key, Some(state), members, cursor));
     if committed.is_ok() {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
         true
     } else {
         false
@@ -4333,13 +4352,12 @@ fn apply_presence_frame(
         .map(|member| member.member_id.clone())
         .collect();
     // Read the current roster, derive presence, and commit the update under
-    // a single lock acquisition (M3). Splitting this into a separate read
-    // (`with_rooms_handle`) followed by a separate `commit_access` call
-    // left a window for a concurrent writer — another presence frame, a
+    // one `Rooms::write` (M3). Splitting this into a `Rooms::read` followed
+    // by a separate `commit_access` call left a window for a concurrent writer — another presence frame, a
     // heartbeat roster refresh, a message ingest — to interleave between
-    // the two lock acquisitions and have its update silently lost when this
+    // the two and have its update silently lost when this
     // stale read was written back.
-    let committed = with_rooms_handle(&inner.rooms, |store| {
+    let committed = inner.rooms.write(|store| {
         let projection = store.room_access(key)?;
         let mut members = projection.members;
         for member in &mut members {
@@ -4366,7 +4384,7 @@ fn apply_presence_frame(
     // still errors, etc.), silently wiping the in-memory presence view the
     // next roster fetch (`fetch_roster`/`project_roster`) derives from.
     *live_human_member_ids = live_humans;
-    publish_room_access_wake_on(&inner.access_wakes, key);
+    inner.rooms.wakes().access(key);
     true
 }
 
@@ -4411,7 +4429,7 @@ async fn refresh_read_cursor_loop(
     epoch: ReadCursorEpoch,
     notify: Arc<Notify>,
     cancel: CancellationToken,
-    fatal: mpsc::Sender<SenderFatal>,
+    fatal: mpsc::Sender<EpochOutcome>,
 ) {
     let key = &epoch.credential.room_id;
     loop {
@@ -4425,9 +4443,10 @@ async fn refresh_read_cursor_loop(
         };
         let outcome = match result {
             Ok(_) => continue,
-            Err(ReadCursorGetError::Denied) => SenderFatal::Revoke,
-            Err(ReadCursorGetError::Intent(IntentError::Forbidden)) => SenderFatal::Stop,
-            Err(ReadCursorGetError::Intent(_)) => SenderFatal::Recover,
+            Err(ReadCursorGetError::Denied) => EpochOutcome::Revoked,
+            Err(ReadCursorGetError::Intent(IntentError::Forbidden)) => EpochOutcome::Stopped,
+            Err(ReadCursorGetError::Intent(IntentError::Store)) => BridgeError::Store.into(),
+            Err(ReadCursorGetError::Intent(_)) => BridgeError::Transport.into(),
         };
         // Report denial to the room owner. Calling the public GET here could
         // stop and join this same room task through its revoke path.
@@ -4444,7 +4463,9 @@ fn persist_lease_lost(
     key: &RoomKey,
     state: RoomAccessState,
 ) -> Result<(), BridgeError> {
-    let projection = with_rooms_handle(&inner.rooms, |store| store.room_access(key))
+    let projection = inner
+        .rooms
+        .read(|store| store.room_access(key))
         .map_err(|_| BridgeError::Store)?;
     lease_lost_transition(Ok(projection), |members| {
         commit_access(inner, key, state, Some(&members), None)
@@ -4476,7 +4497,7 @@ fn lease_lost_transition(
 async fn revoke_room(inner: &Arc<SupervisorInner>, key: &RoomKey) {
     // Sender admission is already closed and its child joined by run_epoch.
     // Fail every durable Pending row first; persist Revoked last; one wake.
-    let pending = match with_rooms_handle(&inner.rooms, |store| store.pending_outbox(key)) {
+    let pending = match inner.rooms.read(|store| store.pending_outbox(key)) {
         Ok(pending) => pending,
         Err(_) => {
             // Never persist Revoked unless every Pending row was enumerated
@@ -4485,16 +4506,16 @@ async fn revoke_room(inner: &Arc<SupervisorInner>, key: &RoomKey) {
             return;
         }
     };
-    let committed = with_rooms_handle(&inner.rooms, |store| {
-        revoke_pending_room_store(store, key, &pending)
-    });
+    let committed = inner
+        .rooms
+        .write(|store| revoke_pending_room_store(store, key, &pending));
     if committed.is_ok() {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
 }
 
 fn revoke_pending_room_store(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &mut ocean_store::RoomWriter,
     key: &RoomKey,
     pending: &[RoomOutboxItem],
 ) -> Result<(), ocean_store::RoomStoreError> {
@@ -4528,7 +4549,7 @@ async fn persist_epoch_lease_lost(
     let changed = slot
         .control
         .mutate(|| {
-            with_rooms_handle(&inner.rooms, |store| {
+            inner.rooms.write(|store| {
                 let current = store.room_credential(key).map_err(|_| BridgeError::Store)?;
                 if slot.generation.load(Ordering::Acquire) != generation
                     || !current.is_some_and(|current| {
@@ -4555,7 +4576,7 @@ async fn persist_epoch_lease_lost(
         .await
         .unwrap_or(Ok(false))?;
     if changed {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
     Ok(changed)
 }
@@ -4572,7 +4593,7 @@ async fn revoke_epoch_room(
     if !*open {
         return;
     }
-    let changed = with_rooms_handle(&inner.rooms, |store| {
+    let changed = inner.rooms.write(|store| {
         let current = store.room_credential(key).map_err(|_| BridgeError::Store)?;
         if slot.generation.load(Ordering::Acquire) != generation
             || !current.is_some_and(|current| {
@@ -4606,21 +4627,17 @@ async fn revoke_epoch_room(
     });
     drop(open);
     if matches!(changed, Ok(true)) {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
 }
 
 fn fail_row_and_wake(inner: &Arc<SupervisorInner>, key: &RoomKey, client_event_id: &str) {
-    let changed = with_rooms_handle(&inner.rooms, |store| {
-        store.fail_outbox_pending(key, client_event_id)
-    });
+    let changed = inner
+        .rooms
+        .write(|store| store.fail_outbox_pending(key, client_event_id));
     if matches!(changed, Ok(true)) {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
-}
-
-fn startup_should_start(state: Result<RoomAccessState, BridgeError>) -> Result<bool, BridgeError> {
-    state.map(|state| state != RoomAccessState::Revoked)
 }
 
 fn cursor_or_zero(cursor: Result<Option<u64>, BridgeError>) -> Result<u64, BridgeError> {
@@ -4638,14 +4655,16 @@ fn ensure_live_with(
     }
 }
 
-fn durable_cursor(rooms: &RoomStoreHandle, key: &RoomKey) -> Result<Option<u64>, BridgeError> {
-    with_rooms_handle(rooms, |store| store.room_access(key))
+fn durable_cursor(rooms: &Rooms, key: &RoomKey) -> Result<Option<u64>, BridgeError> {
+    rooms
+        .read(|store| store.room_access(key))
         .map(|projection| projection.last_confirmed_global_sequence)
         .map_err(|_| BridgeError::Store)
 }
 
-fn durable_state(rooms: &RoomStoreHandle, key: &RoomKey) -> Result<RoomAccessState, BridgeError> {
-    with_rooms_handle(rooms, |store| store.room_access(key))
+fn durable_state(rooms: &Rooms, key: &RoomKey) -> Result<RoomAccessState, BridgeError> {
+    rooms
+        .read(|store| store.room_access(key))
         .map(|projection| projection.state)
         .map_err(|_| BridgeError::Store)
 }
@@ -4660,10 +4679,6 @@ fn access_state_for_hello(cursor: u64, high_water: u64) -> RoomAccessState {
     }
 }
 
-fn wire_row_scope_is_exact(row: &WireLedgerRow, key: &RoomKey) -> bool {
-    row.correlation_id == key.as_str() && row.virtual_path == format!("/rooms/{}", key.as_str())
-}
-
 fn sender_scan_delay(base: Duration, generation: u64, scan: u64) -> Duration {
     let base_ms = base.as_millis().max(1) as u64;
     // Deterministic ±10% jitter; bounded periodicity remains testable.
@@ -4672,27 +4687,6 @@ fn sender_scan_delay(base: Duration, generation: u64, scan: u64) -> Duration {
         .wrapping_add(scan.wrapping_mul(1442695040888963407))
         % 21;
     Duration::from_millis((base_ms.saturating_mul(90 + bucket) / 100).max(1))
-}
-
-fn reconnect_delay(attempt: u32, salt: u64) -> Duration {
-    let exponent = attempt.min(6);
-    let base_ms = 1_000u64
-        .saturating_mul(1u64 << exponent)
-        .min(BACKOFF_MAX.as_millis() as u64);
-    // Deterministic ±20% jitter: stable per generation/attempt and testable.
-    let bucket = salt
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(attempt as u64)
-        % 41;
-    let percent = 80 + bucket;
-    Duration::from_millis(base_ms.saturating_mul(percent) / 100)
-}
-
-fn parse_sse_json<T: DeserializeOwned>(data: &str) -> Result<T, BridgeError> {
-    if data.len() > BODY_LIMIT {
-        return Err(BridgeError::Protocol);
-    }
-    serde_json::from_str(data).map_err(|_| BridgeError::Protocol)
 }
 
 fn parse_canonical_u64(text: &str) -> Result<u64, BridgeError> {
@@ -4711,7 +4705,8 @@ fn parse_canonical_u64(text: &str) -> Result<u64, BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{behind::reconnect_delay, *};
+    use crate::room_wakes::RoomHint;
     use std::{
         convert::Infallible,
         sync::{
@@ -4732,16 +4727,13 @@ mod tests {
     use serde_json::json;
     use tokio_stream::wrappers::ReceiverStream;
 
+    mod damage;
+
     static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn connection_supervisor() -> FederationSupervisor {
         FederationSupervisor::test_disabled(
-            Arc::new(StdMutex::new(
-                ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-            )),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
+            Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap()),
             CancellationToken::new(),
         )
     }
@@ -4802,12 +4794,13 @@ mod tests {
             supervisor.initialize_connection("https://team.example"),
             Err(ConnectionError::Unavailable)
         ));
-        assert!(
-            with_rooms_handle(&supervisor.inner.rooms, |store| store.room_connection())
-                .unwrap()
-                .origin
-                .is_none()
-        );
+        assert!(supervisor
+            .inner
+            .rooms
+            .read(|store| store.room_connection())
+            .unwrap()
+            .origin
+            .is_none());
     }
 
     #[test]
@@ -4880,32 +4873,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_and_parsed_sse_json_are_bounded() {
-        let mut raw = RawSseEventBound::new(16);
-        raw.accept(b"event: x\n").unwrap();
-        assert_eq!(
-            raw.accept(b"data: 123456789"),
-            Err(RawSseError::EventTooLarge)
-        );
-        let mut split = RawSseEventBound::new(12);
-        split.accept(b"data: 123").unwrap();
-        assert_eq!(split.accept(b"456789"), Err(RawSseError::EventTooLarge));
-
-        let mut reset = RawSseEventBound::new(16);
-        reset.accept(b"data: x\n\n").unwrap();
-        reset.accept(b"data: y\n\n").unwrap();
-
-        // Parsed-size defense in depth remains behind the raw cap.
-        let valid = json!({"sequence":"1"}).to_string();
-        assert_eq!(
-            parse_sse_json::<HeartbeatFrame>(&valid).unwrap().sequence,
-            "1"
-        );
-        let oversized = format!("{{\"sequence\":\"{}\"}}", "1".repeat(BODY_LIMIT));
-        assert!(parse_sse_json::<HeartbeatFrame>(&oversized).is_err());
-    }
-
-    #[test]
     fn federation_url_requires_origin_https_or_loopback_http() {
         for good in [
             "https://bedrock.example.com",
@@ -4969,7 +4936,7 @@ mod tests {
         );
         assert_eq!(
             classify_post_response(StatusCode::OK, None),
-            PostAction::Recover,
+            PostAction::TryAgain,
             "unexpected 2xx is protocol failure"
         );
         assert_eq!(
@@ -4994,23 +4961,16 @@ mod tests {
         );
         assert_eq!(
             classify_post_response(StatusCode::TOO_MANY_REQUESTS, None),
-            PostAction::Recover
+            PostAction::TryAgain
         );
         assert_eq!(
             classify_post_response(StatusCode::INTERNAL_SERVER_ERROR, None),
-            PostAction::Recover
+            PostAction::TryAgain
         );
     }
 
     #[test]
-    fn projection_error_never_commits_wakes_starts_or_substitutes_empty_roster() {
-        assert_eq!(
-            startup_should_start(Err(BridgeError::Store)),
-            Err(BridgeError::Store)
-        );
-        assert!(!startup_should_start(Ok(RoomAccessState::Revoked)).unwrap());
-        assert!(startup_should_start(Ok(RoomAccessState::Live)).unwrap());
-
+    fn projection_error_never_commits_wakes_or_substitutes_empty_roster() {
         let commits = std::cell::Cell::new(0);
         assert_eq!(
             lease_lost_transition(Err(BridgeError::Store), |_| {
@@ -5097,12 +5057,7 @@ mod tests {
 
     async fn cursor_fixture(
         key: &RoomKey,
-    ) -> (
-        FederationSupervisor,
-        RoomStoreHandle,
-        FakeBedrock,
-        JoinHandle<()>,
-    ) {
+    ) -> (FederationSupervisor, Rooms, FakeBedrock, JoinHandle<()>) {
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
         store
             .create(key.clone(), "Cursor", None, chrono::Utc::now())
@@ -5113,15 +5068,12 @@ mod tests {
         store
             .install_room_credential(key, "bearer", "principal")
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         let (base, server) = start_fake_bedrock(fake.clone()).await;
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5135,13 +5087,15 @@ mod tests {
         Arc<Notify>,
         CancellationToken,
         JoinHandle<()>,
-        mpsc::Receiver<SenderFatal>,
+        mpsc::Receiver<EpochOutcome>,
     ) {
         let slot = supervisor.slot_for(key).await;
-        let credential =
-            with_rooms_handle(&supervisor.inner.rooms, |store| store.room_credential(key))
-                .unwrap()
-                .unwrap();
+        let credential = supervisor
+            .inner
+            .rooms
+            .read(|store| store.room_credential(key))
+            .unwrap()
+            .unwrap();
         let notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let (fatal, rx) = mpsc::channel(1);
@@ -5182,7 +5136,9 @@ mod tests {
         *fake.read_cursor_response.lock().await =
             json!({"room_id":key.as_str(),"sequence":"50","changed":true});
         supervisor.room_patch_read_cursor(&key, 50).await.unwrap();
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         for old in old_frames {
             cursor_hint(&key, old, &notify);
             tokio::time::timeout(Duration::from_secs(2), fake.read_cursor_called.notified())
@@ -5191,12 +5147,12 @@ mod tests {
             // Synchronize with commit by acquiring the same operation lock.
             let slot = supervisor.slot_for(&key).await;
             let _operation = slot.read_cursor_lock.lock().await;
-            let cursor =
-                with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal"))
-                    .unwrap();
+            let cursor = rooms
+                .read(|store| store.room_read_cursor(&key, "principal"))
+                .unwrap();
             assert_eq!(cursor.mirrored_upstream_read_seq, Some(50));
             assert!(
-                wakes.try_recv().is_err(),
+                wakes.waiting().is_none(),
                 "unchanged refresh must not wake clients"
             );
         }
@@ -5211,7 +5167,7 @@ mod tests {
         assert!(calls
             .iter()
             .all(|call| call.authorization.as_deref() == Some("Bearer bearer")));
-        let access = with_rooms_handle(&rooms, |store| store.room_access(&key)).unwrap();
+        let access = rooms.read(|store| store.room_access(&key)).unwrap();
         assert_eq!(access.last_confirmed_global_sequence, Some(9));
         cancel.cancel();
         worker.await.unwrap();
@@ -5226,17 +5182,19 @@ mod tests {
             json!({"room_id":key.as_str(),"sequence":"50","changed":true});
         supervisor.room_patch_read_cursor(&key, 50).await.unwrap();
         let (notify, cancel, worker, _fatal) = cursor_worker(&supervisor, &key).await;
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         for (response, expected) in [(json!("30"), Some(30)), (Value::Null, None)] {
             *fake.read_cursor_response.lock().await =
                 json!({"room_id":key.as_str(),"sequence":response});
             cursor_hint(&key, Some("999"), &notify);
-            tokio::time::timeout(Duration::from_secs(2), wakes.recv())
+            tokio::time::timeout(Duration::from_secs(2), wakes.next())
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(
-                with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal"))
+                rooms
+                    .read(|store| store.room_read_cursor(&key, "principal"))
                     .unwrap()
                     .mirrored_upstream_read_seq,
                 expected
@@ -5317,11 +5275,12 @@ mod tests {
             let (fatal, _rx) = mpsc::channel(1);
             let epoch = ReadCursorEpoch {
                 generation: slot.generation.load(Ordering::Acquire),
-                credential: with_rooms_handle(&supervisor.inner.rooms, |store| {
-                    store.room_credential(&key)
-                })
-                .unwrap()
-                .unwrap(),
+                credential: supervisor
+                    .inner
+                    .rooms
+                    .read(|store| store.room_credential(&key))
+                    .unwrap()
+                    .unwrap(),
                 admission_open: Arc::new(AdmissionGate::new()),
             };
             cursor_hint(&key, None, &notify);
@@ -5367,14 +5326,15 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let (fatal, _rx) = mpsc::channel(1);
-        fatal.send(SenderFatal::Recover).await.unwrap();
+        fatal.send(EpochOutcome::Recover(None)).await.unwrap();
         let epoch = ReadCursorEpoch {
             generation: slot.generation.load(Ordering::Acquire),
-            credential: with_rooms_handle(&supervisor.inner.rooms, |store| {
-                store.room_credential(&key)
-            })
-            .unwrap()
-            .unwrap(),
+            credential: supervisor
+                .inner
+                .rooms
+                .read(|store| store.room_credential(&key))
+                .unwrap()
+                .unwrap(),
             admission_open: Arc::new(AdmissionGate::new()),
         };
         let worker = tokio::spawn(refresh_read_cursor_loop(
@@ -5412,15 +5372,15 @@ mod tests {
         let sender_cancel = CancellationToken::new();
         let cursor_cancel = CancellationToken::new();
         let (fatal, rx) = mpsc::channel(1);
-        fatal.send(SenderFatal::Recover).await.unwrap();
+        fatal.send(EpochOutcome::Recover(None)).await.unwrap();
         // Use owned send futures so the child models the existing sender's
         // uncancellable full-queue send, independently of cursor cancellation.
         let sender_fatal = fatal.clone();
         let mut sender_future = Box::pin(async move {
-            let _ = sender_fatal.send(SenderFatal::Recover).await;
+            let _ = sender_fatal.send(EpochOutcome::Recover(None)).await;
         });
         let mut cursor_future = Box::pin(async move {
-            let _ = fatal.send(SenderFatal::Revoke).await;
+            let _ = fatal.send(EpochOutcome::Revoked).await;
         });
         assert!(poll_fn(|cx| Poll::Ready(sender_future.as_mut().poll(cx)))
             .await
@@ -5470,9 +5430,7 @@ mod tests {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if with_rooms_handle(&rooms, |store| store.room_access(&key))
-                    .unwrap()
-                    .state
+                if rooms.read(|store| store.room_access(&key)).unwrap().state
                     == RoomAccessState::Revoked
                 {
                     break;
@@ -5498,7 +5456,9 @@ mod tests {
         let (supervisor, rooms, fake, server) = cursor_fixture(&key).await;
         fake.snapshot_high_water.store(10, Ordering::Release);
         *fake.read_cursor_response.lock().await = json!({"room_id":key.as_str(),"sequence":"20"});
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         supervisor.start_room(key.clone()).await;
         let tx = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -5518,18 +5478,16 @@ mod tests {
         )))
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), wakes.recv())
+        tokio::time::timeout(Duration::from_secs(2), wakes.next())
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|store| store.room_access(&key)).unwrap().state,
             RoomAccessState::Recovering
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal"))
+            rooms
+                .read(|store| store.room_read_cursor(&key, "principal"))
                 .unwrap()
                 .mirrored_upstream_read_seq,
             Some(20)
@@ -5584,10 +5542,11 @@ mod tests {
             if guard == "generation" {
                 slot.generation.fetch_add(1, Ordering::AcqRel);
             } else {
-                with_rooms_handle(&rooms, |store| {
-                    store.install_room_credential(&key, "replacement", "other-principal")
-                })
-                .unwrap();
+                rooms
+                    .write(|store| {
+                        store.install_room_credential(&key, "replacement", "other-principal")
+                    })
+                    .unwrap();
             }
             fake.release_read_cursor_response.notify_one();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -5607,9 +5566,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                with_rooms_handle(&rooms, |store| store.room_access(&key))
-                    .unwrap()
-                    .state,
+                rooms.read(|store| store.room_access(&key)).unwrap().state,
                 RoomAccessState::Live
             );
             assert!(slot.control.mutate(|| ()).await.is_some());
@@ -5650,9 +5607,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(
-                    with_rooms_handle(&rooms, |store| store.room_access(&key))
-                        .unwrap()
-                        .state,
+                    rooms.read(|store| store.room_access(&key)).unwrap().state,
                     RoomAccessState::Revoked
                 );
             } else {
@@ -5680,7 +5635,8 @@ mod tests {
             let admission = Arc::new(AdmissionGate::new());
             let epoch = ReadCursorEpoch {
                 generation: slot.generation.load(Ordering::Acquire),
-                credential: with_rooms_handle(&rooms, |store| store.room_credential(&key))
+                credential: rooms
+                    .read(|store| store.room_credential(&key))
                     .unwrap()
                     .unwrap(),
                 admission_open: admission.clone(),
@@ -5702,10 +5658,11 @@ mod tests {
                     slot.generation.fetch_add(1, Ordering::AcqRel);
                 }
                 "credential" => {
-                    with_rooms_handle(&rooms, |store| {
-                        store.install_room_credential(&key, "replacement", "other-principal")
-                    })
-                    .unwrap();
+                    rooms
+                        .write(|store| {
+                            store.install_room_credential(&key, "replacement", "other-principal")
+                        })
+                        .unwrap();
                 }
                 _ => admission.close().await,
             }
@@ -5715,7 +5672,8 @@ mod tests {
                 Err(ReadCursorGetError::Intent(IntentError::Forbidden))
             ));
             assert_eq!(
-                with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal"))
+                rooms
+                    .read(|store| store.room_read_cursor(&key, "principal"))
                     .unwrap()
                     .mirrored_upstream_read_seq,
                 None
@@ -5738,7 +5696,7 @@ mod tests {
             .set_room_read_cursor_mirror(&key, "principal", None, Some(50))
             .unwrap();
         let credential = store.room_credential(&key).unwrap().unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         assert_eq!(
             converge_room_read_cursor_mirror(&rooms, &key, &credential, Some(30), Some(60))
                 .unwrap()
@@ -5803,7 +5761,8 @@ mod tests {
                 Err(IntentError::Protocol)
             );
             assert_eq!(
-                with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal"))
+                rooms
+                    .read(|store| store.room_read_cursor(&key, "principal"))
                     .unwrap()
                     .mirrored_upstream_read_seq,
                 None
@@ -5832,7 +5791,7 @@ mod tests {
                 ocean_core::RoomReadCursorUpdateRequest { read_seq: 0 },
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await =
             json!({"room_id": key.as_str(), "sequence": null, "clamped": false});
@@ -5840,9 +5799,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5879,8 +5835,9 @@ mod tests {
             &json!({"sequence":"9007199254740993"})
         );
 
-        let cursor =
-            with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal")).unwrap();
+        let cursor = rooms
+            .read(|store| store.room_read_cursor(&key, "principal"))
+            .unwrap();
         assert_eq!(
             cursor.mirrored_upstream_read_seq,
             Some(9_007_199_254_740_993)
@@ -5908,9 +5865,10 @@ mod tests {
                 ocean_core::RoomReadCursorUpdateRequest { read_seq: 0 },
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let wakes = RoomReadCursorWakeBus::default();
-        let mut rx = wakes.subscribe();
+        let rooms = Rooms::new(store);
+        let mut rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await = json!({
             "room_id": key.as_str(),
@@ -5922,9 +5880,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            wakes,
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5933,10 +5888,11 @@ mod tests {
             supervisor.room_patch_read_cursor(&key, 8).await,
             Err(IntentError::Protocol)
         );
-        let cursor =
-            with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal")).unwrap();
+        let cursor = rooms
+            .read(|store| store.room_read_cursor(&key, "principal"))
+            .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, None);
-        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.next())
             .await
             .is_err());
         server.abort();
@@ -5960,9 +5916,10 @@ mod tests {
         store
             .install_room_credential(&key, "bearer", "principal")
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let wakes = RoomReadCursorWakeBus::default();
-        let mut rx = wakes.subscribe();
+        let rooms = Rooms::new(store);
+        let mut rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await = json!({
             "room_id": key.as_str(),
@@ -5974,9 +5931,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            wakes,
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5986,10 +5940,11 @@ mod tests {
             .await
             .expect("an authoritative, explicitly-clamped response must be accepted");
         assert_eq!(patched.mirrored_upstream_read_seq, Some(7));
-        let cursor =
-            with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal")).unwrap();
+        let cursor = rooms
+            .read(|store| store.room_read_cursor(&key, "principal"))
+            .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, Some(7));
-        assert!(tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx.next())
             .await
             .is_ok());
         server.abort();
@@ -6012,7 +5967,7 @@ mod tests {
         store
             .install_room_credential(&key, "bearer", "principal")
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await = json!({
             "room_id": key.as_str(),
@@ -6024,9 +5979,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -6035,8 +5987,9 @@ mod tests {
             supervisor.room_patch_read_cursor(&key, 8).await,
             Err(IntentError::Protocol)
         );
-        let cursor =
-            with_rooms_handle(&rooms, |store| store.room_read_cursor(&key, "principal")).unwrap();
+        let cursor = rooms
+            .read(|store| store.room_read_cursor(&key, "principal"))
+            .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, None);
         server.abort();
     }
@@ -6078,76 +6031,23 @@ mod tests {
         server.abort();
     }
 
+    /// Only a connection that was of use makes the next failure a first one.
     #[test]
-    fn reconnect_delay_is_bounded() {
-        for attempt in 0..100 {
-            let delay = reconnect_delay(attempt, 7);
-            assert!(delay <= Duration::from_secs(72));
-            assert!(delay >= Duration::from_millis(800));
-        }
-    }
-
-    /// A disconnect after a healthy connection is an ordinary reconnect, not
-    /// another failed connect: it waits the first-attempt delay again, however
-    /// many healthy epochs came before.
-    #[test]
-    fn reconnect_delay_resets_after_an_epoch_that_reached_the_loop() {
-        let generation = 7;
-        let first = reconnect_delay(1, generation);
-
-        // Six failed connects climb toward the 60 s ceiling...
-        let mut attempt = 0;
-        let mut delays = Vec::new();
-        for _ in 0..6 {
-            delays.push(next_reconnect_delay(&mut attempt, false, generation));
-        }
-        assert_eq!(attempt, 6);
-        assert!(delays.last().unwrap() >= &Duration::from_secs(48));
-        assert!(delays.windows(2).all(|pair| pair[1] > pair[0]));
-
-        // ...then a healthy epoch that ends in an ordinary disconnect resets it.
-        assert_eq!(next_reconnect_delay(&mut attempt, true, generation), first);
-        assert_eq!(attempt, 1);
-        assert_eq!(next_reconnect_delay(&mut attempt, true, generation), first);
-        assert_eq!(attempt, 1);
-
-        // Without a healthy epoch the climb resumes from where it was.
-        assert_eq!(
-            next_reconnect_delay(&mut attempt, false, generation),
-            reconnect_delay(2, generation)
-        );
-        assert_eq!(
-            next_reconnect_delay(&mut attempt, false, generation),
-            reconnect_delay(3, generation)
-        );
-        assert_eq!(attempt, 3);
-    }
-
-    /// The report must separate "never connected" from "connected, then
-    /// dropped", and the loop entry is exactly the dividing line: every exit
-    /// before it is a failed connect, every exit after it is a disconnect.
-    #[test]
-    fn epoch_report_marks_reaching_the_loop_independently_of_the_outcome() {
-        for outcome in [
-            EpochOutcome::Recover,
-            EpochOutcome::Revoked,
-            EpochOutcome::Stopped,
+    fn a_connection_that_reached_the_relay_is_not_yet_of_use() {
+        let report = |outcome, saved| EpochReport { outcome, saved };
+        let short = Duration::from_secs(20);
+        for trouble in [
+            Trouble::RelayUnreachable,
+            Trouble::RosterUnavailable,
+            Trouble::UnexpectedEvent,
+            Trouble::LocalDatabase,
         ] {
-            assert_eq!(
-                EpochReport::before_loop(outcome),
-                EpochReport {
-                    outcome,
-                    reached_loop: false
-                }
-            );
-            assert_eq!(
-                EpochReport::after_loop(outcome),
-                EpochReport {
-                    outcome,
-                    reached_loop: true
-                }
-            );
+            let stuck = EpochOutcome::Recover(Some(trouble));
+            assert!(!report(stuck, false).went_on(short));
+            assert!(report(stuck, true).went_on(short));
+            assert!(report(stuck, false).went_on(behind::LONGEST_WAIT));
         }
+        assert!(report(EpochOutcome::Recover(None), false).went_on(short));
     }
 
     /// Drives the real `run_room` loop against the fake Bedrock: a Live epoch,
@@ -6165,7 +6065,7 @@ mod tests {
         store
             .install_room_credential(&key, "reset-bearer", human)
             .unwrap();
-        let rooms = Arc::new(StdMutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "reset-bearer");
         // A fresh room: hello high-water 0 against cursor 0 is immediately Live.
         fake.snapshot_high_water.store(0, Ordering::Release);
@@ -6182,9 +6082,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -6216,15 +6113,11 @@ mod tests {
 
     /// Waits for the room to reach Live on a fresh server lease. `round` is
     /// only for the failure message.
-    async fn wait_for_live(
-        rooms: &RoomStoreHandle,
-        key: &RoomKey,
-        fake: &FakeBedrock,
-        round: usize,
-    ) {
+    async fn wait_for_live(rooms: &Rooms, key: &RoomKey, fake: &FakeBedrock, round: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let live = with_rooms_handle(rooms, |store| store.room_access(key))
+                let live = rooms
+                    .read(|store| store.room_access(key))
                     .map(|projection| projection.state == RoomAccessState::Live)
                     .unwrap_or(false);
                 if live && fake.sse_tx.lock().await.is_some() {
@@ -6809,13 +6702,10 @@ mod tests {
         .unwrap_or_else(|_| panic!("control call {path} did not arrive"));
     }
 
-    fn test_control_supervisor(base: &str, rooms: RoomStoreHandle) -> FederationSupervisor {
+    fn test_control_supervisor(base: &str, rooms: Rooms) -> FederationSupervisor {
         FederationSupervisor::for_test(
             base,
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         )
@@ -6870,32 +6760,31 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.subscribe();
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let rooms = Rooms::new(store);
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
 
         let body = "@floor-desk what is the floor working on?";
         let projection = supervisor
-            .enqueue_federated_message(&key, None, body)
+            .enqueue_federated_message(&key, None, None, body)
             .await
-            .unwrap();
+            .unwrap()
+            .access;
         assert_eq!(projection.outbox[0].mention_member_ids, vec![agent]);
         assert_eq!(projection.outbox[0].payload, json!({"body":body}));
         let projection = supervisor
             .enqueue_federated_message(
                 &key,
                 None,
+                None,
                 &format!("hello @{agent} @unknown @floor-desk @{agent}"),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .access;
         assert_eq!(projection.outbox.len(), 2);
         assert_eq!(projection.outbox[1].author_member_id, human);
         assert_eq!(projection.outbox[1].mention_member_ids, vec![agent]);
@@ -6916,20 +6805,18 @@ mod tests {
             resolve_federated_mentions(&format!("@floor-desk @{agent}"), &members),
             vec![agent]
         );
-        assert!(with_rooms_handle(&rooms, |s| s.transcript(&key, None))
-            .unwrap()
-            .is_empty());
-        access_rx.recv().await.unwrap();
-        access_rx.recv().await.unwrap();
+        assert!(rooms.read(|s| s.transcript(&key, None)).unwrap().is_empty());
+        access_rx.next().await;
+        access_rx.next().await;
 
-        with_rooms_handle(&rooms, |s| s.close(&key)).unwrap();
+        rooms.write(|s| s.close(&key)).unwrap();
         assert_eq!(
             supervisor
-                .enqueue_federated_message(&key, None, "after close")
+                .enqueue_federated_message(&key, None, None, "after close")
                 .await,
             Err(IntentError::NotFound)
         );
-        assert!(access_rx.try_recv().is_err());
+        assert!(access_rx.waiting().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6946,14 +6833,9 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let rooms = Rooms::new(store);
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
         let slot = supervisor.slot_for(&key).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
 
@@ -6964,7 +6846,7 @@ mod tests {
             async move {
                 barrier.wait().await;
                 supervisor
-                    .enqueue_federated_message(&key, None, "racing intent")
+                    .enqueue_federated_message(&key, None, None, "racing intent")
                     .await
             }
         });
@@ -6984,17 +6866,24 @@ mod tests {
         revoke.unwrap();
         assert!(matches!(enqueue, Ok(_) | Err(IntentError::Forbidden)));
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Revoked
         );
         assert!(
-            with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
-                .unwrap()
-                .is_empty(),
+            rooms.read(|s| s.pending_outbox(&key)).unwrap().is_empty(),
             "an admitted pre-revoke row must be Failed and a post-close enqueue must be rejected"
         );
+    }
+
+    async fn ingest_message_row(
+        inner: &Arc<SupervisorInner>,
+        client: &FederationClient,
+        credential: &RoomCredential,
+        row: WireLedgerRow,
+        live_human_member_ids: &HashSet<String>,
+    ) -> Result<IngestDisposition, BridgeError> {
+        let message = IncomingMessage::read(row).expect("a message that can be read");
+        ingest_message(inner, client, credential, message, live_human_member_ids).await
     }
 
     fn p2c_message_row(
@@ -7008,8 +6897,6 @@ mod tests {
             id: id.into(),
             sequence: sequence.to_string(),
             event_type: "message".into(),
-            correlation_id: key.as_str().into(),
-            virtual_path: format!("/rooms/{}", key.as_str()),
             actor_id: Some("principal".into()),
             actor_member_id: Some(author.into()),
             source_id: Some(format!(
@@ -7103,68 +6990,63 @@ mod tests {
                 now,
             )
             .unwrap();
-        let rooms = Arc::new(StdMutex::new(store));
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let rooms = Rooms::new(store);
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
 
         assert_eq!(
             supervisor
-                .enqueue_operator_authorized_federated_agent_message(&key, agent, "hello")
+                .enqueue_operator_authorized_federated_agent_message(&key, agent, None, "hello")
                 .await,
             Err(IntentError::Forbidden)
         );
-        assert!(with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
-            .unwrap()
-            .is_empty());
+        assert!(rooms.read(|s| s.pending_outbox(&key)).unwrap().is_empty());
 
-        with_rooms_handle(&rooms, |s| {
-            s.put_room_profile(
-                &key,
-                ocean_store::PutRoomProfileInput {
-                    repos: vec![],
-                    tools: vec![],
-                    credential_slots: vec![],
-                    default_resource_id: None,
-                    agent_defaults: Default::default(),
-                    agent_mention_convening: true,
-                    updated_by: human.into(),
-                    decision_id: "enable-sender".into(),
-                    request_digest: "enable-sender-digest".into(),
-                },
-                now,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        rooms
+            .write(|s| {
+                s.put_room_profile(
+                    &key,
+                    ocean_store::PutRoomProfileInput {
+                        repos: vec![],
+                        tools: vec![],
+                        credential_slots: vec![],
+                        default_resource_id: None,
+                        agent_defaults: Default::default(),
+                        agent_mention_convening: true,
+                        updated_by: human.into(),
+                        decision_id: "enable-sender".into(),
+                        request_digest: "enable-sender-digest".into(),
+                    },
+                    now,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         assert_eq!(
             supervisor
                 .enqueue_operator_authorized_federated_agent_message(
                     &key,
                     "foreign-agent",
+                    None,
                     "hello",
                 )
                 .await,
             Err(IntentError::Forbidden)
         );
-        assert!(with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
-            .unwrap()
-            .is_empty());
+        assert!(rooms.read(|s| s.pending_outbox(&key)).unwrap().is_empty());
         let projection = supervisor
-            .enqueue_operator_authorized_federated_agent_message(&key, agent, "@remote hello")
+            .enqueue_operator_authorized_federated_agent_message(&key, agent, None, "@remote hello")
             .await
-            .unwrap();
+            .unwrap()
+            .access;
         assert_eq!(projection.outbox.len(), 1);
         assert_eq!(projection.outbox[0].author_member_id, agent);
         assert_eq!(
             projection.outbox[0].payload,
             json!({"body":"@remote hello"})
         );
-        assert!(with_rooms_handle(&rooms, |s| s.transcript(&key, None))
+        assert!(rooms
+            .read(|s| s.transcript(&key, None))
             .unwrap()
             .iter()
             .all(|row| row.author_kind != RoomParticipantKind::Agent));
@@ -7207,14 +7089,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7226,9 +7105,10 @@ mod tests {
         };
         let body = "@floor-desk what is the floor working on?";
         let projection = supervisor
-            .enqueue_federated_message(&key, None, body)
+            .enqueue_federated_message(&key, None, None, body)
             .await
-            .unwrap();
+            .unwrap()
+            .access;
         let pending = &projection.outbox[0];
         let mut confirmed = p2c_message_row(
             &key,
@@ -7272,7 +7152,10 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, IngestDisposition::Committed);
         assert_eq!(
-            with_rooms_handle(&supervisor.inner.rooms, |s| s.transcript(&key, None))
+            supervisor
+                .inner
+                .rooms
+                .read(|s| s.transcript(&key, None))
                 .unwrap()
                 .len(),
             2,
@@ -7313,7 +7196,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.members.lock().await = json!({"members":[
             {
@@ -7338,9 +7221,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7361,7 +7241,8 @@ mod tests {
         .await
         .unwrap();
         assert!(trigger_rx.try_recv().is_err());
-        let last = with_rooms_handle(&rooms, |s| s.transcript(&key, None))
+        let last = rooms
+            .read(|s| s.transcript(&key, None))
             .unwrap()
             .pop()
             .unwrap();
@@ -7435,14 +7316,11 @@ mod tests {
                 now,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7478,24 +7356,25 @@ mod tests {
         );
         assert!(trigger_rx.try_recv().is_err());
 
-        with_rooms_handle(&rooms, |store| {
-            store.put_room_profile(
-                &key,
-                ocean_store::PutRoomProfileInput {
-                    repos: vec![],
-                    tools: vec![],
-                    credential_slots: vec![],
-                    default_resource_id: None,
-                    agent_defaults: Default::default(),
-                    agent_mention_convening: true,
-                    updated_by: human.into(),
-                    decision_id: "enable".into(),
-                    request_digest: "enable-digest".into(),
-                },
-                now,
-            )
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.put_room_profile(
+                    &key,
+                    ocean_store::PutRoomProfileInput {
+                        repos: vec![],
+                        tools: vec![],
+                        credential_slots: vec![],
+                        default_resource_id: None,
+                        agent_defaults: Default::default(),
+                        agent_mention_convening: true,
+                        updated_by: human.into(),
+                        decision_id: "enable".into(),
+                        request_digest: "enable-digest".into(),
+                    },
+                    now,
+                )
+            })
+            .unwrap();
         assert_eq!(
             ingest(remote_message(1)).await,
             IngestDisposition::Duplicate
@@ -7538,11 +7417,10 @@ mod tests {
         assert_eq!(ingest(reply).await, IngestDisposition::Committed);
         assert_eq!(trigger_rx.try_recv().unwrap().target_member_id, target);
         assert!(trigger_rx.try_recv().is_err());
-        assert!(
-            with_rooms_handle(&rooms, |store| store.pending_outbox(&key))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(rooms
+            .read(|store| store.pending_outbox(&key))
+            .unwrap()
+            .is_empty());
 
         for seq in 4..=5 {
             assert_eq!(
@@ -7610,7 +7488,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         // The roster the unknown-author refresh will fetch does not itself
         // carry presence; `human`'s liveness must come from the epoch's
@@ -7638,9 +7516,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_secs(60),
         );
@@ -7665,7 +7540,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, IngestDisposition::Committed);
 
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         let human_member = projection
             .members
             .iter()
@@ -7713,14 +7588,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7740,19 +7612,20 @@ mod tests {
         )
         .await
         .unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.update(
-                &key,
-                None,
-                Some(Some(ocean_core::RoomTriggerPolicy {
-                    on_mention: true,
-                    ..Default::default()
-                })),
-                None,
-                chrono::Utc::now(),
-            )
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.update(
+                    &key,
+                    None,
+                    Some(Some(ocean_core::RoomTriggerPolicy {
+                        on_mention: true,
+                        ..Default::default()
+                    })),
+                    None,
+                    chrono::Utc::now(),
+                )
+            })
+            .unwrap();
         ingest_message_row(
             &supervisor.inner,
             supervisor.inner.client.as_ref().unwrap(),
@@ -7779,7 +7652,7 @@ mod tests {
         .unwrap();
 
         assert!(trigger_rx.try_recv().is_err());
-        let transcript = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
+        let transcript = rooms.read(|store| store.transcript(&key, None)).unwrap();
         assert_eq!(transcript.len(), 3);
         assert!(transcript
             .iter()
@@ -7793,7 +7666,7 @@ mod tests {
         store
             .create(key.clone(), "Invite Room", None, chrono::Utc::now())
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake.clone()).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
@@ -7805,9 +7678,7 @@ mod tests {
         assert!(invite.code == "share-code", "invite code mismatch");
         assert_eq!(invite.room_key, key.as_str());
         assert_eq!(invite.room_name, "Invite Room");
-        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
-            .unwrap();
+        let credential = rooms.read(|s| s.room_credential(&key)).unwrap().unwrap();
         assert_eq!(credential.bearer_token, "test-owner-token");
         assert_eq!(
             credential.local_human_member_id,
@@ -7840,7 +7711,7 @@ mod tests {
         store
             .create(key.clone(), "Install Race", None, chrono::Utc::now())
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.hold_invite.store(true, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -7852,7 +7723,8 @@ mod tests {
             async move { supervisor.create_invite(&key, None, 1440).await }
         });
         wait_for_control_call(&fake, "invite").await;
-        let installed = with_rooms_handle(&rooms, |store| store.room_credential(&key))
+        let installed = rooms
+            .read(|store| store.room_credential(&key))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -7870,7 +7742,8 @@ mod tests {
         });
         wait_for_control_call(&fake, "self").await;
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.list_pending_redemptions())
+            rooms
+                .read(|store| store.list_pending_redemptions())
                 .unwrap()
                 .len(),
             1
@@ -7879,7 +7752,8 @@ mod tests {
         fake.release_invite.add_permits(1);
         assert!(invite.await.unwrap().is_ok());
         assert_eq!(redeem.await.unwrap(), Err(IntentError::Conflict));
-        let final_credential = with_rooms_handle(&rooms, |store| store.room_credential(&key))
+        let final_credential = rooms
+            .read(|store| store.room_credential(&key))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -7891,7 +7765,8 @@ mod tests {
             "losing redemption must not overwrite the owner bearer"
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.list_pending_redemptions())
+            rooms
+                .read(|store| store.list_pending_redemptions())
                 .unwrap()
                 .len(),
             1,
@@ -7903,16 +7778,8 @@ mod tests {
 
     #[tokio::test]
     async fn p2c_missing_invite_keys_do_not_grow_room_slots() {
-        let rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
+        let supervisor = FederationSupervisor::test_disabled(rooms, CancellationToken::new());
         for index in 0..64 {
             assert!(matches!(
                 supervisor
@@ -7934,7 +7801,7 @@ mod tests {
         store
             .create(key.clone(), "Owner Denied", None, chrono::Utc::now())
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.register_status.store(403, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -7944,13 +7811,9 @@ mod tests {
             supervisor.create_invite(&key, None, 1440).await,
             Err(IntentError::Forbidden)
         ));
-        assert!(with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
-            .is_none());
+        assert!(rooms.read(|s| s.room_credential(&key)).unwrap().is_none());
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Local
         );
         assert!(!fake
@@ -7976,7 +7839,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.invite_status.store(403, Ordering::Release);
         let (base, server) = start_control_bedrock(fake).await;
@@ -7987,9 +7850,7 @@ mod tests {
             Err(IntentError::Forbidden)
         ));
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Revoked
         );
         server.abort();
@@ -8014,7 +7875,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.hold_invite.store(true, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -8033,9 +7894,7 @@ mod tests {
             Err(IntentError::Forbidden)
         ));
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|store| store.room_access(&key)).unwrap().state,
             RoomAccessState::Revoked
         );
         server.abort();
@@ -8055,7 +7914,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.hold_agents.store(true, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -8075,17 +7934,16 @@ mod tests {
         fake.release_agents.add_permits(1);
         assert_eq!(request.await.unwrap(), Err(IntentError::Forbidden));
         assert!(
-            with_rooms_handle(&rooms, |store| {
-                store.resolve_room_agent(&key, "33333333-3333-4333-8333-000000000000")
-            })
-            .unwrap()
-            .is_none(),
+            rooms
+                .read(|store| {
+                    store.resolve_room_agent(&key, "33333333-3333-4333-8333-000000000000")
+                })
+                .unwrap()
+                .is_none(),
             "post-revoke agent response must not bind locally"
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|store| store.room_access(&key)).unwrap().state,
             RoomAccessState::Revoked
         );
         server.abort();
@@ -8111,7 +7969,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.hold_members.store(true, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -8128,7 +7986,8 @@ mod tests {
         });
         wait_for_control_call(&fake, "members").await;
         assert_eq!(
-            with_rooms_handle(&rooms, |store| store.resolve_room_agent(&key, member))
+            rooms
+                .read(|store| store.resolve_room_agent(&key, member))
                 .unwrap()
                 .as_deref(),
             Some("sage"),
@@ -8137,7 +7996,7 @@ mod tests {
         supervisor.revoke_control(&key).await;
         fake.release_members.add_permits(1);
         assert_eq!(request.await.unwrap(), Err(IntentError::Forbidden));
-        let projection = with_rooms_handle(&rooms, |store| store.room_access(&key)).unwrap();
+        let projection = rooms.read(|store| store.room_access(&key)).unwrap();
         assert_eq!(projection.state, RoomAccessState::Revoked);
         assert!(
             projection.members.is_empty(),
@@ -8149,9 +8008,7 @@ mod tests {
     #[tokio::test]
     async fn p2c_redeem_is_restart_safe_and_self_join_is_bodyless() {
         let key = RoomKey::new("redeem-room");
-        let rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake.clone()).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
@@ -8181,9 +8038,7 @@ mod tests {
                 .is_some_and(|value| value == token),
             "self-join bearer header mismatch"
         );
-        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
-            .unwrap();
+        let credential = rooms.read(|s| s.room_credential(&key)).unwrap().unwrap();
         assert!(
             credential.bearer_token == token,
             "stored bearer must equal the caller-generated token"
@@ -8192,7 +8047,8 @@ mod tests {
             credential.local_human_member_id,
             "22222222-2222-4222-8222-222222222222"
         );
-        assert!(with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
+        assert!(rooms
+            .read(|s| s.list_pending_redemptions())
             .unwrap()
             .is_empty());
 
@@ -8206,18 +8062,13 @@ mod tests {
         let local_human = "22222222-2222-4222-8222-222222222222";
         let remote_human = "11111111-1111-4111-8111-111111111111";
         let target = "33333333-3333-4333-8333-333333333333";
-        let rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake).await;
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::for_test_with_trigger(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -8226,7 +8077,8 @@ mod tests {
         supervisor.redeem_invite("share-code").await.unwrap();
         // Stop the background receiver before installing the test roster.
         supervisor.stop_room(&key).await;
-        let policy = with_rooms_handle(&rooms, |s| s.trigger_policy(&key))
+        let policy = rooms
+            .read(|s| s.trigger_policy(&key))
             .unwrap()
             .expect("invite-created room must have conversation wakes");
         assert_eq!(
@@ -8244,14 +8096,13 @@ mod tests {
             p2c_projected_member(remote_human, FederatedActorType::User, None),
             agent,
         ];
-        with_rooms_handle(&rooms, |s| {
-            s.bind_room_agent(&key, target, "Foreman-Johnny", "registration-key")?;
-            s.update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&members), None)
-        })
-        .unwrap();
-        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
+        rooms
+            .write(|s| {
+                s.bind_room_agent(&key, target, "Foreman-Johnny", "registration-key")?;
+                s.update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&members), None)
+            })
             .unwrap();
+        let credential = rooms.read(|s| s.room_credential(&key)).unwrap().unwrap();
         let body = "@Foreman-Johnny lets get that working for that device";
         let mentions = resolve_federated_mentions(body, &members);
         assert_eq!(mentions, vec![target]);
@@ -8297,14 +8148,11 @@ mod tests {
             store
                 .create(key.clone(), "Existing", policy.clone(), chrono::Utc::now())
                 .unwrap();
-            let rooms = Arc::new(std::sync::Mutex::new(store));
+            let rooms = Rooms::new(store);
             let (base, server) = start_control_bedrock(ControlBedrock::new(key.as_str())).await;
             let supervisor = test_control_supervisor(&base, rooms.clone());
             supervisor.redeem_invite("share-code").await.unwrap();
-            assert_eq!(
-                with_rooms_handle(&rooms, |s| s.trigger_policy(&key)).unwrap(),
-                policy
-            );
+            assert_eq!(rooms.read(|s| s.trigger_policy(&key)).unwrap(), policy);
             supervisor.shutdown().await;
             server.abort();
         }
@@ -8312,9 +8160,7 @@ mod tests {
 
     #[tokio::test]
     async fn p2c_redeem_and_self_join_conflicts_are_409_class_and_retain_pending() {
-        let redeem_rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let redeem_rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let redeem_fake = ControlBedrock::new("conflict-room");
         redeem_fake.redeem_status.store(409, Ordering::Release);
         let (redeem_base, redeem_server) = start_control_bedrock(redeem_fake).await;
@@ -8324,16 +8170,15 @@ mod tests {
             Err(IntentError::Conflict)
         );
         assert_eq!(
-            with_rooms_handle(&redeem_rooms, |s| s.list_pending_redemptions())
+            redeem_rooms
+                .read(|s| s.list_pending_redemptions())
                 .unwrap()
                 .len(),
             1
         );
         redeem_server.abort();
 
-        let self_rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let self_rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let self_fake = ControlBedrock::new("self-conflict-room");
         self_fake.self_status.store(409, Ordering::Release);
         let (self_base, self_server) = start_control_bedrock(self_fake).await;
@@ -8343,7 +8188,8 @@ mod tests {
             Err(IntentError::Conflict)
         );
         assert_eq!(
-            with_rooms_handle(&self_rooms, |s| s.list_pending_redemptions())
+            self_rooms
+                .read(|s| s.list_pending_redemptions())
                 .unwrap()
                 .len(),
             1
@@ -8353,9 +8199,7 @@ mod tests {
 
     #[tokio::test]
     async fn p2c_terminal_self_join_denial_removes_pending() {
-        let rooms = Arc::new(std::sync::Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let fake = ControlBedrock::new("denied-room");
         fake.self_status.store(401, Ordering::Release);
         let (base, server) = start_control_bedrock(fake).await;
@@ -8365,7 +8209,8 @@ mod tests {
             supervisor.redeem_invite("denied-code").await,
             Err(IntentError::InviteForbidden)
         );
-        assert!(with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
+        assert!(rooms
+            .read(|s| s.list_pending_redemptions())
             .unwrap()
             .is_empty());
         server.abort();
@@ -8394,7 +8239,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Revoked), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
@@ -8404,15 +8249,11 @@ mod tests {
             Err(IntentError::Forbidden)
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
-                .unwrap()
-                .len(),
+            rooms.read(|s| s.list_pending_redemptions()).unwrap().len(),
             1
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Revoked
         );
         server.abort();
@@ -8438,20 +8279,63 @@ mod tests {
         store
             .install_room_credential(&key, &bearer, member)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
 
         supervisor.recover_pending(pending).await.unwrap();
-        assert!(with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
+        assert!(rooms
+            .read(|s| s.list_pending_redemptions())
             .unwrap()
             .is_empty());
-        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
-            .unwrap();
+        let credential = rooms.read(|s| s.room_credential(&key)).unwrap().unwrap();
         assert_eq!(credential.bearer_token, bearer);
         assert_eq!(credential.local_human_member_id, member);
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_redeemed_invite_connects_whatever_the_rooms_task_finds_meanwhile() {
+        let key = RoomKey::new("fast-failure-room");
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let (pending, _) = store
+            .get_or_insert_pending_redemption(
+                "fast-failure-code",
+                "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                &"F".repeat(43),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let rooms = Rooms::new(store);
+        let fake = ControlBedrock::new(key.as_str());
+        let (base, server) = start_control_bedrock(fake).await;
+        let supervisor = test_control_supervisor(&base, rooms.clone());
+
+        // Holds the start of the room's task back until the state has moved on.
+        let slot = supervisor.slot_for(&key).await;
+        let not_yet = slot.state.lock().await;
+        let redeem = supervisor.recover_pending(pending);
+        let fails = async {
+            while !rooms
+                .read(|s| s.list_pending_redemptions())
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            rooms
+                .write(|s| {
+                    s.update_room_access_safe(&key, Some(RoomAccessState::Recovering), None, None)
+                })
+                .unwrap();
+            drop(not_yet);
+        };
+        let both = async { tokio::join!(redeem, fails) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+        let (redeemed, ()) = both.expect("the invite is redeemed");
+        assert_eq!(redeemed.unwrap().access.state, RoomAccessState::Connecting);
         supervisor.shutdown().await;
         server.abort();
     }
@@ -8474,15 +8358,13 @@ mod tests {
             invite_code: "prior-code".into(),
             created_at: chrono::Utc::now(),
         };
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
 
         supervisor.recover_pending(pending).await.unwrap();
-        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
-            .unwrap()
-            .unwrap();
+        let credential = rooms.read(|s| s.room_credential(&key)).unwrap().unwrap();
         assert_eq!(credential.bearer_token, bearer);
         assert_eq!(credential.local_human_member_id, member);
         supervisor.shutdown().await;
@@ -8507,7 +8389,7 @@ mod tests {
         store
             .install_room_credential(&key, "old-bearer", "11111111-1111-4111-8111-111111111111")
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
@@ -8517,9 +8399,7 @@ mod tests {
             Err(IntentError::Conflict)
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
-                .unwrap()
-                .len(),
+            rooms.read(|s| s.list_pending_redemptions()).unwrap().len(),
             1
         );
         server.abort();
@@ -8539,7 +8419,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake.clone()).await;
         let supervisor = test_control_supervisor(&base, rooms.clone());
@@ -8575,11 +8455,10 @@ mod tests {
             .unwrap();
         assert_eq!(bound_member.local_binding_available, Some(true));
         assert_eq!(
-            with_rooms_handle(&rooms, |s| {
-                s.resolve_room_agent(&key, &bound_member.member_id)
-            })
-            .unwrap()
-            .as_deref(),
+            rooms
+                .read(|s| { s.resolve_room_agent(&key, &bound_member.member_id) })
+                .unwrap()
+                .as_deref(),
             Some("sage")
         );
         server.abort();
@@ -8599,7 +8478,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         let (base, server) = start_control_bedrock(fake.clone()).await;
         let supervisor = test_control_supervisor(&base, rooms);
@@ -8662,7 +8541,7 @@ mod tests {
         store
             .bind_room_agent(&key, first_member, "sage", "reg-sage")
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new(key.as_str());
         fake.agents_status.store(200, Ordering::Release);
         let (base, server) = start_control_bedrock(fake).await;
@@ -8679,13 +8558,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.resolve_room_agent(&key, first_member))
+            rooms
+                .read(|s| s.resolve_room_agent(&key, first_member))
                 .unwrap()
                 .as_deref(),
             Some("sage")
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.resolve_room_agent(&key, second_member))
+            rooms
+                .read(|s| s.resolve_room_agent(&key, second_member))
                 .unwrap()
                 .as_deref(),
             Some("scout")
@@ -8706,7 +8587,8 @@ mod tests {
             Err(IntentError::Store)
         );
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.resolve_room_agent(&key, first_member))
+            rooms
+                .read(|s| s.resolve_room_agent(&key, first_member))
                 .unwrap()
                 .as_deref(),
             Some("sage"),
@@ -8728,7 +8610,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new("unused-room");
         fake.redeem_status.store(403, Ordering::Release);
         fake.hold_redeem.store(true, Ordering::Release);
@@ -8774,7 +8656,8 @@ mod tests {
         .expect("fifth row admitted after a permit releases");
         fake.release_redeem.add_permits(1);
         tokio::time::timeout(Duration::from_secs(60), async {
-            while !with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
+            while !rooms
+                .read(|s| s.list_pending_redemptions())
                 .unwrap()
                 .is_empty()
             {
@@ -8801,7 +8684,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new("unused-room");
         fake.hold_redeem.store(true, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -8846,7 +8729,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = ControlBedrock::new("unused-room");
         fake.redeem_status.store(403, Ordering::Release);
         let (base, server) = start_control_bedrock(fake.clone()).await;
@@ -8890,9 +8773,7 @@ mod tests {
         // observable end state under the same generous deadline.
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let pending = with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
-                    .unwrap()
-                    .len();
+                let pending = rooms.read(|s| s.list_pending_redemptions()).unwrap().len();
                 if pending == 0 {
                     return;
                 }
@@ -8905,19 +8786,17 @@ mod tests {
         server.abort();
     }
 
-    fn test_supervisor_inner(rooms: RoomStoreHandle) -> Arc<SupervisorInner> {
+    fn test_supervisor_inner(rooms: Rooms) -> Arc<SupervisorInner> {
         let (trigger_tx, _) = mpsc::unbounded_channel();
         Arc::new(SupervisorInner {
             client: None,
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes: RoomWakeBus::default(),
-            access_wakes: RoomAccessWakeBus::default(),
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
+            behind: RoomsBehind::default(),
             pending_renames: std::sync::Mutex::new(HashMap::new()),
             recovery: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -8939,7 +8818,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, Some(5))
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "control-bearer");
         *fake.members.lock().await = json!({"members":[{
             "member_id":human,
@@ -8952,9 +8831,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -8962,7 +8838,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let connected = fake.sse_tx.lock().await.is_some();
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if connected && projection.state == RoomAccessState::Live {
                     break;
                 }
@@ -8985,7 +8861,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Recovering
                     && projection.last_confirmed_global_sequence == Some(5)
                     && projection.members.iter().all(|m| match m.actor_type {
@@ -9034,12 +8910,12 @@ mod tests {
     /// valid hello and rooms never reached Live.
     const RENAME_HUMAN: &str = "11111111-1111-4111-8111-111111111111";
 
-    /// A Live federated room whose roster lists the local owner as "smaths".
+    /// A Live federated room whose roster lists the local owner as "Ada".
     async fn rename_fixture(
         room: &str,
         bearer: &str,
     ) -> (
-        RoomStoreHandle,
+        Rooms,
         RoomKey,
         FakeBedrock,
         FederationSupervisor,
@@ -9053,7 +8929,7 @@ mod tests {
         store
             .install_room_credential(&key, bearer, RENAME_HUMAN)
             .unwrap();
-        let rooms = Arc::new(StdMutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(room, bearer);
         fake.snapshot_high_water.store(0, Ordering::Release);
         *fake.members.lock().await = json!({
@@ -9061,7 +8937,7 @@ mod tests {
                 "member_id":RENAME_HUMAN,
                 "actor_type":"user",
                 "role_in_room":"owner",
-                "display_name":"smaths",
+                "display_name":"Ada",
                 "joined_at":"2026-10-09T19:40:15.041Z"
             }]
         });
@@ -9069,9 +8945,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9080,8 +8953,9 @@ mod tests {
         (rooms, key, fake, supervisor, server)
     }
 
-    fn local_member_name(rooms: &RoomStoreHandle, key: &RoomKey) -> Option<String> {
-        with_rooms_handle(rooms, |store| store.room_access(key))
+    fn local_member_name(rooms: &Rooms, key: &RoomKey) -> Option<String> {
+        rooms
+            .read(|store| store.room_access(key))
             .unwrap()
             .members
             .into_iter()
@@ -9089,7 +8963,7 @@ mod tests {
             .map(|member| member.display_name)
     }
 
-    async fn wait_for_local_name(rooms: &RoomStoreHandle, key: &RoomKey, name: &str) {
+    async fn wait_for_local_name(rooms: &Rooms, key: &RoomKey, name: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while local_member_name(rooms, key).as_deref() != Some(name) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -9103,7 +8977,7 @@ mod tests {
     async fn owner_rename_reaches_bedrock_once_and_updates_the_roster() {
         let (rooms, key, fake, supervisor, server) =
             rename_fixture("rename-ok", "rename-ok-b").await;
-        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("Ada"));
 
         supervisor.propagate_owner_rename("Smaths").await;
 
@@ -9136,7 +9010,7 @@ mod tests {
                 .get("rename-retry-b"),
             Some(&"Smaths".to_string())
         );
-        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("Ada"));
 
         // Bedrock recovers; the dropped stream forces the next epoch, which
         // re-sends before it fetches the roster.
@@ -9162,7 +9036,7 @@ mod tests {
         drop(fake.sse_tx.lock().await.take().expect("live lease"));
         wait_for_live(&rooms, &key, &fake, 1).await;
         assert_eq!(fake.operator_calls.lock().await.len(), 1);
-        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("Ada"));
 
         supervisor.shutdown().await;
         server.abort();
@@ -9213,7 +9087,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms: RoomStoreHandle = Arc::new(StdMutex::new(store));
+        let rooms: Rooms = Rooms::new(store);
         assert_eq!(
             live_credential_bearers(&rooms).unwrap(),
             vec!["shared".to_string(), "other".to_string()]
@@ -9231,7 +9105,7 @@ mod tests {
         store
             .install_room_credential(&key, "caller-bearer", human)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "caller-bearer");
         // A fresh room: hello high-water 0 against cursor 0 is immediately Live.
         fake.snapshot_high_water.store(0, Ordering::Release);
@@ -9250,16 +9124,13 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
         supervisor.startup().await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Live
                     && projection.members.iter().any(|m| m.member_id == human)
                 {
@@ -9363,7 +9234,7 @@ mod tests {
                 Some(7),
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let mut live_human_member_ids: HashSet<String> = HashSet::new();
 
         assert!(apply_presence_frame(
@@ -9379,7 +9250,7 @@ mod tests {
             }],
             &mut live_human_member_ids,
         ));
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(projection.last_confirmed_global_sequence, Some(7));
         assert_eq!(
             projection.members[0].derived_presence,
@@ -9423,7 +9294,7 @@ mod tests {
             ],
             &mut live_human_member_ids,
         ));
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(
             projection.members[0].derived_presence,
             Some(MemberPresence::Live)
@@ -9454,10 +9325,7 @@ mod tests {
             }],
             &mut live_human_member_ids,
         ));
-        assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap(),
-            snapshot
-        );
+        assert_eq!(rooms.read(|s| s.room_access(&key)).unwrap(), snapshot);
         assert_eq!(live_human_member_ids, cache_before);
     }
 
@@ -9471,7 +9339,7 @@ mod tests {
     #[tokio::test]
     async fn apply_presence_frame_does_not_wipe_live_cache_when_commit_fails() {
         let store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let key = RoomKey::new("presence-unknown-room");
         let mut live_human_member_ids: HashSet<String> = HashSet::from(["stale-human".to_string()]);
 
@@ -9523,41 +9391,38 @@ mod tests {
                 Some(4),
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let rooms = Rooms::new(store);
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "hanging-bearer");
         fake.hold_events_response.store(true, Ordering::Release);
         let (base, server) = start_fake_bedrock(fake.clone()).await;
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
         supervisor.startup().await;
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(projection.state, RoomAccessState::Connecting);
         assert_eq!(projection.last_confirmed_global_sequence, Some(4));
         assert!(projection
             .members
             .iter()
             .all(|m| m.derived_presence == Some(MemberPresence::Unavailable)));
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("atomic startup access wake")
-            .expect("access bus open");
-        assert!(access_rx.try_recv().is_err());
+            .expect("atomic startup access wake");
+        assert!(access_rx.waiting().is_none());
         supervisor.shutdown().await;
         fake.release_events_response.notify_waiters();
         server.abort();
     }
 
     #[tokio::test]
-    async fn oversized_incomplete_raw_sse_event_hits_cap_and_recovers() {
+    async fn a_connection_that_ends_inside_an_oversize_event_moves_nothing() {
         let key = RoomKey::new("fed-oversized-sse");
         let human = "11111111-1111-4111-8111-111111111111";
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
@@ -9585,7 +9450,7 @@ mod tests {
                 Some(7),
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "oversize-bearer");
         fake.oversized_incomplete_event
             .store(true, Ordering::Release);
@@ -9593,16 +9458,13 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
         supervisor.startup().await;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Recovering
                     && projection.last_confirmed_global_sequence == Some(7)
                     && projection
@@ -9616,7 +9478,7 @@ mod tests {
             }
         })
         .await
-        .expect("raw event cap forced Recovering");
+        .expect("the room recovers from where it was");
         supervisor.shutdown().await;
         server.abort();
     }
@@ -9646,37 +9508,33 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&members), Some(9))
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let rooms = Rooms::new(store);
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let (trigger_tx, _) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::new_inner(SupervisorInit {
             client: None,
             owner_token: None,
             invalid_config: true,
             rooms: rooms.clone(),
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             scan_interval: Duration::from_millis(20),
         });
         supervisor.startup().await;
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(projection.state, RoomAccessState::Recovering);
         assert_eq!(projection.last_confirmed_global_sequence, Some(9));
         assert!(projection
             .members
             .iter()
             .all(|m| m.derived_presence == Some(MemberPresence::Unavailable)));
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("state+presence access wake")
-            .expect("access bus open");
+            .expect("state+presence access wake");
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "one combined transition wake"
         );
         supervisor.shutdown().await;
@@ -9714,11 +9572,13 @@ mod tests {
                 "opaque-registration-key",
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut message_rx = room_wakes.test_subscribe();
-        let mut access_rx = access_wakes.test_subscribe();
+        let rooms = Rooms::new(store);
+        let mut message_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| matches!(hint, RoomHint::Message(_)));
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "secret-bearer");
         *fake.members.lock().await = json!({
             "members": [
@@ -9759,9 +9619,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            room_wakes,
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             shutdown,
             Duration::from_millis(20),
         );
@@ -9784,12 +9641,13 @@ mod tests {
         assert!(posts[0].get("token").is_none());
 
         // POST 201 confirms Bedrock only: no local transcript/outbox mutation.
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert!(projection
             .outbox
             .iter()
             .any(|r| r.client_event_id == "client-1"));
-        assert!(with_rooms_handle(&rooms, |s| s.get(&key))
+        assert!(rooms
+            .read(|s| s.get(&key))
             .unwrap()
             .unwrap()
             .transcript
@@ -9808,7 +9666,7 @@ mod tests {
 
         // Roster committed before first event; humans default Unavailable and agents None
         // until an exact room_presence frame arrives.
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(projection.state, RoomAccessState::Recovering);
         assert_eq!(
             projection.members[0].derived_presence,
@@ -9851,7 +9709,7 @@ mod tests {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.members[0].derived_presence == Some(MemberPresence::Live)
                     && projection.members[1].derived_presence.is_none()
                     && projection.members[2].derived_presence.is_none()
@@ -9864,8 +9722,8 @@ mod tests {
         })
         .await
         .expect("presence projection applied");
-        while access_rx.try_recv().is_ok() {}
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        while access_rx.waiting().is_some() {}
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(
             projection.members[0].derived_presence,
             Some(MemberPresence::Live)
@@ -9904,7 +9762,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let done = with_rooms_handle(&rooms, |s| {
+                let done = rooms.read(|s| {
                     let room = s.get(&key).unwrap().unwrap();
                     let access = s.room_access(&key).unwrap();
                     room.transcript.len() == 1 && access.outbox.is_empty()
@@ -9917,25 +9775,21 @@ mod tests {
         })
         .await
         .expect("SSE confirmation committed");
-        tokio::time::timeout(Duration::from_secs(60), message_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), message_rx.next())
             .await
-            .expect("message wake")
-            .expect("message wake open");
+            .expect("message wake");
         // Startup + roster can precede this; assert at least one access wake.
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("access wake")
-            .expect("access wake open");
+            .expect("access wake");
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
-                .unwrap()
-                .state,
+            rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Live
         );
 
         // Drain startup/ingest/state wakes before precise replay assertions.
-        while message_rx.try_recv().is_ok() {}
-        while access_rx.try_recv().is_ok() {}
+        while message_rx.waiting().is_some() {}
+        while access_rx.waiting().is_some() {}
 
         // Exact SSE replay reaches store dedup: no transcript/access wake.
         tx.send(Ok(Event::default()
@@ -9946,11 +9800,11 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert!(
-            message_rx.try_recv().is_err(),
+            message_rx.waiting().is_none(),
             "Duplicate emits no message wake"
         );
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "Duplicate emits no access wake"
         );
 
@@ -9971,7 +9825,8 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                if with_rooms_handle(&rooms, |s| s.room_access(&key))
+                if rooms
+                    .read(|s| s.room_access(&key))
                     .unwrap()
                     .last_confirmed_global_sequence
                     == Some(2)
@@ -9984,20 +9839,20 @@ mod tests {
         .await
         .expect("non-message cursor committed");
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.get(&key))
+            rooms
+                .read(|s| s.get(&key))
                 .unwrap()
                 .unwrap()
                 .transcript
                 .len(),
             1
         );
-        assert!(message_rx.try_recv().is_err());
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        assert!(message_rx.waiting().is_none());
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("non-message access wake")
-            .expect("access bus open");
+            .expect("non-message access wake");
 
-        // Control-frame id may be inherited by eventsource-stream; branch by
+        // Control-frame id may be inherited from an earlier event; branch by
         // event type and ignore it. Heartbeat refreshes roster using cached
         // live human ids, not cursor.
         tx.send(Ok(Event::default()
@@ -10006,17 +9861,17 @@ mod tests {
             .data(json!({"sequence":"2"}).to_string())))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("heartbeat roster wake")
-            .expect("access bus open");
+            .expect("heartbeat roster wake");
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
+            rooms
+                .read(|s| s.room_access(&key))
                 .unwrap()
                 .last_confirmed_global_sequence,
             Some(2)
         );
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(
             projection.members[0].derived_presence,
             Some(MemberPresence::Live)
@@ -10066,7 +9921,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let is_agent = with_rooms_handle(&rooms, |s| {
+                let is_agent = rooms.read(|s| {
                     s.get(&key)
                         .unwrap()
                         .unwrap()
@@ -10087,7 +9942,7 @@ mod tests {
         // roster refresh must reuse this epoch's live-human cache (populated
         // above via the room_presence frame and reconfirmed by heartbeat), not
         // an empty set that would mark every human member Unavailable.
-        let post_refresh = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let post_refresh = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(
             post_refresh.members[0].derived_presence,
             Some(MemberPresence::Live),
@@ -10103,25 +9958,23 @@ mod tests {
             Some(MemberPresence::Live),
             "unknown-author roster refresh must preserve epoch live-human presence for remote human"
         );
-        tokio::time::timeout(Duration::from_secs(60), message_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), message_rx.next())
             .await
-            .expect("unknown-author message wake")
-            .expect("message bus open");
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+            .expect("unknown-author message wake");
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("unknown-author coalesced access wake")
-            .expect("access bus open");
+            .expect("unknown-author coalesced access wake");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(message_rx.try_recv().is_err());
+        assert!(message_rx.waiting().is_none());
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "unknown-author Ingested emits exactly one access wake"
         );
 
         // Remove the author only from durable projection, then replay the
         // exact ledger row. The one refresh may find it remotely, but Duplicate
         // commits no roster and emits no wake.
-        with_rooms_handle(&rooms, |s| {
+        rooms.write(|s| {
             let projection = s.room_access(&key).unwrap();
             let filtered: Vec<_> = projection
                 .members
@@ -10138,9 +9991,9 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
-        assert!(message_rx.try_recv().is_err());
+        assert!(message_rx.waiting().is_none());
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "unknown-author Duplicate is a total no-op"
         );
 
@@ -10150,7 +10003,7 @@ mod tests {
         fake.sse_tx.lock().await.take();
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Recovering
                     && projection.members.iter().all(|m| match m.actor_type {
                         FederatedActorType::User => {
@@ -10172,9 +10025,6 @@ mod tests {
         let restarted = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10193,7 +10043,7 @@ mod tests {
         );
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Live
                     && projection.last_confirmed_global_sequence == Some(9_007_199_254_740_993)
                 {
@@ -10231,7 +10081,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "status-bearer");
         *fake.members.lock().await = json!({"members":[{
             "member_id":human,
@@ -10240,15 +10090,13 @@ mod tests {
             "display_name":"Human",
             "joined_at":"2026-07-17T00:00:00Z"
         }]});
+        fake.snapshot_high_water.store(0, Ordering::Release);
         fake.ledger_status.store(status.as_u16(), Ordering::Release);
         *fake.ledger_error.lock().await = error.to_string();
         let (base, server) = start_fake_bedrock(fake.clone()).await;
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10262,7 +10110,7 @@ mod tests {
         .expect("fake server received POST");
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 let row = projection.outbox.first().unwrap();
                 let done = match expected {
                     PostAction::FailRow => {
@@ -10273,15 +10121,9 @@ mod tests {
                         row.state == ocean_core::OutboxItemState::Failed
                             && projection.state == RoomAccessState::Revoked
                     }
-                    PostAction::Recover => {
+                    PostAction::TryAgain => {
                         row.state == ocean_core::OutboxItemState::Pending
-                            && projection.state == RoomAccessState::Recovering
-                            && projection.members.iter().all(|m| match m.actor_type {
-                                FederatedActorType::User => {
-                                    m.derived_presence == Some(MemberPresence::Unavailable)
-                                }
-                                FederatedActorType::Agent => m.derived_presence.is_none(),
-                            })
+                            && projection.state == RoomAccessState::Live
                     }
                     PostAction::AwaitConfirmation => false,
                 };
@@ -10327,16 +10169,16 @@ mod tests {
         run_fake_sender_status(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limited",
-            PostAction::Recover,
+            PostAction::TryAgain,
         )
         .await;
         run_fake_sender_status(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            PostAction::Recover,
+            PostAction::TryAgain,
         )
         .await;
-        run_fake_sender_status(StatusCode::OK, "unexpected success", PostAction::Recover).await;
+        run_fake_sender_status(StatusCode::OK, "unexpected success", PostAction::TryAgain).await;
     }
 
     async fn run_fake_members_status(status: StatusCode, revoke: bool) {
@@ -10362,7 +10204,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "members-bearer");
         fake.members_status
             .store(status.as_u16(), Ordering::Release);
@@ -10370,16 +10212,13 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
         supervisor.startup().await;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 let row = projection.outbox.first().unwrap();
                 let done = if revoke {
                     projection.state == RoomAccessState::Revoked
@@ -10449,7 +10288,7 @@ mod tests {
         assert_eq!(a.source_sequence, 1);
         assert_eq!(b.source_sequence, 1);
         assert_ne!(a.source_id, b.source_id);
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "two-bearer");
         *fake.members.lock().await = json!({"members":[{
             "member_id":human,
@@ -10462,9 +10301,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10481,17 +10317,13 @@ mod tests {
         assert_eq!(posts[0]["source_sequence"], "1");
         assert_eq!(posts[1]["source_sequence"], "1");
         assert_ne!(posts[0]["source_id"], posts[1]["source_id"]);
-        assert!(with_rooms_handle(&rooms, |s| s.get(&key))
+        assert!(rooms
+            .read(|s| s.get(&key))
             .unwrap()
             .unwrap()
             .transcript
             .is_empty());
-        assert_eq!(
-            with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(rooms.read(|s| s.pending_outbox(&key)).unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert_eq!(fake.posts.lock().await.len(), 2, "both 201 rows suppressed");
 
@@ -10501,9 +10333,6 @@ mod tests {
         let restarted = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10536,7 +10365,7 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "epoch-bearer");
         *fake.members.lock().await = json!({"members":[{
             "member_id":local_human,
@@ -10549,9 +10378,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10626,10 +10452,10 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let rooms = Rooms::new(store);
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "revoke-bearer");
         fake.hold_ledger_response.store(true, Ordering::Release);
         *fake.members.lock().await = json!({
@@ -10645,9 +10471,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            room_wakes,
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10669,7 +10492,7 @@ mod tests {
         })
         .await
         .expect("one POST admitted before revoke");
-        while access_rx.try_recv().is_ok() {}
+        while access_rx.waiting().is_some() {}
         let posts_before = fake.posts.lock().await.len();
 
         fake.sse_tx
@@ -10686,7 +10509,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+                let projection = rooms.read(|s| s.room_access(&key)).unwrap();
                 if projection.state == RoomAccessState::Revoked
                     && projection
                         .outbox
@@ -10706,25 +10529,25 @@ mod tests {
         })
         .await
         .expect("revoke cleanup committed");
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("one revoke access wake")
-            .expect("access bus open");
+            .expect("one revoke access wake");
         // The pre-gate request may finish remotely now, but its dead-epoch
         // response cannot mutate local state and no post-gate request starts.
         fake.release_ledger_response.notify_waiters();
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "revoke publishes one wake total"
         );
-        let projection = with_rooms_handle(&rooms, |s| s.room_access(&key)).unwrap();
+        let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(projection.state, RoomAccessState::Revoked);
         assert!(projection
             .outbox
             .iter()
             .all(|row| row.state == ocean_core::OutboxItemState::Failed));
-        assert!(with_rooms_handle(&rooms, |s| s.get(&key))
+        assert!(rooms
+            .read(|s| s.get(&key))
             .unwrap()
             .unwrap()
             .transcript
@@ -10740,7 +10563,7 @@ mod tests {
         );
         assert_eq!(
             supervisor
-                .enqueue_federated_message(&key, None, "post-revoke")
+                .enqueue_federated_message(&key, None, None, "post-revoke")
                 .await,
             Err(IntentError::Forbidden)
         );
@@ -10780,7 +10603,7 @@ mod tests {
         include_str!("../tests/fixtures/bedrock-room-events/vendored-from.json");
 
     fn test_supervisor_inner_with_trigger(
-        rooms: RoomStoreHandle,
+        rooms: Rooms,
         trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     ) -> Arc<SupervisorInner> {
         Arc::new(SupervisorInner {
@@ -10788,12 +10611,10 @@ mod tests {
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes: RoomWakeBus::default(),
-            access_wakes: RoomAccessWakeBus::default(),
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
+            behind: RoomsBehind::default(),
             pending_renames: std::sync::Mutex::new(HashMap::new()),
             recovery: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -10802,18 +10623,11 @@ mod tests {
         })
     }
 
-    fn workspace_trigger_row(
-        key: &RoomKey,
-        id: &str,
-        sequence: &str,
-        event_type: &str,
-    ) -> WireLedgerRow {
+    fn workspace_trigger_row(id: &str, sequence: &str, event_type: &str) -> WireLedgerRow {
         WireLedgerRow {
             id: id.into(),
             sequence: sequence.into(),
             event_type: event_type.into(),
-            correlation_id: key.as_str().into(),
-            virtual_path: format!("/rooms/{}", key.as_str()),
             actor_id: Some("principal-1".into()),
             actor_member_id: None,
             source_id: None,
@@ -11744,16 +11558,16 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let inner = test_supervisor_inner(rooms.clone());
-        let mut message_rx = inner.room_wakes.test_subscribe();
+        let mut message_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| matches!(hint, RoomHint::Message(_)));
 
         let row = || WireLedgerRow {
             id: "ledger-ws-1".into(),
             sequence: "4".into(),
             event_type: "room.workspace.build_failed".into(),
-            correlation_id: key.as_str().into(),
-            virtual_path: format!("/rooms/{}", key.as_str()),
             actor_id: Some("principal-1".into()),
             actor_member_id: Some(human.into()),
             source_id: None,
@@ -11770,10 +11584,7 @@ mod tests {
 
         let outcome = ingest_workspace_row(&inner, &key, row()).unwrap();
         assert_eq!(outcome, IngestDisposition::Committed);
-        let transcript = with_rooms_handle(&rooms, |s| s.get(&key))
-            .unwrap()
-            .unwrap()
-            .transcript;
+        let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
         assert_eq!(transcript.len(), 1, "exactly one System row per marker");
         let marker = &transcript[0];
         assert_eq!(marker.kind, RoomMessageKind::System);
@@ -11788,25 +11599,23 @@ mod tests {
         assert_eq!(meta.global_sequence, 4);
         assert_eq!(meta.source_id, WORKSPACE_MARKER_SOURCE_ID);
         assert_eq!(
-            with_rooms_handle(&rooms, |s| s.room_access(&key))
+            rooms
+                .read(|s| s.room_access(&key))
                 .unwrap()
                 .last_confirmed_global_sequence,
             Some(4),
             "marker ingest advances the durable cursor like any confirmed row"
         );
         message_rx
-            .try_recv()
+            .waiting()
             .expect("marker commit wakes open transcripts");
 
         // SSE replay of the same ledger row rebuilds identical synthesized
         // meta and must be a total no-op: no row, no cursor move, no wake.
         let outcome = ingest_workspace_row(&inner, &key, row()).unwrap();
         assert_eq!(outcome, IngestDisposition::Duplicate);
-        assert!(message_rx.try_recv().is_err(), "replay emits no wake");
-        let transcript = with_rooms_handle(&rooms, |s| s.get(&key))
-            .unwrap()
-            .unwrap()
-            .transcript;
+        assert!(message_rx.waiting().is_none(), "replay emits no wake");
+        let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
         assert_eq!(transcript.len(), 1);
 
         // A payload whose fields carry the wrong types is poison for THIS row
@@ -11854,7 +11663,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let inner = test_supervisor_inner_with_trigger(rooms, trigger_tx);
 
@@ -11869,7 +11678,7 @@ mod tests {
             let outcome = ingest_workspace_row(
                 &inner,
                 &key,
-                workspace_trigger_row(&key, id, sequence, event_type),
+                workspace_trigger_row(id, sequence, event_type),
             )
             .unwrap();
             assert_eq!(outcome, IngestDisposition::Committed);
@@ -11882,7 +11691,7 @@ mod tests {
         let outcome = ingest_workspace_row(
             &inner,
             &key,
-            workspace_trigger_row(&key, "ledger-fail", "3", "room.workspace.build_failed"),
+            workspace_trigger_row("ledger-fail", "3", "room.workspace.build_failed"),
         )
         .unwrap();
         assert_eq!(outcome, IngestDisposition::Committed);
@@ -11906,7 +11715,7 @@ mod tests {
         let outcome = ingest_workspace_row(
             &inner,
             &key,
-            workspace_trigger_row(&key, "ledger-fail", "3", "room.workspace.build_failed"),
+            workspace_trigger_row("ledger-fail", "3", "room.workspace.build_failed"),
         )
         .unwrap();
         assert_eq!(outcome, IngestDisposition::Duplicate);
@@ -11922,8 +11731,8 @@ mod tests {
         let human = "11111111-1111-4111-8111-111111111111";
         let agent = "33333333-3333-4333-8333-333333333333";
 
-        let ci_row = |key: &RoomKey, id: &str, sequence: &str, payload: serde_json::Value| {
-            let mut row = workspace_trigger_row(key, id, sequence, "room.workspace.ci_checked");
+        let ci_row = |id: &str, sequence: &str, payload: serde_json::Value| {
+            let mut row = workspace_trigger_row(id, sequence, "room.workspace.ci_checked");
             row.payload = payload;
             row
         };
@@ -11957,7 +11766,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let inner = test_supervisor_inner_with_trigger(rooms, trigger_tx);
 
@@ -11965,7 +11774,6 @@ mod tests {
             &inner,
             &key,
             ci_row(
-                &key,
                 "ledger-ci-red",
                 "1",
                 json!({"checks": [{"name": "test", "conclusion": "failure"}]}),
@@ -12007,7 +11815,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
         let inner = test_supervisor_inner_with_trigger(rooms.clone(), trigger_tx);
 
@@ -12028,7 +11836,7 @@ mod tests {
             ("empty", "3", json!({"checks": []})),
             ("absent", "4", json!({"checks_new": 0})),
         ] {
-            let row = ci_row(&key, &format!("ledger-{id}"), seq, payload);
+            let row = ci_row(&format!("ledger-{id}"), seq, payload);
             let outcome = ingest_workspace_row(&inner, &key, row).unwrap();
             assert_eq!(outcome, IngestDisposition::Committed);
             assert!(trigger_rx.try_recv().is_err(), "{id} must convene nobody");
@@ -12037,7 +11845,7 @@ mod tests {
         let outcome = ingest_workspace_row(
             &inner,
             &key,
-            workspace_trigger_row(&key, "ledger-build", "5", "room.workspace.build_failed"),
+            workspace_trigger_row("ledger-build", "5", "room.workspace.build_failed"),
         )
         .unwrap();
         assert_eq!(outcome, IngestDisposition::Committed);
@@ -12050,7 +11858,6 @@ mod tests {
         // into named-agent dispatch without an accepted implementation scope.
         let red = || {
             ci_row(
-                &key,
                 "ledger-ci-red",
                 "6",
                 json!({"branch": "main", "checks_new": 2, "checks": [
@@ -12076,10 +11883,7 @@ mod tests {
         );
 
         // Every row above landed as a marker and no core dispatch was added.
-        let transcript = with_rooms_handle(&rooms, |s| s.get(&key))
-            .unwrap()
-            .unwrap()
-            .transcript;
+        let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
         assert_eq!(transcript.len(), 6, "each row lands exactly one marker");
     }
 
@@ -12120,14 +11924,14 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let rooms = Arc::new(std::sync::Mutex::new(store));
+            let rooms = Rooms::new(store);
             let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
             let inner = test_supervisor_inner_with_trigger(rooms.clone(), trigger_tx);
 
             let outcome = ingest_workspace_row(
                 &inner,
                 &key,
-                workspace_trigger_row(&key, "ledger-fail", "1", "room.workspace.build_failed"),
+                workspace_trigger_row("ledger-fail", "1", "room.workspace.build_failed"),
             )
             .unwrap();
             assert_eq!(outcome, IngestDisposition::Committed);
@@ -12135,10 +11939,7 @@ mod tests {
                 trigger_rx.try_recv().is_err(),
                 "policy {suffix} must convene nobody"
             );
-            let transcript = with_rooms_handle(&rooms, |s| s.get(&key))
-                .unwrap()
-                .unwrap()
-                .transcript;
+            let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
             assert_eq!(transcript.len(), 1, "the marker itself still lands");
         }
     }
@@ -12161,15 +11962,12 @@ mod tests {
         store
             .update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
             .unwrap();
-        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let rooms = Rooms::new(store);
         let fake = FakeBedrock::new(key.as_str(), "workspace-bearer");
         let (base, server) = start_fake_bedrock(fake.clone()).await;
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -12230,7 +12028,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let done = with_rooms_handle(&rooms, |s| {
+                let done = rooms.read(|s| {
                     let transcript = s.get(&key).unwrap().unwrap().transcript;
                     let access = s.room_access(&key).unwrap();
                     transcript.len() == 1 && access.last_confirmed_global_sequence == Some(3)
@@ -12244,10 +12042,7 @@ mod tests {
         .await
         .expect("noise advanced, poison skipped, marker landed");
 
-        let transcript = with_rooms_handle(&rooms, |s| s.get(&key))
-            .unwrap()
-            .unwrap()
-            .transcript;
+        let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
         assert_eq!(transcript.len(), 1, "only the outcome row becomes a marker");
         assert_eq!(transcript[0].kind, RoomMessageKind::System);
         assert_eq!(

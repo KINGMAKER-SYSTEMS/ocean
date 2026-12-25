@@ -1,0 +1,8 @@
+time:      [11:48] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/usage-meter
+type:      [feature-request]
+area:      [backend]
+
+A person does not wait behind jobs any more. Four of the 24 turn slots are only for people, so programs get at most 20; another limit keeps a sixth, at least one and at most four. A login that was just rate limited has a line: one request goes at a time, those of people first, and the last refusal of a program counts for the programs behind it, but never for a person. Commands that the agents of programs run get a lower processor priority through ocean-spawn. On Linux a new session also needs that priority itself, because otherwise it counts only inside the session. The table of clients says which names are a person's, but a name proves nothing, so the daemon also wants a connected device or the owner's key. The terminal and the editor bridge send the key to an Ocean on the same computer. The older web server and AgentsWorld do not yet, so their chats count as programs' until they do. Measured on a Linux machine with four processors and a stand-in for the model. A turn with one second of work beside 20 busy jobs took 4.0 seconds before and 1.4 now, and 1.0 alone. When jobs took every slot they could get, the person was refused each time before and never now. When 20 jobs waited for a limit, the person's turn failed six times of six before and got its answer half a second after the limit now; of 120 jobs 84 failed before and none now, with 7 refusals for each limit in place of 51. Checked with Clippy and the tests of the changed crates on Linux, and with the real daemon on Linux and macOS. No paid request was made.
+_________________________________________________________________________________

@@ -5,7 +5,7 @@
 //! tool is not read out. Pure: [`crate::tts`] does the speaking.
 
 use crate::daemon::TURN_ERROR_BLOCK;
-use crate::model::{Block, Turn};
+use crate::model::{Block, Role, Turn};
 use crate::speech::{speakable, REST_ON_SCREEN, SPEAKABLE_MAX_CHARS};
 
 /// Said when a turn fails, after any text that came before the failure.
@@ -28,6 +28,12 @@ pub struct Speech {
     pub drop_waiting: bool,
     /// New lines to say, in order.
     pub lines: Vec<String>,
+}
+
+/// The reply to the last message, if there is one. An older reply has been read, or
+/// it is from before the chat was opened.
+pub fn last_reply(turns: &[Turn]) -> Option<&Turn> {
+    turns.last().filter(|turn| turn.role == Role::Assistant)
 }
 
 /// How far the reading of one turn has come.
@@ -301,6 +307,16 @@ mod tests {
         let nameless = Turn::user("hi");
         let speech = Narrator::default().follow(&nameless, true);
         assert_eq!(speech, Speech::default());
+    }
+
+    #[test]
+    fn an_older_reply_is_not_the_reply() {
+        let mut turns = vec![Turn::user("hi"), turn("t1", vec![text("Hello.")])];
+        let reply = last_reply(&turns).unwrap();
+        assert_eq!(reply.turn_id.as_deref(), Some("t1"));
+        // This one has not been sent, or its chat could not be loaded.
+        turns.push(Turn::user("and now?"));
+        assert!(last_reply(&turns).is_none());
     }
 
     #[test]

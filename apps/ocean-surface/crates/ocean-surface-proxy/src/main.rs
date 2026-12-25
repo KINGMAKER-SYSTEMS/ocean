@@ -41,6 +41,11 @@ use tracing_subscriber::EnvFilter;
 
 #[path = "coding_plans.rs"]
 mod coding_plans;
+/// The daemon's own type for what a screen shows of an extension. This proxy
+/// shows nothing itself; it only hands on those fields.
+#[allow(dead_code)]
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/extensions.rs"]
+mod extensions;
 #[path = "sign_in.rs"]
 mod sign_in;
 
@@ -580,6 +585,14 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| ocean_config_dir().join("operator.key"));
 
+    let mut http_json = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(JSON_FORWARD_TIMEOUT);
+    if is_on_this_computer(&daemon_url) {
+        // Requests can carry the owner's key, which no proxy of the system needs to see.
+        http_json = http_json.no_proxy();
+    }
+
     let state = Arc::new(AppState {
         // TASK-71: never follow upstream redirects. A redirect-following
         // reverse proxy is an SSRF primitive waiting on a daemon-side 3xx —
@@ -589,11 +602,7 @@ async fn main() -> anyhow::Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client with no-redirect policy should build"),
-        http_json: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(JSON_FORWARD_TIMEOUT)
-            .build()
-            .expect("reqwest json client should build"),
+        http_json: http_json.build().expect("reqwest json client should build"),
         voice_profile,
         daemon_url,
         default_livekit_room_id,
@@ -687,7 +696,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // permission-gated tool call hung the turn forever (the card never
         // arrived) and Allow/Deny never reached the daemon. /v1/events streams
         // like /v1/agent/events; the decision route forwards body + the {id}.
-        .route("/v1/events", get(proxy_control_events))
+        .route("/v1/events", get(proxy_event_stream))
         .route("/v1/permissions", get(proxy_permissions_snapshot))
         .route(
             "/v1/permissions/{id}/decision",
@@ -705,6 +714,9 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // Agent identity picker (TASK-9/TASK-11): surfaces call GET /v1/agents
         // same-origin; the proxy forwards to the daemon and returns the JSON list.
         .route("/v1/agents", get(proxy_agents))
+        // Installed extensions, to read. No route that changes one is here: the
+        // daemon takes a change from a terminal on its own machine only.
+        .route("/v1/extensions", get(proxy_extensions))
         // Daemon owner identity (team-platform P2): every room author derives
         // from it; the browser never mints an identity.
         .route("/v1/me", get(proxy_me_get).put(proxy_me_put))
@@ -785,6 +797,12 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // outside `/v1/rooms/persistent/{key}` so it never shadows a room
         // keyed `inbox`; same buffered forwarder.
         .route("/v1/rooms/inbox", get(proxy_rooms_persistent))
+        .route("/v1/rooms/changes", get(proxy_event_stream))
+        // What changed in an agent folder. Read only: the native shell approves it.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(proxy_rooms_persistent),
+        )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
             post(proxy_livekit_token),
@@ -1019,6 +1037,11 @@ fn is_loopback_authority(host: &str) -> bool {
         || authority_host
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+fn is_on_this_computer(daemon_url: &str) -> bool {
+    let url = reqwest::Url::parse(daemon_url);
+    url.is_ok_and(|url| url.host_str().is_some_and(is_loopback_authority))
 }
 
 /// In auth-off localhost development an ambient browser request has no
@@ -1462,33 +1485,23 @@ fn config_payload(state: &AppState) -> Value {
 }
 
 /// Reverse-proxy POST /v1/agent/turns to the local daemon.
-async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/agent/turns", None) else {
-        return upstream_path_rewritten();
-    };
-    match state
-        .http_json
-        .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
-    }
+///
+/// The operator key shows the daemon that a person waits for this turn, so it goes
+/// ahead of jobs. It allows nothing else there, and a turn without it only waits
+/// longer: an unreadable key does not stop it, and a daemon on another computer, where
+/// this key proves nothing, does not get it.
+async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let operator_key = is_on_this_computer(&state.daemon_url)
+        .then(|| owner_operator_key(&state).ok().flatten())
+        .flatten();
+    proxy_send_json_as(
+        &state,
+        reqwest::Method::POST,
+        "/v1/agent/turns",
+        body,
+        operator_key,
+    )
+    .await
 }
 
 /// Reverse-proxy POST /v1/agent/sessions to the local daemon.
@@ -1620,7 +1633,7 @@ async fn proxy_send_json(
 }
 
 /// [`proxy_send_json`], attaching the Room operator credential when the
-/// caller resolved one for an owner mutation.
+/// caller resolved one.
 async fn proxy_send_json_as(
     state: &AppState,
     method: reqwest::Method,
@@ -1688,6 +1701,26 @@ async fn proxy_coding_plans(State(state): State<Arc<AppState>>, req: Request) ->
 /// Reverse-proxy GET /v1/agents (named agent identity picker, TASK-9/TASK-11).
 async fn proxy_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/agents", None).await
+}
+
+/// GET /v1/extensions with the fields that the panel shows and no others, such as
+/// the folder a package came from. An answer without them is an older daemon's,
+/// and gets the 404 of a daemon that has no list at all.
+async fn proxy_extensions(State(state): State<Arc<AppState>>) -> Response {
+    let (status, body) = match get_json(&state, "/v1/extensions", None).await {
+        Ok(answer) => answer,
+        Err(response) => return response,
+    };
+    if status != StatusCode::OK {
+        return json_response(status, body);
+    }
+    match serde_json::from_slice::<extensions::ExtensionList>(&body) {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => {
+            let error = r#"{"ok":false,"error":"extension_listing_unsupported"}"#;
+            json_response(StatusCode::NOT_FOUND, Bytes::from_static(error.as_bytes()))
+        }
+    }
 }
 
 /// Reverse-proxy GET /v1/agent/history/search?q=&limit= (transcript search).
@@ -2395,8 +2428,8 @@ async fn proxy_rooms_persistent(
         };
     }
 
-    // The path is always under /v1/rooms/persistent or exactly /v1/rooms/inbox
-    // (the only routes wired to this handler); it is forwarded unchanged, with
+    // The path is always under /v1/rooms/persistent, /v1/rooms/inbox or an
+    // agent's renewal (the only routes wired to this handler); it is forwarded unchanged, with
     // the query string preserved so the transcript tail's ?after_seq= and an
     // attachment upload's metadata reach the daemon.
     // An attachment upload declares its own type; every other forward in this
@@ -2531,17 +2564,14 @@ fn sse_no_buffer_headers() -> axum::http::HeaderMap {
     headers
 }
 
-/// Reverse-proxy the daemon's CONTROL stream `GET /v1/events` (OCEAN-135).
-/// This is the SSE channel that carries `permission_request` cards. Mirrors
-/// `proxy_events` exactly — streams the upstream body straight through and
-/// forwards the full query string (e.g. ?session_id=) — but for the
-/// control-plane path. Without it the web UI's control subscription 404'd and
-/// permission cards never reached the phone, hanging every gated turn.
-async fn proxy_control_events(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/events", req.uri().query()) else {
+/// Reverse-proxy one of the daemon's event streams at the path of the request: the
+/// control stream `GET /v1/events` (OCEAN-135), whose permission cards every gated turn
+/// waits for, and `GET /v1/rooms/changes`, which keeps the room list right. Mirrors
+/// `proxy_events`: the upstream body goes straight through, and the whole query string
+/// (e.g. `?session_id=`) goes to the daemon.
+async fn proxy_event_stream(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let uri = req.uri();
+    let Some(url) = upstream_url(&state.daemon_url, uri.path(), uri.query()) else {
         return upstream_path_rewritten();
     };
     match state.http.get(url).send().await {
@@ -2808,6 +2838,7 @@ mod tests {
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
     mod daemon_body;
+    mod extensions;
     mod path_csrf;
 
     use super::{
@@ -3109,6 +3140,14 @@ mod tests {
             (
                 "/v1/devices/self",
                 "only the daemon's door for connected devices has it, and the app asks only there",
+            ),
+            (
+                "/v1/devices/self/alerts",
+                "as /v1/devices/self: alerts are for connected devices",
+            ),
+            (
+                "/v1/running",
+                "the app asks for open forms and choices only on a connected device",
             ),
             (
                 "/v1/voice/stt",
@@ -3690,10 +3729,11 @@ mod tests {
     }
 
     /// Owner mutations through the authenticated proxy carry the daemon's Room
-    /// operator key from its mode-0600 file; nothing else does, a browser
-    /// cannot supply its own, and a proxy without login attaches nothing.
+    /// operator key from its mode-0600 file, and so do turns, for their place ahead
+    /// of jobs; nothing else does, a browser cannot supply its own, and a proxy
+    /// without login attaches nothing.
     #[tokio::test]
-    async fn owner_mutations_carry_the_operator_key_only_for_the_logged_in_session() {
+    async fn owner_mutations_and_turns_carry_the_operator_key_only_for_the_logged_in_session() {
         for login in [true, false] {
             let fixture = request_status_fixture(StatusCode::OK, "{}").await;
             let mut state = auth_test_state();
@@ -3723,6 +3763,8 @@ mod tests {
                     "/v1/rooms/persistent/r1/agents/helper/settings",
                     true,
                 ),
+                (Method::POST, "/v1/agent/turns", true),
+                (Method::POST, "/v1/agent/sessions", false),
                 (Method::POST, "/v1/rooms/persistent/r1/messages", false),
                 (
                     Method::POST,
@@ -3798,6 +3840,58 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(fixture.received.lock().unwrap().is_empty());
+
+        // A turn goes on without it, and so it does to another computer.
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/agent/turns")
+                    .header(header::COOKIE, "ocean_session=test-session")
+                    .header("x-ocean-operator", "browser-forged-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = fixture.received.lock().unwrap().pop().expect("forwarded");
+        assert!(!received.headers.contains_key("x-ocean-operator"));
+    }
+
+    /// The name leads to the fixture here, as the name of another computer would to that.
+    #[tokio::test]
+    async fn a_turn_for_a_daemon_on_another_computer_carries_no_key() {
+        let fixture = request_status_fixture(StatusCode::OK, "{}").await;
+        let address: std::net::SocketAddr = fixture.address.to_string().parse().unwrap();
+        let key_path = fixture._dist.path().join("operator.key");
+        write_private_fixture(&key_path, "fixture-operator-key\n");
+        for (host, expected) in [("localhost", true), ("studio.example", false)] {
+            let mut state = auth_test_state();
+            let fixture_state = Arc::get_mut(&mut state).unwrap();
+            fixture_state.operator_key_path = key_path.clone();
+            fixture_state.daemon_url = format!("http://{host}:{}", address.port());
+            fixture_state.http_json = reqwest::Client::builder()
+                .no_proxy()
+                .resolve(host, address)
+                .build()
+                .unwrap();
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agent/turns")
+                .header(header::COOKIE, "ocean_session=test-session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let app = build_app(state, fixture._dist.path());
+            assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+            let received = fixture.received.lock().unwrap().pop().expect("forwarded");
+            let has_key = received.headers.contains_key("x-ocean-operator");
+            assert_eq!(has_key, expected, "{host}");
+        }
     }
 
     #[tokio::test]
@@ -4659,7 +4753,7 @@ mod tests {
         let streaming_handlers = [
             "async fn proxy_rooms_persistent",
             "async fn proxy_browser_screencast",
-            "async fn proxy_control_events",
+            "async fn proxy_event_stream",
             "async fn proxy_events",
             "async fn proxy_observatory",
         ];
@@ -4910,7 +5004,7 @@ mod tests {
         );
     }
 
-    /// GET /v1/rooms/inbox reaches the rooms forwarder (502 at the closed
+    /// GET /v1/rooms/inbox and /v1/rooms/changes reach a forwarder (502 at the closed
     /// daemon port) instead of the ServeDir fallback's 404, and the inbox
     /// route does not swallow the LiveKit route of a call room id `inbox`.
     #[tokio::test]
@@ -4935,6 +5029,7 @@ mod tests {
 
         for (method, uri) in [
             ("GET", "/v1/rooms/inbox?limit=50"),
+            ("GET", "/v1/rooms/changes"),
             ("GET", "/v1/rooms/persistent/inbox"),
         ] {
             let resp = app

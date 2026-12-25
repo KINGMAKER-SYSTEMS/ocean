@@ -562,9 +562,11 @@ Lifecycle: Suspend, Resume and Revoke each open a two-line confirm that mints
 a fresh `decision_id`. Revoke is a two-step danger action labelled "Revoke —
 this cannot be undone; re-adding creates a new member id", and the row
 disappears. Re-authorize (stale only) opens a two-panel sheet showing the
-binding's digest and revision against the preview's, with the policy radios;
-confirm posts `.../agents/{m}/reauthorize` with a fresh `decision_id`. The
-daemon has no finer diff and the sheet says so. Never a silent re-pin.
+binding's digest and revision against the preview's, with the policy radios and
+the grants the agent keeps (`kept_grants`) ticked; confirm posts
+`.../agents/{m}/reauthorize` with a fresh `decision_id`. For an agent whose folder
+changed, `GET /v1/rooms/agents/{package_id}/renewal` names the files and the tools
+that changed, never their content. Never a silent re-pin.
 
 ### 5.2 Folders
 

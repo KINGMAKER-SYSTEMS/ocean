@@ -1,4 +1,4 @@
-//! The popup of `/connect` and `/devices`: a card that asks a person something,
+//! The popup of `/connect`, `/devices` and `/logout`: a card that asks a person something,
 //! and what makes a key press an answer to it.
 
 use std::time::{Duration, Instant};
@@ -20,17 +20,17 @@ use super::{sanitize_line, theme, App};
 const REST: Duration = Duration::from_secs(1);
 
 /// Whether the person can mean the card on the screen with the next key.
-pub(super) struct Attention {
+pub(in crate::shell) struct Attention {
     /// The card is on the screen, with every word.
-    pub(super) shown: bool,
+    pub(in crate::shell) shown: bool,
     /// The last key that did not count, or when the card came.
-    pub(super) resting_since: Option<Instant>,
+    pub(in crate::shell) resting_since: Option<Instant>,
     /// The last key came too early, and the keyboard has not rested since.
     hurried: bool,
 }
 
 impl Attention {
-    pub(super) fn new() -> Self {
+    pub(in crate::shell) fn new() -> Self {
         Self {
             shown: false,
             resting_since: Some(Instant::now()),
@@ -38,7 +38,7 @@ impl Attention {
         }
     }
 
-    pub(super) fn counts(&mut self, key: &KeyEvent) -> bool {
+    pub(in crate::shell) fn counts(&mut self, key: &KeyEvent) -> bool {
         let plain = key.kind == KeyEventKind::Press
             && !key
                 .modifiers
@@ -50,6 +50,10 @@ impl Attention {
         counts
     }
 
+    pub(in crate::shell) fn hurried(&self) -> bool {
+        self.hurried
+    }
+
     fn rested(&self) -> bool {
         self.resting_since
             .is_none_or(|since| since.elapsed() >= REST)
@@ -57,12 +61,19 @@ impl Attention {
 }
 
 impl App {
+    /// Of every card, and of the question that the editor asks.
+    pub(super) fn attentions(&mut self) -> impl Iterator<Item = &mut Attention> {
+        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
+        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        let logout = self.logout.iter_mut().map(|view| &mut view.attention);
+        let cards = connect.chain(devices).chain(logout);
+        cards.chain(self.editor.question())
+    }
+
     /// Once the keyboard has rested, a card stops asking for that. Returns whether
     /// one has just done so.
     pub(super) fn card_tick(&mut self) -> bool {
-        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).fold(false, |dirty, card| {
+        self.attentions().fold(false, |dirty, card| {
             let over = card.hurried && card.rested();
             card.hurried &= !over;
             dirty | over

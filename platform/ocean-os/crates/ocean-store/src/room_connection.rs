@@ -3,9 +3,9 @@
 //! The daemon validates the origin and requires operator authority. This store
 //! owns the atomic first-write/history fence, not URL policy or network access.
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{Result, RoomStoreError, SqliteRoomStore};
+use super::{Result, RoomReader, RoomStoreError, RoomWriter};
 
 pub(crate) const ROOM_CONNECTION_DDL: &str = "
     CREATE TABLE IF NOT EXISTS room_connection (
@@ -52,7 +52,7 @@ fn has_federation_on(conn: &Connection) -> Result<bool> {
     )?)
 }
 
-impl SqliteRoomStore {
+impl RoomReader {
     pub fn room_connection(&self) -> Result<RoomConnectionState> {
         let origin = origin_on(&self.conn)?;
         let can_initialize = origin.is_none() && !has_federation_on(&self.conn)?;
@@ -61,7 +61,9 @@ impl SqliteRoomStore {
             can_initialize,
         })
     }
+}
 
+impl RoomWriter {
     /// Save a daemon-validated canonical origin exactly once. There is no
     /// replacement or clear operation; moving existing federation authority
     /// requires a separate explicit migration. Exact retries preserve the row.
@@ -75,9 +77,7 @@ impl SqliteRoomStore {
                 "invalid room connection origin".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         if let Some(existing) = origin_on(&tx)? {
             return Ok(if existing == origin {
                 InitialRoomConnection::Unchanged
@@ -100,7 +100,7 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore;
+    use crate::{RoomStore, SqliteRoomStore};
     use chrono::Utc;
     use ocean_core::RoomKey;
 

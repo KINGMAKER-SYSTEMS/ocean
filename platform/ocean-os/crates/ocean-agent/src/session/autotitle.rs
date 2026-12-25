@@ -14,7 +14,7 @@
 
 use std::{fmt, sync::OnceLock, time::Duration};
 
-use ocean_core::{clients, is_interactive_session, SessionId};
+use ocean_core::{clients, is_interactive_session, usage::Purpose, SessionId};
 use ocean_protocol::{Content, Context, Message, ThinkingLevel, Usage};
 use ocean_providers::{
     mesh_wire_model, model_facts, model_routes, HealthStore, ModelTier, ProviderId,
@@ -25,7 +25,7 @@ use super::{
     count_real_user_messages, real_user_text, strip_continuation_preamble, truncate_title, Session,
     TitleSource,
 };
-use crate::{read_reply, AgentRuntime, RuntimeState, SessionOperationLease};
+use crate::{meter::about_chat, read_reply, AgentRuntime, RuntimeState, SessionOperationLease};
 
 /// The chat gets its second and last title once this many messages were typed.
 const SECOND_TITLE_AT: usize = 6;
@@ -65,6 +65,7 @@ pub(crate) struct TitleCall {
     /// The provider and the model that answered last.
     provider: String,
     model: String,
+    client: Option<String>,
     excerpt: String,
 }
 
@@ -96,6 +97,7 @@ impl TitleCall {
             session: session.id,
             provider,
             model,
+            client: session.client_type.clone(),
             excerpt,
         };
         session.title_calls = if messages >= SECOND_TITLE_AT { 2 } else { 1 };
@@ -210,8 +212,7 @@ impl AgentRuntime {
             return None;
         };
         let (provider, model) = (&call.provider, &state.model.id);
-        match time::timeout(TIME_LIMIT, self.title_reply(&state, &call.excerpt)).await {
-            // Until Ocean counts the tokens of every request, this line does.
+        match time::timeout(TIME_LIMIT, self.title_reply(&state, call)).await {
             Ok(Ok((reply, Usage { input, output, .. }))) => {
                 tracing::info!(%session_id, provider, model, input, output, "asked for a title");
                 Some(reply)
@@ -261,18 +262,20 @@ impl AgentRuntime {
     async fn title_reply(
         &self,
         state: &RuntimeState,
-        excerpt: &str,
+        call: &TitleCall,
     ) -> anyhow::Result<(String, Usage)> {
         use ocean_protocol::Provider as _;
 
         let context = Context {
             system_prompt: Some(SYSTEM_PROMPT.into()),
             messages: vec![Message::user_text(format!(
-                "Write the title of this chat.\n\n<chat>\n{excerpt}\n</chat>"
+                "Write the title of this chat.\n\n<chat>\n{}\n</chat>",
+                call.excerpt
             ))],
             ..Default::default()
         };
-        let mut options = self.request_options(state);
+        let asker = about_chat(Purpose::Title, call.session, call.client.as_deref());
+        let mut options = self.request_options(state, asker);
         // The small model has limits of its own. Its refusal must not make the
         // provider or a login look unready to the turns of any chat.
         options.readiness_observer = None;

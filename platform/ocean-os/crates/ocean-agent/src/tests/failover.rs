@@ -427,6 +427,31 @@ async fn exact_model_still_uses_the_next_login_of_the_same_provider() {
     assert!(!events
         .iter()
         .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
+    // Whoever opens the chat later reads the same.
+    assert_eq!(
+        notices(&runtime, response.session_id.unwrap()),
+        [
+            "user",
+            "deepseek login main: rate limited. The turn goes on with login 2",
+            "assistant",
+        ]
+    );
+}
+
+/// The roles of a session's messages, and the text of each notice between them.
+fn notices(runtime: &AgentRuntime, id: SessionId) -> Vec<String> {
+    let window = SessionWindow {
+        limit: Some(9),
+        ..Default::default()
+    };
+    let window = runtime.session_window(id, window).unwrap().unwrap();
+    let entries = window.transcript.into_iter();
+    entries
+        .map(|entry| match entry.role.as_str() {
+            ocean_core::NOTICE_ROLE => entry.text,
+            _ => entry.role,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1049,6 +1074,12 @@ async fn same_model_cross_provider_reroute_is_recorded_and_pins_requested_route(
     let (requested, effective) = reroute.expect("a ModelRerouted event must be emitted");
     assert_eq!(requested, "claude-code/claude-opus-5-5");
     assert_eq!(effective, "anthropic/claude-opus-5-5");
+    let reason = detail.reroute_reason.unwrap();
+    let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, &reason);
+    assert_eq!(
+        notices(&runtime, session_id),
+        ["user", &notice, "assistant"]
+    );
 
     let _ = std::fs::remove_dir_all(config_dir);
 }
@@ -1224,6 +1255,40 @@ fn selection_failover_routes_degraded_primary_to_ready_alternate() {
         AgentRuntime::preflight_error_for(&out).is_none(),
         "the chosen alternate must itself be ready"
     );
+}
+
+// Cursor, Grok Build and Antigravity are programs. One that does not say in time
+// who is signed in may only be slow, so it is tried if nothing else can answer.
+#[test]
+fn a_program_that_gave_no_answer_is_tried_when_nothing_else_is_ready() {
+    use ocean_providers::ProviderConfigError;
+
+    let grok = state_from_provider_config(provider_config(ProviderId::Grok, "grok-4.7", false));
+    let mut readiness = grok.provider_config.readiness();
+    let any = || PromptControl::yolo(false);
+    let choose = |readiness: &ProviderReadiness, control: PromptControl, vars: &[(&str, &str)]| {
+        let env = provider_env(vars);
+        AgentRuntime::stand_in_for(grok.clone(), readiness, &env, &control, None)
+            .map(|state| state.provider_config.selection.provider)
+    };
+    let claude = [
+        ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+        ("OCEAN_PROVIDER_FALLBACK", "claude-sonnet-5-6"),
+    ];
+    let provider = String::from("grok");
+    readiness.ok = false;
+    readiness.error = Some(ProviderConfigError::NativeCliNoAnswer { provider });
+    let claude_code = Ok(ProviderId::ClaudeCode);
+    assert_eq!(choose(&readiness, any(), &claude), claude_code);
+    assert_eq!(choose(&readiness, any(), &[]), Ok(ProviderId::Grok));
+    // Whoever asked for this model alone still gets it.
+    let mut exact = any();
+    exact.exact_model = true;
+    assert_eq!(choose(&readiness, exact, &claude), Ok(ProviderId::Grok));
+
+    let provider = String::from("grok");
+    readiness.error = Some(ProviderConfigError::NativeCliUnavailable { provider });
+    assert!(choose(&readiness, any(), &[]).is_err());
 }
 
 // A degraded primary with NO ready alternate anywhere yields a clear

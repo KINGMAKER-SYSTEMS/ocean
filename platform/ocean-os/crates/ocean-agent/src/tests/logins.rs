@@ -10,13 +10,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(super) type Log = Arc<Mutex<Vec<String>>>;
 
 /// An issuer and a Codex provider in one server. It logs each request as
 /// `renew <refresh token>` or `ask <access token>`. The issuer answers with the
 /// access token `new-<refresh token>`; what a provider request gets is up to `ask`,
 /// and `Err` holds the status of a refusal.
-async fn codex(
+pub(super) async fn codex(
     ask: impl Fn(&str) -> Result<String, u16> + Send + Sync + 'static,
     issuer: Arc<tokio::sync::Semaphore>,
 ) -> (String, Log) {
@@ -80,23 +80,23 @@ async fn codex(
     (url, log)
 }
 
-fn open_issuer() -> Arc<tokio::sync::Semaphore> {
+pub(super) fn open_issuer() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(100))
 }
 
-fn sse(events: &[Value]) -> String {
+pub(super) fn sse(events: &[Value]) -> String {
     let events = events.iter().map(|event| format!("data: {event}\n\n"));
     events.collect()
 }
 
-fn text(text: &str) -> String {
+pub(super) fn text(text: &str) -> String {
     sse(&[
         json!({"type": "response.output_text.delta", "delta": text}),
         json!({"type": "response.completed", "response": {}}),
     ])
 }
 
-fn call(tool: &str, arguments: Value) -> String {
+pub(super) fn call(tool: &str, arguments: Value) -> String {
     sse(&[
         json!({"type": "response.output_item.done", "item": {
             "type": "function_call", "id": "fc_1", "call_id": "call_1",
@@ -106,17 +106,17 @@ fn call(tool: &str, arguments: Value) -> String {
     ])
 }
 
-fn login(access: &str, refresh: &str, ends_in_secs: i64) -> Value {
+pub(super) fn login(access: &str, refresh: &str, ends_in_secs: i64) -> Value {
     json!({
         "type": "oauth", "access": access, "refresh": refresh,
         "expires": ocean_protocol::now_ms() + ends_in_secs * 1_000,
     })
 }
 
-const FAR: i64 = 86_400;
+pub(super) const FAR: i64 = 86_400;
 
 /// A machine whose only logins are `logins`, with `url` as issuer and provider.
-fn machine(dir: &Path, url: &str, logins: Value) -> ProviderEnv {
+pub(super) fn machine(dir: &Path, url: &str, logins: Value) -> ProviderEnv {
     let auth_file = dir.join("auth.json");
     std::fs::write(&auth_file, logins.to_string()).unwrap();
     let issuer = format!("{url}/token");
@@ -138,7 +138,7 @@ fn saved(env: &ProviderEnv) -> Value {
     serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
 }
 
-fn runtime_on(dir: &Path, env: &ProviderEnv) -> AgentRuntime {
+pub(super) fn runtime_on(dir: &Path, env: &ProviderEnv) -> AgentRuntime {
     let initial = resolve_provider_config(env).unwrap();
     runtime_with_env(dir.to_path_buf(), initial, Some(env.clone()))
 }
@@ -393,7 +393,9 @@ async fn a_request_outside_a_turn_renews_an_expired_login_too() {
     let env = machine(dir.path(), &url, logins);
     let runtime = runtime_on(dir.path(), &env);
     let model = "openai-codex/gpt-6-astra";
-    let (advice, _) = runtime.complete_once(model, "", "advise").await.unwrap();
+    let advisor = Asker::new(Purpose::Advisor);
+    let advice = runtime.complete_once(model, "", "advise", advisor).await;
+    let (advice, _) = advice.unwrap();
     assert_eq!(advice, "advice");
 
     // Compaction asks the same way, and did not get past an expired login before.

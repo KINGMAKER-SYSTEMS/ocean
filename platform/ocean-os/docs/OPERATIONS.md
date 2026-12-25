@@ -279,7 +279,8 @@ Add a backup login in either of these ways:
   it would share the limits. (A Claude login saved by an earlier Ocean does not say
   which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
   `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
-  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
+  replaces it. `/logout` in the TUI or
+  `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
@@ -373,6 +374,148 @@ this into `<config_dir>/ocean.toml` and restart the daemon:
 [titles]
 automatic = false
 ```
+
+## What requests use
+
+`usage.db` in the config directory has a row for each request to a model: who asked
+(chat, turn, round, client and purpose), the route, the model and the login, the
+tokens, the time to the first word and to the end, the cost, and for a failure its
+kind, status, code and reset. It never holds the text of a request, a key or an
+account name; a login is there by a hash and by its label in Ocean.
+
+| Column | Meaning |
+|---|---|
+| `purpose` | `turn`, `title`, `summary`, `advisor`, `council` (a Longhouse worker) or `relay` (sent for another Ocean through this one's login) |
+| `pays` | `plan` for a subscription, `key` for an account that is billed by token, `local` for a model on your own machines |
+| `fresh`, `cached`, `written`, `output` | Tokens, each counted once. `reasoning` is a part of `output` |
+| `nano_usd` | Billionths of a US dollar at the provider's list price of the day `price_read_on`. For a plan that is what the same work costs without it |
+| `tries` | How often Ocean sent the request. A second login or another model is a row of its own |
+
+An empty field is not known, which is not zero: a cancelled reply does not say what
+it used, and a model whose provider publishes no price has no cost. Prices are in
+Ocean itself, and an old row keeps the price of its day. Two costs are estimates.
+DeepSeek's price at peak hours also counts on China's public holidays, and Grok's
+own CLI reports a whole run, so the higher price of a long prompt is left out.
+
+Rows stay for 90 days. The table `days` keeps their sums per day (UTC), model,
+login, client and purpose for good.
+
+No turn waits for this file. When it cannot be written, turns go on, `problems` in
+`/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
+missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
+
+`/spend` in the terminal shows what this chat, today and the last seven days used,
+the cost for each login, and what is left of the limits. Two routes answer the same
+for other programs. They need `usage_rows` of `1` or more in `/health`.
+
+```bash
+# by=model (the default), login, client or session; since in Unix milliseconds;
+# session=<id> for one chat
+curl -fsS "http://127.0.0.1:4780/v1/usage?by=login&since=1798156800000"
+curl -fsS http://127.0.0.1:4780/v1/limits
+```
+
+`/v1/usage` has a `total` and up to 1,000 `groups`, the most expensive ones first;
+`left_out` counts the others. `tokens` and `nano_usd` are null when no request of the
+group said it, and `unknown_tokens` and `unknown_cost` count the requests that are
+missing in them. `since_ms` says where the sums begin. For a time from which rows are
+gone, that is the start of its day in UTC. Chats are only in the rows, so their sums
+go back 90 days at most.
+
+A [connected device](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices) gets neither route.
+
+### What is left of a limit
+
+`/v1/limits` lists each login whose last answers name a window that is still open, with
+all such windows: the share used, the reset, its length, and when the provider said
+so (`read_at_ms`). Ocean sends no request of its own for this. It reads:
+
+| Login | Where the numbers come from |
+|---|---|
+| Claude and Anthropic | The headers `anthropic-ratelimit-*` of each answer. A plan has windows such as `5h` and `7d` |
+| ChatGPT plan | The headers `x-codex-primary-*` and `x-codex-secondary-*` of each answer |
+| OpenAI and others with an API key | The headers `x-ratelimit-*` of each answer |
+| Antigravity and Grok | `agy usage --json` and `grok usage --json`, when a client asks for the limits, at most every five minutes and for 15 seconds at most |
+
+So a login that has not answered lately has an old reading or none, and use outside
+Ocean shows with its next answer. After you sign in with another account under the same
+label, the readings of the one before stay until the first answer of the new one. A window is gone after its reset, because nobody has
+said yet how the next one is used. A header that is missing or that Ocean does not
+understand is no reading. `problem` says why a program gave none.
+
+The table `limits` in `usage.db` has the name and the number of every limit header
+that arrived last, also of those that Ocean does not use:
+
+```bash
+sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, value,
+  datetime(at_ms / 1000, 'unixepoch') FROM limits"
+```
+
+## People first
+
+Jobs and people share one Ocean. When there is not enough for everybody, people
+do not wait for the jobs:
+
+- Of the 24 turns that can run at once, four are only for people. A job that would
+  be the 21st is refused with 429, as before when all 24 were taken.
+  [`OCEAN_MAX_CONCURRENT_TURNS`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) changes the limit.
+- When a model of a login was rate limited, the requests that wait for it stand in a
+  line, those of people first. One goes when the limit ends, and each one that gets
+  through lets two more go, until nobody waits. A request stands there a minute at
+  most. If a request has used up its attempts at the limit, the programs behind it are
+  refused with it and move on to the next login or provider, also when the provider
+  refused that one only for its size. A login that Ocean only
+  tries before it moves to another provider is asked at once.
+- Shell commands that the agents of programs run get a lower processor priority
+  (10 steps of `nice`). On a computer with time to spare that changes nothing.
+
+A client counts as a person's when its name does so in the table of clients
+(`ocean-core/src/clients.rs`) and the request proves whose it is. A name alone proves
+nothing, because every program can use any. Proof is what the owner's own routes
+accept: a connected device, or the owner's key in the header `X-Ocean-Operator`. The
+terminal and the editor bridge send the key to an Ocean on the same computer, and the
+web server of Ocean Surface sends it for whoever is signed in there. A turn without
+proof runs like a program's and is refused nothing else. That is so for:
+
+- a terminal or an editor that is connected to an Ocean on another computer
+- a Surface web server with its login off, one that cannot read the key, or one whose
+  Ocean runs on another computer
+- the Surface desktop app and the browser extension
+- AgentsWorld, also its chat, until it sends the key
+- turns that go on after a restart, unless a connected device sent them
+
+A program that runs as the owner and reads the key out of its file on purpose is not
+stopped by this.
+
+## Projects
+
+The Git repository of a chat is a project by itself. It is known in every client,
+in its worktrees and in a second clone, because its id comes from the address of
+`origin`, or from its folder when it has none. `GET /v1/projects` lists such
+projects after the registered ones, with `implicit: true`. Ocean finds them in
+the folders of its chats and writes nothing down for them.
+
+Registering a folder (`POST /v1/projects`) still has a use. Only a registered
+project has a name of your choice, settings, extensions of its own and memories
+apart from the rest. It takes the place of the implicit one and gets a new id. It
+also owns the chats in every folder below its own, unless a nearer one is
+registered.
+
+The list of chats looks at each folder once. When a repository gets another
+`origin`, open one of its chats or restart the daemon.
+
+The GitHub views of a project show public repositories. To let them ask the
+GitHub CLI, and so show every repository that its login can read, write this into
+`<config_dir>/ocean.toml` and restart the daemon:
+
+```toml
+[github]
+use_gh = true
+```
+
+`gh` then answers for public repositories too. It is only asked to read, gets 30
+seconds, and uses the login of `gh auth login` for github.com; Ocean never sees a
+token, and `GH_TOKEN` in the daemon's environment does not count.
 
 ## Permissions
 
@@ -484,8 +627,10 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it. The same is true for a background
-process once its call has returned.
+record, `/health` and the daemon log show it. When a command goes on in the background
+as a [job](SESSION_MESSAGES.md#jobs), the call starts with what was refused so far but
+is no error, and the result of the job lists every refusal. For a background process
+without a job, only those four show a refusal that comes after its call.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -630,11 +775,11 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-undo record, the log and the reports of the watchdog stay where they are after a
-restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+undo record, the output of jobs, the log and the reports of the watchdog stay where
+they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
 start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
@@ -684,12 +829,12 @@ takes its place. Nothing is deleted. What the copy does not have stays where it 
 A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
 chat misses one, take it from `replaced-<time>`.
 
-Turns that were sent with a `message_id`, by a program or by the web app, go back to
-their state in the copy as well. One that ran at that moment runs once more if a
-person wrote it or if it was sent with `on_restart: "resume"`. One that was sent later
-is unknown, so whoever sends it again starts it anew. Messages that Ocean had queued at
-that moment start once more too, even if they ran after the copy was made, unless
-their deadline has passed.
+Turns that were sent with a `message_id` go back to their state in the copy as well.
+That includes every prompt from the terminal app, the web app and `ocean prompt`. One
+that ran at that moment runs once more if a person wrote it or if it was sent with
+`on_restart: "resume"`. One that was sent later is unknown, so whoever sends it again
+starts it anew. Messages that Ocean had queued at that moment start once more too,
+even if they ran after the copy was made, unless their deadline has passed.
 
 Then start the daemon again:
 
@@ -831,7 +976,11 @@ These are not recorded:
   the daemon's own folders.
 - Projects with more than 50,000 files or 2 GB.
 - Factory turns, because their worktrees are thrown away.
-- What a program that a command left running writes while no tool call runs.
+- What a [job](SESSION_MESSAGES.md#jobs), or a program that a command left running,
+  writes while no tool call runs. The record of a call ends when its command goes on
+  in the background. What the job writes during a later call of the same chat counts as
+  the work of that call. For other chats a file that changes while a job runs in the
+  project is shared, until the daemon restarts.
 - What changes while a tool only waits, for a person or for a helper, or works on
   another machine or device.
 - Anything on Windows, or when the daemon does not know the home folder (`HOME`).
@@ -920,27 +1069,48 @@ If both enabled fallbacks exist in a directory without `AGENTS.md`, Ocean
 skips that directory's imports and logs the two source names. Pi guidance
 can be migrated to native `AGENTS.md`.
 
+In a Git checkout, an agent also gets the rules of the folders below or beside
+the turn directory when it reads or writes a file there: the parts of their
+instruction files that name the file or its folder, each once in a chat, and
+again after a summary. If no part names it, the agent is told that the file with
+the rules exists. Ocean sends about 1,500 tokens of rules at most before each
+answer, less to a model with a small window, and the rest before the next one.
+Files that Git ignores, `node_modules` and nested repositories bring no rules.
+
 Remove a source or its entire entry to revoke it for subsequent turns,
 including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local
 settings and project registration do not grant compatibility trust.
 
-The same grants enable project skill manifests: `codex` reads
-`.agents/skills/<skill>/SKILL.md`, `opencode` reads
-`.opencode/skills/<skill>/SKILL.md`, and `claude` reads
-`.claude/skills/<skill>/SKILL.md` at the granted checkout root. OpenCode
-has no instruction-file fallback. Imports require YAML frontmatter with
-nonempty string `name` and `description`; identity is the trimmed,
-case-insensitive name. Native Ocean and repo-local definitions win over
-imports. Ambiguous foreign identities are skipped rather than arbitrarily
-chosen. Query diagnostics identify the origin and error class without
-printing file contents. The fetch ID remains the indexed source path.
+## Skills
 
-Only regular, unlinked UTF-8 Markdown up to 64 KiB is imported; scripts,
-adjacent resources and foreign home settings are not imported by this
-mechanism. The existing home skill libraries are unchanged. The daemon
-re-resolves grants and reads current project manifests on every consultation,
-query and fetch.
+A skill is a folder with a `SKILL.md`, or a `skill.yaml`, that says how to do
+something. Ocean finds yours in `skills` in the config folder (`OCEAN_SKILLS_DIR`
+names another one) and in `~/.agents/skills`, `~/.claude/skills`,
+`~/.codex/skills` and `~/.spawner/skills`. A link counts when it leads to the
+folder of a skill. A file gives the name as `name:` or `skill:`, or else in its
+first heading.
+
+A project's own skills count when you trust the project: with an entry for it in
+`[[project_compatibility]]`, `skills` counts, and with the source `codex`,
+`claude` or `opencode` also `.agents/skills`, `.claude/skills` or
+`.opencode/skills`. `/rules` in the terminal offers to write that entry, for the
+owner on the same computer. The entry also enables what the source stands for
+above. A project cannot use links for its skills.
+
+If a prompt names a skill, the agent gets a line such as
+`skill://docker: when to use it` with the message: at most three, each once in a
+chat and again after a summary. It opens one with `read skill://docker` and
+another file of that folder with `read skill://docker/setup.md`. Nothing outside
+the folder opens that way, and a skill is text that grants no rights. Of a job
+from AgentsWorld only the task between `<!--task-->` and `<!--/task-->` counts; a
+job without these marks gets no hint. `OCEAN_LONGHOUSE_PREPARE=0` turns the hints
+off.
+
+If several skills have the same address, the project's counts first, then
+Ocean's, then those in `.agents`, `.claude`, `.codex` and `.spawner`. The daemon
+looks for changes every minute and before it opens a skill. A file that it cannot
+use is named once in its log, and in the `diagnostics` of `POST /v1/skills/query`.
 
 ## macOS supervised daemon
 
@@ -973,10 +1143,11 @@ curl -fsS http://127.0.0.1:4780/health
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
 
-A process that an agent left in the background survives a restart. But if it
-prints to the log that Ocean keeps for it, and not to a file of its own, nobody
-reads its output any more: it gets an error when it prints, which ends most
-programs.
+A command that goes on in the background as a [job](SESSION_MESSAGES.md#jobs) survives a
+restart, with all that it prints. So does another process that an agent left in the
+background, such as one of a factory turn. But if that one prints to the log that Ocean
+keeps for it, and not to a file of its own, nobody reads its output any more: it gets
+an error when it prints, which ends most programs.
 
 Inspect service state and logs:
 

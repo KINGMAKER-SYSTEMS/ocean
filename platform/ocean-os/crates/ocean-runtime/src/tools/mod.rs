@@ -16,6 +16,7 @@ pub mod edit;
 pub mod glob_tool;
 pub mod grep;
 pub mod hashline_edit;
+pub mod jobs;
 pub mod ls;
 mod native_search;
 pub mod offshore;

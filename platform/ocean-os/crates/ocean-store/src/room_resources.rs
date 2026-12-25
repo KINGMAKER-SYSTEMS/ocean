@@ -18,12 +18,12 @@
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    fmt_ts, parse_canonical_u64_text, parse_ts, MessageDraft, Result, RoomStoreError,
-    SqliteRoomStore,
+    fmt_ts, parse_canonical_u64_text, parse_ts, MessageDraft, Result, RoomReader, RoomStoreError,
+    RoomWriter,
 };
 
 /// The access ladder (manifest §4): `execute ⊃ write ⊃ read ⊃ list`.
@@ -439,7 +439,7 @@ fn audit_on(
     now: DateTime<Utc>,
 ) -> Result<RoomMessage> {
     let body = serde_json::to_string(&body).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
-    SqliteRoomStore::insert_message_on(
+    RoomWriter::insert_message_on(
         conn,
         key,
         MessageDraft {
@@ -455,7 +455,7 @@ fn audit_on(
     )
 }
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// Every grant in the room, live and revoked, oldest first. Unknown room
     /// is an error, not an empty list.
     pub fn room_resource_grants(&self, key: &RoomKey) -> Result<Vec<RoomResourceGrant>> {
@@ -486,7 +486,9 @@ impl SqliteRoomStore {
     ) -> Result<Option<String>> {
         consumed_decision_on(&self.conn, key, decision_id)
     }
+}
 
+impl RoomWriter {
     /// Grant a folder to the room under one operator decision.
     ///
     /// Returns `(grant, created, audit)`. An exact replay returns the existing
@@ -513,10 +515,8 @@ impl SqliteRoomStore {
                     .into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
 
@@ -686,7 +686,9 @@ impl SqliteRoomStore {
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
     }
+}
 
+impl RoomReader {
     /// The newest `limit` audit rows for a room, newest first.
     pub fn room_resource_audit_recent(
         &self,
@@ -751,7 +753,9 @@ impl SqliteRoomStore {
         })
         .collect()
     }
+}
 
+impl RoomWriter {
     /// Suspend, resume, or revoke a grant under one decision. Any real change
     /// bumps the generation; revoked is terminal. Returns `(grant, changed,
     /// audit)`; an exact replay or a no-op transition consumes the decision
@@ -771,10 +775,8 @@ impl SqliteRoomStore {
                 "decision id, request digest, and actor are required".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let current = load_grant_on(&tx, key, resource_id)?.ok_or_else(|| {
@@ -890,7 +892,7 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore;
+    use crate::{RoomStore, SqliteRoomStore};
     use chrono::TimeZone;
 
     fn grant_row() -> GrantRow {

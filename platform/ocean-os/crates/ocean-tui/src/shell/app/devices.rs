@@ -1,5 +1,5 @@
-//! `/devices`: the phones and laptops that may use Ocean, what each may do, and
-//! how to cut one off.
+//! `/devices`: the phones and laptops that may use Ocean, what each may do, the
+//! machines that Ocean may ask, and how to cut one off.
 
 use chrono::{DateTime, Local, Utc};
 use crossterm::event::{Event as CrosstermEvent, KeyCode, MouseEventKind};
@@ -11,14 +11,18 @@ use super::{
     connect::SENDING,
     theme, truncate_str, Action, App,
 };
-use crate::shell::client::{Device, Devices, OwnerError};
+use crate::shell::client::{Device, Devices, Machine, OwnerError};
 
 /// An answer carries the id of its request, the error of the change that was
-/// asked for, and the list as it is afterwards.
+/// asked for or what the person still has to do, and the list as it is afterwards.
 #[derive(Debug, Clone)]
 pub enum DevicesAction {
     Open,
-    Answered(Uuid, Option<OwnerError>, Result<Box<Devices>, OwnerError>),
+    Answered(
+        Uuid,
+        Result<Option<String>, OwnerError>,
+        Result<Box<Devices>, OwnerError>,
+    ),
 }
 
 /// The open card.
@@ -48,8 +52,37 @@ enum Change {
     /// Only read the list again.
     None,
     Send(Device, bool),
-    Remove(Device),
+    Remove(Entry),
     TurnOff,
+}
+
+/// One row of the list. The machines come after the phones and laptops.
+#[derive(Clone)]
+enum Entry {
+    Device(Device),
+    Machine(Machine),
+}
+
+impl Entry {
+    fn id(&self) -> &str {
+        match self {
+            Self::Device(device) => &device.id,
+            Self::Machine(machine) => &machine.id,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Device(device) => &device.name,
+            Self::Machine(machine) => &machine.name,
+        }
+    }
+}
+
+fn entries(now: &Devices) -> Vec<Entry> {
+    let devices = now.devices.iter().cloned().map(Entry::Device);
+    let machines = now.machines.iter().cloned().map(Entry::Machine);
+    devices.chain(machines).collect()
 }
 
 impl App {
@@ -66,12 +99,12 @@ impl App {
                 });
                 self.change_devices(Change::None);
             }
-            DevicesAction::Answered(request, failed, now) => {
+            DevicesAction::Answered(request, done, now) => {
                 let Some(view) = &mut self.devices else {
                     return;
                 };
                 if let Some((_, change)) = view.busy.take_if(|(id, _)| id == request) {
-                    view.answered(change, failed.as_ref(), now);
+                    view.answered(change, done, now);
                 }
             }
         }
@@ -97,13 +130,16 @@ impl App {
         let (client, tx) = (self.client.clone(), self.actions_tx.clone());
         tokio::spawn(async move {
             let done = match &change {
-                Change::None => Ok(()),
-                Change::Send(device, send) => client.let_device_send(&device.id, *send).await,
-                Change::Remove(device) => client.remove_device(&device.id).await,
-                Change::TurnOff => client.set_access(false).await.map(drop),
+                Change::None => Ok(None),
+                Change::Send(device, send) => {
+                    let sent = client.let_device_send(&device.id, *send).await;
+                    sent.map(|()| None)
+                }
+                Change::Remove(entry) => client.remove_device(entry.id()).await,
+                Change::TurnOff => client.set_access(false).await.map(|_| None),
             };
             let now = client.devices().await;
-            let answer = DevicesAction::Answered(id, done.err(), now.map(Box::new));
+            let answer = DevicesAction::Answered(id, done, now.map(Box::new));
             let _ = tx.send(Action::Devices(answer));
         });
     }
@@ -141,8 +177,9 @@ impl App {
 }
 
 impl DevicesView {
-    fn device(&self) -> Option<&Device> {
-        self.now.as_ref()?.devices.get(self.selected)
+    fn entry(&self) -> Option<Entry> {
+        let mut entries = entries(self.now.as_ref()?);
+        (self.selected < entries.len()).then(|| entries.swap_remove(self.selected))
     }
 
     fn go(&mut self, step: Step) {
@@ -161,7 +198,7 @@ impl DevicesView {
 
     fn select(&mut self, by: isize) {
         if let (Step::List, Some(now)) = (self.step, &self.now) {
-            let last = now.devices.len().saturating_sub(1);
+            let last = entries(now).len().saturating_sub(1);
             self.selected = self.selected.saturating_add_signed(by).min(last);
         }
     }
@@ -172,20 +209,21 @@ impl DevicesView {
             KeyCode::Enter => '\n',
             _ => return None,
         };
-        let device = self.device().cloned();
-        match (self.step, letter, device) {
+        match (self.step, letter, self.entry()) {
             (Step::List, '\n', Some(_)) => {
                 self.news = None;
                 self.go(Step::Device);
             }
             (Step::List, 'o', _) if self.can_turn_off() => return Some(Change::TurnOff),
-            (Step::Device, 's', Some(device)) if device.send => {
+            (Step::Device, 's', Some(Entry::Device(device))) if device.send => {
                 return Some(Change::Send(device, false));
             }
-            (Step::Device, 's', Some(_)) => self.go(Step::LetSend),
+            (Step::Device, 's', Some(Entry::Device(_))) => self.go(Step::LetSend),
             (Step::Device, 'r', Some(_)) => self.go(Step::Remove),
-            (Step::LetSend, 'y', Some(device)) => return Some(Change::Send(device, true)),
-            (Step::Remove, 'y', Some(device)) => return Some(Change::Remove(device)),
+            (Step::LetSend, 'y', Some(Entry::Device(device))) => {
+                return Some(Change::Send(device, true))
+            }
+            (Step::Remove, 'y', Some(entry)) => return Some(Change::Remove(entry)),
             (Step::TurnOff, 'y', _) => return Some(Change::TurnOff),
             (Step::LetSend | Step::Remove | Step::TurnOff, 'n', _) => self.back(),
             _ => {}
@@ -201,18 +239,17 @@ impl DevicesView {
     fn answered(
         &mut self,
         change: Change,
-        failed: Option<&OwnerError>,
+        asked: &Result<Option<String>, OwnerError>,
         now: &Result<Box<Devices>, OwnerError>,
     ) {
-        let before = self.device().map(|device| device.id.clone());
+        let before = self.entry();
+        let failed = asked.as_ref().err();
         match now {
             Ok(now) => self.now = Some(now.clone()),
             Err(error) => self.news = Some((error.to_string(), true)),
         }
-        let devices = self.now.iter().flat_map(|now| &now.devices);
-        let same = devices
-            .map(|device| Some(&device.id))
-            .position(|id| id == before.as_ref());
+        let mut entries = self.now.iter().flat_map(|now| entries(now));
+        let same = before.and_then(|before| entries.position(|entry| entry.id() == before.id()));
         self.selected = same.unwrap_or(0);
 
         let step = match (&change, failed) {
@@ -245,7 +282,10 @@ impl DevicesView {
                 "{} may no longer send. Work that it started goes on.",
                 device.name
             ),
-            (Change::Remove(device), _) => format!("{} is removed.", device.name),
+            (Change::Remove(entry), _) => {
+                let to_do = asked.iter().flatten().map(|to_do| format!("\n{to_do}"));
+                format!("{} is removed.", entry.name()) + &to_do.collect::<String>()
+            }
             (Change::TurnOff, _) => String::new(),
         };
         if now.is_ok() {
@@ -264,12 +304,12 @@ impl DevicesView {
                 _ => self.keys(),
             },
         };
-        let news = self.news.iter().flat_map(|(news, is_error)| {
+        if let Some((news, is_error)) = &self.news {
             let color = if *is_error { theme::RED } else { theme::GREEN };
-            [text(news, color), Line::default()]
-        });
-        card.lines.extend(news);
-        match (self.step, self.device(), &self.now) {
+            let news = news.lines().map(|line| text(line, color));
+            card.lines.extend(news.chain([Line::default()]));
+        }
+        match (self.step, self.entry(), &self.now) {
             (Step::List, _, Some(now)) => {
                 let screen = frame.area();
                 let columns = card.columns(screen).into();
@@ -278,13 +318,23 @@ impl DevicesView {
                 let free = card.room(screen).saturating_sub(card.rows(screen));
                 let shown = (free / 2).max(1);
                 let first = (self.selected + 1).saturating_sub(shown);
-                let devices = now.devices.iter().enumerate().skip(first).take(shown);
-                let rows = devices.flat_map(|(n, device)| row(device, n == self.selected, columns));
+                let entries = entries(now).into_iter().enumerate().skip(first).take(shown);
+                let rows = entries.flat_map(|(n, entry)| row(&entry, n == self.selected, columns));
                 card.lines.splice(above..above, rows);
             }
-            (Step::Device, Some(device), _) => card.lines.extend([
+            (Step::Device, Some(Entry::Machine(machine)), _) => card.lines.extend([
+                text(&machine.name, bold(theme::FG)),
+                said(&format!(
+                    "Ocean may ask this machine for its status, and for what devices.toml adds. \
+                     It uses the account {} there.",
+                    machine.user
+                )),
+                said(&format!("Signed in to Tailscale as {}.", machine.sign_in)),
+                said(&format!("{}.", capital(&used(machine.last_seen_at)))),
+            ]),
+            (Step::Device, Some(Entry::Device(device)), _) => card.lines.extend([
                 text(&device.name, bold(theme::FG)),
-                said(rights(device)),
+                said(rights(&device)),
                 said(&format!("Signed in to Tailscale as {}.", device.sign_in)),
                 said(&format!("{}.", capital(&used(device.last_seen_at)))),
                 said(&format!(
@@ -292,11 +342,21 @@ impl DevicesView {
                     day(device.ends_at)
                 )),
             ]),
-            (Step::LetSend, Some(device), _) => card.lines.extend([
+            (Step::LetSend, Some(Entry::Device(device)), _) => card.lines.extend([
                 text(&format!("Let {} send?", device.name), bold(theme::FG)),
                 said(SENDING),
             ]),
-            (Step::Remove, Some(device), _) => card.lines.extend([
+            (Step::Remove, Some(Entry::Machine(machine)), _) => card.lines.extend([
+                text(
+                    &format!(
+                        "Remove {}? Ocean can then ask it for nothing.",
+                        machine.name
+                    ),
+                    bold(theme::FG),
+                ),
+                said("What Ocean added there is removed too. Your own scripts there stay."),
+            ]),
+            (Step::Remove, Some(Entry::Device(device)), _) => card.lines.extend([
                 text(
                     &format!("Remove {}? It is cut off at once.", device.name),
                     bold(theme::FG),
@@ -314,9 +374,10 @@ impl DevicesView {
     }
 
     fn keys(&self) -> &'static str {
-        match (self.step, self.device()) {
+        match (self.step, self.entry()) {
             (Step::List, Some(_)) => "↑↓ choose · enter open · esc close",
-            (Step::Device, Some(device)) if device.send => {
+            (Step::Device, Some(Entry::Machine(_))) => "r remove · esc back",
+            (Step::Device, Some(Entry::Device(device))) if device.send => {
                 "s stop it from sending · r remove · esc back"
             }
             (Step::Device, _) => "s let it send · r remove · esc back",
@@ -328,13 +389,13 @@ impl DevicesView {
 }
 
 fn none_left(now: &Devices) -> bool {
-    now.devices.is_empty() && now.access.on
+    now.devices.is_empty() && now.machines.is_empty() && now.access.on
 }
 
 /// What stands below the list.
 fn access(now: &Devices) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if now.devices.is_empty() {
+    if now.devices.is_empty() && now.machines.is_empty() {
         lines.push(said("No device is connected. Connect one with /connect."));
     } else {
         lines.push(Line::default());
@@ -355,24 +416,31 @@ fn access(now: &Devices) -> Vec<Line<'static>> {
     lines
 }
 
-fn row(device: &Device, selected: bool, columns: usize) -> [Line<'static>; 2] {
+fn row(entry: &Entry, selected: bool, columns: usize) -> [Line<'static>; 2] {
     let (mark, style) = match selected {
         true => ("› ", bold(theme::FG).bg(theme::BG_HL)),
         false => ("  ", Style::default().fg(theme::FG)),
     };
-    let ends = day(device.ends_at);
-    let about = format!(
-        "  {}, {}, ends {ends}",
-        if device.send {
-            "may send"
-        } else {
-            "reads and approves"
-        },
-        used(device.last_seen_at)
-    );
+    let about = match entry {
+        Entry::Device(device) => format!(
+            "  {}, {}, ends {}",
+            if device.send {
+                "may send"
+            } else {
+                "reads and approves"
+            },
+            used(device.last_seen_at),
+            day(device.ends_at)
+        ),
+        Entry::Machine(machine) => format!(
+            "  a machine, account {}, {}",
+            machine.user,
+            used(machine.last_seen_at)
+        ),
+    };
     [
         text(
-            &truncate_str(&format!("{mark}{}", device.name), columns),
+            &truncate_str(&format!("{mark}{}", entry.name()), columns),
             style,
         ),
         hint(&truncate_str(&about, columns)),

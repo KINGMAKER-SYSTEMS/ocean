@@ -49,6 +49,8 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+pub(crate) mod renewal;
+
 use crate::daemon_transport::{
     encode_segment, require_main_window, DaemonRequest, DaemonTransport, Method, Reply, SendError,
 };
@@ -140,6 +142,9 @@ pub(crate) struct ConsentPreview {
     #[serde(default)]
     pub(crate) grantable_capabilities: Vec<String>,
     pub(crate) device_action_grants: Vec<String>,
+    /// The grants that the agent holds in this room and may keep: what the page
+    /// ticks at first, and what stays when it names none.
+    pub(crate) held_grants: Vec<String>,
     pub(crate) mode: ConsentMode,
     pub(crate) binding_status: Option<String>,
     /// The activation the decision will carry unless the page chooses
@@ -207,8 +212,9 @@ pub(crate) struct Frozen {
     requested: Vec<String>,
     grantable_capabilities: Vec<String>,
     device_action_grants: Vec<String>,
-    /// The page's chosen `room_capability_grants`, adopted at `begin_confirm`
-    /// only after every entry is checked against the frozen grantable set.
+    /// The grants that the decision will carry: the ones the agent holds, or the
+    /// page's choice, adopted at `begin_confirm` only after every entry is checked
+    /// against the frozen grantable set.
     room_capability_grants: Vec<String>,
     mode: ConsentMode,
     binding_status: Option<String>,
@@ -301,6 +307,7 @@ impl Frozen {
             requested_capabilities: self.requested.clone(),
             grantable_capabilities: self.grantable_capabilities.clone(),
             device_action_grants: self.device_action_grants.clone(),
+            held_grants: self.room_capability_grants.clone(),
             mode: self.mode,
             binding_status: self.binding_status.clone(),
             activation_policy: self.activation_policy,
@@ -629,12 +636,11 @@ fn freeze_preview(
         Some(Value::String(raw)) => Activation::parse(raw).ok_or(BAD)?,
         Some(_) => return Err(BAD),
     };
-    // Capabilities the daemon marks grantable, validated like the requested
-    // ones: bounded count and length, no dialog-unsafe characters.
-    let grantable_capabilities = match body.get("grantable_capabilities") {
-        // Older daemon previews (and #1758's local bootstrap) predate this
-        // field: absent grants nothing, it does not invalidate the preview.
-        None | Some(Value::Null) => Vec::new(),
+    // These become dialog text, so they are validated like the requested ones:
+    // bounded count and length, no dialog-unsafe characters. An older daemon does
+    // not send all of them: absent grants nothing, it does not invalidate the preview.
+    let names = |field| match body.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) if items.len() <= 128 => items
             .iter()
             .map(|item| {
@@ -643,24 +649,8 @@ fn freeze_preview(
                     .map(str::to_string)
                     .ok_or(BAD)
             })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Err(BAD),
-    };
-    // Device declarations become dialog text through the same grant path, so
-    // they need the same bounds and dialog-safe characters; an absent field
-    // stays the empty default.
-    let device_action_grants = match body.get("device_action_grants") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) if items.len() <= 128 => items
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(dialog_unsafe))
-                    .map(str::to_string)
-                    .ok_or(BAD)
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Err(BAD),
+            .collect::<Result<Vec<_>, _>>(),
+        _ => Err(BAD),
     };
     Ok(Frozen {
         room: room.to_string(),
@@ -671,11 +661,11 @@ fn freeze_preview(
         digest,
         revision,
         requested,
-        grantable_capabilities,
-        device_action_grants,
-        // A frozen preview starts with no grants; the page chooses at
-        // `begin_confirm` from the frozen grantable set.
-        room_capability_grants: Vec::new(),
+        grantable_capabilities: names("grantable_capabilities")?,
+        device_action_grants: names("device_action_grants")?,
+        // Approving an agent again keeps what it may do here, unless the page says
+        // otherwise. What that is, the daemon alone decides.
+        room_capability_grants: names("kept_grants")?,
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -1806,6 +1796,41 @@ mod tests {
             .unwrap();
         assert_eq!(second.room_capability_grants, ["file_issue"]);
         assert_eq!(first.decision_id, second.decision_id);
+    }
+
+    /// #1798: approving an agent again took away every grant that the person did not
+    /// tick again.
+    #[test]
+    fn an_agent_keeps_the_grants_it_holds_unless_the_page_names_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let binding = json!({
+            "agent_member_id": "agent-scout-1", "status": "stale",
+            "activation_policy": "mention", "context_policy": "room_history",
+            "memory_scope": "none",
+            "room_capability_grants": ["file_issue", "github_read", "room_post"],
+        });
+        // The room names another repository now, so the daemon keeps all but
+        // `github_read`. A person may still tick it.
+        let mut body: Value = serde_json::from_str(&preview_body(true, Some(binding))).unwrap();
+        body["grantable_capabilities"] = json!(["file_issue", "github_read", "room_post"]);
+        body["kept_grants"] = json!(["file_issue", "room_post"]);
+        let (port, daemon) = fake_daemon(vec![
+            Some(http("200 OK", &body.to_string())),
+            Some(http("200 OK", r#"{"ok":true,"binding":{}}"#)),
+        ]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        assert_eq!(preview.held_grants, ["file_issue", "room_post"]);
+        broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
+        broker.finish_confirm(&preview.consent_id, true).unwrap();
+        broker.send_decision(&preview.consent_id);
+        assert_eq!(
+            json_body(&daemon.join().unwrap()[1])["room_capability_grants"],
+            json!(["file_issue", "room_post"])
+        );
     }
 
     #[test]

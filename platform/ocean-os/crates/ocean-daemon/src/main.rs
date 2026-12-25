@@ -34,10 +34,9 @@ use ocean_core::{
     RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
     RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
     SessionKind, SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
+    NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
-// Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
-// scope on `SqliteRoomStore` for the persistent-room handlers (OCEAN-107).
 use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
@@ -148,10 +147,11 @@ mod extension_service;
 mod extension_service_unsupported_test;
 /// Home-sandboxed directory listing and capped file-read HTTP policy.
 mod filesystem;
-/// Public, read-only GitHub projection for registered project origins.
+/// Public, read-only GitHub projection for the origin of a project.
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
+mod hooks;
 /// Daemon-wide Host allowlist against DNS rebinding.
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
@@ -162,6 +162,8 @@ mod host_sessions;
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
+/// Commands that go on in the background: `/v1/jobs`.
+mod jobs;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
 mod local_model_discovery;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
@@ -173,8 +175,6 @@ mod longhouse_governance_control;
 mod longhouse_preparation;
 /// Scripted Longhouse topic producer plus read-only topic projection adapters.
 mod longhouse_topics;
-/// Per-turn Longhouse advisory preparation and model-facing presentation.
-mod longhouse_turn_preparation;
 /// Starts queued messages and stops those whose time or sender is gone.
 mod message_dispatcher;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
@@ -197,6 +197,8 @@ mod ocean_buddy;
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
+/// Whom a turn is for, when there is not enough for everybody.
+mod people;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
@@ -231,12 +233,16 @@ mod room_mail_dispatch;
 mod room_maintenance;
 mod room_operator;
 mod room_profile;
+/// What a room agent reads of its room when it wakes.
+mod room_prompt;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+mod room_wakes;
+mod rooms;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
 #[cfg(test)]
@@ -245,6 +251,7 @@ mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
 mod session_messages;
+mod session_sync;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
 /// Tool servers (MCP) and their states, read-only.
@@ -258,6 +265,8 @@ mod turn_log;
 /// The store where turns record what they change, and the routes that take turns
 /// back.
 mod undo;
+/// A row in `usage.db` for each request to a model.
+mod usage;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -310,9 +319,10 @@ use longhouse_governance_control::with_titles;
 use longhouse_governance_control::{
     longhouse_board_post, longhouse_breach, longhouse_claim, longhouse_recall, longhouse_revoke,
 };
-use longhouse_preparation::{longhouse_inspect, longhouse_prepare, workflows_prepare};
+use longhouse_preparation::{
+    longhouse_inspect, longhouse_prepare, longhouse_prepare_enabled, workflows_prepare,
+};
 use longhouse_topics::{longhouse_demo, longhouse_topic, longhouse_topics};
-use longhouse_turn_preparation::{apply_longhouse_prep, longhouse_prep_for_turn};
 use metrics::{InFlightGuard, TurnMetrics};
 use ocean_buddy::ocean_buddy_event;
 use ocean_longhouse::LonghouseMode;
@@ -321,15 +331,15 @@ use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
+use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
-    me_get, me_put, room_create, room_create_invite, room_db_path, room_events, room_get,
-    room_get_read_cursor, room_inspect, room_join, room_leave, room_patch_read_cursor,
-    room_post_message_route, room_redeem_invite, room_register_agents, room_retry_outbox,
-    room_snapshot, room_transcript, room_update, rooms_list_persistent,
-    run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
-    RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
+    me_get, me_put, room_changes, room_create, room_create_invite, room_db_path,
+    room_discard_outbox, room_events, room_get, room_get_read_cursor, room_inspect, room_join,
+    room_leave, room_patch_read_cursor, room_post_message_route, room_redeem_invite,
+    room_register_agents, room_retry_outbox, room_snapshot, room_transcript, room_update,
+    rooms_list_persistent, run_federated_trigger_dispatcher,
 };
 use project_registry::{
     canonical_git_common_dir, discover_project_worktrees, project_create, project_delete,
@@ -346,6 +356,7 @@ use request_control::{
     PermissionWaiter, RequestRegistry,
 };
 use room_federation::FederationSupervisor;
+use rooms::Rooms;
 use session_messages::MessageClaim;
 use slack_canvas_fulfillment::{
     canvas_fulfillment_get, canvas_fulfillment_post, gc_canvas_fulfillments, CanvasFulfillmentStore,
@@ -365,10 +376,6 @@ use axum::http::Method;
 use filesystem::{expand_tilde, path_is_under, FsDirsQuery, FsFileQuery, FS_FILE_CAP};
 #[cfg(test)]
 use longhouse_preparation::LonghousePrepareRequest;
-#[cfg(test)]
-use longhouse_turn_preparation::{
-    longhouse_prepare_enabled, render_longhouse_prep, LONGHOUSE_PREP_DEADLINE,
-};
 #[cfg(test)]
 use metrics::{labelled_value, metric_value};
 #[cfg(test)]
@@ -427,13 +434,9 @@ struct AppState {
     /// observability deck survives a refresh (OCEAN-58). Convergence is still
     /// decided only by the per-council `QuorumEngine`; this only mirrors it.
     longhouse: LonghouseRegistryHandle,
-    /// Persistent Room lifecycle store (OCEAN-65 / OCEAN-107): durable room
-    /// entities (roster + transcript + trigger policy), backed by
-    /// `ocean_store::SqliteRoomStore` (OCEAN-86) so rooms and transcripts survive
-    /// daemon restarts. Held behind a std `Mutex` like the longhouse registry —
-    /// the guard is always dropped before any `await`, and every store method is
-    /// synchronous, so a std `Mutex` is correct and never blocks the scheduler.
-    rooms: RoomStoreHandle,
+    /// Durable rooms (OCEAN-65 / OCEAN-107): roster, transcript and trigger policy
+    /// survive daemon restarts.
+    rooms: Rooms,
     /// Captured local operator authority; cookies/roster/YOLO never substitute.
     room_operator: Arc<room_operator::OperatorIdentity>,
     /// In-memory record of provider OAuth login attempts for the
@@ -453,16 +456,8 @@ struct AppState {
     /// The `room_maintenance` card `GET /health` serves: what the last sweep
     /// did and the configuration it did it under.
     room_maintenance: room_maintenance::MaintenanceHandle,
-    /// Bounded room-scoped wake hints for persistent transcript SSE tails. The
-    /// payload is only `(room, seq)`; SQLite remains authoritative for replay,
-    /// live delivery, lag recovery, ordering, and deduplication.
-    room_wakes: RoomWakeBus,
     /// Turns sent with a `message_id`: their rows and unsaved outcomes.
     session_messages: Arc<session_messages::SessionMessages>,
-    /// Bounded room-scoped wake hints for access-projection changes.
-    room_access_wakes: RoomAccessWakeBus,
-    /// Bounded room-scoped wake hints for read-cursor changes.
-    room_read_cursor_wakes: RoomReadCursorWakeBus,
     /// AppState-owned cloneable outbound Bedrock supervisor. P2-C reuses its
     /// idempotent start/wake/stop seam after redeem and local outbox enqueue.
     room_federation: FederationSupervisor,
@@ -586,7 +581,7 @@ struct AppState {
 type LonghouseRegistryHandle = Arc<Mutex<ocean_longhouse::LonghouseRegistry>>;
 /// Shared handle to the daemon's **persisted** Longhouse title registry
 /// (OCEAN-246/272): the durable, salt+hash-verifier store of firekeeper/validator
-/// titles. Held behind a std `Mutex` exactly like [`RoomStoreHandle`] — every
+/// titles. Held behind a std `Mutex` — every
 /// method is synchronous and the guard is dropped before any `await`. SQLite work
 /// still runs on the handler thread while the guard is held; moving it to a
 /// blocking pool is a separate behavior/concurrency change. This is what makes
@@ -889,6 +884,9 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/messages/cancel",
             post(session_messages::cancel_session),
         )
+        .route("/v1/jobs", get(jobs::list))
+        .route("/v1/jobs/{n}/output", get(jobs::output))
+        .route("/v1/jobs/{n}/stop", post(jobs::stop))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -958,6 +956,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/agent/history/search", get(history_search))
         .route("/v1/agent/rules", get(session_inspect::rules))
+        .route("/v1/agent/rules/trust", post(session_inspect::trust))
         .route("/v1/agent/handoff", get(session_inspect::latest_handoff))
         // Voice phases 2/3: ephemeral Realtime client-secret mint (the
         // browser talks WebRTC directly to OpenAI with the returned secret;
@@ -989,10 +988,12 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
         .merge(room_routes())
+        .route("/v1/usage", get(usage::usage))
+        .route("/v1/limits", get(usage::limits))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
-        .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/sync", get(session_sync::session_sync))
         .route("/v1/sessions/{id}/changes", get(undo::changes))
         .route("/v1/sessions/{id}/undo", post(undo::undo))
         .route("/v1/sessions/{id}/diff", get(session_inspect::diff))
@@ -1070,6 +1071,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/mcp/reload", post(tool_servers::reload))
         .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
@@ -1118,11 +1120,17 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/calls/webhook", post(call_webhook))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // The delete guard's programs are this executable under names like `rm`.
     // Started that way it checks one command, and never becomes a daemon.
     ocean_runtime::tools::delete_guard::run_if_guard();
+    // The program that watches one command is this executable too. Like the guard it
+    // comes before the threads of the async runtime, because it runs for each command.
+    #[cfg(unix)]
+    ocean_runtime::jobs::runner::run_if_job(env::args_os().skip(1));
+    // And so is the one that takes a PDF or a zip file apart for `read`.
+    #[cfg(unix)]
+    ocean_runtime::documents::run_if_reader(env::args_os().skip(1));
 
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which
@@ -1153,7 +1161,11 @@ async fn main() -> anyhow::Result<()> {
     if copies::requested(env::args_os().skip(1)) {
         return copies::copy_now();
     }
+    serve()
+}
 
+#[tokio::main]
+async fn serve() -> anyhow::Result<()> {
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1176,7 +1188,8 @@ async fn main() -> anyhow::Result<()> {
             // TASK-8 compliance measurement gate: the ANSWER-contract
             // counters and validity-filter rejections trace from
             // ocean_longhouse and must be visible in production logs.
-            .add_directive("ocean_longhouse=info".parse()?),
+            .add_directive("ocean_longhouse=info".parse()?)
+            .add_directive("ocean_skills=info".parse()?),
     );
     #[cfg(unix)]
     let subscriber = subscriber
@@ -1309,11 +1322,13 @@ async fn main() -> anyhow::Result<()> {
     })
     .await;
     let undo_store = undo::open();
+    let usage = usage::Usage::start(&session_config_dir);
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::with_settings(session_config_dir, settings)?
+            .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
             .with_undo(undo_store.clone()),
@@ -1334,7 +1349,7 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating rooms DB directory {}", parent.display()))?;
     }
-    let mut room_store = ocean_store::SqliteRoomStore::open(&rooms_db_path)
+    let mut room_store = ocean_store::RoomWriter::open(&rooms_db_path)
         .with_context(|| format!("opening rooms DB at {}", rooms_db_path.display()))?;
     // Team-platform P3: agent-run cards whose turn died with the previous
     // daemon end as Failed instead of spinning forever.
@@ -1347,8 +1362,13 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!(path = %rooms_db_path.display(), "persistent rooms store ready");
     let shutdown = CancellationToken::new();
-    let (session_messages, owed_turns) =
-        session_messages::SessionMessages::open(&rooms_db_path, &runtime, shutdown.clone()).await?;
+    let (session_messages, owed_turns) = session_messages::SessionMessages::open(
+        &rooms_db_path,
+        &runtime,
+        jobs::Place::of_this_daemon(runtime.config_dir()),
+        shutdown.clone(),
+    )
+    .await?;
 
     // Persisted Longhouse title registry (OCEAN-246/272): open the durable escrow
     // store at startup so firekeeper/validator titles survive a daemon restart and
@@ -1443,10 +1463,7 @@ async fn main() -> anyhow::Result<()> {
         "room maintenance configured"
     );
 
-    let rooms = Arc::new(Mutex::new(room_store));
-    let room_wakes = RoomWakeBus::default();
-    let room_access_wakes = RoomAccessWakeBus::default();
-    let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+    let rooms = Rooms::new(room_store);
 
     // Observatory retention (G3): the Gate 0 7-day / 1-GiB bounds were dead
     // code with no production caller. Run a pass shortly after boot and then
@@ -1489,14 +1506,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (federated_trigger_tx, federated_trigger_rx) = tokio::sync::mpsc::unbounded_channel();
     let federated_dispatch_cancel = CancellationToken::new();
-    let room_federation = FederationSupervisor::from_env(
-        rooms.clone(),
-        room_wakes.clone(),
-        room_access_wakes.clone(),
-        room_read_cursor_wakes.clone(),
-        federated_trigger_tx,
-        shutdown.clone(),
-    );
+    let room_federation =
+        FederationSupervisor::from_env(rooms.clone(), federated_trigger_tx, shutdown.clone());
 
     let events = EventBus::new(1024);
     let door = Arc::new(devices::Door::new(
@@ -1534,9 +1545,6 @@ async fn main() -> anyhow::Result<()> {
         }),
         devices: Arc::new(devices::Devices::new(&state_dir, events)),
         door,
-        room_wakes,
-        room_access_wakes,
-        room_read_cursor_wakes,
         room_federation,
         titles: Arc::new(Mutex::new(title_registry)),
         revoker: Arc::new(ocean_longhouse::Revoker::new()),
@@ -1604,6 +1612,11 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(room_summary::run_summaries(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
+
     tokio::spawn(state.session_messages.clone().clean_up_daily());
 
     // Mesh peers' readiness counts from their last answer: re-list them on a
@@ -1631,6 +1644,7 @@ async fn main() -> anyhow::Result<()> {
     // continuation queues on the turn limiter.
     tokio::spawn(turn_continuation::take_up(state.clone(), owed_turns));
     tokio::spawn(message_dispatcher::run(state.clone()));
+    tokio::spawn(jobs::end_with_devices(state.clone()));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -1696,7 +1710,7 @@ async fn main() -> anyhow::Result<()> {
     .collect();
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
-    let github_service = github::GitHubService::new()?;
+    let github_service = github::GitHubService::new(&state.runtime.settings().config.github)?;
     let app = app_router(
         BrowserOrigins::new(extra_origins),
         allowed_hosts,
@@ -1725,6 +1739,10 @@ async fn main() -> anyhow::Result<()> {
         let state = state.clone();
         move || health(State(state.clone()))
     });
+    if longhouse_prepare_enabled() {
+        let config_dir = state.runtime.config_dir().to_path_buf();
+        tokio::spawn(ocean_agent::skills::keep_ready(config_dir));
+    }
     state.door.reopen(&state).await;
     let app = app
         .with_state(state)
@@ -1861,6 +1879,9 @@ async fn main() -> anyhow::Result<()> {
         plugin_shutdown.finish_turn_hooks(),
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    usage.finish().await;
+    // Last, because the connections to tool servers go on until now.
+    ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
     Ok(())
 }
@@ -2169,6 +2190,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/messages/{id}",
         "POST /v1/messages/{id}/cancel",
         "POST /v1/messages/cancel",
+        "GET /v1/jobs",
+        "GET /v1/jobs/{n}/output",
+        "POST /v1/jobs/{n}/stop",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2195,6 +2219,7 @@ fn banner_routes() -> &'static [&'static str] {
         "PATCH /v1/agent/sessions/{id}/config",
         "GET /v1/agent/history/search",
         "GET /v1/agent/rules",
+        "POST /v1/agent/rules/trust",
         "GET /v1/agent/handoff",
         "POST /v1/agent/sessions/{id}/messages",
         "POST /v1/agent/sessions/{id}/steer",
@@ -2214,6 +2239,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/me",
         "GET /v1/rooms/connection",
         "PUT /v1/rooms/connection",
+        "GET /v1/rooms/agents/{package_id}/renewal",
+        "POST /v1/rooms/agents/{package_id}/renewal",
         "GET /v1/rooms/persistent",
         "POST /v1/rooms/persistent",
         "GET /v1/rooms/persistent/{key}",
@@ -2266,12 +2293,16 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
         "GET /v1/rooms/persistent/{key}/search",
         "GET /v1/rooms/inbox",
+        "GET /v1/rooms/changes",
         "GET /v1/rooms/persistent/{key}/prefs",
         "PUT /v1/rooms/persistent/{key}/prefs",
         "GET /v1/rooms/persistent/{key}/events",
         "GET /v1/rooms/persistent/{key}/read-cursor",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
+        "GET /v1/usage",
+        "GET /v1/limits",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2314,6 +2345,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/hooks",
         "GET /v1/mcp/servers",
         "POST /v1/mcp/reload",
         "POST /v1/mcp/servers/{name}/test",
@@ -2384,6 +2416,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/messages/{id}",
             "POST /v1/messages/{id}/cancel",
             "POST /v1/messages/cancel",
+            "GET /v1/jobs",
+            "GET /v1/jobs/{n}/output",
+            "POST /v1/jobs/{n}/stop",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -2410,6 +2445,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PATCH /v1/agent/sessions/{id}/config",
             "GET /v1/agent/history/search",
             "GET /v1/agent/rules",
+            "POST /v1/agent/rules/trust",
             "GET /v1/agent/handoff",
             "POST /v1/agent/sessions/{id}/messages",
             "POST /v1/agent/sessions/{id}/steer",
@@ -2429,6 +2465,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/me",
             "GET /v1/rooms/connection",
             "PUT /v1/rooms/connection",
+            "GET /v1/rooms/agents/{package_id}/renewal",
+            "POST /v1/rooms/agents/{package_id}/renewal",
             "GET /v1/rooms/persistent",
             "POST /v1/rooms/persistent",
             "GET /v1/rooms/persistent/{key}",
@@ -2481,12 +2519,16 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
             "GET /v1/rooms/persistent/{key}/search",
             "GET /v1/rooms/inbox",
+            "GET /v1/rooms/changes",
             "GET /v1/rooms/persistent/{key}/prefs",
             "PUT /v1/rooms/persistent/{key}/prefs",
             "GET /v1/rooms/persistent/{key}/events",
             "GET /v1/rooms/persistent/{key}/read-cursor",
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
+            "POST /v1/rooms/persistent/{key}/outbox/discard",
+            "GET /v1/usage",
+            "GET /v1/limits",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2529,6 +2571,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/hooks",
             "GET /v1/mcp/servers",
             "POST /v1/mcp/reload",
             "POST /v1/mcp/servers/{name}/test",
@@ -2627,11 +2670,21 @@ struct HealthEnvelope {
     room_maintenance: room_maintenance::RoomMaintenanceReport,
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
     /// more when `/v1/messages` serves results, `3` or more when `on_restart`
-    /// and `create_if_missing` are honoured too, and `4` or more when a cancel
-    /// reaches everything beneath a message.
+    /// and `create_if_missing` are honoured too, `4` or more when a cancel
+    /// reaches everything beneath a message, and `5` or more when what a person
+    /// wrote goes on after a restart.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Calls to `POST /v1/prompt` and `POST /v1/requests` since the daemon
+    /// started. Both go once nobody calls them any more.
+    legacy_prompt_calls_total: u64,
+    /// Level of what a post in a room may carry: `1` or more when `message_id` is
+    /// honoured there too.
+    room_messages: u32,
+    /// The shared rooms that do not have their newest messages, and why. Additive.
+    #[serde(default)]
+    rooms_behind: Vec<room_federation::RoomBehind>,
     /// Level of client names this daemon knows (`ocean_core::clients`).
     clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
@@ -2649,6 +2702,12 @@ struct HealthEnvelope {
     /// `delete_guard`.
     #[serde(default)]
     problems: Vec<String>,
+    /// See [`usage::LEVEL`].
+    #[serde(default)]
+    usage_rows: u32,
+    /// Requests to a model whose row is not in `usage.db`; `0` when healthy.
+    #[serde(default)]
+    usage_rows_lost: u64,
     /// What of `ocean.toml` was not in effect when the daemon started. Additive;
     /// it names a section and a line, never what the file says.
     #[serde(default)]
@@ -2737,6 +2796,9 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        legacy_prompt_calls_total: state.session_messages.legacy_calls(),
+        room_messages: persistent_rooms::ROOM_MESSAGES,
+        rooms_behind: state.room_federation.rooms_behind(),
         clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
@@ -2759,7 +2821,12 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
-        problems: copies::problems(),
+        problems: copies::problems()
+            .into_iter()
+            .chain(usage::problem())
+            .collect(),
+        usage_rows: usage::LEVEL,
+        usage_rows_lost: usage::rows_lost(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
     })
@@ -2801,12 +2868,13 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
     );
     let rooms = state.rooms.clone();
     let projection = tokio::task::spawn_blocking(move || {
-        with_rooms_handle(&rooms, |store| store.room_metrics_projection().ok())
+        rooms.read(|store| store.room_metrics_projection().ok())
     })
     .await
     .ok()
     .flatten();
     state.metrics.render_rooms(&mut body, projection);
+    state.rooms.render_times(&mut body);
     body.push_str(&metrics::render_mesh_peers(
         &local_model_discovery::mesh_peer_health(),
     ));
@@ -3029,6 +3097,7 @@ async fn prompt(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> (StatusCode, Json<ocean_core::PromptResponse>) {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. The legacy synchronous path runs its turn inline
     // (it `.await`s `runtime.prompt` directly), so without this gate it would
     // bypass the concurrency cap entirely and fan out unbounded provider calls.
@@ -3155,23 +3224,6 @@ async fn prompt(
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
-    // OCEAN-318: Longhouse pre-turn consult — same default-ON advisory prep as
-    // `agent_turn`. Fail-open: a None/slow/error consult leaves the prompt
-    // unchanged. PromptRequest carries no guidance/room fields, so we only
-    // apply the skill brief, not the room/operator guidance layer.
-    // TASK-40: the session's switcher label must derive from the ORIGINAL user
-    // prompt, not the Longhouse-composed one. Capture it here, before the
-    // advisory is prepended, and thread it to the runtime as the display title so
-    // the first-turn label is the user's own words instead of the boilerplate.
-    let display_title = req.prompt.clone();
-    let consult = longhouse_prep_for_turn(
-        state.runtime.config_dir(),
-        req.prompt.clone(),
-        req.cwd.clone(),
-    )
-    .await;
-    req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
-
     let control = build_prompt_control(
         &state,
         request_id,
@@ -3180,7 +3232,8 @@ async fn prompt(
         cancel.clone(),
         req.decision_token.clone(),
     )
-    .with_display_title(Some(display_title));
+    .with_display_title(Some(req.prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled());
     let session_id = req.session_id;
     let cwd = req.cwd.clone();
     let started = std::time::Instant::now();
@@ -3242,6 +3295,7 @@ async fn create_request(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> Json<RequestCreateResponse> {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. Take a turn permit BEFORE registering the request
     // or spawning anything, so a rejected request never pollutes the registry or
     // emits a user message. At capacity we reject immediately with `ok:false`
@@ -3337,9 +3391,6 @@ async fn create_request(
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
-    // TASK-40: capture the ORIGINAL prompt for the session label BEFORE the
-    // spawned task prepends the Longhouse advisory (below), so the switcher shows
-    // the user's own words rather than the injected boilerplate.
     let control = build_prompt_control(
         &state,
         request_id,
@@ -3348,7 +3399,8 @@ async fn create_request(
         cancel,
         req.decision_token.clone(),
     )
-    .with_display_title(Some(req.prompt.clone()));
+    .with_display_title(Some(req.prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled());
     let task_state = state.clone();
     let handle = tokio::spawn(async move {
         // `permit` is moved in and dropped when this future ends (or is aborted),
@@ -3356,16 +3408,6 @@ async fn create_request(
         let _turn_permit = permit;
         // Capture an already-armed guard so even abort-before-first-poll settles.
         let mut terminal_guard = terminal_guard;
-        // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
-        // async await does not block the `create_request` response path. Same
-        // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
-        let consult = longhouse_prep_for_turn(
-            task_state.runtime.config_dir(),
-            req.prompt.clone(),
-            req.cwd.clone(),
-        )
-        .await;
-        req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
         let res = match session_lease.as_ref() {
             Some(lease) => {
                 task_state
@@ -3792,6 +3834,7 @@ fn build_prompt_control_inner(
     PromptControl::new(control)
         .with_cancel(cancel)
         .with_notices(notices)
+        .with_permission_mode(mode)
 }
 
 #[async_trait]
@@ -3814,11 +3857,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
         if self.unattended {
-            return AgentPermissionDecision::Deny {
-                reason: "this needs approval, but nobody can give it: Ocean continues this turn \
-                         by itself after a restart. Do what needs no approval and say what is left"
-                    .into(),
-            };
+            return nobody_can_approve();
         }
         if self.always_allowed.covers(tool_name) {
             return AgentPermissionDecision::Allow;
@@ -3828,12 +3867,26 @@ impl PermissionPolicy for DaemonPermissionPolicy {
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
+        if self.unattended {
+            return nobody_can_approve();
+        }
         if self.decision_token.is_none() {
             return AgentPermissionDecision::Deny {
-                reason: "explicit approval requires a submitter decision token".into(),
+                reason: "a person has to allow this, and nobody can answer in this turn. \
+                         Start it from a chat where you can answer"
+                    .into(),
             };
         }
         self.request_permission(tool_name, preview, true).await
+    }
+}
+
+fn nobody_can_approve() -> AgentPermissionDecision {
+    AgentPermissionDecision::Deny {
+        reason: format!(
+            "{NOBODY_CAN_APPROVE}: Ocean continues this turn by itself after a restart. \
+             Do what needs no approval and say what is left"
+        ),
     }
 }
 
@@ -4427,6 +4480,13 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/connection",
             get(room_connection::get).put(room_connection::put),
         )
+        // One agent folder and all the rooms that approved it. Outside
+        // `/v1/rooms/persistent/{key}`, so that it never shadows a room.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(room_agent_authority::room_agent_renewal)
+                .post(room_agent_authority::room_agent_renew),
+        )
         .route(
             "/v1/rooms/persistent",
             get(rooms_list_persistent).post(room_create),
@@ -4609,6 +4669,7 @@ fn room_routes() -> Router<AppState> {
             get(persistent_rooms::room_search),
         )
         .route("/v1/rooms/inbox", get(persistent_rooms::room_inbox))
+        .route("/v1/rooms/changes", get(room_changes))
         .route(
             "/v1/rooms/persistent/{key}/prefs",
             get(persistent_rooms::room_prefs_get).put(persistent_rooms::room_prefs_put),
@@ -4623,6 +4684,10 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/outbox/retry",
             post(room_retry_outbox),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/outbox/discard",
+            post(room_discard_outbox),
         )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
@@ -4697,8 +4762,8 @@ fn longhouse_routes(enabled: bool) -> Router<AppState> {
 // (`SkillIndex::prepare`/`prepare_top_n`); `fetch` reads one skill's full file
 // body, but ONLY for a `source_path` the indexer itself discovered — it never
 // reads an arbitrary path off disk, so it cannot be turned into a file-read
-// primitive. The disk scan + file read run on `spawn_blocking`, off the async
-// scheduler, exactly like `longhouse_prepare`.
+// primitive. The look at the disk and the read run on `spawn_blocking`, off the
+// async scheduler, exactly like `longhouse_prepare`.
 //
 // **Skill id = `source_path`.** `SkillBrief` carries no synthetic id; its
 // absolute `source_path` is already unique, stable, and (per the `SkillSource`
@@ -4727,9 +4792,8 @@ struct SkillQueryRequest {
     /// prompt). An empty query yields an empty result (fail-open), not an error.
     #[serde(default)]
     query: String,
-    /// Working directory to scope repo-local `./skills` into the scan, on top of
-    /// the documented home libraries (`SkillRoots::for_cwd`). Omitted → home
-    /// libraries only.
+    /// The folder of the work. The skills of its project come first when the owner
+    /// trusts the project. Omitted → the user's own folders only.
     #[serde(default)]
     cwd: Option<String>,
     /// Cap on how many compact briefs to return. Defaults to
@@ -4742,8 +4806,7 @@ struct SkillQueryRequest {
 ///
 /// Runs the shared [`ocean_longhouse::SkillIndex`] — the exact indexer the
 /// pre-turn prep loop uses (`longhouse_prepare`) — over the documented skill
-/// dirs (`~/.spawner/skills`, `~/.codex/skills`, + repo-local `./skills` when a
-/// `cwd` is given) and returns the top-N compact briefs most relevant to the
+/// dirs (see [`ocean_agent::skills::roots`]) and returns the top-N compact briefs most relevant to the
 /// query by the deterministic keyword-overlap rank. This is `prepare`'s ranking
 /// surfaced as a standalone, queryable endpoint per `docs/LONGHOUSE.md`
 /// §"Skill Librarian" step 1+3.
@@ -4768,14 +4831,10 @@ async fn skills_query(
         ..Default::default()
     };
 
-    // Rank on a blocking thread — same rationale as `longhouse_prepare`: a
-    // cold/stale load walks the skill dirs (filesystem I/O) and must stay off the
-    // async scheduler; a warm cache hit just ranks. Cached (OCEAN-283) so the
-    // librarian shares one index with the prep loop. Fail-open: a JoinError
+    // On a blocking thread, because it looks at the disk. Fail-open: a JoinError
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
-        let index = ocean_longhouse::cached_index_for(&roots);
+        let index = skill_index(&config_dir, brief.cwd.as_deref());
         let skills_indexed = index.len();
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),
@@ -4851,182 +4910,13 @@ struct SkillFetchRequest {
 /// text of its source file (`skill.yaml` / `SKILL.md`), so a caller can query
 /// for candidates and then read the one it chose.
 ///
-/// **Security: the id must be a skill the indexer discovered.** We rebuild the
-/// shared [`ocean_longhouse::SkillIndex`] and only read a `source_path` that
-/// appears in it — never the raw `id` directly. So `fetch` cannot be coerced
-/// into reading an arbitrary file off disk: an unknown / out-of-library path is
-/// a `404`, not a file read.
+/// **Security: the id must be a skill the indexer discovered.** An unknown path is
+/// a `404`, not a file read, and a file that took a link's place since is not read
+/// either ([`ocean_longhouse::SkillBrief::read`]).
 ///
-/// **Advisory + read-only**: loads the index, matches the id, reads one file.
-/// No execution, no permission gate, no mutation. Index load + file read run on
-/// `spawn_blocking`. Errors map to typed `{ ok: false, error }` bodies:
-/// `404` for an unknown id, `500` only if the matched file became unreadable
-/// between index + read (a TOCTOU race) — mirrors the topic-fetch error shape.
-/// Read a skill body such that a symlink planted in the UNTRUSTED portion of
-/// the path is refused rather than followed (TASK-30, #333 done right).
-///
-/// The cached index can name a path that was a regular file at walk time and a
-/// symlink now, and `SkillRoots::for_cwd` adds the repo-local `<cwd>/skills`
-/// root — so the retarget can be shipped by an untrusted repository, not just
-/// the operator. Two earlier path-check attempts were unsound (Codex P1/P2 on
-/// #333): canonicalizing the roots at fetch time moves the allowed boundary if
-/// a root is swapped, and any resolve-then-reopen follows whatever the pathname
-/// points to at read time.
-///
-/// Design: split the path into a TRUSTED PREFIX and an UNTRUSTED REMAINDER.
-/// * Home roots (`~/.config/ocean-rs`, `~/.spawner`, `~/.codex`) are the user's
-///   own config; the whole root is trusted (a symlinked `~/.codex` is legit).
-/// * The repo root trusts only the operator-supplied cwd — the repo controls
-///   `skills/` and everything under it, so `skills` is part of the remainder.
-///
-/// The trusted prefix is canonicalized (resolving LEGITIMATE symlinks such as
-/// macOS `/var -> /private/var` so we do not false-reject real skills), then the
-/// full path is opened with a no-follow open. On the macOS deploy target that is
-/// `O_NOFOLLOW_ANY`, which fails if ANY component is a symlink — checked
-/// atomically at open, and the body is read from THAT handle, so there is no
-/// check-then-read TOCTOU. Because the canonical prefix is already symlink-free,
-/// only a symlink in the untrusted remainder can trip it.
-fn read_skill_body_guarded(
-    source_path: &std::path::Path,
-    roots: &ocean_longhouse::SkillRoots,
-) -> Result<String, String> {
-    // Imported manifests were already opened with the resolver's confined,
-    // bounded reader for this request. Return that snapshot, never reopen.
-    if let Some(file) = roots
-        .project
-        .iter()
-        .find(|file| file.source_path == source_path)
-    {
-        return file.markdown.clone();
-    }
-    use std::path::{Path, PathBuf};
-    // (trusted_prefix, full_root). Home roots trust the whole root; the repo
-    // root trusts only its parent (the operator cwd).
-    let mut candidates: Vec<(PathBuf, &Path)> = Vec::new();
-    for home in [
-        roots.ocean.as_deref(),
-        roots.spawner.as_deref(),
-        roots.codex.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        candidates.push((home.to_path_buf(), home));
-    }
-    if let Some(repo) = roots.repo.as_deref() {
-        let trusted = repo.parent().unwrap_or(repo).to_path_buf();
-        candidates.push((trusted, repo));
-    }
-
-    let (trusted_prefix, _root) = candidates
-        .iter()
-        .find(|(_, root)| source_path.starts_with(root))
-        .ok_or_else(|| "skill path is not under any configured root".to_string())?;
-
-    let remainder = source_path
-        .strip_prefix(trusted_prefix)
-        .map_err(|_| "skill path escapes its trusted prefix".to_string())?;
-
-    // Resolve legitimate symlinks in the TRUSTED prefix only.
-    let canonical_prefix = std::fs::canonicalize(trusted_prefix).map_err(|err| err.to_string())?;
-    let full = canonical_prefix.join(remainder);
-    open_nofollow_read(&full)
-}
-
-/// No-follow open + read: refuse a symlink in ANY component of `path` and read
-/// from the resulting handle (no reopen). Sound on both deploy and CI targets:
-/// * macOS (deploy): `O_NOFOLLOW_ANY`.
-/// * Linux (CI): `openat2` with `RESOLVE_NO_SYMLINKS`.
-/// * Windows: absolute local-drive paths, component-by-component retained
-///   directory handles and native no-reparse opens. UNC/device paths are refused.
-///
-/// Unix performs the no-follow check atomically for the whole path; Windows
-/// checks each relative open against its retained parent. A swapped final
-/// component, ancestor directory, or root is never followed through a link. `path` is `canonical_prefix.join(remainder)` — the prefix is
-/// already symlink-free, so only a symlink in the untrusted remainder trips it.
-fn open_nofollow_read(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-
-    #[cfg(target_os = "linux")]
-    let mut file = open_nofollow_linux(path)?;
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        // macOS: O_NOFOLLOW_ANY rejects a symlink in ANY component. Other Unix
-        // (not a supported target) falls back to O_NOFOLLOW, which guards only
-        // the final component — no such platform is a deploy or CI target.
-        // O_CLOEXEC for the same fd-isolation reason as the Linux path.
-        #[cfg(target_os = "macos")]
-        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
-        #[cfg(not(target_os = "macos"))]
-        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .map_err(|err| {
-                tracing::warn!(path = %path.display(), %err, "refusing skill fetch: no-follow open failed");
-                "skill path could not be opened without following a symlink".to_string()
-            })?
-    };
-
-    #[cfg(windows)]
-    let mut file = windows_skill_file::open(path).map_err(|error| error.to_string())?;
-
-    let mut body = String::new();
-    file.read_to_string(&mut body)
-        .map_err(|err| err.to_string())?;
-    Ok(body)
-}
-
-/// Linux no-follow open via `openat2(RESOLVE_NO_SYMLINKS)` — rejects a symlink
-/// in any path component, unlike `O_NOFOLLOW` which only guards the final one.
-#[cfg(target_os = "linux")]
-fn open_nofollow_linux(path: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    // struct open_how { u64 flags; u64 mode; u64 resolve; }
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const SYS_OPENAT2: libc::c_long = 437;
-
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "skill path contains an interior NUL".to_string())?;
-    let how = OpenHow {
-        // O_CLOEXEC so a concurrent exec in the multithreaded daemon cannot
-        // leak the readable skill fd to a child (Rust's std open sets this by
-        // default; openat2 does not — Codex P2 on #336).
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS,
-    };
-    // SAFETY: openat2 with a valid CString path, a correctly-sized open_how, and
-    // AT_FDCWD. The returned fd (>= 0) is owned by the File below.
-    let fd = unsafe {
-        libc::syscall(
-            SYS_OPENAT2,
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        tracing::warn!(path = %path.display(), %err, "refusing skill fetch: openat2 no-follow open failed");
-        return Err("skill path could not be opened without following a symlink".to_string());
-    }
-    // SAFETY: fd is a fresh, owned, valid file descriptor from openat2.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
-}
-
+/// **Advisory + read-only**. Errors map to typed `{ ok: false, error }` bodies:
+/// `404` for an unknown id, `409` for a file that is no usable skill, `500` only if
+/// the matched file became unreadable meanwhile.
 async fn skills_fetch(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<SkillFetchRequest>,
@@ -5040,16 +4930,9 @@ async fn skills_fetch(
         );
     }
 
-    // Resolve on a blocking thread: take the index (same roots as query, cached
-    // per OCEAN-283), find the brief whose source_path == id, then read that
-    // file's full body. Only an indexed path is ever read — the raw id is never
-    // opened directly, so the security contract (unknown id ⇒ 404, never an
-    // arbitrary file read) is unchanged. A path that vanished since it was cached
-    // falls through to the `Unreadable` (TOCTOU) arm, exactly as before.
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, cwd.as_deref());
-        resolve_skill_fetch(&id_for_task, &roots)
+        resolve_skill_fetch(&id_for_task, &skill_index(&config_dir, cwd.as_deref()))
     })
     .await;
 
@@ -5097,35 +4980,31 @@ async fn skills_fetch(
     }
 }
 
-fn resolve_skill_fetch(id: &str, roots: &ocean_longhouse::SkillRoots) -> SkillFetchOutcome {
-    let index = ocean_longhouse::cached_index_for(roots);
-    let matched = index
-        .skills()
-        .iter()
-        .find(|s| s.source_path.to_string_lossy() == id)
-        .cloned();
+/// The skills for work in `cwd`, as they are on the disk now.
+fn skill_index(config_dir: &std::path::Path, cwd: Option<&str>) -> ocean_longhouse::SkillIndex {
+    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(std::path::Path::new);
+    ocean_agent::skills::library().refresh(&ocean_agent::skills::roots(config_dir, cwd))
+}
 
-    match matched {
-        // Known skill: read its full body through the symlink-safe guard
-        // (TASK-30). The cached index can name a path that has since been
-        // retargeted, and the repo-local `<cwd>/skills` root means the
-        // retarget can be shipped by an UNTRUSTED repository, so a plain
-        // `read_to_string` (which follows symlinks in the final component
-        // AND every ancestor) would be an arbitrary file read.
-        Some(brief) => match read_skill_body_guarded(&brief.source_path, roots) {
-            Ok(body) => SkillFetchOutcome::Found { brief, body },
-            Err(error) => SkillFetchOutcome::Unreadable { error },
-        },
-        None => match index
-            .diagnostics()
-            .iter()
-            .find(|d| d.source_path.to_string_lossy() == id)
-        {
-            Some(diagnostic) => SkillFetchOutcome::Rejected {
-                diagnostic: diagnostic.clone(),
+fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFetchOutcome {
+    let mut skills = index.skills().iter();
+    if let Some(brief) = skills.find(|skill| skill.source_path.to_string_lossy() == id) {
+        return match brief.read() {
+            Ok(body) => SkillFetchOutcome::Found {
+                brief: brief.clone(),
+                body: String::from_utf8_lossy(&body).into_owned(),
             },
-            None => SkillFetchOutcome::Unknown,
+            Err(error) => SkillFetchOutcome::Unreadable {
+                error: error.to_string(),
+            },
+        };
+    }
+    let mut problems = index.diagnostics().iter();
+    match problems.find(|problem| problem.source_path.to_string_lossy() == id) {
+        Some(diagnostic) => SkillFetchOutcome::Rejected {
+            diagnostic: diagnostic.clone(),
         },
+        None => SkillFetchOutcome::Unknown,
     }
 }
 
@@ -5188,8 +5067,7 @@ struct SubagentSpecRequest {
     /// synonyms). Unrecognized/omitted → inferred from the role.
     #[serde(default)]
     model_policy: Option<String>,
-    /// Working directory to scope repo-local `./skills` into the scan, on top of
-    /// the documented home libraries (`SkillRoots::for_cwd`).
+    /// The folder of the work, for the skills of its project.
     #[serde(default)]
     cwd: Option<String>,
     /// Cap on how many skill ids the spec carries. Defaults to
@@ -5258,8 +5136,7 @@ async fn subagent_spec(
     // stay off the async scheduler. Fail-open: a JoinError collapses to a spec
     // assembled against an empty index, which is still a valid minimal spec.
     let spec = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(&config_dir, request.cwd.as_deref());
-        let index = ocean_longhouse::SkillIndex::load_from(&roots);
+        let index = skill_index(&config_dir, request.cwd.as_deref());
         ocean_longhouse::assemble_spec(&request, &index)
     })
     .await
@@ -5356,10 +5233,10 @@ impl PersistJob {
     /// just keeps appending), so it neither retries nor counts as a drop.
     fn run_once(
         &self,
-        rooms: &RoomStoreHandle,
+        rooms: &Rooms,
         now: DateTime<Utc>,
     ) -> std::result::Result<(), ocean_store::RoomStoreError> {
-        with_rooms_handle(rooms, |store| match self {
+        rooms.write(|store| match self {
             PersistJob::CreateRoom { room_key } => {
                 let key = RoomKey::new(room_key.as_str());
                 match store.create(key, "Call transcript", None, now) {
@@ -5402,7 +5279,9 @@ impl PersistJob {
                 let key = RoomKey::new(room_key.as_str());
                 store.close(&key).map(|_| ())
             }
-        })
+        })?;
+        rooms.wakes().listing(&RoomKey::new(self.room_key()));
+        Ok(())
     }
 }
 
@@ -5468,7 +5347,7 @@ async fn persist_retry_with<R, S, F>(
 /// (a retried row is "written when it landed"). Runs OFF the hot path — a spawned
 /// task in the daemon, or inline only where there's no runtime (unit tests).
 async fn persist_retry_loop(
-    rooms: RoomStoreHandle,
+    rooms: Rooms,
     job: PersistJob,
     failures: Arc<std::sync::atomic::AtomicU64>,
     attempts_used: u32,
@@ -5598,7 +5477,7 @@ struct BusSink {
     suppress_started: bool,
     /// When set, call events are mirrored into this durable room store under
     /// [`Self::room_key`]. `None` = bus-only (no persistence).
-    rooms: Option<RoomStoreHandle>,
+    rooms: Option<Rooms>,
     /// The persistent room key (`call:<uuid>`) the transcript lands under. Filled
     /// from the first `CallStarted.room_id` so the sink writes to the same room the
     /// orchestrator announced. Empty until the call starts.
@@ -5634,7 +5513,7 @@ impl BusSink {
     /// `/health` total (OCEAN-255). Test-gated to keep the release binary
     /// warning-free now that production always shares the counter.
     #[cfg(test)]
-    fn with_persistence(events: EventBus, rooms: RoomStoreHandle) -> Self {
+    fn with_persistence(events: EventBus, rooms: Rooms) -> Self {
         Self {
             events,
             suppress_started: false,
@@ -5650,7 +5529,7 @@ impl BusSink {
     /// sinks share the `Arc`, so every clone of this call's sink counts together.
     fn with_persistence_counter(
         events: EventBus,
-        rooms: RoomStoreHandle,
+        rooms: Rooms,
         persist_failures: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
@@ -5762,7 +5641,7 @@ impl BusSink {
     /// place with no runtime is offline unit tests; there we fall back to a
     /// synchronous bounded retry (still fast — tens of ms — and the live emit has
     /// already happened, so correctness/observability still hold).
-    fn dispatch_retry(&self, rooms: RoomStoreHandle, job: PersistJob) {
+    fn dispatch_retry(&self, rooms: Rooms, job: PersistJob) {
         let failures = self.persist_failures.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -5936,16 +5815,15 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     }
 
     // Session→project binding (OCEAN-228): map the session's bound
-    // `workspace_root` back to the project that claims that directory, so a
-    // client viewing this session sees the project it belongs to. This is the
-    // reverse of the project→sessions map `GET /v1/projects/{id}` already uses;
-    // resolving it on read (rather than storing a project id on the session)
-    // means a renamed/rebound project is always reflected without rewriting
-    // session files. A project-less workspace simply leaves this `None`; a
-    // lookup error is logged and treated as "no project" so it can never fail a
-    // session read.
+    // `workspace_root` back to the project that claims that directory or its main
+    // checkout, or else to its repository, so a client viewing this session sees
+    // the project it belongs to. Resolving it on read (rather than storing a
+    // project id on the session) means a renamed/rebound project is always
+    // reflected without rewriting session files. A folder in no repository simply
+    // leaves this `None`; a lookup error is logged and treated as "no project" so
+    // it can never fail a session read.
     session.owning_project = session.workspace_root.as_deref().and_then(|root| {
-        match state.runtime.project_for_workspace(root) {
+        match state.runtime.project_of_folder(root) {
             Ok(found) => found.map(ProjectRef::from),
             Err(error) => {
                 tracing::warn!(%error, workspace_root = root, "owning-project lookup failed");
@@ -5966,6 +5844,7 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
 async fn compact_session(
     State(state): State<AppState>,
     Path(session_id): Path<SessionId>,
+    Proven(for_person): Proven,
 ) -> (StatusCode, Json<CompactResponse>) {
     let fail = |stderr: String| CompactResponse {
         ok: false,
@@ -5979,7 +5858,7 @@ async fn compact_session(
 
     // Gate: same concurrency limiter as prompt/requests. Reject-at-capacity,
     // permit held for the whole handler so every exit path releases it.
-    let _turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let _turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -6033,7 +5912,8 @@ async fn compact_session(
         .emit_session_fence(AgentSessionId(session_id));
     emit_session_changed(&state.agent_events, AgentSessionId(session_id));
 
-    match state.runtime.compact_session_with_lease(&lease).await {
+    let runtime = &state.runtime;
+    match runtime.compact_session_with_lease(&lease, for_person).await {
         Ok(mut response) => {
             if response.ok {
                 response.fence = Some(fence);
@@ -6049,70 +5929,6 @@ async fn compact_session(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(fail("internal server error".into())),
-            )
-        }
-    }
-}
-
-/// Refresh-only synchronized public transcript. Fence capture precedes the
-/// lease-protected read; clients replace from the snapshot and replay after the
-/// fence, with typed reset-required recovery if the global ring evicted it.
-async fn session_sync(
-    State(state): State<AppState>,
-    Path(session_id): Path<SessionId>,
-) -> (StatusCode, Json<ocean_core::SessionSyncResponse>) {
-    let lease = match state.runtime.try_session_operation(session_id) {
-        Ok(lease) => lease,
-        Err(_) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("session has an active operation; try again shortly".into()),
-                }),
-            );
-        }
-    };
-    let fence = state
-        .agent_events
-        .emit_session_fence(AgentSessionId(session_id));
-    let runtime = state.runtime.clone();
-    let read = tokio::task::spawn_blocking(move || runtime.sync_session_with_lease(&lease));
-    match read.await.unwrap_or_else(|error| Err(error.into())) {
-        Ok(Some(snapshot)) => (
-            StatusCode::OK,
-            Json(ocean_core::SessionSyncResponse {
-                ok: true,
-                session_id,
-                snapshot: Some(snapshot),
-                fence: Some(fence),
-                error: None,
-            }),
-        ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(ocean_core::SessionSyncResponse {
-                ok: false,
-                session_id,
-                snapshot: None,
-                fence: None,
-                error: Some("session not found".into()),
-            }),
-        ),
-        Err(error) => {
-            tracing::warn!(%session_id, error = %error, "session sync failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("internal server error".into()),
-                }),
             )
         }
     }
@@ -7261,11 +7077,13 @@ async fn submit_agent_turn(
     let session_messages::TurnSubmission {
         request: req,
         device,
+        proven,
         ..
     } = submission;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
-    let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let for_person = proven.is_person(req.client_type.as_deref());
+    let turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -7304,7 +7122,7 @@ fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
-    _turn_permit: TurnPermit,
+    turn_permit: TurnPermit,
     // Of a turn that Ocean starts itself: it goes on with one that a restart cut
     // off, or starts a queued message.
     held_lease: Option<ocean_agent::SessionOperationLease>,
@@ -7465,7 +7283,8 @@ pub(crate) async fn agent_turn_admission(
     // W0 / M2c — resolve the effective per-surface harness behaviors applied to
     // the turn. Memory is registered globally; stream rules and rich context
     // remain unwired and therefore are not claimed by this effective bundle.
-    let harness_profile = clients::client(runs_as).harness;
+    let client = clients::client(runs_as);
+    let harness_profile = client.harness;
     let harness_caps = harness_profile::effective_capabilities(harness_profile);
     tracing::debug!(
         client_type = client_type.as_deref().unwrap_or("<none>"),
@@ -7669,7 +7488,7 @@ pub(crate) async fn agent_turn_admission(
         agent.clone(),
         require_named_agent,
         exact_route,
-        device_id,
+        device_id.clone(),
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -7689,20 +7508,6 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     durable.message = running_message;
-    // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
-    // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
-    // prompt against the CACHED local skill libraries (off the hot path via
-    // spawn_blocking, under a hard deadline) and prepend the compact, ADVISORY
-    // brief above the guided prompt — the same layering room/operator guidance
-    // uses. Fail-open, time-bounded, and purely additive to context: this changes
-    // nothing the daemon does with permissions or tools, only what the model is
-    // told. A `None` (opted out / empty / scan error / deadline) leaves
-    // `guided_prompt` untouched, so a slow or missing skill library never taxes
-    // or blocks the turn.
-    let consult =
-        longhouse_prep_for_turn(state.runtime.config_dir(), prompt.clone(), cwd.clone()).await;
-    let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
-
     // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
     // active-tab context into the prompt so the agent sees what's loaded. Only
     // wired for `surface-extension` (the surface that ships its own tab state);
@@ -7967,6 +7772,22 @@ pub(crate) async fn agent_turn_admission(
                         phase: phase.as_str().to_string(),
                         elapsed_s,
                         ahead,
+                    });
+                }
+                AgentEvent::HookRan {
+                    hook,
+                    event,
+                    result,
+                    message,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::HookRan {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        hook,
+                        event,
+                        result,
+                        message,
                     });
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
@@ -8298,6 +8119,14 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|ctx| ctx.structural_edit_previews),
         decision_token.is_some(),
     );
+    let machines = harness_profile::machines(
+        prompt_req.client_type.as_deref(),
+        // Ocean saves no token, so a turn that it starts itself has none.
+        decision_token.is_some(),
+    );
+    let device_tool = machines
+        .then(|| device_actions::chat_device_tool(&state, core_sid(session_id), &cancel))
+        .flatten();
     let control = build_prompt_control_inner(
         &state,
         request_id,
@@ -8319,9 +8148,10 @@ pub(crate) async fn agent_turn_admission(
     )
     // TASK-40: label the session from the ORIGINAL `prompt` — captured before
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
-    // instructions, the Longhouse advisory, and browser context — so the switcher
-    // never collapses to any injected prefix, whichever layer fired.
+    // instructions, and browser context — so the switcher never collapses to any
+    // injected prefix, whichever layer fired.
     .with_display_title(Some(prompt.clone()))
+    .with_skill_hints(longhouse_prepare_enabled())
     // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
     // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
     .with_hashline_edits(harness_caps.hashline_edits)
@@ -8335,6 +8165,8 @@ pub(crate) async fn agent_turn_admission(
     // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
     .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
+    .with_device_tool(device_tool)
+    .with_person(turn_permit.for_person())
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the
@@ -8352,6 +8184,13 @@ pub(crate) async fn agent_turn_admission(
     let saved_tools = message
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    // A named agent has only the tools that it lists, and `jobs` is one of them.
+    let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
+    let with_jobs = client.person
+        && [&agent_tool_allowlist, &saved_tools]
+            .into_iter()
+            .flatten()
+            .all(lists_jobs);
     let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
         (Some(tools), _) if tools.is_empty() => control.without_tools(),
@@ -8389,7 +8228,21 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let control = control.with_steering(steering.inbox());
+    let jobs = with_jobs.then(|| {
+        let message = message.as_ref().map(|message| message.message_id().0);
+        let jobs = &state.session_messages.jobs;
+        jobs.of_turn(
+            client.jobs,
+            core_sid(session_id),
+            request_id,
+            message,
+            device_id,
+            steering.inbox(),
+        )
+    });
+    let control = control
+        .with_steering(steering.inbox())
+        .with_jobs(jobs.flatten());
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn
@@ -8415,7 +8268,7 @@ pub(crate) async fn agent_turn_admission(
         // Hold the turn permit for the full turn duration; released when this
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
-        let _permit = _turn_permit;
+        let _permit = turn_permit;
         let _ends_with_device = ends_with_device;
         // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
         // The RAII guard decrements metrics.in_flight on drop — including on a
@@ -8573,7 +8426,12 @@ pub(crate) async fn agent_turn_admission(
                                 assistant_response: assistant_text,
                             },
                             move |alias, system, user| async move {
-                                runtime.complete_once(&alias, &system, &user).await
+                                let asker = usage::about_turn(
+                                    ocean_core::usage::Purpose::Advisor,
+                                    session_id,
+                                    turn_id,
+                                );
+                                runtime.complete_once(&alias, &system, &user, asker).await
                             },
                         )
                         .await;
@@ -9141,8 +8999,29 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        q.sessions(&runtime)
-            .map(|(_, sessions)| q.page(q.choose(sessions)))
+        let (_, sessions) = q.sessions(&runtime)?;
+        let page = q.page(q.choose(sessions));
+        // One index for the whole page: it reads `projects.json` once and looks at
+        // each folder once, not for every row and every list.
+        let index = runtime.project_index().ok();
+        let project = |session: &ocean_core::SessionSummary| {
+            let project = index
+                .as_ref()?
+                .project_of(session.workspace_root.as_deref()?)?;
+            Some(AgentOwningProject {
+                id: project.id.to_string(),
+                name: project.name,
+            })
+        };
+        anyhow::Ok(ocean_agent::Page {
+            items: page
+                .items
+                .into_iter()
+                .map(|session| (project(&session), session))
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        })
     })
     .await
     .ok()
@@ -9159,15 +9038,10 @@ async fn agent_sessions(
         let guard = state.requests.read().await;
         guard.values().map(|ctl| ctl.status.clone()).collect()
     };
-    // Resolve owning projects from a SINGLE projects.json read: the old per-row
-    // `owning_project_for_root` spawned a `git` subprocess for every session
-    // that was not an exact project root — hundreds of spawns, ~10s to list a
-    // few hundred sessions. Exact-root lookups cover the panel's grouping.
-    let project_index = state.runtime.owning_project_index().unwrap_or_default();
     let summaries: Vec<AgentSessionSummary> = page
         .items
         .into_iter()
-        .map(|s| {
+        .map(|(owning_project, s)| {
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
@@ -9191,14 +9065,7 @@ async fn agent_sessions(
                 turn_count: s.turns,
                 workspace_root: s.workspace_root.clone(),
                 git_branch: s.git_branch.clone(),
-                owning_project: s
-                    .workspace_root
-                    .as_deref()
-                    .and_then(|root| project_index.get(root))
-                    .map(|p| AgentOwningProject {
-                        id: p.id.to_string(),
-                        name: p.name.clone(),
-                    }),
+                owning_project,
                 client_type: s.client_type.clone(),
                 session_kind: Some(grouping.kind.as_str().to_string()),
                 session_group: grouping.sub_group,
@@ -11047,21 +10914,28 @@ fn resolved_lifecycle_project_id(
         .and_then(|root| state.runtime.owning_project_for_root(root))
         .or_else(|| state.runtime.owning_project_for_root(workspace));
 
-    let Some(explicit) = explicit else {
+    let registered = match explicit {
+        Some(id) => state
+            .runtime
+            .list_projects()
+            .map_err(|_| "project identity could not be resolved".to_string())?
+            .into_iter()
+            .find(|project| project.id == id),
+        None => None,
+    };
+    // Any other id says nothing about the scope. It is one of a repository that
+    // nobody registered, and a client still sends it after the repository got
+    // another origin or was registered.
+    let Some(declared) = registered else {
         return Ok(authoritative.map(|project| project.id).or_else(|| {
             state
                 .extension_lifecycle
                 .project_id_for_workspace(workspace)
         }));
     };
-    let declared = state
-        .runtime
-        .find_project(explicit)
-        .map_err(|_| "project identity could not be resolved".to_string())?
-        .ok_or_else(|| "unknown project_id".to_string())?;
     if authoritative
         .as_ref()
-        .is_some_and(|project| project.id != explicit)
+        .is_some_and(|project| project.id != declared.id)
     {
         return Err("project_id does not own the resolved workspace/session scope".into());
     }
@@ -11074,7 +10948,7 @@ fn resolved_lifecycle_project_id(
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }
-    Ok(Some(explicit))
+    Ok(Some(declared.id))
 }
 
 /// Wrap a raw Uuid in a SessionId type alias.
@@ -11446,88 +11320,6 @@ mod tests {
         ] {
             assert_eq!(context_usage_of(&unmeasured, 7), None);
         }
-    }
-
-    // ---- TASK-30: symlink-safe skill read (#333 done right) --------------
-    #[cfg(test)]
-    fn roots_with_repo(cwd: &std::path::Path) -> ocean_longhouse::SkillRoots {
-        ocean_longhouse::SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: Some(cwd.join("skills")),
-            project: Vec::new(),
-        }
-    }
-
-    /// Happy path: a real skill file under a repo whose cwd sits below a
-    /// LEGITIMATE system symlink (macOS tempdirs live under /var -> /private/var).
-    /// The earlier absolute-path O_NOFOLLOW_ANY attempt WRONGLY rejected this.
-    #[test]
-    fn guarded_read_allows_a_real_file_under_a_legit_system_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        std::fs::create_dir_all(cwd.path().join("skills/a")).expect("mkdir");
-        std::fs::write(cwd.path().join("skills/a/SKILL.md"), "real body").expect("write");
-        let roots = roots_with_repo(cwd.path());
-        let got = read_skill_body_guarded(&cwd.path().join("skills/a/SKILL.md"), &roots);
-        assert_eq!(got.as_deref(), Ok("real body"), "legit file must read");
-    }
-
-    /// Final-component swap: the skill file itself becomes a symlink.
-    #[test]
-    fn guarded_read_refuses_final_component_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let secret = cwd.path().join("secret.txt");
-        std::fs::write(&secret, "CANARY").expect("secret");
-        std::fs::create_dir_all(cwd.path().join("skills")).expect("mkdir");
-        let skill = cwd.path().join("skills/SKILL.md");
-        std::fs::write(&skill, "real").expect("write");
-        std::fs::remove_file(&skill).expect("rm");
-        std::os::unix::fs::symlink(&secret, &skill).expect("symlink");
-        let roots = roots_with_repo(cwd.path());
-        assert!(
-            read_skill_body_guarded(&skill, &roots).is_err(),
-            "final symlink refused"
-        );
-    }
-
-    /// Ancestor swap (Codex P1 round 1): a parent dir under skills/ is a symlink.
-    // Sound on macOS (O_NOFOLLOW_ANY) and Linux (openat2 RESOLVE_NO_SYMLINKS).
-    #[test]
-    fn guarded_read_refuses_ancestor_symlink() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::write(outside.path().join("SKILL.md"), "CANARY").expect("secret");
-        std::fs::create_dir_all(cwd.path().join("skills/a")).expect("mkdir");
-        std::fs::remove_dir_all(cwd.path().join("skills/a")).expect("rm");
-        std::os::unix::fs::symlink(outside.path(), cwd.path().join("skills/a")).expect("symlink");
-        let roots = roots_with_repo(cwd.path());
-        let indexed = cwd.path().join("skills/a/SKILL.md");
-        assert!(
-            read_skill_body_guarded(&indexed, &roots).is_err(),
-            "ancestor symlink refused"
-        );
-    }
-
-    /// Root swap (Codex P1 round 2): `<cwd>/skills` itself is retargeted. The
-    /// repo controls `skills`, so it is part of the untrusted remainder and the
-    /// no-follow open must refuse it.
-    // Sound on macOS (O_NOFOLLOW_ANY) and Linux (openat2 RESOLVE_NO_SYMLINKS).
-    #[test]
-    fn guarded_read_refuses_root_directory_swap() {
-        let cwd = tempfile::tempdir().expect("cwd");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::create_dir_all(outside.path().join("a")).expect("mkdir out");
-        std::fs::write(outside.path().join("a/SKILL.md"), "CANARY").expect("secret");
-        // `<cwd>/skills` is a symlink to the attacker dir.
-        std::os::unix::fs::symlink(outside.path(), cwd.path().join("skills"))
-            .expect("symlink root");
-        let roots = roots_with_repo(cwd.path());
-        let indexed = cwd.path().join("skills/a/SKILL.md");
-        assert!(
-            read_skill_body_guarded(&indexed, &roots).is_err(),
-            "a swapped repo skills root must be refused"
-        );
     }
 
     #[test]
@@ -12011,6 +11803,7 @@ mod tests {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -12389,9 +12182,7 @@ mod tests {
         use ocean_call::EventSink;
         let events = EventBus::new(16);
         let mut rx = events.subscribe();
-        let rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let mut sink = BusSink::with_persistence(events, rooms.clone());
         sink.suppress_started = true;
         sink.emit(OceanEvent::CallStarted {
@@ -12401,9 +12192,7 @@ mod tests {
         });
         assert_eq!(sink.room_key, "call:test");
         assert!(rooms
-            .lock()
-            .unwrap()
-            .get(&RoomKey::new("call:test"))
+            .read(|store| store.get(&RoomKey::new("call:test")))
             .unwrap()
             .is_some());
         assert!(rx.try_recv().is_err());
@@ -13836,12 +13625,11 @@ mod tests {
                 .find("register_running_request_with_registration(")
                 .unwrap();
             let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
-            let prep = section.find("let consult =").unwrap();
             let record = section
                 .find("record_prompt_result_for_registration(")
                 .unwrap();
             let disarm = section.find("terminal_guard.disarm()").unwrap();
-            assert!(register < arm && arm < prep && prep < record && record < disarm);
+            assert!(register < arm && arm < record && record < disarm);
             if let Some(spawn) = section.find("tokio::spawn(async move") {
                 assert!(arm < spawn);
                 assert!(section.contains("let mut terminal_guard = terminal_guard;"));
@@ -15142,6 +14930,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             is_error: None,
+            call: None,
         }
     }
 
@@ -17004,8 +16793,10 @@ mod tests {
                 .find("\n}\n\n/// Extract `@id` mentions")
                 .unwrap()
                 + start];
-        let author = body.find("let append = with_rooms(&state").unwrap();
-        let wake = body.find("publish_room_wake(&state, &key, &msg)").unwrap();
+        let author = body.find("let append = state.rooms.write(").unwrap();
+        let wake = body
+            .find("state.rooms.wakes().message(&key, &msg)")
+            .unwrap();
         let admission = body
             .find("room_agent_authority::admit_room_agent(")
             .unwrap();
@@ -17213,13 +17004,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         // Team-platform P2: the human join/post below is authored as the owner.
-        with_rooms(&state, |store| {
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "alice".into(),
-                display_name: "Alice".into(),
+        state
+            .rooms
+            .write(|store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "alice".into(),
+                    display_name: "Alice".into(),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         let app = room_routes().with_state(state);
 
         let (status, content_type, raw) = persistent_room_http_request(
@@ -17568,42 +17361,6 @@ mod tests {
         );
     }
 
-    /// Both room-lock adapters deliberately recover `PoisonError` rather than
-    /// making a prior panic permanently disable HTTP, call persistence, and
-    /// LiveKit authorization. One poisoned handle must remain usable through
-    /// both entry points.
-    #[tokio::test]
-    async fn room_store_helpers_recover_one_poisoned_handle() {
-        use ocean_store::RoomStore as _;
-
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
-        let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
-        let rooms = state.rooms.clone();
-        let poison_target = rooms.clone();
-        let panicked = std::thread::spawn(move || {
-            let _guard = poison_target.lock().unwrap();
-            panic!("intentional room-store poison");
-        })
-        .join();
-        assert!(panicked.is_err());
-        assert!(rooms.is_poisoned());
-
-        let key = RoomKey::new("poison-recovery");
-        with_rooms_handle(&rooms, |store| {
-            store
-                .create(key.clone(), "Recovered", None, Utc::now())
-                .unwrap();
-        });
-        let recovered = with_rooms(&state, |store| store.get(&key).unwrap());
-        assert_eq!(recovered.unwrap().room.name, "Recovered");
-        assert!(
-            rooms.is_poisoned(),
-            "recovery does not hide the prior panic"
-        );
-    }
-
     /// OCEAN-107: rooms + transcripts must survive a daemon restart. Open the
     /// SQLite store at a path, create a room and post a message, drop the store
     /// (simulating daemon shutdown), reopen at the same path, and assert the room
@@ -17649,12 +17406,9 @@ mod tests {
 
     // ---- OCEAN-170: call transcripts persisted to a room --------------------
 
-    /// Build a `RoomStoreHandle` over a temp-file SQLite store, matching the
-    /// daemon's `Arc<Mutex<SqliteRoomStore>>` so the call sink can write through.
-    fn room_handle(path: &std::path::Path) -> RoomStoreHandle {
-        Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open(path).unwrap(),
-        ))
+    /// `Rooms` over a temp-file SQLite store, as the call sink writes through it.
+    fn room_handle(path: &std::path::Path) -> Rooms {
+        Rooms::new(ocean_store::SqliteRoomStore::open(path).unwrap())
     }
 
     /// Drives the SAME orchestrator script `call_demo` runs (CallStarted →
@@ -17983,7 +17737,7 @@ mod tests {
     fn emit_keeps_live_rail_when_persist_fails_and_counts_drop() {
         use ocean_call::EventSink;
         let store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
-        let rooms: RoomStoreHandle = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let bus = EventBus::new(8);
         let mut rx = bus.subscribe(); // attach a live subscriber BEFORE emitting
         let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -18026,7 +17780,7 @@ mod tests {
     fn emit_happy_path_persists_with_no_drops() {
         use ocean_call::EventSink;
         let store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
-        let rooms: RoomStoreHandle = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut sink =
             BusSink::with_persistence_counter(EventBus::new(8), rooms.clone(), counter.clone());
@@ -18050,10 +17804,10 @@ mod tests {
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 0);
         // The row actually landed (room closed on end → read via audit view).
         let key = RoomKey::new(room);
-        let rec = {
-            let guard = rooms.lock().unwrap();
-            guard.get_including_closed(&key).unwrap().unwrap()
-        };
+        let rec = rooms
+            .read(|store| store.get_including_closed(&key))
+            .unwrap()
+            .unwrap();
         assert!(
             rec.transcript.iter().any(|m| m.body == "hello there"),
             "the final segment must have persisted on the happy path"
@@ -18233,6 +17987,12 @@ mod tests {
                 allowed,
                 "{mode:?}"
             );
+            // A call that needs a person has none in any mode.
+            let explicit = policy.check_explicit("land_pr", &args).await;
+            assert!(matches!(
+                explicit,
+                AgentPermissionDecision::Deny { reason } if reason.starts_with(NOBODY_CAN_APPROVE)
+            ));
             assert!(policy.permissions.read().await.is_empty());
         }
     }
@@ -18463,17 +18223,34 @@ mod tests {
         LifecycleDispatcher::new(Uuid::new_v4(), HashSet::new())
     }
 
+    /// A runtime on the fake model, with `dir` as its config folder. The folder
+    /// names the model too: another test may take the variable away again
+    /// before the runtime reads it.
+    fn fake_runtime(dir: &std::path::Path) -> Arc<AgentRuntime> {
+        std::env::set_var("OCEAN_MODEL", "fake-ok");
+        std::fs::write(dir.join("last_model"), "fake-ok").expect("name the fake model");
+        Arc::new(AgentRuntime::with_config_dir(dir.to_path_buf()).expect("fake runtime"))
+    }
+
+    #[tokio::test]
+    async fn a_fake_runtime_keeps_its_model_without_the_environment() {
+        let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let model = fake_runtime(tmp.path()).current_model();
+        std::env::remove_var("OCEAN_MODEL");
+        let rebuilt = AgentRuntime::with_config_dir(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(rebuilt.current_model(), model);
+    }
+
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
     pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
         // config-dir variable made unrelated parallel policy tests read this
         // helper's transient directory despite their own environment locks.
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -18483,18 +18260,9 @@ mod tests {
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+        let rooms = Rooms::new(store);
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(64);
         AppState {
             runtime,
@@ -18525,9 +18293,6 @@ mod tests {
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -18646,7 +18411,7 @@ mod tests {
             .expect("Antigravity CLI status");
         assert!(matches!(
             status,
-            "signed in" | "not signed in" | "CLI unavailable"
+            "signed in" | "not signed in" | "no answer" | "CLI unavailable"
         ));
         assert_eq!(antigravity["ready"], status == "signed in");
         let Json(selected) = model_set(
@@ -18662,10 +18427,10 @@ mod tests {
                 json!({"ok": true, "provider": "antigravity", "model": "auto"})
             ),
             _ => {
-                let message = if status == "not signed in" {
-                    "native antigravity CLI is not signed in"
-                } else {
-                    "native antigravity CLI executable is unavailable"
+                let message = match status {
+                    "not signed in" => "native antigravity CLI is not signed in",
+                    "no answer" => "native antigravity CLI did not say in time who is signed in",
+                    _ => "native antigravity CLI executable is unavailable",
                 };
                 assert_eq!(selected, json!({"ok": false, "error": message}));
                 assert_eq!(state.runtime.current_model(), (provider, model));
@@ -20784,15 +20549,8 @@ esac
         let state = capped_turn_state(cap);
 
         // Simulate `cap` turns already in flight by holding their permits.
-        let held: Vec<_> = (0..cap)
-            .map(|_| {
-                state
-                    .turn_limiter
-                    .clone()
-                    .try_acquire_owned()
-                    .expect("permit available up to the cap")
-            })
-            .collect();
+        let limiter = state.turn_limiter.clone();
+        let held = limiter.acquire_many_owned(cap as u32).await.unwrap();
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
         // The next intake must be rejected immediately with 429 + ok:false.
@@ -20928,6 +20686,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -20942,6 +20701,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 2,
                     updated_ms: 2,
+                    implicit: false,
                 },
                 2,
             )
@@ -21444,7 +21204,8 @@ esac
         let state = permission_test_state();
         let ghost = SessionId::new_v4();
 
-        let (status, Json(body)) = compact_session(State(state.clone()), Path(ghost)).await;
+        let (status, Json(body)) =
+            compact_session(State(state.clone()), Path(ghost), Proven::default()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.ok, "unknown session must report ok:false");
         assert_eq!(body.session_id, ghost);
@@ -21466,13 +21227,16 @@ esac
             cwd: tmp.path().to_string_lossy().into_owned(),
         });
 
-        let (status, Json(compact)) = compact_session(State(state.clone()), Path(session_id)).await;
+        let (status, Json(compact)) =
+            compact_session(State(state.clone()), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(compact.ok);
         assert_eq!(compact.sync.as_ref().unwrap().session_id, session_id);
         assert!(compact.fence.unwrap().event_id.is_some());
 
-        let (status, Json(sync)) = session_sync(State(state), Path(session_id)).await;
+        let (status, Json(sync)) =
+            session_sync::session_sync(State(state), Path(session_id), Query(Default::default()))
+                .await;
         assert_eq!(status, StatusCode::OK);
         assert!(sync.ok);
         assert_eq!(sync.snapshot.unwrap().session_id, session_id);
@@ -21847,7 +21611,8 @@ esac
             .try_session_operation(session_id)
             .expect("hold session lane");
 
-        let (status, Json(body)) = compact_session(State(state), Path(session_id)).await;
+        let (status, Json(body)) =
+            compact_session(State(state), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!body.ok);
         assert!(body.stderr.contains("active operation"));
@@ -21869,8 +21634,12 @@ esac
             .expect("one permit");
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
-        let (status, Json(body)) =
-            compact_session(State(state.clone()), Path(SessionId::new_v4())).await;
+        let (status, Json(body)) = compact_session(
+            State(state.clone()),
+            Path(SessionId::new_v4()),
+            Proven::default(),
+        )
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap compact must report ok:false");
         assert!(body.stderr.contains("capacity"));
@@ -22166,10 +21935,10 @@ esac
     async fn an_always_ask_call_nobody_answers_is_denied_after_ten_minutes() {
         let state = permission_test_state();
         let room = RoomKey::new("nobody-home");
-        with_rooms(&state, |store| {
-            store.create(room.clone(), "Nobody home", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(room.clone(), "Nobody home", None, Utc::now()))
+            .unwrap();
         let run = room_agent_runs::RunTracker::start(
             state.clone(),
             room,
@@ -22183,7 +21952,9 @@ esac
         .unwrap();
         let run_id = run.run_id().to_string();
         let card = || {
-            with_rooms(&state, |store| store.room_agent_run(&run_id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(&run_id))
                 .unwrap()
                 .unwrap()
                 .pending_permission
@@ -22939,61 +22710,66 @@ esac
         let package = crate::room_agent_authority::resolve_package(package_id)
             .expect("room-agent package fixture");
         let decision_id = uuid::Uuid::new_v4().to_string();
-        let (binding, created, _audit) = with_rooms(state, |store| {
-            let access = store.room_access(room)?;
-            let owner_member_id = if access.state == ocean_core::RoomAccessState::Local {
-                let owner_member_id = store
-                    .agent_owners(room)?
-                    .into_iter()
-                    .find_map(|(agent, owner, present)| {
-                        (agent == agent_member_id && present).then_some(owner)
-                    })
-                    .expect("local authority fixture requires a live recorded owner");
-                let participant = store
-                    .get(room)?
-                    .expect("local authority fixture room")
-                    .room
-                    .participants
-                    .into_iter()
-                    .find(|participant| participant.id == agent_member_id)
-                    .expect("local authority fixture agent participant");
-                store.bootstrap_local_room_agent(
+        let (binding, created, _audit) = state
+            .rooms
+            .write(|store| {
+                let access = store.room_access(room)?;
+                let owner_member_id = if access.state == ocean_core::RoomAccessState::Local {
+                    let owner_member_id = store
+                        .agent_owners(room)?
+                        .into_iter()
+                        .find_map(|(agent, owner, present)| {
+                            (agent == agent_member_id && present).then_some(owner)
+                        })
+                        .expect("local authority fixture requires a live recorded owner");
+                    let participant = store
+                        .get(room)?
+                        .expect("local authority fixture room")
+                        .room
+                        .participants
+                        .into_iter()
+                        .find(|participant| participant.id == agent_member_id)
+                        .expect("local authority fixture agent participant");
+                    store.bootstrap_local_room_agent(
+                        room,
+                        &owner_member_id,
+                        participant,
+                        &package.package_id,
+                        "fixture-operator",
+                        Utc::now(),
+                    )?;
+                    owner_member_id
+                } else {
+                    store
+                        .room_credential(room)?
+                        .expect("federated authority fixture credential")
+                        .local_human_member_id
+                };
+                store.authorize_room_agent(
                     room,
-                    &owner_member_id,
-                    participant,
-                    &package.package_id,
-                    "fixture-operator",
+                    ocean_store::AuthorizeAgentInput {
+                        agent_member_id: agent_member_id.to_string(),
+                        agent_package_id: package.package_id,
+                        agent_definition_digest: package.definition_digest,
+                        agent_definition_revision: package.definition_revision,
+                        display_name: package.display_name,
+                        owner_member_id,
+                        authorized_by: "fixture-operator".into(),
+                        activation_policy,
+                        context_policy,
+                        memory_scope: ocean_store::MemoryScope::None,
+                        requested_capabilities: package.requested_capabilities,
+                        room_capability_grants: grants
+                            .iter()
+                            .map(|grant| (*grant).into())
+                            .collect(),
+                        request_digest: format!("fixture:{decision_id}"),
+                        decision_id,
+                    },
                     Utc::now(),
-                )?;
-                owner_member_id
-            } else {
-                store
-                    .room_credential(room)?
-                    .expect("federated authority fixture credential")
-                    .local_human_member_id
-            };
-            store.authorize_room_agent(
-                room,
-                ocean_store::AuthorizeAgentInput {
-                    agent_member_id: agent_member_id.to_string(),
-                    agent_package_id: package.package_id,
-                    agent_definition_digest: package.definition_digest,
-                    agent_definition_revision: package.definition_revision,
-                    display_name: package.display_name,
-                    owner_member_id,
-                    authorized_by: "fixture-operator".into(),
-                    activation_policy,
-                    context_policy,
-                    memory_scope: ocean_store::MemoryScope::None,
-                    requested_capabilities: package.requested_capabilities,
-                    room_capability_grants: grants.iter().map(|grant| (*grant).into()).collect(),
-                    request_digest: format!("fixture:{decision_id}"),
-                    decision_id,
-                },
-                Utc::now(),
-            )
-        })
-        .expect("room-agent authority fixture");
+                )
+            })
+            .expect("room-agent authority fixture");
         assert!(created, "fixture authority must be a fresh binding");
         binding.generation
     }
@@ -23021,23 +22797,20 @@ esac
 
     pub(super) fn fake_convene_state(tmp: &tempfile::TempDir) -> AppState {
         // OCEAN_MODEL / OCEAN_YOLO stay as process-env writes: they are the same
-        // constant for every caller (idempotent under parallel runs), and other
-        // daemon subsystems that read them at request time (yolo_settings) rely on
-        // the process env being set. OCEAN_CONFIG_DIR is also still exported for
-        // subsystems that resolve it live (rooms.db / titles.db / browser_stream),
-        // but the RUNTIME's config dir — which owns the on-disk project/session
-        // store — is injected directly below so parallel tests never build a
-        // runtime pointing at another test's (or a clobbered) config dir. That
-        // process-global read was the source of the github::tests rename races and
-        // cross-test 404s (TASK-58).
+        // constant for every caller, and other daemon subsystems that read them
+        // at request time (yolo_settings) rely on the process env being set.
+        // OCEAN_CONFIG_DIR is also still exported for subsystems that resolve it
+        // live (rooms.db / titles.db / browser_stream), but the RUNTIME's config
+        // dir — which owns the on-disk project/session store — is injected
+        // directly below so parallel tests never build a runtime pointing at
+        // another test's (or a clobbered) config dir. That process-global read was
+        // the source of the github::tests rename races and cross-test 404s
+        // (TASK-58).
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // YOLO so the fake turn never blocks on a permission prompt (the fake
         // provider does no tool calls, but keep the gate out of the path).
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -23047,18 +22820,9 @@ esac
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+        let rooms = Rooms::new(store);
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(1024);
         AppState {
             runtime,
@@ -23089,9 +22853,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -24397,23 +24158,13 @@ esac
         tmp: &tempfile::TempDir,
     ) -> (AppState, std::path::PathBuf) {
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(tmp.path());
         let db_path = tmp.path().join("rooms.db");
         let store = ocean_store::SqliteRoomStore::open(&db_path).expect("file-backed store");
-        let rooms = Arc::new(Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+        let rooms = Rooms::new(store);
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(1024);
         let state = AppState {
             runtime,
@@ -24444,9 +24195,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -24476,7 +24224,9 @@ esac
         pred: impl Fn(&ocean_core::RoomMessage) -> bool,
     ) -> Option<ocean_core::RoomMessage> {
         for _ in 0..200 {
-            let found = with_rooms(state, |reg| reg.transcript(key, None))
+            let found = state
+                .rooms
+                .read(|reg| reg.transcript(key, None))
                 .unwrap_or_default()
                 .into_iter()
                 .find(&pred);
@@ -24604,7 +24354,7 @@ esac
 
         // Room with an agent participant `helper` and an on_mention policy.
         let key = RoomKey::new("convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create_in_workspace(
                 key.clone(),
                 "Convene Room",
@@ -24655,6 +24405,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper can you summarize the plan?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -24730,7 +24481,7 @@ esac
         // Admission is durably recorded before the legacy convene footprint.
         // The spawned turn may already have replied, but the authority, author,
         // admission, and legacy audit rows remain densely ordered.
-        let immediate = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let immediate = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert!(immediate.len() >= 7);
         let returned: ocean_core::RoomMessage =
             serde_json::from_value(returned_message.clone()).unwrap();
@@ -24851,6 +24602,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: now_ms,
                     updated_ms: now_ms,
+                    implicit: false,
                 },
                 now_ms,
             )
@@ -24858,7 +24610,7 @@ esac
 
         // A room BOUND to that same workspace, with an agent + on_mention policy.
         let key = RoomKey::new("bound-convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create_in_workspace(
                 key.clone(),
                 "Bound Convene Room",
@@ -24910,6 +24662,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -24980,7 +24733,7 @@ esac
 
         // Plain `create` (no workspace_root) — the legacy path.
         let key = RoomKey::new("unbound-convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "Unbound Convene Room",
@@ -25030,6 +24783,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -25047,7 +24801,7 @@ esac
             state.requests.read().await.is_empty(),
             "an unbound Room must not register an agent request"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert!(
             transcript
                 .iter()
@@ -25091,30 +24845,32 @@ esac
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
 
         let key = RoomKey::new("immutable-admission-audit");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Immutable Audit", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "john".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "John".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_agent_participant_with_owner(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "john",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Immutable Audit", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "john".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "John".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_agent_participant_with_owner(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "john",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let generation = authorize_room_agent_fixture(
             &state,
             &key,
@@ -25135,20 +24891,22 @@ esac
         let admitted_operator = admission.operator_principal_id.clone();
         assert_eq!(admission.generation, generation);
 
-        let (newer, applied, _audit) = with_rooms(&state, |store| {
-            store.set_room_agent_binding_status(
-                &key,
-                "helper",
-                ocean_store::SetAgentBindingStatusInput {
-                    status: ocean_store::AgentBindingStatus::Suspended,
-                    actor: "newer-operator".into(),
-                    decision_id: "newer-decision".into(),
-                    request_digest: "newer-request".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let (newer, applied, _audit) = state
+            .rooms
+            .write(|store| {
+                store.set_room_agent_binding_status(
+                    &key,
+                    "helper",
+                    ocean_store::SetAgentBindingStatusInput {
+                        status: ocean_store::AgentBindingStatus::Suspended,
+                        actor: "newer-operator".into(),
+                        decision_id: "newer-decision".into(),
+                        request_digest: "newer-request".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         assert!(applied);
         assert_eq!(newer.generation, generation + 1);
 
@@ -25159,7 +24917,10 @@ esac
             "authority_changed_before_remote_enqueue",
         )
         .unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let audit: serde_json::Value =
             serde_json::from_str(&transcript.last().unwrap().body).unwrap();
         assert_eq!(audit["type"], "room.agent.admission");
@@ -25180,7 +24941,7 @@ esac
         let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
 
         let key = RoomKey::new("no-loop-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "No Loop Room",
@@ -25228,7 +24989,7 @@ esac
             ),
             "agent-authored rows must emit no room_trigger event"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert_eq!(transcript.len(), 2, "join + agent row, with no audit row");
         assert_eq!(transcript[1].seq, 1);
         assert_eq!(transcript[1].body, "done — cc @helper @other");
@@ -25372,6 +25133,11 @@ esac
     // and the council aborts — only a catalog model with an env credential
     // reaches the provider wire.
 
+    /// The council reads its clock in milliseconds, and asks a reviewer again only
+    /// when that reviewer's stance has aged. No model answers within the same
+    /// millisecond, but a loopback endpoint can, and the council then ends undecided.
+    const COUNCIL_ANSWER_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
     /// A loopback OpenAI-compatible endpoint serving one scripted council. The
     /// `system` prompt identifies the round (the same constants
     /// `ocean_longhouse` sends), and the per-model answers stage a converging
@@ -25393,6 +25159,7 @@ esac
                       axum::Json(body): axum::Json<serde_json::Value>| {
                     let captured = captured.clone();
                     async move {
+                        tokio::time::sleep(COUNCIL_ANSWER_DELAY).await;
                         captured.lock().unwrap().push(
                             headers
                                 .get(axum::http::header::AUTHORIZATION)
@@ -26550,7 +26317,7 @@ esac
             "PermissionPolicy",
             "AgentRuntime",
             "run_turn",
-            "with_rooms",
+            ".rooms.",
             "ocean_call",
             "LiveKit",
             "Router",
@@ -26668,8 +26435,7 @@ esac
     /// `titles.db` under `dir` (so a reopen test can prove durability), with an
     /// in-memory rooms store and fake runtime. Returns the state.
     fn escrow_state_with_titles_db(dir: &std::path::Path) -> AppState {
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(dir);
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -26679,18 +26445,9 @@ esac
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+        let rooms = Rooms::new(store);
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let titles = ocean_longhouse::SqliteTitleRegistry::open(dir.join("titles.db"))
             .expect("on-disk titles");
         let events = EventBus::new(64);
@@ -26723,9 +26480,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(titles)),
             revoker: Arc::new(ocean_longhouse::Revoker::new()),
@@ -28273,7 +28027,7 @@ esac
             "spawn_blocking",
             "PermissionPolicy",
             "run_turn",
-            "with_rooms",
+            ".rooms.",
             "ocean_call",
             "LiveKit",
         ] {
@@ -28990,7 +28744,7 @@ esac
         // Room whose only non-author participant is a HUMAN, plus an on_mention
         // policy. Mentioning the human must convene nobody.
         let key = RoomKey::new("no-agent-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "No Agent Room",
@@ -29031,6 +28785,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@dana what did you think?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -29053,7 +28808,7 @@ esac
             ),
             "an unresolved/non-Agent policy match emits no room_trigger event"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert_eq!(
             transcript.len(),
             3,
@@ -29092,7 +28847,7 @@ esac
 
         // Author a room with one human participant and two transcript lines.
         let key = RoomKey::new("hydrate-me");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(key.clone(), "Hydrate Me", None, Utc::now())
                 .unwrap();
             reg.add_participant(
@@ -29193,25 +28948,28 @@ esac
         )
         .encode()
         .unwrap();
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Board fixture", None, Utc::now())?;
-            for body in ["plain chat", &card] {
-                store.append_message(
-                    &key,
-                    "fixture",
-                    RoomParticipantKind::Human,
-                    RoomMessageKind::Message,
-                    body,
-                    Utc::now(),
-                )?;
-            }
-            Ok::<(), ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Board fixture", None, Utc::now())?;
+                for body in ["plain chat", &card] {
+                    store.append_message(
+                        &key,
+                        "fixture",
+                        RoomParticipantKind::Human,
+                        RoomMessageKind::Message,
+                        body,
+                        Utc::now(),
+                    )?;
+                }
+                Ok::<(), ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, Json(value)) =
             persistent_rooms::room_board(State(state.clone()), Path("board-fixture".into())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["board"]["cards"]["card-1"]["title"], "Ship the fix");
+        assert_eq!(value["last_seq"], 1);
         let (status, _) = persistent_rooms::room_board(State(state), Path("absent".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -29230,7 +28988,7 @@ esac
         // 25 chat lines (seq 0..=24) in one room.
         let key = RoomKey::new("pageable");
         let total: usize = 25;
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(key.clone(), "Pageable", None, Utc::now())
                 .unwrap();
             for i in 0..total {
@@ -29328,23 +29086,25 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("long");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Long", None, Utc::now())?;
-            for n in 0..12 {
-                store.append_message_threaded(
-                    &key,
-                    "amy",
-                    RoomParticipantKind::Human,
-                    RoomMessageKind::Message,
-                    &format!("line {n}"),
-                    Utc::now(),
-                    matches!(n, 4 | 11).then_some(1),
-                    None,
-                )?;
-            }
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Long", None, Utc::now())?;
+                for n in 0..12 {
+                    store.append_message_threaded(
+                        &key,
+                        "amy",
+                        RoomParticipantKind::Human,
+                        RoomMessageKind::Message,
+                        &format!("line {n}"),
+                        Utc::now(),
+                        matches!(n, 4 | 11).then_some(1),
+                        None,
+                    )?;
+                }
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let read = |path: String| {
             let app = app.clone();
@@ -29394,7 +29154,7 @@ esac
         assert_eq!(seqs(&whole), (0..12).collect::<Vec<_>>());
         assert_eq!(whole["room"]["name"], "Long");
 
-        with_rooms(&state, |store| store.close(&key)).unwrap();
+        state.rooms.write(|store| store.close(&key)).unwrap();
         let (status, frozen) = read("/snapshot?tail=true&limit=2".into()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(frozen["closed"], true);
@@ -29415,7 +29175,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("closed-audit");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Closed Audit", None, Utc::now())
                 .unwrap();
@@ -29630,7 +29390,7 @@ esac
         // thus the cursor) is deterministic.
         let total: usize = 12;
         let base = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             for i in 0..total {
                 let ts = base + chrono::Duration::seconds(i as i64);
                 reg.create(RoomKey::new(format!("room-{i:03}")), "R", None, ts)
@@ -29729,6 +29489,7 @@ esac
                 config: ProjectConfig::default(),
                 created_ms: 1000 + i,
                 updated_ms: 1000 + i,
+                implicit: false,
             };
             state.runtime.upsert_project(p, 1000 + i).unwrap();
         }
@@ -30818,7 +30579,7 @@ esac
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_prepare(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // The advisory contract is asserted on the wire: Longhouse recommends,
@@ -30841,13 +30602,7 @@ esac
             "the planted repo skill must surface in the ranked brief, got {:?}",
             prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
-        // SOPs remain empty (no on-disk SOP source). Workflows are populated by
-        // WorkflowIndex when a docs/orchestrator/workflows/ dir exists in the cwd;
-        // this test's cwd has none, so workflows is also empty here.
-        assert!(
-            prep.sops.is_empty(),
-            "SOPs must remain empty — no on-disk source"
-        );
+        assert_eq!(body["prep"]["sops"], json!([]));
         // Workflows: this test cwd has no workflow dir, so must be empty.
         assert!(
             prep.workflows.is_empty(),
@@ -30880,7 +30635,7 @@ esac
             top_n: Some(2),
         };
 
-        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_prepare(trusting(&tmp, cwd), Json(req)).await;
         let prep: ocean_longhouse::TurnPrep =
             serde_json::from_value(body["prep"].clone()).expect("valid TurnPrep");
         assert_eq!(prep.skills.len(), 2, "top_n=2 must cap the returned briefs");
@@ -31171,6 +30926,7 @@ esac
         )
         .expect("workflow");
 
+        trust(tmp.path(), &cwd);
         let app = longhouse_routes(true).with_state(fake_convene_state(&tmp));
         let request = json!({
             "prompt": "adapternonce alpha then adapternonce workflow qzxvnoncontribsecret",
@@ -31336,79 +31092,6 @@ esac
         );
     }
 
-    #[test]
-    fn longhouse_preparation_source_preserves_blocking_read_only_boundary() {
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let extracted = src_dir.join("longhouse_preparation.rs");
-        let owner = if extracted.exists() {
-            extracted
-        } else {
-            src_dir.join("main.rs")
-        };
-        let source = std::fs::read_to_string(&owner).expect("Longhouse preparation owner source");
-        let prepare_start = source
-            .find("async fn longhouse_prepare(")
-            .expect("prepare handler");
-        let inspect_start = source
-            .find("async fn longhouse_inspect(")
-            .expect("inspect handler");
-        let workflows_start = source
-            .find("async fn workflows_prepare(")
-            .expect("workflows handler");
-        let boundary_end = source
-            .find("// --- Skill-librarian API:")
-            .unwrap_or(source.len());
-        let sections = [
-            &source[prepare_start..inspect_start],
-            &source[inspect_start..workflows_start],
-            &source[workflows_start..boundary_end],
-        ];
-        for section in sections {
-            let spawn = section
-                .find("tokio::task::spawn_blocking(move || {")
-                .expect("blocking closure");
-            let roots = section
-                .find("longhouse_turn_preparation::skill_roots(")
-                .unwrap();
-            let cache = section
-                .find("ocean_longhouse::cached_index_for")
-                .expect("cached index inside closure");
-            let await_after_closure = section
-                .find("\n    })\n    .await")
-                .expect("blocking closure awaited");
-            let fallback = section
-                .find("unwrap_or_else")
-                .expect("JoinError fail-open fallback");
-            assert!(
-                spawn < roots
-                    && roots < cache
-                    && cache < await_after_closure
-                    && await_after_closure < fallback,
-                "index work or fallback moved across the blocking closure boundary"
-            );
-        }
-        assert!(sections[0].contains("(ocean_longhouse::TurnPrep::default(), 0)"));
-        assert!(sections[1].contains("ocean_longhouse::TurnPrepInspection::default()"));
-        assert!(sections[2].contains("Vec::new()"));
-
-        let boundary = &source[prepare_start..boundary_end];
-        assert_eq!(boundary.matches("State<SkillConfigDir>").count(), 3);
-        assert!(!boundary.contains("config_dir_from_env"));
-        for forbidden in [
-            "State<AppState>",
-            ".emit(",
-            "tokio::spawn(",
-            "AgentRuntime",
-            "PermissionPolicy",
-            "run_turn",
-        ] {
-            assert!(
-                !boundary.contains(forbidden),
-                "Longhouse preparation boundary gained authority marker {forbidden:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn longhouse_inspect_is_advisory_bounded_and_does_not_echo_sensitive_text() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -31455,7 +31138,7 @@ esac
             client_type: Some("test-client".to_string()),
             top_n: Some(1),
         };
-        let Json(body) = longhouse_inspect(skill_config(), Json(req)).await;
+        let Json(body) = longhouse_inspect(trusting(&tmp, &cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["advisory"], json!(true));
@@ -31528,7 +31211,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(skill_config(), Json(req)).await;
+        let Json(body) = skills_query(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: the librarian only ranks.
@@ -31563,6 +31246,20 @@ esac
         State(SkillConfigDir(ocean_agent::config_dir_from_env()))
     }
 
+    /// A config folder beside the files of a test, which trusts the project at
+    /// `cwd`.
+    fn trusting(tmp: &tempfile::TempDir, cwd: &std::path::Path) -> State<SkillConfigDir> {
+        let config = tmp.path().join("config");
+        trust(&config, cwd);
+        State(SkillConfigDir(config))
+    }
+
+    fn trust(config: &std::path::Path, cwd: &std::path::Path) {
+        let root = cwd.canonicalize().expect("project");
+        let codex = [ocean_agent::ProjectSource::Codex];
+        ocean_agent::skills::trust(config, &root, &codex).expect("the project is trusted");
+    }
+
     // HOME is read by unrelated filesystem tests without a lock. Run these
     // fixtures in a child of the test binary so discovery and cache settings
     // cannot leak into those tests, even during a parallel test run.
@@ -31580,7 +31277,6 @@ esac
             .env(CHILD_ENV, test)
             .env("HOME", home)
             .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
-            .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
             .env("OCEAN_LONGHOUSE_PREPARE", "1")
             .env_remove("OCEAN_LONGHOUSE_MODE")
             .env("OCEAN_CONFIG_DIR", root.path().join("config"))
@@ -31607,8 +31303,6 @@ esac
         use tower::ServiceExt;
         let _guard = process_env_guard_async().await;
         let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
-        let _cache_env = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "600");
         let runtime_dir = tempfile::tempdir().unwrap();
         let process_dir = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&runtime_dir);
@@ -31704,16 +31398,6 @@ esac
                     }
                 }
             }
-            let prep = longhouse_prep_for_turn(
-                state.runtime.config_dir(),
-                "runtime-grant".into(),
-                cwd.to_string_lossy().into_owned(),
-            )
-            .await;
-            assert_eq!(
-                prep.is_some_and(|p| p.skills.iter().any(|s| s.source_path == path)),
-                granted
-            );
         }
     }
 
@@ -31737,167 +31421,92 @@ esac
         let write = |relative: &str, name: &str| {
             let path = cwd.join(relative).join("SKILL.md");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                &path,
-                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body"),
-            )
-            .unwrap();
+            let text =
+                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body");
+            std::fs::write(&path, text).unwrap();
             path
         };
         let codex = write(".agents/skills/alpha", "alpha");
         let open = write(".opencode/skills/beta", "beta");
         let claude = write(".claude/skills/gamma", "gamma");
-        let duplicate = write(".agents/skills/duplicate", "duplicate");
-        // Identity is the exact case-sensitive name: a second exact definition
-        // is ambiguous, while a case variant would be a distinct skill.
-        let duplicate_other = write(".claude/skills/duplicate", "duplicate");
-        let shadowed = write(".opencode/skills/native", "native");
         let native = write("skills/native", "native");
+        let shadowed = write(".opencode/skills/native", "native");
+        let first = write(".agents/skills/duplicate", "duplicate");
+        let second = write(".claude/skills/duplicate", "duplicate");
         let invalid = write(".claude/skills/invalid", "invalid");
-        std::fs::write(
-            &invalid,
-            "---\nname: [invalid]\ndescription: SECRET_FIXTURE\n---\n# Invalid",
-        )
-        .unwrap();
+        std::fs::write(&invalid, "---\nname: [invalid]\n---\nSECRET_FIXTURE").unwrap();
         let oversized = write(".agents/skills/large", "large");
-        std::fs::write(&oversized, "x".repeat(65_537)).unwrap();
-        #[cfg(unix)]
-        {
-            std::fs::create_dir_all(cwd.join(".agents/skills/link")).unwrap();
-            std::os::unix::fs::symlink(&codex, cwd.join(".agents/skills/link/SKILL.md")).unwrap();
-        }
+        std::fs::write(&oversized, "x".repeat(1024 * 1024 + 1)).unwrap();
+
         let scope = Some(cwd.to_string_lossy().into_owned());
-        let mut opencode_query_wire = None;
-        for (name, path) in [
-            ("alpha", &codex),
-            ("beta", &open),
-            ("gamma", &claude),
-            ("native", &native),
+        for (name, path, source) in [
+            ("alpha", &codex, "project_codex"),
+            ("beta", &open, "project_open_code"),
+            ("gamma", &claude, "project_claude"),
+            ("native", &native, "repo"),
+            ("duplicate", &first, "project_codex"),
         ] {
-            let Json(q) = skills_query(
-                skill_config(),
-                Json(SkillQueryRequest {
-                    query: name.into(),
-                    cwd: scope.clone(),
-                    top_n: Some(5),
-                }),
-            )
-            .await;
-            assert_eq!(q["skills"][0]["id"], path.to_string_lossy().as_ref());
-            let (status, Json(f)) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: path.to_string_lossy().into_owned(),
-                    cwd: scope.clone(),
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(f["skill"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("Fixture body"));
-            if name == "beta" {
-                opencode_query_wire = Some((
-                    q["skills"][0]["source"].clone(),
-                    q["diagnostics"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|d| d.is_string()),
-                    f["skill"]["source"].clone(),
-                ));
-            }
-            let diagnostics = q["diagnostics"].to_string();
-            assert!(diagnostics.contains("ambiguous foreign skill name"));
-            assert!(diagnostics.contains("invalid SKILL.md metadata"));
+            let request = SkillQueryRequest {
+                query: name.into(),
+                cwd: scope.clone(),
+                top_n: Some(5),
+            };
+            let Json(found) = skills_query(skill_config(), Json(request)).await;
+            assert_eq!(found["skills"].as_array().unwrap().len(), 1);
+            assert_eq!(found["skills"][0]["id"], path.to_string_lossy().as_ref());
+            assert_eq!(found["skills"][0]["source"], source);
+            let diagnostics = found["diagnostics"].to_string();
+            assert!(diagnostics.contains("gives the skill no name"));
+            assert!(diagnostics.contains("larger than 1 MiB"));
             assert!(!diagnostics.contains("SECRET_FIXTURE"));
         }
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "beta".into(),
-            scope.clone().unwrap(),
-        )
-        .await
-        .expect("advisory turn preparation");
-        assert_eq!(prep.skills[0].source_path, open);
-        assert_eq!(
-            (
-                opencode_query_wire.unwrap(),
-                serde_json::to_value(&prep).unwrap()["skills"][0]["source"].clone(),
-            ),
-            (
-                (json!("project_open_code"), true, json!("project_open_code")),
-                json!("project_open_code"),
-            ),
-            "query source, string diagnostics, fetch source, and prepared-turn source"
-        );
-        for (path, scope, expected) in [
-            (duplicate, scope.clone(), StatusCode::CONFLICT),
-            (duplicate_other, scope.clone(), StatusCode::CONFLICT),
-            (shadowed, scope.clone(), StatusCode::NOT_FOUND),
-            (invalid, scope.clone(), StatusCode::CONFLICT),
-            (oversized, scope.clone(), StatusCode::CONFLICT),
-            #[cfg(unix)]
-            (
-                cwd.join(".agents/skills/link/SKILL.md"),
-                scope.clone(),
-                StatusCode::CONFLICT,
-            ),
-            (
-                codex.clone(),
-                Some(other.to_string_lossy().into_owned()),
-                StatusCode::NOT_FOUND,
-            ),
-            (codex.clone(), None, StatusCode::NOT_FOUND),
-        ] {
-            let (status, Json(response)) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: path.to_string_lossy().into_owned(),
-                    cwd: scope,
-                }),
-            )
-            .await;
-            assert_eq!(status, expected);
-            if status == StatusCode::CONFLICT {
-                assert_eq!(
-                    response["origin"]["source_path"],
-                    path.to_string_lossy().as_ref()
-                );
-                assert!(!response.to_string().contains("SECRET_FIXTURE"));
+
+        let fetch = |path: &std::path::Path, cwd: Option<&std::path::Path>| {
+            let request = SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+            };
+            async move {
+                let (status, Json(answer)) = skills_fetch(skill_config(), Json(request)).await;
+                (status, answer)
             }
+        };
+        let trusted = Some(cwd.as_path());
+        for path in [&codex, &open, &claude, &native, &first] {
+            let (status, answer) = fetch(path, trusted).await;
+            assert_eq!(status, StatusCode::OK);
+            let body = answer["skill"]["body"].as_str().unwrap();
+            assert!(body.ends_with("Fixture body"), "{body}");
+        }
+        for path in [&invalid, &oversized] {
+            let (status, answer) = fetch(path, trusted).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let origin = &answer["origin"]["source_path"];
+            assert_eq!(origin, path.to_string_lossy().as_ref());
+            assert!(!answer.to_string().contains("SECRET_FIXTURE"));
+        }
+        for (path, cwd) in [
+            (&shadowed, trusted),
+            (&second, trusted),
+            (&codex, Some(other.as_path())),
+            (&codex, None),
+        ] {
+            assert_eq!(fetch(path, cwd).await.0, StatusCode::NOT_FOUND);
         }
         #[cfg(unix)]
         {
-            // Swap a previously queried real manifest for a link. The next
-            // fetch must not reuse the old index or follow the replacement.
             let saved = std::fs::read(&codex).unwrap();
             std::fs::remove_file(&codex).unwrap();
             std::os::unix::fs::symlink(&claude, &codex).unwrap();
-            let (status, _) = skills_fetch(
-                skill_config(),
-                Json(SkillFetchRequest {
-                    id: codex.to_string_lossy().into_owned(),
-                    cwd: scope.clone(),
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(fetch(&codex, trusted).await.0, StatusCode::NOT_FOUND);
             std::fs::remove_file(&codex).unwrap();
             std::fs::write(&codex, saved).unwrap();
         }
         // Revocation takes effect on the next request.
         std::fs::remove_file(config.join("ocean.toml")).unwrap();
-        let (status, _) = skills_fetch(
-            skill_config(),
-            Json(SkillFetchRequest {
-                id: codex.to_string_lossy().into_owned(),
-                cwd: scope,
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for path in [&codex, &native] {
+            assert_eq!(fetch(path, trusted).await.0, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
@@ -31916,7 +31525,7 @@ esac
 
         let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
         let Json(uncapped) = skills_query(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillQueryRequest {
                 query: query.to_string(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -31932,7 +31541,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
-        let Json(body) = skills_query(skill_config(), Json(req)).await;
+        let Json(body) = skills_query(trusting(&tmp, cwd), Json(req)).await;
         let skills = body["skills"].as_array().expect("skills array");
         assert_eq!(skills.len(), 2, "top_n=2 must cap the returned briefs");
         assert!(
@@ -31989,7 +31598,7 @@ esac
 
         // 1) query → get the fetchable id.
         let Json(qbody) = skills_query(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillQueryRequest {
                 query: "operate the blizzcorp protocol manifold".to_string(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -32009,7 +31618,7 @@ esac
 
         // 2) fetch the id → full body.
         let (status, Json(fbody)) = skills_fetch(
-            skill_config(),
+            trusting(&tmp, cwd),
             Json(SkillFetchRequest {
                 id: id.clone(),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
@@ -32182,7 +31791,7 @@ esac
             budget: None,
             extra_tools: Vec::new(),
         };
-        let Json(body) = subagent_spec(skill_config(), Json(req)).await;
+        let Json(body) = subagent_spec(trusting(&tmp, cwd), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: assembler only composes + returns.
@@ -32504,14 +32113,7 @@ esac
         }
     }
 
-    // ---- OCEAN-245: opt-in Longhouse pre-turn consult turn-hook ----------------
-    //
-    // These pin the phase-2 hook that wires `prepare` into the turn path: with the
-    // gate ON a turn consults Longhouse and the compact brief reaches the prompt
-    // the model sees; with it OFF (the default) the turn prompt is byte-for-byte
-    // unchanged. They also pin the three Longhouse invariants — advisory (text
-    // only, never a gate/exec), fail-open (empty/error → no brief, never a block),
-    // and the env gate's default-off posture.
+    // ---- The switch for skill hints ------------------------------------------
 
     /// The `OCEAN_LONGHOUSE_PREPARE` / `OCEAN_LONGHOUSE_MODE` env mutations in
     /// the tests below share the ONE process-env lock, `PROCESS_ENV_LOCK`
@@ -32521,217 +32123,9 @@ esac
     /// mode between a test setting it and the gate reading it (issue #313).
     /// Never take both names in one test (a tokio mutex is not reentrant).
     ///
-    /// Blocking flavor for non-async `#[test]`s (no runtime to stall).
+    /// It blocks, for tests without a runtime to stall.
     fn longhouse_prepare_env_guard() -> tokio::sync::MutexGuard<'static, ()> {
         process_env_guard()
-    }
-
-    /// Awaiting flavor for `#[tokio::test]`s — `blocking_lock` panics inside a
-    /// tokio runtime.
-    async fn longhouse_prepare_env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
-        process_env_guard_async().await
-    }
-
-    /// Build a non-empty `TurnPrep` with the given (name, description) skills and
-    /// workflows, for the pure renderer/injection tests (no disk, no env). SOPs are
-    /// left empty — no daemon test exercises them yet.
-    fn prep_with(skills: &[(&str, &str)], workflows: &[(&str, &str)]) -> ocean_longhouse::TurnPrep {
-        ocean_longhouse::TurnPrep {
-            skills: skills
-                .iter()
-                .map(|(name, desc)| ocean_longhouse::SkillBrief {
-                    name: name.to_string(),
-                    description: desc.to_string(),
-                    source_path: std::path::PathBuf::from(format!("/skills/{name}")),
-                    source: ocean_longhouse::SkillSource::Repo,
-                })
-                .collect(),
-            sops: Vec::new(),
-            workflows: workflows
-                .iter()
-                .map(|(name, desc)| ocean_longhouse::WorkflowBrief {
-                    name: name.to_string(),
-                    description: desc.to_string(),
-                    source_path: std::path::PathBuf::from(format!("/workflows/{name}")),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn render_longhouse_prep_empty_is_none() {
-        // The fail-open / no-op case: nothing to inject → no block at all.
-        assert!(render_longhouse_prep(&ocean_longhouse::TurnPrep::default()).is_none());
-    }
-
-    #[test]
-    fn render_longhouse_prep_lists_skills_under_an_advisory_header() {
-        let prep = prep_with(
-            &[
-                ("Remotion Video", "Build programmatic videos in React"),
-                ("Supabase Postgres", "Optimize Postgres queries and schema"),
-            ],
-            &[],
-        );
-        let block = render_longhouse_prep(&prep).expect("non-empty prep renders a block");
-
-        // Framed explicitly as ADVISORY, not an instruction or a granted
-        // capability — this is the contract that the brief can't read as
-        // permission to bypass a gate.
-        let lower = block.to_ascii_lowercase();
-        assert!(
-            lower.contains("advisory"),
-            "header must mark the block advisory"
-        );
-        assert!(
-            lower.contains("permission gates"),
-            "header must remind the model it still routes through the gates"
-        );
-        // Each skill surfaces as a `name — description` bullet.
-        assert!(block.contains("- Remotion Video — Build programmatic videos in React"));
-        assert!(block.contains("- Supabase Postgres — Optimize Postgres queries and schema"));
-    }
-
-    /// OCEAN-370 GAP 1: `render_longhouse_prep` renders workflows in the same
-    /// `- {name} — {description}` shape as skills (main.rs:9316-9324). Pins that a
-    /// daemon-level prep carrying workflows surfaces each one alongside the skills,
-    /// mirroring the unit-level expectation in prepare.rs.
-    #[test]
-    fn render_longhouse_prep_renders_workflows_alongside_skills() {
-        let prep = prep_with(
-            &[("Remotion Video", "Build programmatic videos in React")],
-            &[
-                (
-                    "ocean-os-factory-tick",
-                    "Ocean-native factory loop for keeping ocean-os moving",
-                ),
-                ("nightly-merge-gate", "Drain the merge queue overnight"),
-            ],
-        );
-        let block = render_longhouse_prep(&prep).expect("non-empty prep renders a block");
-
-        // The skill still renders as a bullet…
-        assert!(
-            block.contains("- Remotion Video — Build programmatic videos in React"),
-            "skill bullet must still render, got:\n{block}"
-        );
-        // …and each workflow surfaces in the same `- {name} — {description}` shape.
-        assert!(
-            block.contains(
-                "- ocean-os-factory-tick — Ocean-native factory loop for keeping ocean-os moving"
-            ),
-            "workflow bullet must render as `- name — description`, got:\n{block}"
-        );
-        assert!(
-            block.contains("- nightly-merge-gate — Drain the merge queue overnight"),
-            "second workflow bullet must render, got:\n{block}"
-        );
-    }
-
-    /// A multi-paragraph skill description must not put a blank line inside the
-    /// consult block: the transcript strip peels the block through the first
-    /// blank line, so one inside it leaked the rest of the brief into the user's
-    /// own message (factory-console Foreman chat).
-    #[test]
-    fn render_longhouse_prep_keeps_each_bullet_on_one_line() {
-        let long = "word ".repeat(200);
-        let prep = ocean_longhouse::TurnPrep {
-            skills: vec![
-                ocean_longhouse::SkillBrief {
-                    name: "Agent Memory Systems".to_string(),
-                    description:
-                        "Memory is the cornerstone.\n\nKey insight: retrieval.\n\tTabs too."
-                            .to_string(),
-                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
-                    source: ocean_longhouse::SkillSource::Repo,
-                },
-                ocean_longhouse::SkillBrief {
-                    name: "Long".to_string(),
-                    description: long,
-                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
-                    source: ocean_longhouse::SkillSource::Repo,
-                },
-            ],
-            ..Default::default()
-        };
-        let block = render_longhouse_prep(&prep).expect("renders");
-        assert!(
-            !block.contains("\n\n"),
-            "no blank line inside the block:\n{block}"
-        );
-        assert!(block.contains(
-            "\n- Agent Memory Systems — Memory is the cornerstone. Key insight: retrieval. Tabs too."
-        ));
-        let long_line = block.lines().last().unwrap();
-        assert!(
-            long_line.ends_with('…'),
-            "long description is capped: {long_line}"
-        );
-        assert!(long_line.chars().count() <= "- Long — ".chars().count() + 241);
-        let applied = apply_longhouse_prep("what john typed", Some(&prep));
-        assert!(applied.ends_with("\n\nwhat john typed"));
-        assert_eq!(applied.matches("\n\n").count(), 1);
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_rendering_and_application_are_exact() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let skill_path = tmp.path().join("skill-body.md");
-        let sop_path = tmp.path().join("sop-body.md");
-        let workflow_path = tmp.path().join("workflow-body.md");
-        std::fs::write(&skill_path, "SKILL_BODY_PRIVATE_SENTINEL").unwrap();
-        std::fs::write(&sop_path, "SOP_BODY_PRIVATE_SENTINEL").unwrap();
-        std::fs::write(&workflow_path, "WORKFLOW_BODY_PRIVATE_SENTINEL").unwrap();
-        let prep = ocean_longhouse::TurnPrep {
-            skills: vec![ocean_longhouse::SkillBrief {
-                name: "Skill Ω".to_string(),
-                description: "  Use first\nline two  ".to_string(),
-                source_path: skill_path.clone(),
-                source: ocean_longhouse::SkillSource::Repo,
-            }],
-            sops: vec![
-                ocean_longhouse::SopBrief {
-                    name: "Deploy SOP".to_string(),
-                    description: "  Follow the checklist  ".to_string(),
-                    source_path: sop_path.clone(),
-                },
-                ocean_longhouse::SopBrief {
-                    name: "Blank SOP".to_string(),
-                    description: "  \t ".to_string(),
-                    source_path: sop_path.clone(),
-                },
-            ],
-            workflows: vec![ocean_longhouse::WorkflowBrief {
-                name: "Nightly workflow".to_string(),
-                description: "  Run nightly  ".to_string(),
-                source_path: workflow_path.clone(),
-            }],
-        };
-        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first line two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
-        let rendered = render_longhouse_prep(&prep).expect("mixed prep renders");
-        assert_eq!(rendered, expected);
-        for private in [
-            skill_path.to_string_lossy().into_owned(),
-            sop_path.to_string_lossy().into_owned(),
-            workflow_path.to_string_lossy().into_owned(),
-            "SKILL_BODY_PRIVATE_SENTINEL".to_string(),
-            "SOP_BODY_PRIVATE_SENTINEL".to_string(),
-            "WORKFLOW_BODY_PRIVATE_SENTINEL".to_string(),
-        ] {
-            assert!(!rendered.contains(&private), "render leaked {private}");
-        }
-
-        for prompt in ["", " \n\t ", "\n  preserve this task byte-for-byte  \n\n"] {
-            assert_eq!(
-                apply_longhouse_prep(prompt, Some(&prep)),
-                format!("{expected}\n\n{prompt}")
-            );
-            assert_eq!(apply_longhouse_prep(prompt, None), prompt);
-            assert_eq!(
-                apply_longhouse_prep(prompt, Some(&ocean_longhouse::TurnPrep::default())),
-                prompt
-            );
-        }
     }
 
     #[test]
@@ -32871,87 +32265,6 @@ esac
     }
 
     #[test]
-    fn apply_longhouse_prep_none_leaves_prompt_byte_for_byte() {
-        // The default-path shape: no consult → the prompt is returned unchanged.
-        let prompt = "ship the feature";
-        assert_eq!(apply_longhouse_prep(prompt, None), prompt);
-        // An empty prep is the same no-op (fail-open: nothing matched).
-        let empty = ocean_longhouse::TurnPrep::default();
-        assert_eq!(apply_longhouse_prep(prompt, Some(&empty)), prompt);
-    }
-
-    #[test]
-    fn apply_longhouse_prep_prepends_brief_above_the_prompt() {
-        let prep = prep_with(
-            &[("Remotion Video", "Build programmatic videos in React")],
-            &[],
-        );
-        let prompt = "render a promo clip";
-        let out = apply_longhouse_prep(prompt, Some(&prep));
-
-        // The brief reaches the prompt context...
-        assert!(
-            out.contains("Remotion Video"),
-            "brief must reach the prompt"
-        );
-        // ...and the original task text is preserved, untouched, after it.
-        assert!(
-            out.ends_with(prompt),
-            "task text preserved verbatim at the end"
-        );
-        let brief_at = out.find("Remotion Video").unwrap();
-        let prompt_at = out.find(prompt).unwrap();
-        assert!(
-            brief_at < prompt_at,
-            "advisory brief precedes the task prompt"
-        );
-    }
-
-    /// End-to-end at the real seam the turn path uses: layering the consult on top
-    /// of the already-guided prompt injects the brief AND preserves operator
-    /// guidance + the task; disabling the consult yields exactly the guided prompt
-    /// (the turn is unchanged). This is the "brief reaches the prompt context vs.
-    /// turn unchanged" assertion, expressed through the same two functions
-    /// `agent_turn` calls in sequence.
-    #[test]
-    fn turn_seam_injects_consult_when_present_and_is_unchanged_when_absent() {
-        let guidance = vec!["focus on tests".to_string()];
-        let guided = apply_turn_guidance(Some(&guidance), "build the widget");
-
-        // Consult disabled (None) → composed prompt IS the guided prompt, verbatim.
-        assert_eq!(
-            apply_longhouse_prep(&guided, None),
-            guided,
-            "with the consult off, the turn prompt must be unchanged"
-        );
-
-        // Consult enabled → brief is prepended; guidance + task both survive below.
-        let prep = prep_with(&[("Widget Builder", "Use when building a widget")], &[]);
-        let composed = apply_longhouse_prep(&guided, Some(&prep));
-        assert!(
-            composed.contains("Widget Builder"),
-            "consult brief reaches prompt"
-        );
-        assert!(
-            composed.contains("Operator guidance for this turn:"),
-            "operator guidance is preserved under the consult"
-        );
-        assert!(
-            composed.contains("build the widget"),
-            "task text is preserved"
-        );
-        // Ordering: advisory consult, then operator guidance, then the task.
-        let consult_at = composed.find("Widget Builder").unwrap();
-        let guidance_at = composed.find("Operator guidance for this turn:").unwrap();
-        let task_at = composed.find("build the widget").unwrap();
-        assert!(
-            consult_at < guidance_at,
-            "consult precedes operator guidance"
-        );
-        assert!(guidance_at < task_at, "guidance precedes the task");
-    }
-
-    #[test]
     fn longhouse_prepare_enabled_defaults_on_and_opts_out_explicitly() {
         let _guard = longhouse_prepare_env_guard();
         let _restore =
@@ -33035,583 +32348,6 @@ esac
             !longhouse_prepare_enabled(),
             "embedded must honour an explicit PREPARE=0"
         );
-    }
-
-    /// Issue #313, end to end at the injection seam: with the daemon disabled a
-    /// turn whose prompt exactly matches a planted skill still injects nothing.
-    #[tokio::test]
-    async fn longhouse_mode_disabled_injects_no_brief_into_the_turn() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        // The TTL variable is part of the restore guard so a pre-existing value
-        // is restored on success AND on a panicking assertion alike.
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_LONGHOUSE_PREPARE",
-            "OCEAN_LONGHOUSE_MODE",
-            "OCEAN_LONGHOUSE_SKILL_TTL_SECS",
-        ]);
-        // TTL=0 so the control half always cold-loads its planted skill, never a
-        // stale cache entry another test left behind.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        ocean_longhouse::clear_index_cache();
-        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-
-        env::set_var("OCEAN_LONGHOUSE_MODE", "disabled");
-        let disabled = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            disabled.is_none(),
-            "a disabled daemon must inject no brief, got {disabled:?}"
-        );
-
-        // Control: the same turn with the mode lifted DOES consult, proving the
-        // None above is the mode and not an empty library or a mis-planted skill.
-        env::set_var("OCEAN_LONGHOUSE_MODE", "embedded");
-        let enabled = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            enabled
-                .as_ref()
-                .is_some_and(|prep| prep.skills.iter().any(|s| s.name == "Zorptastic Widget")),
-            "control: embedded mode must still consult, got {enabled:?}"
-        );
-        ocean_longhouse::clear_index_cache();
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_on_by_default_injects_relevant_brief() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore =
-            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        // TTL=0 so this test always cold-loads its planted skill, never a stale
-        // cache entry from another test in the same process.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
-        // A planted, on-topic repo skill that should surface under the default-on
-        // consult with NO env opt-in set.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-
-        // OCEAN-283: unset env → the consult runs by default.
-        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await
-        .expect("default-on consult must produce a brief when a skill matches");
-        assert!(
-            prep.skills.iter().any(|s| s.name == "Zorptastic Widget"),
-            "the planted skill must surface under the default-on consult, got {:?}",
-            prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_opted_out_injects_nothing() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE"]);
-
-        // A planted, on-topic repo skill that WOULD match — proving the `None` is
-        // the opt-OUT's doing, not an absent library.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget",
-        );
-
-        // Explicit opt-out → consult nothing, even with a matching skill on disk.
-        env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            prep.is_none(),
-            "an explicit opt-out must consult nothing even when a skill would match"
-        );
-    }
-
-    #[tokio::test]
-    async fn longhouse_prep_for_turn_consults_when_enabled_and_is_fail_open() {
-        let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore =
-            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
-        env::set_var("OCEAN_LONGHOUSE_PREPARE", "1");
-        // TTL=0 → each call cold-loads its own tempdir, never a stale cache entry.
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
-        // (a) Enabled + a matching repo skill → the brief surfaces and would inject.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path();
-        // Nonce term no real host skill carries, so the match is unambiguously ours
-        // regardless of the machine's ~/.spawner / ~/.codex libraries.
-        plant_repo_skill(
-            cwd,
-            "zorptastic",
-            "Zorptastic Widget",
-            "Use when building a zorptastic widget for the flux capacitor",
-        );
-        let prep = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "help me build a zorptastic widget".to_string(),
-            cwd.to_string_lossy().into_owned(),
-        )
-        .await
-        .expect("an on-topic prompt with the gate on must produce a brief");
-        assert!(
-            prep.skills.iter().any(|s| s.name == "Zorptastic Widget"),
-            "the planted repo skill must surface in the consult, got {:?}",
-            prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-        // And it threads through the injection seam into the prompt.
-        let injected = apply_longhouse_prep("build the zorptastic widget", Some(&prep));
-        assert!(injected.contains("Zorptastic Widget"));
-
-        // (b) Fail-open: enabled but an irrelevant prompt against an empty `./skills`
-        // → no brief (None), never an error, so the turn proceeds untouched.
-        let empty_tmp = tempfile::tempdir().expect("tempdir");
-        let none = longhouse_prep_for_turn(
-            &ocean_agent::config_dir_from_env(),
-            "qqzzxx-nonexistent-nonsense-token-7yt".to_string(),
-            empty_tmp.path().to_string_lossy().into_owned(),
-        )
-        .await;
-        assert!(
-            none.is_none(),
-            "an unmatched prompt must inject nothing (fail-open), got {none:?}"
-        );
-
-        // (c) Fail-open on an empty or whitespace-only prompt: skip the scan
-        // entirely → None.
-        for empty in [String::new(), " \n\t ".to_string()] {
-            assert!(
-                longhouse_prep_for_turn(
-                    &ocean_agent::config_dir_from_env(),
-                    empty,
-                    cwd.to_string_lossy().into_owned()
-                )
-                .await
-                .is_none(),
-                "an empty prompt can rank nothing and must inject nothing"
-            );
-        }
-    }
-
-    /// Time-bound guarantee (OCEAN-283): default-on means every turn consults, so
-    /// a prep that overruns [`LONGHOUSE_PREP_DEADLINE`] must fail open — inject
-    /// nothing, never block the turn. We don't need a real slow disk: with the
-    /// deadline this short, the assertion that a deadline path returns `None`
-    /// (not an error, not a hang) is the contract. Here we prove the everyday
-    /// path completes well within the deadline AND that the helper's own
-    /// `timeout` wrapper is wired (a zero-length deadline collapses to None).
-    #[tokio::test]
-    async fn longhouse_prep_is_time_bounded_and_fails_open_on_deadline() {
-        // The deadline constant is a real, finite bound (not absurdly large).
-        assert!(
-            LONGHOUSE_PREP_DEADLINE <= std::time::Duration::from_secs(1),
-            "the per-turn consult deadline must be tight enough to protect the turn"
-        );
-
-        // Directly exercise the timeout seam the helper uses: a future that would
-        // outlast a zero deadline collapses to None, never an error or a hang —
-        // the same fail-open shape `longhouse_prep_for_turn` relies on.
-        let slow = tokio::task::spawn_blocking(|| {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            ocean_longhouse::TurnPrep::default()
-        });
-        let bounded = tokio::time::timeout(std::time::Duration::from_millis(0), slow).await;
-        assert!(
-            bounded.is_err(),
-            "a prep that exceeds its deadline must time out (→ fail-open None), not block the turn"
-        );
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_source_preserves_blocking_fail_open_boundary() {
-        fn function_item<'a>(source: &'a str, signature: &str) -> &'a str {
-            let start = source.find(signature).expect("function signature");
-            let relative_end = source[start..]
-                .find("\n}\n")
-                .expect("top-level function end");
-            &source[start..start + relative_end + 3]
-        }
-
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let main_path = src_dir.join("main.rs");
-        let main_source = std::fs::read_to_string(&main_path).expect("daemon composition source");
-        let production_main = main_source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("production main prefix");
-        let extracted = src_dir.join("longhouse_turn_preparation.rs");
-        let is_extracted = extracted.exists();
-        let source = if is_extracted {
-            assert!(production_main.contains("mod longhouse_turn_preparation;"));
-            assert!(production_main.contains("use longhouse_turn_preparation::{"));
-            for signature in [
-                ["fn longhouse_prepare_", "enabled() -> bool"].concat(),
-                ["fn render_longhouse_", "prep("].concat(),
-                ["fn apply_longhouse_", "prep("].concat(),
-                ["async fn longhouse_", "prep_for_turn("].concat(),
-            ] {
-                assert!(
-                    !production_main.contains(&signature),
-                    "production definition remained in main.rs: {signature}"
-                );
-            }
-            std::fs::read_to_string(&extracted).expect("extracted turn-preparation source")
-        } else {
-            main_source
-        };
-        let gate = function_item(&source, "fn longhouse_prepare_enabled() -> bool");
-        let render = function_item(&source, "fn render_longhouse_prep(");
-        let apply = function_item(&source, "fn apply_longhouse_prep(");
-        let prepare = function_item(&source, "async fn longhouse_prep_for_turn(");
-
-        assert!(gate.contains("env::var(\"OCEAN_LONGHOUSE_PREPARE\")"));
-        assert!(gate.contains("v.trim().to_ascii_lowercase().as_str()"));
-        assert!(gate.contains("\"0\" | \"false\" | \"no\" | \"off\""));
-        assert!(gate.contains("Err(_) => true"));
-
-        let skill = render.find("for skill in &prep.skills").unwrap();
-        let sop = render.find("for sop in &prep.sops").unwrap();
-        let workflow = render.find("for wf in &prep.workflows").unwrap();
-        assert!(skill < sop && sop < workflow);
-        assert!(render.contains("let desc = skill.description.trim();"));
-        assert!(render.contains("let desc = sop.description.trim();"));
-        assert!(render.contains("let desc = wf.description.trim();"));
-        assert!(apply.contains("Some(block) => format!(\"{block}\\n\\n{prompt}\")"));
-        assert!(apply.contains("None => prompt.to_string()"));
-        let deadline_prefix = ["const LONGHOUSE_PREP_", "DEADLINE:"].concat();
-        let deadline_start = source.find(&deadline_prefix).expect("deadline constant");
-        let deadline_end = source[deadline_start..].find(';').unwrap() + deadline_start + 1;
-        let normalize_source = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let expected_deadline = [
-            "const LONGHOUSE_PREP_",
-            "DEADLINE: std::time::Duration = std::time::Duration::from_millis(",
-            "250",
-            ");",
-        ]
-        .concat();
-        assert_eq!(
-            normalize_source(&source[deadline_start..deadline_end]),
-            expected_deadline
-        );
-
-        let gate_check = prepare.find("if !longhouse_prepare_enabled()").unwrap();
-        let empty_check = prepare.find("if prompt.trim().is_empty()").unwrap();
-        let spawn = prepare
-            .find("tokio::task::spawn_blocking(move || {")
-            .unwrap();
-        let roots = prepare
-            .find("let roots = skill_roots(&config_dir, Some(&cwd));")
-            .unwrap();
-        let root_resolver = function_item(&source, "pub(crate) fn skill_roots(");
-        assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
-        assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
-        assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
-        assert!(root_resolver.contains("ocean_agent::Settings::load(config_dir)"));
-        assert!(!root_resolver.contains("config_dir_from_env"));
-        assert!(root_resolver.contains("add_project_skills("));
-        assert!(!root_resolver.contains("current_dir"));
-        let cache = prepare
-            .find("ocean_longhouse::cached_index_for(&roots)")
-            .unwrap();
-        let brief = prepare.find("ocean_longhouse::TurnBrief {").unwrap();
-        let brief_cwd = prepare.find("cwd: Some(cwd),").unwrap();
-        let rank = prepare.find("index.prepare(&brief)").unwrap();
-        let closure_end = prepare.find("\n    });").unwrap();
-        let timeout = prepare
-            .find("tokio::time::timeout(LONGHOUSE_PREP_DEADLINE, scan).await")
-            .unwrap();
-        let timeout_match_end = prepare
-            .find("\n    };\n\n    match prep {")
-            .expect("timeout match end");
-        let outcome = prepare.find("match prep {").unwrap();
-        assert!(
-            gate_check < empty_check
-                && empty_check < spawn
-                && spawn < roots
-                && roots < cache
-                && cache < brief
-                && brief < brief_cwd
-                && brief_cwd < rank
-                && rank < closure_end
-                && closure_end < timeout
-                && timeout < timeout_match_end
-                && timeout_match_end < outcome
-        );
-        let timeout_branch = &prepare[timeout..timeout_match_end];
-        assert!(timeout_branch.contains("Err(_elapsed) => {"));
-        assert!(timeout_branch.contains("return None;"));
-        let outcomes = &prepare[outcome..];
-        assert!(outcomes.contains("Ok(prep) if !prep.is_empty() => Some(prep)"));
-        assert!(outcomes.contains("Ok(_) => None"));
-        assert!(outcomes.contains("Err(err) => {"));
-        assert!(outcomes.contains("\n            None\n"));
-        assert!(!prepare.contains("current_dir"));
-        assert!(prepare.contains("Dropping the join handle does not cancel this read-only task,"));
-        assert!(prepare.contains("process-wide cache lock"));
-        // TASK-21: the boundary is now single-flight — an abandoned consult
-        // holds its permit until it truly finishes, so a stalled load can never
-        // be amplified into one detached blocking task per turn.
-        assert!(prepare.contains("try_acquire_owned()"));
-        assert!(prepare.contains("already in flight; injecting no brief"));
-        assert!(prepare.contains("let _permit = permit;"));
-        assert_eq!(prepare.matches("tracing::warn!(").count(), 2);
-        let timeout_warning_start = prepare.find("tracing::warn!(").unwrap();
-        let timeout_warning_end = prepare[timeout_warning_start..]
-            .find("\n            );")
-            .unwrap()
-            + timeout_warning_start
-            + "\n            );".len();
-        let join_warning_start = prepare[timeout_warning_end..]
-            .find("tracing::warn!(")
-            .unwrap()
-            + timeout_warning_end;
-        let join_warning_end = prepare[join_warning_start..]
-            .find(";\n            None")
-            .unwrap()
-            + join_warning_start
-            + 1;
-        let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            normalize(&prepare[timeout_warning_start..timeout_warning_end]),
-            normalize(
-                "tracing::warn!( deadline_ms = LONGHOUSE_PREP_DEADLINE.as_millis() as u64, \"longhouse pre-turn consult exceeded its deadline; injecting no brief\" );"
-            )
-        );
-        assert_eq!(
-            normalize(&prepare[join_warning_start..join_warning_end]),
-            normalize(
-                "tracing::warn!(error = %err, \"longhouse pre-turn consult task failed; injecting no brief\");"
-            )
-        );
-
-        let boundary = format!("{gate}\n{render}\n{apply}\n{prepare}");
-        let authority_boundary = if is_extracted {
-            source.as_str()
-        } else {
-            boundary.as_str()
-        };
-        for forbidden in [
-            "State<AppState>",
-            ".emit(",
-            "tokio::spawn(",
-            "AgentRuntime",
-            "PermissionPolicy",
-            "runtime.prompt",
-            "skills_fetch",
-            "subagent_spec",
-            "room_livekit_token",
-        ] {
-            assert!(
-                !authority_boundary.contains(forbidden),
-                "turn-preparation boundary gained authority marker {forbidden:?}"
-            );
-        }
-        if is_extracted {
-            // The guard bounds PRODUCTION surface in this private leaf; the
-            // #[cfg(test)] module is excluded so regressions can be added
-            // without loosening the real constraint (TASK-21).
-            let source = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            let definitions = source
-                .lines()
-                .map(str::trim_start)
-                .filter(|line| {
-                    line.starts_with("fn ")
-                        || line.starts_with("async fn ")
-                        || line.starts_with("pub(super) fn ")
-                        || line.starts_with("pub(super) async fn ")
-                        || line.starts_with("pub(crate) fn ")
-                })
-                .count();
-            // Original four + single-flight permit + one-line renderer +
-            // shared project roots and resolver-to-index adapter (#531).
-            assert_eq!(definitions, 8, "private owner gained an extra function");
-            assert_eq!(source.matches(&deadline_prefix).count(), 1);
-            assert!(!source.contains("\nstruct "));
-            assert!(!source.contains("\nenum "));
-        }
-    }
-
-    #[test]
-    fn longhouse_turn_preparation_call_sites_and_order_are_exact() {
-        fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
-            let from = source.find(start).expect("section start");
-            let to = source[from..].find(end).expect("section end") + from;
-            &source[from..to]
-        }
-
-        let (source, _) = include_str!("main.rs")
-            .split_once("#[cfg(test)]\nmod tests")
-            .expect("production main prefix");
-        let prep_call = "longhouse_prep_for_turn(";
-        let compact = |s: &str| s.split_whitespace().collect::<String>();
-        let apply_call = "= apply_longhouse_prep(";
-        assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
-        assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
-
-        let prompt = section(source, "async fn prompt(", "async fn create_request(");
-        assert_eq!(prompt.matches(apply_call).count(), 1);
-        let prompt_cwd = prompt.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let prompt_registration = prompt
-            .find("register_running_request_with_registration(")
-            .unwrap();
-        let prompt_user_event = prompt.find("emit_user_message(&state.events").unwrap();
-        let prompt_prep = prompt.find(prep_call).unwrap();
-        let prompt_apply = prompt.find(apply_call).unwrap();
-        let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
-        let prompt_runtime = prompt
-            .find("state.runtime.prompt_with_lease(req, control, lease).await")
-            .unwrap();
-        assert!(
-            prompt_cwd < prompt_registration
-                && prompt_registration < prompt_user_event
-                && prompt_user_event < prompt_prep
-                && prompt_prep < prompt_apply
-                && prompt_apply < prompt_control
-                && prompt_control < prompt_runtime
-        );
-        assert!(compact(prompt).contains("req.prompt.clone(),req.cwd.clone()"));
-        assert!(
-            prompt.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
-        );
-
-        let create = section(
-            source,
-            "async fn create_request(",
-            "async fn cancel_request(",
-        );
-        assert_eq!(create.matches(apply_call).count(), 1);
-        let create_cwd = create.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let create_registration = create
-            .find("register_running_request_with_registration(")
-            .unwrap();
-        let create_user_event = create.find("emit_user_message(&state.events").unwrap();
-        let spawn = create
-            .find("let handle = tokio::spawn(async move {")
-            .unwrap();
-        let permit = create.find("let _turn_permit = permit;").unwrap();
-        let create_prep = create.find(prep_call).unwrap();
-        let create_apply = create.find(apply_call).unwrap();
-        let create_runtime = create
-            .find(".prompt_with_lease(req, control, lease)")
-            .unwrap();
-        let spawned_end = create
-            .find("\n    });\n    attach_request_handle_if_current(")
-            .unwrap();
-        let response = create.rfind("Json(RequestCreateResponse {").unwrap();
-        assert!(
-            create_cwd < create_registration
-                && create_registration < create_user_event
-                && create_user_event < spawn
-                && spawn < permit
-                && permit < create_prep
-                && create_prep < create_apply
-                && create_apply < create_runtime
-                && create_runtime < spawned_end
-                && spawned_end < response
-        );
-        assert!(compact(create).contains("req.prompt.clone(),req.cwd.clone()"));
-        assert!(
-            create.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
-        );
-
-        let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
-        assert_eq!(agent.matches(apply_call).count(), 1);
-        let agent_cwd = agent
-            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
-            .unwrap();
-        let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
-        let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
-        let named_agent_end = agent.find("    } = resolved_agent;").unwrap();
-        let agent_lease = agent.find("let session_lease = match held_lease").unwrap();
-        let agent_scope = agent.find("let lifecycle_scope =").unwrap();
-        let agent_prep = agent.find(prep_call).unwrap();
-        let agent_apply = agent.find(apply_call).unwrap();
-        let browser = agent.find("apply_browser_context(").unwrap();
-        let registration = agent.find("register_running_request(").unwrap();
-        let terminal_authority = agent
-            .find("state.extension_lifecycle.register_request(lifecycle_scope)")
-            .unwrap();
-        let terminal_guard = agent
-            .find("let turn_guard = TurnTerminalGuard::arm_with_lifecycle(")
-            .unwrap();
-        let lifecycle_admission = agent
-            .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
-            .unwrap();
-        assert!(
-            agent_cwd < agent_bound_cwd
-                && agent_bound_cwd < named_agent_end
-                && named_agent_end < agent_lease
-                && agent_lease < agent_scope
-                && agent_scope < agent_prep
-                && agent_prep < agent_apply
-                && agent_apply < browser
-                && browser < registration
-                && registration < terminal_authority
-                && terminal_authority < terminal_guard
-                && terminal_guard < lifecycle_admission
-                && lifecycle_admission < turn_started
-        );
-        assert!(compact(agent).contains("prompt.clone(),cwd.clone()"));
-        assert!(agent.contains("apply_longhouse_prep(&guided_prompt, consult.as_ref())"));
-
-        // TASK-40: every injection site must thread the ORIGINAL prompt as the
-        // session display title so the switcher label is the user's words, not the
-        // injected advisory. The prompt path captures it BEFORE the apply call
-        // (proving the title source is pre-injection); create captures `req.prompt`
-        // at control-build time (before the spawned apply); agent_turn threads the
-        // pre-composition `prompt`. Asserted per-section so the literals in this
-        // test's own body (below the sliced handlers) never self-match.
-        let prompt_title_capture = prompt
-            .find("let display_title = req.prompt.clone();")
-            .expect("prompt path captures the original prompt for the title");
-        assert!(
-            prompt_title_capture < prompt_apply,
-            "the title source must be captured before the Longhouse injection"
-        );
-        assert!(prompt.contains(".with_display_title(Some(display_title))"));
-        let create_title = create
-            .find(".with_display_title(Some(req.prompt.clone()))")
-            .unwrap();
-        assert!(create_user_event < create_title && create_title < spawn);
-        let agent_title = agent
-            .find(".with_display_title(Some(prompt.clone()))")
-            .unwrap();
-        let agent_runtime = agent
-            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
-            .unwrap();
-        assert!(turn_started < agent_title && agent_title < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----
@@ -33700,7 +32436,7 @@ esac
     /// Author an open `call:` room in `state`'s store so the gate-1 existence
     /// check passes for it (mirrors what `CallStarted` persistence does live).
     fn author_open_call_room(state: &AppState, room: &str) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(RoomKey::new(room), "Call transcript", None, Utc::now())
                 .expect("author call room");
@@ -34169,7 +32905,7 @@ esac
             let _guard = process_env_guard_async().await;
             permission_test_state()
         };
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             let remote = RoomKey::new("remote");
             for key in [RoomKey::new("local"), remote.clone()] {
                 store.create(key, "Room", None, Utc::now()).unwrap();
@@ -35275,6 +34011,7 @@ esac
             "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
             "GET /v1/rooms/persistent/{key}/search",
             "GET /v1/rooms/inbox",
+            "GET /v1/rooms/changes",
             "GET /v1/rooms/persistent/{key}/prefs",
             "PUT /v1/rooms/persistent/{key}/prefs",
             "POST /v1/rooms/{room_id}/livekit-token",
@@ -35467,18 +34204,21 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 199 = 158 (through local background Ollama preloading, #1026) plus
+        // 210 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
-        // eight owner routes for connected devices, the four routes of
+        // eight owner routes for connected devices, the five routes of
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels and the two undo routes.
+        // two message reads, the two message cancels, the three routes of jobs,
+        // the two undo routes, the one that discards a refused room message, the
+        // two of an agent's renewal, the list of hooks, the usage of the models
+        // with what is left of the limits, and the changes of the room list.
         assert_eq!(
             banner.len(),
-            199,
+            210,
             "route baseline changed; review the manifest"
         );
 
@@ -35656,6 +34396,7 @@ esac
         "PUT /v1/rooms/persistent/{key}/prefs",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
         "POST /v1/rooms/{room_id}/livekit-token",
     ];
 
@@ -37101,6 +35842,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 2000,
             updated_ms: 2000,
+            implicit: false,
         };
         let broken = Project {
             id: uuid::Uuid::new_v4(),
@@ -37109,6 +35851,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         state.runtime.upsert_project(good.clone(), 2000).unwrap();
         state.runtime.upsert_project(broken.clone(), 1000).unwrap();
@@ -37192,6 +35935,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -37255,6 +35999,7 @@ esac
             config: original_config.clone(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
 
@@ -37349,6 +36094,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -37507,6 +36253,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -37717,6 +36464,7 @@ prunable gitdir file points to non-existent location
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -37963,25 +36711,27 @@ prunable gitdir file points to non-existent location
             },
         )
         .collect::<Vec<_>>();
-        with_rooms(&state, |store| {
-            store.create_in_workspace(
-                key.clone(),
-                "Sovereign consent",
-                Some(canonical_test_workspace(tmp.path())),
-                None,
-                Utc::now(),
-            )?;
-            store.install_room_credential(&key, "synthetic-private-bearer", local_human)?;
-            store.bind_room_agent(&key, own_agent, own_package, "synthetic-registration")?;
-            store.update_room_access_safe(
-                &key,
-                Some(ocean_core::RoomAccessState::Live),
-                Some(&members),
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create_in_workspace(
+                    key.clone(),
+                    "Sovereign consent",
+                    Some(canonical_test_workspace(tmp.path())),
+                    None,
+                    Utc::now(),
+                )?;
+                store.install_room_credential(&key, "synthetic-private-bearer", local_human)?;
+                store.bind_room_agent(&key, own_agent, own_package, "synthetic-registration")?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(ocean_core::RoomAccessState::Live),
+                    Some(&members),
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         (state, app, key)
@@ -38063,21 +36813,31 @@ prunable gitdir file points to non-existent location
             );
             // Even an erroneously available local package/binding cannot grant
             // custody over the other participant's roster Agent.
-            with_rooms(&state, |store| {
-                store.bind_room_agent(&room, foreign, foreign_package, "foreign-local-binding")?;
-                let mut members = store.room_access(&room)?.members;
-                members
-                    .iter_mut()
-                    .find(|m| m.member_id == foreign)
-                    .unwrap()
-                    .local_binding_available = Some(true);
-                store.update_room_access_safe(&room, None, Some(&members), None)
-            })
-            .unwrap();
+            state
+                .rooms
+                .write(|store| {
+                    store.bind_room_agent(
+                        &room,
+                        foreign,
+                        foreign_package,
+                        "foreign-local-binding",
+                    )?;
+                    let mut members = store.room_access(&room)?.members;
+                    members
+                        .iter_mut()
+                        .find(|m| m.member_id == foreign)
+                        .unwrap()
+                        .local_binding_available = Some(true);
+                    store.update_room_access_safe(&room, None, Some(&members), None)
+                })
+                .unwrap();
             let foreign_preview = sovereign_preview(app.clone(), foreign_package).await;
             assert_eq!(foreign_preview["agent_member_id"], foreign);
             assert_eq!(foreign_preview["owner_eligible"], false);
-            let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+            let transcript = state
+                .rooms
+                .read(|store| store.transcript(&room, None))
+                .unwrap();
             let own_digest = preview["definition_digest"].as_str().unwrap();
             for (agent, pkg, owner, digest, presented, expected_status, code) in [
                 (
@@ -38137,16 +36897,18 @@ prunable gitdir file points to non-existent location
                 .await;
                 assert_eq!(status, expected_status, "{code}");
                 assert_eq!(body, json!({"ok":false,"error":code}));
-                assert!(
-                    with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(with_rooms(&state, |s| s.room_agent_bindings(&room))
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_decision(&room, &decision))
+                    .unwrap()
+                    .is_none());
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_bindings(&room))
                     .unwrap()
                     .is_empty());
                 assert_eq!(
-                    with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                    state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                     transcript
                 );
                 assert!(state.requests.read().await.is_empty());
@@ -38164,7 +36926,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(authorized["binding"]["owner_member_id"], human);
             assert_eq!(authorized["binding"]["agent_definition_digest"], own_digest);
-            let after = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let after = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let (status, replay) = operator_room_http_request(
                 app.clone(),
                 axum::http::Method::POST,
@@ -38176,7 +36938,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::OK);
             assert_eq!(replay["created"], false);
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 after
             );
             let (status, projection) = operator_room_http_request(
@@ -38191,9 +36953,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(projection["owner_member_id"], human);
             assert_eq!(projection["owner_eligible"], true);
             assert_eq!(projection["bindings"][0]["owner_eligible"], true);
-            let roster = with_rooms(&state, |s| s.room_access(&room))
-                .unwrap()
-                .members;
+            let roster = state.rooms.read(|s| s.room_access(&room)).unwrap().members;
             assert_eq!(
                 roster
                     .iter()
@@ -38210,32 +36970,36 @@ prunable gitdir file points to non-existent location
                 ocean_core::FederatedRoomRole::Member
             );
             let package_snapshot = room_agent_authority::resolve_package(foreign_package).unwrap();
-            with_rooms(&state, |store| {
-                store.authorize_room_agent(
-                    &room,
-                    ocean_store::AuthorizeAgentInput {
-                        agent_member_id: foreign.into(),
-                        agent_package_id: foreign_package.into(),
-                        agent_definition_digest: package_snapshot.definition_digest.clone(),
-                        agent_definition_revision: None,
-                        display_name: foreign_package.into(),
-                        owner_member_id: foreign_human.into(),
-                        authorized_by: "other-node".into(),
-                        activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
-                        context_policy: ocean_store::ContextPolicy::InvocationOnly,
-                        memory_scope: ocean_store::MemoryScope::None,
-                        requested_capabilities: Vec::new(),
-                        room_capability_grants: Vec::new(),
-                        decision_id: Uuid::new_v4().to_string(),
-                        request_digest: "synthetic-foreign-consent".into(),
-                    },
-                    Utc::now(),
-                )
-            })
-            .unwrap();
-            let bindings = with_rooms(&state, |s| s.room_agent_bindings(&room)).unwrap();
-            let transcript = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
-            let foreign_binding = with_rooms(&state, |s| s.room_agent_binding(&room, foreign))
+            state
+                .rooms
+                .write(|store| {
+                    store.authorize_room_agent(
+                        &room,
+                        ocean_store::AuthorizeAgentInput {
+                            agent_member_id: foreign.into(),
+                            agent_package_id: foreign_package.into(),
+                            agent_definition_digest: package_snapshot.definition_digest.clone(),
+                            agent_definition_revision: None,
+                            display_name: foreign_package.into(),
+                            owner_member_id: foreign_human.into(),
+                            authorized_by: "other-node".into(),
+                            activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
+                            context_policy: ocean_store::ContextPolicy::InvocationOnly,
+                            memory_scope: ocean_store::MemoryScope::None,
+                            requested_capabilities: Vec::new(),
+                            room_capability_grants: Vec::new(),
+                            decision_id: Uuid::new_v4().to_string(),
+                            request_digest: "synthetic-foreign-consent".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .unwrap();
+            let bindings = state.rooms.read(|s| s.room_agent_bindings(&room)).unwrap();
+            let transcript = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
+            let foreign_binding = state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, foreign))
                 .unwrap()
                 .unwrap();
             let (_, cancel) = sovereign_running_request(&state, &room, &foreign_binding).await;
@@ -38256,17 +37020,17 @@ prunable gitdir file points to non-existent location
                 .await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
                 assert_eq!(refused["error"], "room_owner_required");
-                assert!(
-                    with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                        .unwrap()
-                        .is_none()
-                );
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_decision(&room, &decision))
+                    .unwrap()
+                    .is_none());
                 assert_eq!(
-                    with_rooms(&state, |s| s.room_agent_bindings(&room)).unwrap(),
+                    state.rooms.read(|s| s.room_agent_bindings(&room)).unwrap(),
                     bindings
                 );
                 assert_eq!(
-                    with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                    state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                     transcript
                 );
                 assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38305,69 +37069,73 @@ prunable gitdir file points to non-existent location
                 .as_str()
                 .unwrap()
                 .to_string();
-            with_rooms(&state, |store| {
-                let mut access = store.room_access(&room)?;
-                match fault {
-                    "missing-credential" => {
-                        store.revoke_room_credential(&room)?;
-                    }
-                    "foreign-credential" => {
-                        store.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
-                    }
-                    "missing-human" => access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER),
-                    "human-is-agent" => {
-                        access
+            state
+                .rooms
+                .write(|store| {
+                    let mut access = store.room_access(&room)?;
+                    match fault {
+                        "missing-credential" => {
+                            store.revoke_room_credential(&room)?;
+                        }
+                        "foreign-credential" => {
+                            store.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
+                        }
+                        "missing-human" => {
+                            access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER)
+                        }
+                        "human-is-agent" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::Agent
+                        }
+                        "missing-agent" => access
                             .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::Agent
+                            .retain(|m| m.member_id != SOVEREIGN_MEMBER_AGENT),
+                        "agent-is-human" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::User
+                        }
+                        "foreign-owner" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .owner_member_id = Some(SOVEREIGN_OWNER.into())
+                        }
+                        "no-local-binding" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .local_binding_available = Some(false)
+                        }
+                        "connecting" => access.state = ocean_core::RoomAccessState::Connecting,
+                        "revoked" => access.state = ocean_core::RoomAccessState::Revoked,
+                        _ => unreachable!(),
                     }
-                    "missing-agent" => access
-                        .members
-                        .retain(|m| m.member_id != SOVEREIGN_MEMBER_AGENT),
-                    "agent-is-human" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::User
-                    }
-                    "foreign-owner" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .owner_member_id = Some(SOVEREIGN_OWNER.into())
-                    }
-                    "no-local-binding" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .local_binding_available = Some(false)
-                    }
-                    "connecting" => access.state = ocean_core::RoomAccessState::Connecting,
-                    "revoked" => access.state = ocean_core::RoomAccessState::Revoked,
-                    _ => unreachable!(),
-                }
-                store.update_room_access_safe(
-                    &room,
-                    Some(access.state),
-                    Some(&access.members),
-                    None,
-                )
-            })
-            .unwrap();
+                    store.update_room_access_safe(
+                        &room,
+                        Some(access.state),
+                        Some(&access.members),
+                        None,
+                    )
+                })
+                .unwrap();
             assert_eq!(
                 sovereign_preview(app.clone(), "invited-agent").await["owner_eligible"],
                 false,
                 "{fault}"
             );
-            let transcript = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let transcript = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let decision = Uuid::new_v4().to_string();
             let (status, body) = operator_room_http_request(
                 app,
@@ -38389,16 +37157,18 @@ prunable gitdir file points to non-existent location
                 json!({"ok":false,"error":"room_owner_required"}),
                 "{fault}"
             );
-            assert!(with_rooms(&state, |s| s.room_agent_bindings(&room))
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_bindings(&room))
                 .unwrap()
                 .is_empty());
-            assert!(
-                with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_decision(&room, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 transcript
             );
             assert!(state.requests.read().await.is_empty());
@@ -38447,16 +37217,18 @@ prunable gitdir file points to non-existent location
             "model = 'fake-ok'\ncapabilities = ['agentsworld_retry_job', 'agentsworld_land_pr', 'agentsworld_status', 'agentsworld_stop_job']\n",
             None,
         );
-        with_rooms(&state, |store| {
-            let mut members = store.room_access(&room)?.members;
-            members
-                .iter_mut()
-                .find(|member| member.member_id == SOVEREIGN_MEMBER_AGENT)
-                .unwrap()
-                .display_name = "Foreman-Johnny".into();
-            store.update_room_access_safe(&room, None, Some(&members), None)
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                let mut members = store.room_access(&room)?.members;
+                members
+                    .iter_mut()
+                    .find(|member| member.member_id == SOVEREIGN_MEMBER_AGENT)
+                    .unwrap()
+                    .display_name = "Foreman-Johnny".into();
+                store.update_room_access_safe(&room, None, Some(&members), None)
+            })
+            .unwrap();
         let preview = sovereign_preview(app.clone(), "invited-agent").await;
         let mut consent = sovereign_consent_body(
             SOVEREIGN_MEMBER_AGENT,
@@ -38608,7 +37380,10 @@ prunable gitdir file points to non-existent location
             assert_eq!(events[1].0, "land_pr");
             assert!(events.iter().all(|(_, actor)| actor == "Foreman-Johnny"));
         }
-        let rows = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let rows = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         for code in [
             "room_tool_agentsworld_retry_job_succeeded",
             "room_tool_agentsworld_land_pr_invalid_args",
@@ -38668,25 +37443,27 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
-        with_rooms(&state, |s| {
-            s.update_room_access_safe(
-                &room,
-                Some(ocean_core::RoomAccessState::Recovering),
-                None,
-                None,
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|s| {
+                s.update_room_access_safe(
+                    &room,
+                    Some(ocean_core::RoomAccessState::Recovering),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
         assert_eq!(
             sovereign_preview(app.clone(), "invited-agent").await["owner_eligible"],
             true
         );
         sovereign_authorize_member(app.clone()).await;
-        let binding = with_rooms(&state, |s| {
-            s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-        })
-        .unwrap()
-        .unwrap();
+        let binding = state
+            .rooms
+            .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+            .unwrap()
+            .unwrap();
         let (admission, permit) = room_agent_authority::admit_room_agent(
             &state,
             &room,
@@ -38709,7 +37486,7 @@ prunable gitdir file points to non-existent location
         let (request, cancel) = sovereign_running_request(&state, &room, &binding).await;
         let (foreign_request, foreign_cancel) =
             sovereign_running_request(&state, &RoomKey::new("another-room"), &binding).await;
-        let before = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+        let before = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
         std::fs::write(
             tmp.path().join("agents/invited-agent/instructions.md"),
             "changed instructions",
@@ -38731,18 +37508,19 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(refused["error"], "definition_digest_mismatch");
         assert_eq!(
-            with_rooms(&state, |s| s
-                .room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
-            .unwrap(),
+            state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+                .unwrap(),
             Some(binding.clone())
         );
-        assert!(
-            with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|s| s.room_agent_decision(&room, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+            state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
             before
         );
         assert!(!cancel.is_cancelled());
@@ -38784,11 +37562,11 @@ prunable gitdir file points to non-existent location
             &state, &admission
         ));
         for action in ["suspend", "resume", "revoke"] {
-            let current = with_rooms(&state, |s| {
-                s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-            })
-            .unwrap()
-            .unwrap();
+            let current = state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+                .unwrap()
+                .unwrap();
             let (_, current_cancel) = sovereign_running_request(&state, &room, &current).await;
             let decision = Uuid::new_v4().to_string();
             let (status, body) = operator_room_http_request(app.clone(), axum::http::Method::POST,
@@ -38798,27 +37576,27 @@ prunable gitdir file points to non-existent location
             assert_eq!(body["applied"], true);
             assert!(current_cancel.is_cancelled(), "{action}");
             assert!(!foreign_cancel.is_cancelled());
-            let after = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let after = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let (status, replay) = operator_room_http_request(app.clone(), axum::http::Method::POST,
                 &format!("/v1/rooms/persistent/sovereign-consent/agents/{SOVEREIGN_MEMBER_AGENT}/{action}"),
                 Some(json!({"decision_id":decision})), &[("x-ocean-operator", "member-key")]).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(replay["applied"], false);
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 after
             );
         }
-        assert!(
-            with_rooms(&state, |s| room_agent_authority::current_binding_on(
+        assert!(state
+            .rooms
+            .read(|s| room_agent_authority::current_binding_on(
                 s,
                 &room,
                 SOVEREIGN_MEMBER_AGENT,
                 binding.generation
             ))
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         let (status, _) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -38872,38 +37650,47 @@ prunable gitdir file points to non-existent location
                 admission.operation_cancel.clone(),
             );
             assert!(authority.is_current().unwrap());
-            with_rooms(&state, |s| {
-                let mut access = s.room_access(&room)?;
-                match fault {
-                    "missing-credential" => {
-                        s.revoke_room_credential(&room)?;
+            state
+                .rooms
+                .write(|s| {
+                    let mut access = s.room_access(&room)?;
+                    match fault {
+                        "missing-credential" => {
+                            s.revoke_room_credential(&room)?;
+                        }
+                        "foreign-credential" => {
+                            s.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
+                        }
+                        "removed-human" => {
+                            access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER)
+                        }
+                        "reclassified-human" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::Agent
+                        }
+                        "foreign-agent-owner" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .owner_member_id = Some(SOVEREIGN_OWNER.into())
+                        }
+                        "revoked-access" => access.state = ocean_core::RoomAccessState::Revoked,
+                        _ => unreachable!(),
                     }
-                    "foreign-credential" => {
-                        s.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
-                    }
-                    "removed-human" => access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER),
-                    "reclassified-human" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::Agent
-                    }
-                    "foreign-agent-owner" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .owner_member_id = Some(SOVEREIGN_OWNER.into())
-                    }
-                    "revoked-access" => access.state = ocean_core::RoomAccessState::Revoked,
-                    _ => unreachable!(),
-                }
-                s.update_room_access_safe(&room, Some(access.state), Some(&access.members), None)
-            })
-            .unwrap();
+                    s.update_room_access_safe(
+                        &room,
+                        Some(access.state),
+                        Some(&access.members),
+                        None,
+                    )
+                })
+                .unwrap();
             assert!(!authority.is_current().unwrap(), "{fault}");
             assert!(!room_agent_authority::admission_generation_is_current(
                 &state, &admission
@@ -38914,10 +37701,10 @@ prunable gitdir file points to non-existent location
                 Err(ocean_agent::RoomMemoryAuthorityError::AuthorityChanged)
             );
             assert!(admission.operation_cancel.is_cancelled());
-            let before = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let before = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             assert!(room_agent_authority::append_admission_allow(&state, &admission).is_err());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 before
             );
             let decision = Uuid::new_v4().to_string();
@@ -38933,13 +37720,13 @@ prunable gitdir file points to non-existent location
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{fault}");
             assert_eq!(body["error"], "room_owner_required");
-            assert!(
-                with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_decision(&room, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 before
             );
             assert!(state.requests.read().await.is_empty());
@@ -38961,17 +37748,19 @@ prunable gitdir file points to non-existent location
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
         sovereign_authorize_member(app.clone()).await;
-        let authored = with_rooms(&state, |s| {
-            s.append_message(
-                &room,
-                SOVEREIGN_MEMBER,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "invoke my agent",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let authored = state
+            .rooms
+            .write(|s| {
+                s.append_message(
+                    &room,
+                    SOVEREIGN_MEMBER,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "invoke my agent",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let path = format!(
             "/v1/rooms/persistent/sovereign-consent/agents/{SOVEREIGN_MEMBER_AGENT}/invoke"
         );
@@ -38994,7 +37783,7 @@ prunable gitdir file points to non-existent location
         let token = ocean_core::mint_decision_token();
         // Subscribed before the invoke so the post-commit hint for the reply
         // row cannot be missed (see `await_pending_outbox_row`).
-        let access_wakes = state.room_access_wakes.test_subscribe();
+        let access_hints = state.rooms.wakes().watch(&room);
         let (status, queued) = operator_room_http_request(app, axum::http::Method::POST, &path,
             Some(json!({"invoked_by":SOVEREIGN_MEMBER,"message_seq":authored.seq,"decision_token":token})), &[]).await;
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -39037,7 +37826,7 @@ prunable gitdir file points to non-existent location
             ))
         );
         drop(requests);
-        let outbox = await_pending_outbox_row(&state, &room, access_wakes).await;
+        let outbox = await_pending_outbox_row(&state, &room, access_hints).await;
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0].author_member_id, SOVEREIGN_MEMBER_AGENT);
         assert!(!serde_json::to_string(&outbox).unwrap().contains(&token));
@@ -39051,7 +37840,7 @@ prunable gitdir file points to non-existent location
     /// settles the work card `Done`. The registry state therefore promises
     /// nothing about the outbox row; a reader that polls `Completed` and reads
     /// the outbox at once sees an empty outbox under scheduler load (1 in 3
-    /// parallel suite runs). The enqueue publishes a `RoomAccessWakeBus` hint
+    /// parallel suite runs). The enqueue publishes an access hint
     /// only after its SQLite transaction committed, so this rereads the
     /// durable row on every hint from a receiver the caller subscribed BEFORE
     /// the invoke (a hint published between a reread and the next `recv` is
@@ -39061,20 +37850,15 @@ prunable gitdir file points to non-existent location
     async fn await_pending_outbox_row(
         state: &AppState,
         room: &RoomKey,
-        mut access_wakes: broadcast::Receiver<persistent_rooms::RoomAccessWakeHint>,
+        mut hints: room_wakes::RoomWatcher,
     ) -> Vec<ocean_core::RoomOutboxItem> {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let outbox = with_rooms(state, |s| s.pending_outbox(room)).unwrap();
+                let outbox = state.rooms.read(|s| s.pending_outbox(room)).unwrap();
                 if !outbox.is_empty() {
                     break outbox;
                 }
-                match access_wakes.recv().await {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("room access wake bus closed before the reply reached the outbox")
-                    }
-                }
+                let _ = hints.next().await;
             }
         })
         .await
@@ -39105,17 +37889,19 @@ prunable gitdir file points to non-existent location
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
         sovereign_authorize_member(app.clone()).await;
-        let authored = with_rooms(&state, |s| {
-            s.append_message(
-                &room,
-                SOVEREIGN_MEMBER,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "invoke my agent",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let authored = state
+            .rooms
+            .write(|s| {
+                s.append_message(
+                    &room,
+                    SOVEREIGN_MEMBER,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "invoke my agent",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let token = ocean_core::mint_decision_token();
         let (status, queued) = operator_room_http_request(
             app.clone(),
@@ -39136,7 +37922,7 @@ prunable gitdir file points to non-existent location
 
         // The card is durable before invoke returns, so it is readable now,
         // before the turn settles.
-        let runs = with_rooms(&state, |s| s.room_agent_runs(&room, 10)).unwrap();
+        let runs = state.rooms.read(|s| s.room_agent_runs(&room, 10)).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].trigger_seq, authored.seq);
         assert_eq!(runs[0].session_id, queued["session_id"].as_str().unwrap());
@@ -39228,11 +38014,11 @@ prunable gitdir file points to non-existent location
         )
         .await
         .unwrap();
-        let binding = with_rooms(&state, |s| {
-            s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-        })
-        .unwrap()
-        .unwrap();
+        let binding = state
+            .rooms
+            .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+            .unwrap()
+            .unwrap();
         let (request_id, cancel) = sovereign_running_request(&state, &room, &binding).await;
         let session = core_sid(persistent_rooms::authorized_room_agent_session_id(
             &room,
@@ -39394,20 +38180,22 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", agents);
         let state = isolated_room_fixture_state(tmp);
         let key = RoomKey::new("reviewed-consent");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Reviewed Consent", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Reviewed Consent", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let (status, _) = operator_room_http_request(
             app.clone(),
@@ -39462,7 +38250,10 @@ prunable gitdir file points to non-existent location
         let decision = Uuid::new_v4().to_string();
         let mut request = reviewed_digest_authorize_body(&decision);
         request["expected_definition_digest"] = json!(reviewed);
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let request_id = RequestId::new_v4();
         let control = status(request_id, RequestState::Running);
         let cancel = control.cancel.clone();
@@ -39487,18 +38278,21 @@ prunable gitdir file points to non-existent location
             body,
             json!({"ok":false, "error":"definition_digest_mismatch"})
         );
-        assert!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap()
+            .is_none());
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -39518,7 +38312,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(authorized["binding"]["agent_definition_digest"], fresh);
         assert_eq!(authorized["binding"]["generation"], "1");
-        let after = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let after = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         assert_eq!(after.len(), transcript.len() + 1);
 
         // The precondition is not part of the decision hash: an omitted-field
@@ -39568,14 +38365,19 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body, json!({"ok":false, "error":code}));
             if code == "agent_binding_exists" {
-                assert!(with_rooms(&state, |store| store
-                    .room_agent_decision(&key, conflicting["decision_id"].as_str().unwrap()))
-                .unwrap()
-                .is_none());
+                assert!(state
+                    .rooms
+                    .read(|store| store
+                        .room_agent_decision(&key, conflicting["decision_id"].as_str().unwrap()))
+                    .unwrap()
+                    .is_none());
             }
         }
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -39607,10 +38409,15 @@ prunable gitdir file points to non-existent location
         )
         .await;
         assert_eq!(authorization_status, StatusCode::CREATED);
-        let binding = with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
+        let binding = state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
             .unwrap()
             .unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let request_id = RequestId::new_v4();
         let mut control = status(request_id, RequestState::Running);
         control.room_agent_authority = Some(request_control::RoomAgentRequestAuthority {
@@ -39661,18 +38468,23 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body, json!({"ok":false, "error":code}));
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
+                state
+                    .rooms
+                    .read(|store| store.room_agent_binding(&key, "builder"))
                     .unwrap()
                     .unwrap(),
                 binding
             );
-            assert!(
-                with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
+                    .unwrap(),
                 transcript
             );
             assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -39701,7 +38513,10 @@ prunable gitdir file points to non-existent location
             state.requests.read().await[&request_id].status.state,
             RequestState::Cancelling
         );
-        let after = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let after = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let (status, replay) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -39714,7 +38529,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(replay["applied"], false);
         assert_eq!(replay["binding"], authorized["binding"]);
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after
         );
     }
@@ -39740,7 +38558,10 @@ prunable gitdir file points to non-existent location
         let decision = Uuid::new_v4().to_string();
         let authorize_path = "/v1/rooms/persistent/reviewed-consent/agents";
         let reauthorize_path = "/v1/rooms/persistent/reviewed-consent/agents/builder/reauthorize";
-        let baseline = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let baseline = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         for expected in [
             String::new(),
             format!(" {digest}"),
@@ -39764,13 +38585,16 @@ prunable gitdir file points to non-existent location
                 json!({"ok":false, "error":"definition_digest_mismatch"})
             );
         }
-        assert!(
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             baseline
         );
 
@@ -39813,11 +38637,18 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["applied"], true);
         }
-        let binding =
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
-        let consumed_decision =
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision)).unwrap();
+        let binding = state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
+        let consumed_decision = state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap();
         let current = binding.as_ref().unwrap();
         let request_id = RequestId::new_v4();
         let mut control = self::status(request_id, RequestState::Running);
@@ -39885,19 +38716,29 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(body, json!({"ok":false, "error":"invalid_request"}));
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.room_agent_binding(&key, "builder"))
+                    .unwrap(),
                 binding
             );
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_decision(&key, &decision)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.room_agent_decision(&key, &decision))
+                    .unwrap(),
                 consumed_decision
             );
-            assert!(with_rooms(&state, |store| store
-                .room_agent_decision(&key, &malformed_decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &malformed_decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
+                    .unwrap(),
                 transcript
             );
             assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -39957,17 +38798,24 @@ prunable gitdir file points to non-existent location
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
                 json!({"ok":false, "error":"invalid_request"})
             );
-            assert!(with_rooms(&state, |store| store
-                .room_agent_decision(&key, &malformed_decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &malformed_decision))
+                .unwrap()
+                .is_none());
         }
         assert_eq!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap(),
+            state
+                .rooms
+                .read(|store| store.room_agent_binding(&key, "builder"))
+                .unwrap(),
             binding
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -39997,7 +38845,10 @@ prunable gitdir file points to non-existent location
             current.generation.to_string()
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -40021,12 +38872,15 @@ prunable gitdir file points to non-existent location
             applied["binding"]["generation"],
             (current.generation + 1).to_string()
         );
-        assert!(with_rooms(&state, |store| store
-            .room_agent_decision(&key, &refused_reauthorization_decision))
-        .unwrap()
-        .is_some());
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &refused_reauthorization_decision))
+            .unwrap()
+            .is_some());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .len(),
             transcript.len() + 1
@@ -40068,33 +38922,35 @@ prunable gitdir file points to non-existent location
         // value: the renderers project it, and these routes never mint a row
         // that carries it.
         const FORGED_MEMBER_ID: &str = "[click here](https://evil.co)";
-        with_rooms(&state, |store| {
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "human-1".into(),
-                display_name: "Human One".into(),
-            })?;
-            store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
+        state
+            .rooms
+            .write(|store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human-1".into(),
                     display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-2".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human Two".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+                })?;
+                store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-2".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human Two".into(),
+                    },
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let path = "/v1/rooms/persistent/bootstrap-route/agents/bootstrap";
         let bootstrap_body = json!({
@@ -40183,12 +39039,15 @@ prunable gitdir file points to non-existent location
         ] {
             assert!(body["package_preview"].get(field).is_some(), "{field}");
         }
-        assert!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
-                .unwrap()
-                .is_none()
-        );
-        let after_first = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap()
+            .is_none());
+        let after_first = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let bootstrap_audits = after_first
             .iter()
             .filter(|row| row.body.contains("\"type\":\"room.agent.bootstrap\""))
@@ -40208,7 +39067,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::OK);
         assert_eq!(replay["created"], false);
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after_first,
             "exact replay must write no marker or audit"
         );
@@ -40346,17 +39208,19 @@ prunable gitdir file points to non-existent location
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reauthorized["binding"]["memory_scope"], "room");
-        let invocation = with_rooms(&state, |store| {
-            store.append_message(
-                &key,
-                "human-1",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "explicit invocation",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let invocation = state
+            .rooms
+            .write(|store| {
+                store.append_message(
+                    &key,
+                    "human-1",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "explicit invocation",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let (status, unavailable) = operator_room_http_request(
             app.clone(),
             axum::http::Method::POST,
@@ -40468,21 +39332,23 @@ prunable gitdir file points to non-existent location
         assert_eq!(unavailable_again["error"], "workspace_unavailable");
 
         let federated = RoomKey::new("bootstrap-federated");
-        with_rooms(&state, |store| {
-            store.create(federated.clone(), "Federated", None, Utc::now())?;
-            store.add_participant(
-                &federated,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            store.install_room_credential(&federated, "private-bearer", "human-1")?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(federated.clone(), "Federated", None, Utc::now())?;
+                store.add_participant(
+                    &federated,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.install_room_credential(&federated, "private-bearer", "human-1")?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, body) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -40496,11 +39362,11 @@ prunable gitdir file points to non-existent location
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "local_room_required");
-        assert!(
-            with_rooms(&state, |store| store.local_room_owner(&federated))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.local_room_owner(&federated))
+            .unwrap()
+            .is_none());
     }
 
     async fn seeded_requests_router(
@@ -40742,6 +39608,3 @@ prunable gitdir file points to non-existent location
         }
     }
 }
-
-#[cfg(test)]
-mod project_compat_skill_tests;

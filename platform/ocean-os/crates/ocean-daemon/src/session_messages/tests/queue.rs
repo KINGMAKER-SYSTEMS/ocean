@@ -9,10 +9,7 @@ use ocean_protocol::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{
-    message_dispatcher::{self, DISPATCH_RESERVED_SLOTS},
-    turn_limiter::TurnLimiter,
-};
+use crate::{message_dispatcher, turn_limiter::TurnLimiter};
 
 /// A model that answers once for each permit, and notes the tools it was offered.
 struct Model {
@@ -250,22 +247,15 @@ async fn a_message_waits_for_whatever_has_its_session() {
 async fn queued_messages_leave_turn_slots_to_people() {
     let mut fixture = Fixture::new().await;
     fixture.model(ALL);
-    fixture.state.turn_limiter = TurnLimiter::new(DISPATCH_RESERVED_SLOTS + 2);
-    let slot = || {
-        fixture
-            .state
-            .turn_limiter
-            .clone()
-            .try_acquire_owned()
-            .unwrap()
-    };
-    let people = [slot(), slot()];
+    fixture.state.turn_limiter = TurnLimiter::new(2);
+    let limiter = fixture.state.turn_limiter.clone();
+    let program = limiter.try_acquire_for(false).unwrap();
     let id = fixture.enqueue(fixture.task(Uuid::new_v4(), "waits")).await;
     fixture.dispatch();
     fixture.falls_asleep().await;
     assert_eq!(fixture.turns_started(), 0);
-    let [first, _second] = people;
-    drop(first);
+    let _person = limiter.try_acquire_for(true).unwrap();
+    drop(program);
     assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
 }
 

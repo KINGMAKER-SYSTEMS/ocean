@@ -17,7 +17,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::ComponentView;
-use crate::daemon::{Daemon, Stand, UnsentHere};
+use crate::daemon::{Daemon, UnsentHere};
 use crate::icons::WaveBadge;
 use crate::live_output::LiveCall;
 use crate::model::{Block, Role, ToolStatus};
@@ -130,7 +130,9 @@ fn reduce_live_activity(
     match tail.blocks.last() {
         Some(Block::Thinking { .. }) => LiveActivity::Reasoning,
         Some(Block::Text(_)) => LiveActivity::Responding,
-        Some(Block::ToolCall { .. }) | Some(Block::Component { .. }) => LiveActivity::Working,
+        Some(Block::ToolCall { .. } | Block::Component { .. } | Block::Notice(_)) => {
+            LiveActivity::Working
+        }
         None => LiveActivity::GettingStarted,
     }
 }
@@ -607,19 +609,17 @@ fn UnsentNote(unsent: Memo<Option<UnsentHere>>, daemon: Daemon) -> impl IntoView
         }
     };
     let words = move || {
-        unsent.get().map(|unsent| match unsent.stand {
-            Stand::Sending => "Sending…",
-            _ if unsent.pictures_lost => "Not sent yet, and its pictures are lost.",
-            _ => "Not sent yet.",
+        unsent.get().map(|unsent| {
+            if unsent.sending {
+                "Sending…"
+            } else if unsent.pictures_lost {
+                "Not sent yet, and its pictures are lost."
+            } else {
+                "Not sent yet."
+            }
         })
     };
-    let rests = move || {
-        unsent.with(|unsent| {
-            unsent
-                .as_ref()
-                .is_some_and(|unsent| unsent.stand != Stand::Sending)
-        })
-    };
+    let rests = move || unsent.with(|unsent| unsent.as_ref().is_some_and(|unsent| !unsent.sending));
     view! {
         <Show when=move || unsent.with(Option::is_some)>
             <div class="unsent" class:unsent--rests=rests role="status">
@@ -1245,6 +1245,10 @@ fn BlockView(
                 <ComponentView component_id kind kind_props=props daemon />
             }
             .into_any(),
+
+            Some(Block::Notice(line)) => {
+                view! { <div class="block block--notice">{line}</div> }.into_any()
+            }
 
             Some(Block::Thinking { .. }) | None => ().into_any(),
         }

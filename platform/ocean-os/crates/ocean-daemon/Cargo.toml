@@ -91,13 +91,12 @@ sha2.workspace = true
 fs2.workspace = true
 # Packs and unpacks the web app for connected devices. Already locked.
 flate2 = "1"
+# Signs the alerts for connected devices. Already locked through rustls.
+ring = "0.17"
 # Voice phases 2-4: the Realtime client-secret mint POSTs to api.openai.com,
 # and the STT endpoint uses multipart for xAI speech-to-text. Workspace-pinned;
 # already a transitive dep via ocean-protocol.
 reqwest = { workspace = true, features = ["multipart"] }
-# S2 P2-B: parse Bedrock's durable room SSE stream. Already locked through
-# ocean-protocol/ocean-mcp; direct here because the daemon owns the supervisor.
-eventsource-stream = "0.2"
 futures = "0.3"
 tokio.workspace = true
 tokio-stream.workspace = true

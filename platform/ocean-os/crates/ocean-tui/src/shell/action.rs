@@ -107,6 +107,13 @@ pub struct CompactFailure {
     pub transcript_may_have_changed: bool,
 }
 
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    Retry,
+    Discard,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Redraw requested (coalesced with the render tick).
@@ -227,6 +234,14 @@ pub enum Action {
         note: String,
         result: Result<Option<HandoffFile>, String>,
     },
+    /// The chat came near the first message that is loaded.
+    LoadOlder(ocean_core::TranscriptCursor),
+    /// The messages before the one it names, or why there are none.
+    OlderLoaded {
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+        result: Result<Box<ocean_core::SessionDetail>, String>,
+    },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
     /// Async completion of compaction. Session id plus binding/operation
@@ -284,7 +299,13 @@ pub enum Action {
         submission_id: u64,
         turn_id: ocean_agent_sdk::AgentTurnId,
     },
-    /// The turn POST was connected but its final response was lost/invalid.
+    /// The answer to the turn POST came late, and the turn has ended already. If a
+    /// restart ended it, no stream will tell, so the session has to be read again.
+    TurnEndedUnheard {
+        submission_id: u64,
+        session_id: AgentSessionId,
+    },
+    /// The turn POST may have reached the daemon, and no try got an answer.
     /// The daemon may already be executing it, so do NOT restore the prompt or
     /// offer an automatic retry that could duplicate side effects.
     TurnOutcomeUnknown {
@@ -368,7 +389,7 @@ pub enum Action {
     NewSessionInProject {
         cwd: PathBuf,
     },
-    /// `/copy` — put the given text (the last reply) on the system clipboard.
+    /// Put the given text on the system clipboard, as `/copy` does the last reply.
     CopyToClipboard(String),
     /// `/model <id>` — optimistically select a model, then persist it through
     /// the daemon's session-config authority when a session is bound.
@@ -440,14 +461,19 @@ pub enum Action {
     Connect(super::app::connect::ConnectAction),
     /// `/devices` — the connected phones and laptops.
     Devices(super::app::devices::DevicesAction),
+    /// `/logout` — sign out of a provider.
+    Logout(super::app::logout::LogoutAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
-    /// ask the daemon what it shows.
+    /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
+    /// that the chat has, which is what `/stop` means where no turn runs.
+    StopJobs(Option<i64>),
+    /// `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules` or `/lsp` —
+    /// open the read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
     /// it says.
@@ -573,9 +599,14 @@ pub enum Action {
     /// token on the POST (OCEAN-185).
     PermissionDecided {
         permission_id: ocean_core::PermissionId,
-        allow: bool,
-        /// The operator pressed ⌃Y/⌃N on the card. False when skip-all decided.
+        decision: ocean_core::PermissionDecision,
+        /// The operator pressed a key on the card. False when skip-all decided.
         by_person: bool,
+    },
+    /// A question came up while nobody looked. See `app/alerts.rs`.
+    CallSomebody {
+        permission_id: ocean_core::PermissionId,
+        call: ocean_cli::Call,
     },
     /// The operator answered a component card. App posts
     /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].
@@ -595,23 +626,30 @@ pub enum Action {
     OpenBoard {
         room_key: Option<String>,
     },
-    /// Async board hydrate completed: the full transcript page walk is done.
-    /// `generation` rejects A→B→A board switches; `last_seq` is where the app
-    /// starts the room events SSE tail (strictly after).
+    /// The daemon's board of a room. `generation` rejects A→B→A board switches;
+    /// `last_seq` is where the app starts the room events SSE tail (strictly after).
     BoardHydrated {
         generation: u64,
         room_key: String,
-        /// Retained `(clock, author_id, body)` rows — the component re-folds
-        /// them through `ocean_board::project` on every update so hydrate plus
-        /// live tail equals full replay by construction.
-        rows: Vec<crate::shell::components::board::BoardRow>,
-        last_seq: u64,
+        board: Box<ocean_board::Board>,
+        last_seq: Option<u64>,
     },
-    /// One live room message from the board's SSE tail. The component appends
-    /// it to its retained rows and re-folds — the fold is order-independent.
+    /// One live room message from the board's SSE tail. The component folds it
+    /// into its board — the fold is order-independent.
     BoardRoomMessage {
         generation: u64,
         message: Box<ocean_core::RoomMessage>,
+    },
+    /// The messages of the board's room that the other members do not have yet, or
+    /// will not get.
+    BoardUnsent {
+        generation: u64,
+        items: Vec<ocean_core::RoomOutboxItem>,
+    },
+    /// Send a failed message again, or delete it for good.
+    BoardSettleUnsent {
+        client_event_id: String,
+        settle: Settle,
     },
     /// The board's room SSE stream dropped. The client task reconnects from
     /// the last event id; the component shows a truthful "reconnecting" state

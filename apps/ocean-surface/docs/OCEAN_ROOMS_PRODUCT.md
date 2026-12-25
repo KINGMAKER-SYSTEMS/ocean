@@ -189,9 +189,11 @@ In a federated room the same POST is queued to Bedrock instead and answers
 `202 { ok, access }`. Items waiting for confirmation ride on the access
 projection's `outbox` and render outside the confirmed transcript
 (`.rooms-workspace__outbox-item`, "Pending" or "Failed"); only a failed item
-offers "Retry", which posts
-`POST /v1/rooms/persistent/{key}/outbox/retry { "client_event_id": … }` and
-applies the returned access projection behind the room-generation guard.
+offers "Retry", not in a revoked room, and "Discard", which post
+`POST /v1/rooms/persistent/{key}/outbox/{retry,discard} { "client_event_id": … }`
+and apply the returned access projection behind the room-generation guard. A
+discarded message is deleted from this daemon; a pending one may have been sent
+and cannot be discarded.
 
 ### 5. Leaving / Closing
 
@@ -467,7 +469,7 @@ It supports:
   `Room.participants` in `local` rooms, the access projection's members
   elsewhere — accepted with Enter or Tab
 - One-level thread replies (`thread_parent_seq`), composed in `local` rooms only
-- The federated outbox's Pending/Failed state with retry on failure
+- The federated outbox's Pending/Failed state with retry and discard on failure
 - A paperclip (`.rooms-workspace__composer-attach`) that attaches a context
   file to the room (see "Room files")
 
@@ -529,7 +531,7 @@ A room becomes federated when an invite is minted on it or redeemed into it
 (see "Inviting Another Human"); from then on its access state is
 `connecting`, `live`, `recovering` or `revoked`, the drawer's Members section
 shows the access projection's member list instead of the local roster, and
-posts go through the outbox above. The access projection returned by an outbox retry
+posts go through the outbox above. The access projection returned by an outbox action
 applies immediately behind the room-generation guard.
 
 ---
@@ -689,6 +691,7 @@ operator key; the page only asks the shell for them.
 | `GET` | `/v1/rooms/persistent/{key}/events?after_seq=` | SSE: `room_message`, `room_access`, `room_read_cursor`, `room_agent_run` (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/{key}/messages` | Send a message (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/{key}/outbox/retry` | Retry a failed federated send (`rooms.rs`) |
+| `POST` | `/v1/rooms/persistent/{key}/outbox/discard` | Delete a failed federated send (`rooms.rs`) |
 | `PATCH` | `/v1/rooms/persistent/{key}/read-cursor` | Advance the reader's durable read cursor (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/{key}/close?actor_id=` | Close the room as a roster member (`room_close.rs`) |
 | `POST` | `/v1/rooms/persistent/{key}/participants` | Join as the owner; add an agent on browser hosts (`rooms.rs`) |
@@ -702,6 +705,7 @@ operator key; the page only asks the shell for them.
 | `POST` | `/v1/rooms/persistent/{key}/invites` | Mint an invite (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/invites/redeem` | Redeem an invite (`rooms.rs`) |
 | `GET` | `/v1/rooms/inbox` | Mentions inbox (`room_attention.rs`) |
+| `GET` | `/v1/rooms/changes` | Rows of the room list that change, after it was loaded once (`rooms/changes.rs`) |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Room message search (`room_attention.rs`) |
 | `PUT` | `/v1/rooms/persistent/{key}/prefs` | Per-room mute (`room_attention.rs`) |
 | `GET` | `/v1/rooms/persistent/{key}/attachments` | List the room's context files (`rooms_workspace/attachments.rs`) |

@@ -144,9 +144,7 @@ mod tests {
         assert!(
             state
                 .rooms
-                .lock()
-                .unwrap()
-                .room_connection()
+                .read(|store| store.room_connection())
                 .unwrap()
                 .can_initialize
         );
@@ -180,9 +178,7 @@ mod tests {
         assert_eq!(request(app, Method::GET, "", OWNER).await.1, saved);
         assert!(state
             .rooms
-            .lock()
-            .unwrap()
-            .list_credentialed_rooms()
+            .read(|store| store.list_credentialed_rooms())
             .unwrap()
             .is_empty());
     }
@@ -221,9 +217,7 @@ mod tests {
         assert!(
             state
                 .rooms
-                .lock()
-                .unwrap()
-                .room_connection()
+                .read(|store| store.room_connection())
                 .unwrap()
                 .can_initialize
         );
@@ -239,21 +233,19 @@ mod tests {
         ));
         assert!(state
             .rooms
-            .lock()
-            .unwrap()
-            .list_pending_redemptions()
+            .read(|store| store.list_pending_redemptions())
             .unwrap()
             .is_empty());
         state
             .rooms
-            .lock()
-            .unwrap()
-            .get_or_insert_pending_redemption(
-                "legacy-code",
-                "legacy-redemption",
-                "fixture-token",
-                chrono::Utc::now(),
-            )
+            .write(|store| {
+                store.get_or_insert_pending_redemption(
+                    "legacy-code",
+                    "legacy-redemption",
+                    "fixture-token",
+                    chrono::Utc::now(),
+                )
+            })
             .unwrap();
         let (status, error) = request(app, Method::PUT, BODY, OWNER).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -261,9 +253,7 @@ mod tests {
         assert_eq!(
             state
                 .rooms
-                .lock()
-                .unwrap()
-                .room_connection()
+                .read(|store| store.room_connection())
                 .unwrap()
                 .origin,
             None
