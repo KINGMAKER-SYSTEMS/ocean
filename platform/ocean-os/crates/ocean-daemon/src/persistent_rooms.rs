@@ -21,6 +21,7 @@ use ocean_core::{
 };
 #[cfg(test)]
 use ocean_core::{OutboxItemState, RoomAgentRun, RoomOutboxItem};
+use ocean_spawn::folder::{look_in_time, NoAnswer};
 use ocean_store::{
     ContextPolicy, PostedOnce, RoomReader, RoomStore, RoomStoreError, RoomWriter, ThreadAppendError,
 };
@@ -136,14 +137,18 @@ use crate::room_federation::{
     AgentRegistrationInput, FederatedTriggerDispatch, FederatedTriggerKind, IntentError,
     QueuedMessage,
 };
+use crate::room_resources::{
+    names_turn_folder, resolve_turn_cwd, turn_folders, TurnCwd, FOLDER_DOES_NOT_ANSWER,
+};
 use crate::room_summary;
 use crate::rooms::Rooms;
 use crate::turn_limiter::TurnPermit;
 use crate::yolo_settings::turn_permission_mode;
 
-fn canonical_submitted_workspace_root(
+/// Where the folder is that a request names, without links.
+async fn canonical_submitted_workspace_root(
     workspace_root: Option<String>,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, ApiError> {
     let Some(workspace_root) = workspace_root
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -151,36 +156,17 @@ fn canonical_submitted_workspace_root(
         return Ok(None);
     };
     let path = std::path::Path::new(&workspace_root);
-    if !path.is_absolute() {
-        return Err(());
+    let real = if path.is_absolute() {
+        let answer = look_in_time(path).await;
+        answer.map_err(|NoAnswer| ApiError::bad_request(FOLDER_DOES_NOT_ANSWER))?
+    } else {
+        None
+    };
+    let real = real.as_deref().and_then(std::path::Path::to_str);
+    match real {
+        Some(real) => Ok(Some(real.to_string())),
+        None => Err(ApiError::bad_request("invalid_workspace_root")),
     }
-    let canonical = std::fs::canonicalize(path).map_err(|_| ())?;
-    if !canonical.is_dir() {
-        return Err(());
-    }
-    canonical
-        .to_str()
-        .map(|value| Some(value.to_string()))
-        .ok_or(())
-}
-
-fn invalid_workspace_root_response() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"ok": false, "error": "invalid_workspace_root"})),
-    )
-}
-
-pub(super) fn persisted_room_workspace(workspace_root: &str) -> Option<String> {
-    let stored = std::path::Path::new(workspace_root);
-    if !stored.is_absolute() {
-        return None;
-    }
-    let canonical = std::fs::canonicalize(stored).ok()?;
-    if canonical != stored || !canonical.is_dir() {
-        return None;
-    }
-    canonical.to_str().map(str::to_string)
 }
 
 /// Append one durable transcript row and issue its post-commit wake hint.
@@ -529,6 +515,10 @@ pub(super) fn room_history_text(
         .map(str::to_owned);
     match audit_type.as_deref() {
         Some("room.agent.admission") => match refused {
+            Some(code) if code == FOLDER_DOES_NOT_ANSWER => {
+                let agent = agent.strip_prefix(' ').unwrap_or("The agent");
+                format!("{agent} cannot work: the disk with its folder does not answer.")
+            }
             Some(code) => format!("[room agent admission refused: {code}]{agent}"),
             None => format!("[room agent admission audit]{agent}"),
         },
@@ -1005,9 +995,9 @@ pub(super) async fn room_create(
         return refusal;
     }
     let key = RoomKey::new(req.key.trim());
-    let workspace_root = match canonical_submitted_workspace_root(req.workspace_root) {
+    let workspace_root = match canonical_submitted_workspace_root(req.workspace_root).await {
         Ok(root) => root,
-        Err(()) => return invalid_workspace_root_response(),
+        Err(refusal) => return refusal.response(),
     };
     let result = state.rooms.write(|reg| {
         reg.create_in_workspace(
@@ -1112,13 +1102,12 @@ pub(super) async fn room_update(
     // authority. `Some(None)` (explicit null) and a blank string both unbind,
     // matching create's treatment of a blank value; absent leaves the binding
     // alone.
-    let workspace_root = match req
-        .workspace_root
-        .map(canonical_submitted_workspace_root)
-        .transpose()
-    {
-        Ok(workspace_root) => workspace_root,
-        Err(()) => return invalid_workspace_root_response(),
+    let workspace_root = match req.workspace_root {
+        Some(root) => match canonical_submitted_workspace_root(root).await {
+            Ok(root) => Some(root),
+            Err(refusal) => return refusal.response(),
+        },
+        None => None,
     };
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
@@ -3671,6 +3660,7 @@ pub(super) struct QueuedRoomAgentTurn {
 pub(super) enum RoomTurnStartError {
     Authority(ApiError),
     WorkspaceUnavailable,
+    FolderDoesNotAnswer,
     RoomHistoryUnavailable,
     RoomResourcesUnavailable,
 }
@@ -3680,6 +3670,7 @@ impl RoomTurnStartError {
         match self {
             Self::Authority(error) => error.code(),
             Self::WorkspaceUnavailable => "workspace_unavailable",
+            Self::FolderDoesNotAnswer => FOLDER_DOES_NOT_ANSWER,
             Self::RoomHistoryUnavailable => "room_history_unavailable",
             Self::RoomResourcesUnavailable => "room_resources_unavailable",
         }
@@ -3688,18 +3679,7 @@ impl RoomTurnStartError {
     fn response(self) -> (StatusCode, Json<serde_json::Value>) {
         match self {
             Self::Authority(error) => error.response(),
-            Self::WorkspaceUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"ok": false, "error": "workspace_unavailable"})),
-            ),
-            Self::RoomHistoryUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"ok": false, "error": "room_history_unavailable"})),
-            ),
-            Self::RoomResourcesUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"ok": false, "error": "room_resources_unavailable"})),
-            ),
+            unavailable => ApiError::service_unavailable(unavailable.code()).response(),
         }
     }
 }
@@ -3832,28 +3812,45 @@ async fn cancel_room_request(state: &AppState, request_id: Uuid, cancel: &Cancel
     }
 }
 
+/// Cancel the request as soon as the room no longer gives its agent this turn or this
+/// folder. What the room stored is compared while the disk is asked, so that a disk that
+/// does not answer hides neither a grant that was taken back nor a cancel.
 async fn watch_room_request(
     state: AppState,
     authority: RoomOperationAuthority,
-    turn_cwd: crate::room_resources::TurnCwd,
+    turn_cwd: TurnCwd,
     request_id: Uuid,
     done: CancellationToken,
 ) {
-    let mut ticks = tokio::time::interval(std::time::Duration::from_millis(100));
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+    let (rooms, room, member) = (&state.rooms, &authority.room, &authority.member);
+    let mut moved = std::pin::pin!(async {
+        loop {
+            let folders = rooms.read(|store| turn_folders(store, room, member));
+            match resolve_turn_cwd(folders.unwrap_or_default()).await {
+                Ok(there) if there.as_ref() != Some(&turn_cwd) => break,
+                Ok(_) | Err(NoAnswer) => tokio::time::sleep(PAUSE).await,
+            }
+        }
+    });
+    let mut ticks = tokio::time::interval(PAUSE);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! { biased;
-            _ = done.cancelled() => break,
-            _ = state.shutdown.cancelled() => { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
-            _ = authority.cancel.cancelled() => { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
+            _ = done.cancelled() => return,
+            _ = state.shutdown.cancelled() => break,
+            _ = authority.cancel.cancelled() => break,
             _ = ticks.tick() => {
-                let current = authority.is_current().ok() == Some(true) && state.rooms.read(|store| {
-                    crate::room_resources::resolve_turn_cwd(store, &authority.room, &authority.member).ok().as_ref() == Some(&turn_cwd)
-                });
-                if !current { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
+                if authority.is_current().ok() != Some(true)
+                    || !names_turn_folder(rooms, room, member, &turn_cwd)
+                {
+                    break;
+                }
             }
+            () = &mut moved => break,
         }
     }
+    cancel_room_request(&state, request_id, &authority.cancel).await;
 }
 
 /// Register a generation-bound turn before any room context read, write its
@@ -3885,22 +3882,31 @@ pub(super) async fn spawn_room_agent_turn(
     let operation_authority =
         RoomOperationAuthority::from_admission(&state, &admission, cancel.clone());
     // Manifest §5: the agent's own default folder, then the room's, then the
-    // legacy workspace_root. One function decides for the turn AND for
-    // `inspect`, so what the operator sees is what runs.
-    let turn_cwd = state
+    // legacy workspace_root. While the disk with that folder does not answer, the
+    // agent is refused like without one: a turn that waited for it would keep one of
+    // the turns that Ocean can run at once, and every mention would add another.
+    let folders = state
         .rooms
-        .read(|reg| crate::room_resources::resolve_turn_cwd(reg, &room, &admission.agent_member_id))
+        .read(|store| turn_folders(store, &room, &admission.agent_member_id))
         .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?;
-    let Some(cwd) = turn_cwd.cwd().map(str::to_string) else {
-        room_agent_authority::append_remote_output_outcome(
-            &state,
-            &admission,
-            "refused",
-            "workspace_unavailable",
-        )
-        .map_err(RoomTurnStartError::Authority)?;
-        return Err(RoomTurnStartError::WorkspaceUnavailable);
+    let there = resolve_turn_cwd(folders).await;
+    let turn_cwd = match there
+        .map_err(|NoAnswer| RoomTurnStartError::FolderDoesNotAnswer)
+        .and_then(|folder| folder.ok_or(RoomTurnStartError::WorkspaceUnavailable))
+    {
+        Ok(turn_cwd) => turn_cwd,
+        Err(refusal) => {
+            room_agent_authority::append_remote_output_outcome(
+                &state,
+                &admission,
+                "refused",
+                refusal.code(),
+            )
+            .map_err(RoomTurnStartError::Authority)?;
+            return Err(refusal);
+        }
     };
+    let cwd = turn_cwd.cwd().to_string();
     let project_id = state
         .runtime
         .project_for_workspace(&cwd)
@@ -4008,6 +4014,10 @@ pub(super) async fn spawn_room_agent_turn(
         authority,
         cancel.clone(),
         || {
+            // The disk may have taken long to answer.
+            if !names_turn_folder(&state.rooms, &room, &admission.agent_member_id, &turn_cwd) {
+                return Err(ApiError::conflict("authority_changed_before_registration"));
+            }
             room_agent_authority::append_admission_allow(&state, &admission)?;
             match DurableTurnGuard::admit_with_provenance(
                 &state.runtime,
@@ -5472,6 +5482,8 @@ mod tests {
 
     mod posts;
     mod saved_history;
+    #[cfg(unix)]
+    mod silent_disk;
     /// The room wire contract the Surface decodes, pinned as regenerable JSON
     /// fixtures under `tests/fixtures/room-wire/` (see the module header).
     mod wire_fixtures;
@@ -5529,10 +5541,9 @@ mod tests {
         assert_eq!(body.0["ok"], json!(true));
         assert_eq!(body.0["room"]["workspace_root"], json!(canonical));
         // The binding must be the one agent execution will actually accept.
-        assert_eq!(
-            persisted_room_workspace(&canonical).as_deref(),
-            Some(canonical.as_str())
-        );
+        let folders = state.rooms.read(|store| turn_folders(store, &key, "any"));
+        let turn_cwd = resolve_turn_cwd(folders.unwrap()).await.unwrap();
+        assert_eq!(turn_cwd.unwrap().cwd(), canonical);
 
         // Absent leaves the binding alone.
         let (status, body) = room_update(

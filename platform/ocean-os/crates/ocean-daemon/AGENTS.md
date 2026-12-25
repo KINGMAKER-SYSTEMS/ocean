@@ -1387,7 +1387,12 @@ target.
   guards belong in one `write`, also when the change is a file and not a row, as in
   the orphan GC. Never call either from inside a closure. Both may block; they give
   the other tasks of their thread away first (`block_in_place`), so no caller needs
-  `spawn_blocking` for them. A database in memory has one connection for both. A
+  `spawn_blocking` for them. No closure touches a folder: a disk that does not answer
+  would keep the writer or a reader for good. Read which folder it is and ask outside,
+  with `look_in_time` of `ocean_spawn::folder`, as `turn_folders` and `resolve_turn_cwd`
+  in `room_resources.rs` do for a turn. No answer refuses with `folder_does_not_answer`,
+  which the room reads as one sentence, and never leaves a turn or a request waiting.
+  A database in memory has one connection for both. A
   call over 100 ms writes one log line with the place in the code that made it, and
   `/metrics` has the times (`ocean_room_database_*_seconds`).
 - `room_wakes.rs` owns the hints that a room has changed (`rooms.wakes()`). Send one
@@ -1576,8 +1581,8 @@ target.
   sessions, bounded projected history, exact-generation reply/failure writes,
   cancellation-aware lifetime validation and exact-Room close cancellation.
   Existing `room_create` canonicalizes supplied directory roots before persistence
-  through original private `canonical_submitted_workspace_root` and typed
-  `invalid_workspace_root_response`; omitted/null roots stay unbound.
+  through original private `canonical_submitted_workspace_root` and a typed
+  400 `invalid_workspace_root`; omitted/null roots stay unbound.
   `PATCH /v1/rooms/persistent/{key}` (`room_update`, ported from
   ocean-os#443) edits `name`/`trigger_policy`/`workspace_root` on the store's
   absent-vs-`null` double-Option contract: an absent field is unchanged, `null`
@@ -1586,7 +1591,7 @@ target.
   an unknown field is a typed `invalid_request` 400, and a policy enabling
   `on_ci_failure` is refused by the same `ci_trigger_unwired_response` create
   uses. Open rooms only (404 otherwise). The stored binding is what
-  `resolve_turn_cwd` falls back to, so binding an unbound room admits the
+  `turn_folders` names last, so binding an unbound room admits the
   invocation it refused with `workspace_unavailable` and unbinding refuses it
   again. The legacy thread-reply federation transition rule is not on this
   daemon and is not ported.
@@ -1964,7 +1969,7 @@ target.
   revoked); nothing stores it. Admission refuses with the same rules, and each
   refusal leaves one line in the room. Only a room that is still connecting refuses
   without one (`room_connecting`): that says nothing about the agent. A scheduled wake
-  that needs a person first (`TickSkip::Missing`, `Refused`) is tried again one cadence
+  that needs a person or its disk first (`TickSkip::Missing`, `Refused`) is tried again one cadence
   later, not every pass; what `ApiError::passes_by_itself` names keeps the wake due.
 - `room_agent_authority/renewal.rs` approves a changed folder again, for one room
   (`.../reauthorize`) or for all that wait (`/v1/rooms/agents/{package_id}/renewal`).

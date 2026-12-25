@@ -1407,6 +1407,9 @@ with its hooks, until the disk answers, and you can stop it meanwhile. A disk ma
 seconds to wake up. After ten, the terminal and the web app say that it does not answer, and
 after ten minutes the turn counts as silent, for the
 [`Notification` hooks](HOOKS.md#events) and in `GET /v1/running`.
+An agent of a room does not wait for more than these ten seconds: the room is told that its
+agent cannot work because the disk with its folder does not answer. Ask it again once the
+disk does; a schedule tries again at its next time. Nor can such a folder be given to a room.
 When the disk stops answering during a turn, its agent still finds notes, but none says
 that a file is gone, and a note or a lesson that is saved then does not remember its
 files. If you register or remove a project meanwhile, its chats may not keep the notes

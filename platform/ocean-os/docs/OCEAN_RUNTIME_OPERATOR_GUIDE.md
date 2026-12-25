@@ -597,7 +597,9 @@ invalid authority or ambient cookies return 403. Inspection remains read-only.
 Keep the key local: it never belongs in Room projections, logs or Bedrock.
 
 A supplied workspace root must resolve to a canonical directory at creation.
-Unbound Rooms refuse execution with `workspace_unavailable`. Scoped history,
+Unbound Rooms refuse execution with `workspace_unavailable`. While the disk with a
+folder does not answer, execution, the root and a grant of the folder are refused with
+`folder_does_not_answer`. Scoped history,
 contributed-folder list/read and Room memory retain their existing isolation;
 current authority is checked when operations start, including after lock waits.
 An already-running synchronous memory operation cannot be atomically revoked.
