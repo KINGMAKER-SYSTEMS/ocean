@@ -161,11 +161,7 @@ async fn removing_the_last_device_offers_to_turn_access_off() {
         card.contains("Turn phone access off as well? One moment, then press the key again."),
         "{card}"
     );
-    let ticks = |fixture: &mut Fixture| {
-        let epoch = chrono::DateTime::UNIX_EPOCH;
-        fixture.app.on_tick(Instant::now(), epoch)
-    };
-    assert!(!ticks(&mut fixture));
+    assert!(!fixture.app.card_tick(), "the card stays as it is");
     // The keys come back by themselves.
     fixture
         .app
@@ -174,7 +170,9 @@ async fn removing_the_last_device_offers_to_turn_access_off() {
         .unwrap()
         .attention
         .resting_since = Instant::now().checked_sub(Duration::from_secs(1));
-    assert!(ticks(&mut fixture));
+    assert!(fixture
+        .app
+        .on_tick(Instant::now(), chrono::DateTime::UNIX_EPOCH));
     let card = fixture.card();
     assert!(card.contains("as well? y yes · n no"), "{card}");
     list(&fixture.daemon, access(false), json!([]));
@@ -202,6 +200,28 @@ async fn access_is_turned_off_for_all_and_a_problem_is_said() {
     fixture.type_in("o");
     let off = (TURN_OFF.to_string(), json!({ "on": false }));
     assert_eq!(fixture.daemon.asked(), [off.clone(), off]);
+}
+
+#[tokio::test]
+async fn an_empty_list_asks_for_a_key_again_that_came_too_early() {
+    let mut fixture = opened(access(true), json!([])).await;
+    let card = fixture.card();
+    assert!(
+        card.contains("o turn phone access off · esc close"),
+        "{card}"
+    );
+    fixture.press_after(Duration::ZERO, KeyCode::Char('o'));
+    let card = fixture.card();
+    assert!(
+        card.contains("One moment, then press the key again."),
+        "{card}"
+    );
+    assert!(fixture.daemon.asked().is_empty());
+
+    let mut fixture = opened(access(false), json!([])).await;
+    fixture.press_after(Duration::ZERO, KeyCode::Char('o'));
+    let card = fixture.card();
+    assert!(card.contains("esc close"), "no key does anything: {card}");
 }
 
 #[tokio::test]

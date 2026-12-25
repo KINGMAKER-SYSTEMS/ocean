@@ -320,6 +320,7 @@ impl DevicesView {
                 "s stop it from sending · r remove · esc back"
             }
             (Step::Device, _) => "s let it send · r remove · esc back",
+            (Step::List, None) if self.can_turn_off() => "o turn phone access off · esc close",
             (Step::List, None) => "esc close",
             _ => "y yes · n no",
         }

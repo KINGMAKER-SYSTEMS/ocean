@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    clear_persisted_session, mint_decision_token, surface_turn_failure, take_echoed_user_turn,
+    clear_persisted_session, surface_turn_failure, take_echoed_user_turn,
     AgentSessionCreateResponse, AgentTurnResponse, Daemon, DecisionGrant, RequestCancelResponse,
     TurnImage, SESSION_BUSY_MARKER, VOICE_CLIENT_TYPE,
 };
@@ -66,9 +66,9 @@ pub(super) struct Unsent {
     /// The message has opened a new chat because Ocean did not have its own.
     #[serde(skip)]
     is_retry: bool,
-    /// The person has stopped it and then tried again.
+    /// Ocean has stopped it, and never runs it again under this id.
     #[serde(default)]
-    wanted_again: bool,
+    id_is_spent: bool,
     /// Ocean may have it.
     #[serde(skip, default = "yes")]
     sent: bool,
@@ -78,6 +78,9 @@ pub(super) struct Unsent {
     /// The newest round has not ended, so a try may still reach Ocean.
     #[serde(skip)]
     trying: bool,
+    /// Ocean is being told to stop it, and has not answered yet.
+    #[serde(skip)]
+    cancelling: bool,
 }
 
 fn yes() -> bool {
@@ -110,10 +113,11 @@ impl Unsent {
             is_retry,
             pictures_lost: false,
             stand: Stand::Held,
-            wanted_again: false,
+            id_is_spent: false,
             sent: false,
             round: 0,
             trying: false,
+            cancelling: false,
         }
     }
 
@@ -166,9 +170,21 @@ impl Unsent {
         Some(message)
     }
 
-    /// The person has tried it again after a stop, and that try has not ended.
-    fn is_tried_again(&self) -> bool {
-        self.wanted_again && self.stand == Stand::Sending
+    /// The same words as a message that Ocean does not know.
+    fn renew(&mut self, id: String) {
+        forget(&self.id);
+        let mut request: Value =
+            serde_json::from_str(&self.body).expect("this app wrote the request");
+        request["message_id"] = json!(id);
+        self.body = request.to_string();
+        self.id = id;
+        self.id_is_spent = false;
+        self.sent = false;
+    }
+
+    /// The person wants it again while Ocean is being told to stop it.
+    fn waits_for_a_cancel(&self) -> bool {
+        self.cancelling && self.stand == Stand::Waiting
     }
 
     /// The person has stopped or removed it.
@@ -233,9 +249,12 @@ fn without_id(body: &str) -> String {
 }
 
 /// Every message has an id of its own, even with the words of an older one.
+#[cfg(not(test))]
 pub(super) fn new_id() -> String {
-    uuid(&mint_decision_token()).unwrap_or_default()
+    uuid(&super::mint_decision_token()).unwrap_or_default()
 }
+#[cfg(test)]
+pub(super) use tests::new_id;
 
 /// A random version 4 UUID out of 32 random hex digits.
 fn uuid(digits: &str) -> Option<String> {
@@ -258,8 +277,9 @@ trait Wire {
     /// Whether this Ocean starts one message once. None without an answer.
     async fn starts_once(&self) -> Option<bool>;
     async fn post(&self, body: String) -> Reply;
-    /// Stop what Ocean may have started of a message. True if Ocean has heard it.
-    async fn cancel(&self, id: &str) -> bool;
+    /// Stop what Ocean may have started of a message. None without an answer, true
+    /// if Ocean has stopped it, false if there was nothing to stop.
+    async fn cancel(&self, id: &str) -> Option<bool>;
     /// Until the time is over or the connection is back.
     async fn pause(&self, ms: u32);
 }
@@ -284,13 +304,14 @@ impl Wire for Daemon {
         }
     }
 
-    async fn cancel(&self, id: &str) -> bool {
+    async fn cancel(&self, id: &str) -> Option<bool> {
         let path = format!("/v1/requests/{id}/cancel");
         let answer = self.post_json(&path, String::new(), ANSWER_TIMEOUT_MS);
-        let read = |text: String| serde_json::from_str::<RequestCancelResponse>(&text).is_ok();
-        answer
-            .await
-            .is_ok_and(|(status, text)| status == 200 && read(text))
+        let (status, text) = answer.await.ok()?;
+        let answer: RequestCancelResponse = serde_json::from_str(&text).ok()?;
+        // The second answer of an Ocean whose first one was lost.
+        let stopped = matches!(answer.state.as_str(), "cancelling" | "cancelled");
+        (status == 200).then_some(answer.ok || stopped)
     }
 
     async fn pause(&self, ms: u32) {
@@ -355,8 +376,7 @@ impl Outbox {
     pub(super) fn begin(self, message: Unsent) -> (String, u32) {
         let id = message.id.clone();
         self.put(message);
-        let round = self.start(&id).expect("a new message rests");
-        (id, round)
+        self.start(&id).expect("a new message rests")
     }
 
     /// The person went to another chat, and the message for a new one stays behind.
@@ -386,41 +406,27 @@ impl Outbox {
             .flatten()
     }
 
-    /// Start a round of tries. None if one is under way.
-    fn start(self, id: &str) -> Option<u32> {
+    /// Start a round of tries, under a new id if Ocean has stopped the message. None
+    /// if a round is under way. None too while Ocean is being told to stop it: which
+    /// id it needs is known after that, and `cancel_unwanted` names it then.
+    fn start(self, id: &str) -> Option<(String, u32)> {
         self.change(id, |message| {
+            if message.cancelling {
+                message.stand = Stand::Waiting;
+                return None;
+            }
             (message.stand != Stand::Sending).then(|| {
-                message.wanted_again |= message.stand == Stand::Stopped;
+                if message.id_is_spent {
+                    message.renew(new_id());
+                }
                 message.stand = Stand::Sending;
                 message.trying = true;
                 message.round += 1;
                 save(message);
-                message.round
+                (message.id.clone(), message.round)
             })
         })
         .flatten()
-    }
-
-    /// If Ocean had stopped this message before the person tried it again, the same
-    /// words as a new message: Ocean never runs one id twice.
-    fn renew(self, id: &str, answer: &Reply, new_id: impl Fn() -> String) -> Option<Unsent> {
-        let stopped = matches!(answer, Reply::Ocean(turn) if turn.ok && turn.status == "cancelled");
-        if !stopped || !self.is(id, Unsent::is_tried_again) {
-            return None;
-        }
-        let old = self.take(id)?;
-        let id = new_id();
-        let mut request: Value =
-            serde_json::from_str(&old.body).expect("this app wrote the request");
-        request["message_id"] = json!(id);
-        let body = request.to_string();
-        Some(Unsent::new(
-            id,
-            old.session_id,
-            body,
-            old.display,
-            old.is_retry,
-        ))
     }
 
     fn goes_on(self, id: &str, round: u32) -> bool {
@@ -446,12 +452,13 @@ impl Outbox {
 
     /// The person removes a message. Returns its chat.
     fn remove(self, id: &str) -> Option<String> {
-        let (chat, sent) = self.change(id, |message| {
+        let (chat, may_run) = self.change(id, |message| {
             message.stand = Stand::Removed;
             save(message);
-            (message.session_id.clone(), message.sent)
+            let may_run = message.sent && !message.id_is_spent;
+            (message.session_id.clone(), may_run)
         })?;
-        if !sent {
+        if !may_run {
             self.take(id);
         }
         Some(chat)
@@ -459,27 +466,40 @@ impl Outbox {
 
     /// Tell Ocean to stop the messages that the person has stopped or removed, if it
     /// may have them. One that may still be on its way waits for the end of its
-    /// round. A removed one is forgotten once Ocean has heard about it.
-    async fn cancel_unwanted(self, wire: &impl Wire) {
-        let unwanted = self.messages.with_untracked(|all| {
-            let unwanted = all
-                .iter()
-                .filter(|message| message.is_unwanted() && message.sent && !message.trying);
-            unwanted
-                .map(|message| (message.id.clone(), message.round))
-                .collect::<Vec<_>>()
+    /// round. A removed one is forgotten once Ocean has heard about it. Returns the
+    /// stopped ones that the person has tried again meanwhile.
+    async fn cancel_unwanted(self, wire: &impl Wire) -> Vec<String> {
+        let ids = self.messages.with_untracked(|all| {
+            let ids = all.iter().filter(|message| message.is_unwanted());
+            ids.map(|message| message.id.clone()).collect::<Vec<_>>()
         });
-        for (id, round) in unwanted {
-            // A newer round means that the person has tried a stopped one again.
-            if self.is(&id, |message| message.round == round)
-                && wire.cancel(&id).await
-                && self.is(&id, |message| {
-                    message.round == round && message.stand == Stand::Removed
-                })
-            {
-                self.take(&id);
+        let mut wanted_again = Vec::new();
+        for id in ids {
+            let may_run = self.change(&id, |message| {
+                let on_its_way = message.trying || message.cancelling;
+                let done = !message.sent || message.id_is_spent;
+                // The person may have tried it again since this began.
+                let may_run = message.is_unwanted() && !on_its_way && !done;
+                message.cancelling |= may_run;
+                may_run
+            });
+            if may_run != Some(true) {
+                continue;
+            }
+            let answer = wire.cancel(&id).await;
+            let stand = self.change(&id, |message| {
+                message.cancelling = false;
+                message.id_is_spent |= answer == Some(true);
+                save(message);
+                message.stand
+            });
+            match stand {
+                Some(Stand::Removed) if answer.is_some() => drop(self.take(&id)),
+                Some(Stand::Waiting) => wanted_again.push(id),
+                _ => {}
             }
         }
+        wanted_again
     }
 
     /// Send the message until Ocean answers. None if it stays unanswered.
@@ -589,32 +609,29 @@ impl Daemon {
     }
 
     fn send_unsent(&self, id: &str) {
-        let Some(round) = self.outbox.start(id) else {
+        let Some((id, round)) = self.outbox.start(id) else {
             return;
         };
-        let (daemon, id) = (self.clone(), id.to_owned());
+        let daemon = self.clone();
         spawn_local(async move { daemon.deliver(&id, round).await });
     }
 
     async fn deliver(&self, id: &str, round: u32) {
         match self.outbox.deliver(self, id, round).await {
-            Some(answer) => {
-                let Some(message) = self.outbox.renew(id, &answer, new_id) else {
-                    return self.answered(id, answer);
-                };
-                let chat = message.session_id.clone();
-                self.send_new(message, false);
-                if self.session_id.get_untracked().as_deref() == Some(&chat) {
-                    self.load_again(chat);
-                }
-            }
+            Some(answer) => self.answered(id, answer),
             None => {
                 let here = self.unsent_untracked();
                 if here.is_some_and(|here| here.id == id && here.stand == Stand::Waiting) {
                     self.streaming.set(false);
                 }
-                self.outbox.cancel_unwanted(self).await;
+                self.end_unwanted().await;
             }
+        }
+    }
+
+    async fn end_unwanted(&self) {
+        for id in self.outbox.cancel_unwanted(self).await {
+            self.send_unsent(&id);
         }
     }
 
@@ -688,7 +705,7 @@ impl Daemon {
 
     fn cancel_unwanted(&self) {
         let daemon = self.clone();
-        spawn_local(async move { daemon.outbox.cancel_unwanted(&daemon).await });
+        spawn_local(async move { daemon.end_unwanted().await });
     }
 
     /// End the repeats of the open chat. True if there was a message to stop.
@@ -719,9 +736,8 @@ impl Daemon {
     /// Ocean named these turns, so it has the messages with their ids.
     pub(super) fn hears_of(&self, turns: &[String], runs: bool) {
         for turn in turns {
-            // This may be the end that a stop has made. The answer to the new try
-            // tells, and `renew` needs the message then.
-            if runs || !self.outbox.is(turn, Unsent::is_tried_again) {
+            // The answer to the cancel says whether this turn is what the person wants.
+            if !self.outbox.is(turn, Unsent::waits_for_a_cancel) {
                 self.arrived(turn, turn, runs);
             }
         }
@@ -774,6 +790,9 @@ impl Daemon {
                 if open && turn.repeated {
                     // Some of the reply, or all of it, came while nobody listened.
                     self.load_again(chat);
+                }
+                if open && turn.status == "cancelled" {
+                    self.status.set("this message was stopped".into());
                 }
                 return;
             }
@@ -907,6 +926,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     const ID: &str = "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6";
+    const NEW_ID: &str = "0194f6a3-9d6b-41d0-8236-b56c5f59b7e7";
+
+    pub(in crate::daemon) fn new_id() -> String {
+        NEW_ID.into()
+    }
 
     /// Answers a try, if Ocean hears it.
     type Ocean = Box<dyn Fn(&Value) -> Reply>;
@@ -920,8 +944,7 @@ mod tests {
         posts: RefCell<Vec<String>>,
         pauses: RefCell<Vec<u32>>,
         cancels: RefCell<Vec<String>>,
-        /// Whether Ocean hears a cancel.
-        hears_cancel: Cell<bool>,
+        answers_cancel: Box<dyn Fn() -> Option<bool>>,
     }
 
     impl Fake {
@@ -933,7 +956,7 @@ mod tests {
                 posts: RefCell::default(),
                 pauses: RefCell::default(),
                 cancels: RefCell::default(),
-                hears_cancel: Cell::new(true),
+                answers_cancel: Box::new(|| Some(true)),
             }
         }
 
@@ -954,9 +977,9 @@ mod tests {
             (self.ocean)(&request)
         }
 
-        async fn cancel(&self, id: &str) -> bool {
+        async fn cancel(&self, id: &str) -> Option<bool> {
             self.cancels.borrow_mut().push(id.into());
-            self.hears_cancel.get()
+            (self.answers_cancel)()
         }
 
         async fn pause(&self, ms: u32) {
@@ -1057,14 +1080,14 @@ mod tests {
 
     /// One round, as `send_unsent` runs it.
     fn round(daemon: &Daemon, wire: &Fake) -> Option<Reply> {
-        let round = daemon.outbox.start(ID).expect("no round is under way");
-        let round = daemon.outbox.deliver(wire, ID, round);
+        let (id, round) = daemon.outbox.start(ID).expect("no round is under way");
+        let round = daemon.outbox.deliver(wire, &id, round);
         round.now_or_never().expect("the fake never waits")
     }
 
-    fn cancel_unwanted(daemon: &Daemon, wire: &Fake) {
+    fn cancel_unwanted(daemon: &Daemon, wire: &Fake) -> Vec<String> {
         let cancelled = daemon.outbox.cancel_unwanted(wire).now_or_never();
-        cancelled.expect("the fake never waits");
+        cancelled.expect("the fake never waits")
     }
 
     fn stand(daemon: &Daemon) -> Option<Stand> {
@@ -1248,11 +1271,11 @@ mod tests {
 
         // Ocean hears of it once the connection is back.
         let daemon = removed(true);
-        let wire = Fake::new(|_| lost());
-        wire.hears_cancel.set(false);
+        let mut wire = Fake::new(|_| lost());
+        wire.answers_cancel = Box::new(|| None);
         cancel_unwanted(&daemon, &wire);
         assert_eq!(kept(&daemon), 1);
-        wire.hears_cancel.set(true);
+        wire.answers_cancel = Box::new(|| Some(false));
         cancel_unwanted(&daemon, &wire);
         assert_eq!(kept(&daemon), 0);
         assert_eq!(*wire.cancels.borrow(), [ID, ID]);
@@ -1331,55 +1354,103 @@ mod tests {
         assert_eq!(daemon.settle(ID, ID, true), None);
     }
 
-    #[test]
-    fn a_message_that_ocean_has_stopped_goes_again_as_a_new_one() {
-        let images = [picture(8)];
-        let cancelled = || {
-            Fake::new(|_| {
-                let fields = json!({ "status": "cancelled", "repeated": true });
-                read_answer(200, &turn(fields))
-            })
-        };
-        let new_id = || "new".to_string();
-        let daemon = app(message(body(&images)));
+    /// An app whose message lost its answer before the person stopped it.
+    fn stopped() -> Daemon {
+        let daemon = app(message(body(&[])));
         let person = daemon.clone();
         let lost_after = Fake::new(move |_| {
             person.stop_unsent();
             lost()
         });
         assert!(round(&daemon, &lost_after).is_none());
+        daemon
+    }
 
-        // The chat names the stopped turn before the new try has its answer.
-        let person = daemon.clone();
-        let mut wire = cancelled();
-        let ocean = wire.ocean;
-        wire.ocean = Box::new(move |request| {
-            person.hears_of(&[ID.into()], false);
-            ocean(request)
-        });
-        let answer = round(&daemon, &wire).unwrap();
-        let new = daemon.outbox.renew(ID, &answer, new_id).unwrap();
-        assert_eq!((&*new.id, &*new.session_id), ("new", "s1"));
-        assert_eq!(new.display, "ship it");
-        let mut request: Value = serde_json::from_str(&new.body).unwrap();
-        assert_eq!(request["message_id"], "new");
+    fn cancelled(_: &Value) -> Reply {
+        let fields = json!({ "status": "cancelled", "repeated": true });
+        read_answer(200, &turn(fields))
+    }
+
+    #[test]
+    fn a_message_that_ocean_has_stopped_goes_again_as_a_new_one() {
+        let daemon = stopped();
+        let wire = Fake::new(cancelled);
+        assert!(cancel_unwanted(&daemon, &wire).is_empty());
+        cancel_unwanted(&daemon, &wire);
+        assert_eq!(*wire.cancels.borrow(), [ID], "once is enough");
+
+        let (id, _) = daemon.outbox.start(ID).unwrap();
+        assert_eq!(id, NEW_ID);
+        let sent = daemon.outbox.change(NEW_ID, |message| message.body.clone());
+        let mut request: Value = serde_json::from_str(&sent.unwrap()).unwrap();
+        assert_eq!(request["message_id"], NEW_ID);
         request["message_id"] = json!(ID);
-        let old: Value = serde_json::from_str(&body(&images)).unwrap();
+        let old: Value = serde_json::from_str(&body(&[])).unwrap();
         assert_eq!(request, old, "nothing else is new");
-        assert_eq!(daemon.unsent_untracked(), None);
+        // A chat that is loaded now has the stopped turn, and this message.
+        daemon.hears_of(&[ID.into()], false);
+        assert_eq!(stand(&daemon), Some(Stand::Sending));
+        let saved = TAB.with_borrow(|tab| tab.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(saved, [format!("{SAVED}{NEW_ID}")]);
 
-        // Somebody has stopped it elsewhere, and nobody here has tried it again.
-        let daemon = app(message(body(&[])));
-        let answer = round(&daemon, &cancelled()).unwrap();
-        assert!(daemon.outbox.renew(ID, &answer, new_id).is_none());
+        // Also after a reload between the two.
+        let daemon = stopped();
+        cancel_unwanted(&daemon, &wire);
+        assert_eq!(reloaded().outbox.start(ID).unwrap().0, NEW_ID);
+        // Who removes it instead need not wait for Ocean.
+        assert!(daemon.outbox.remove(ID).is_some());
+        assert_eq!(daemon.outbox.messages.with_untracked(Vec::len), 0);
+    }
 
-        // The person has stopped it once more meanwhile.
-        let daemon = app(message(body(&[])));
-        daemon.outbox.start(ID);
-        daemon.stop_unsent();
-        let answer = round(&daemon, &cancelled()).unwrap();
-        daemon.stop_unsent();
-        assert!(daemon.outbox.renew(ID, &answer, new_id).is_none());
+    #[test]
+    fn what_somebody_stops_elsewhere_stays_stopped() {
+        let daemon = stopped();
+        let mut wire = Fake::new(cancelled);
+        wire.answers_cancel = Box::new(|| Some(false));
+        cancel_unwanted(&daemon, &wire);
+        // Ocean did not have it. It gets it now, and the answer is lost until
+        // somebody has stopped the turn on another screen.
+        let answer = round(&daemon, &wire).unwrap();
+        assert_eq!(wire.posts(), [body(&[])]);
+        daemon.session_id.set(Some("s2".into()));
+        daemon.answered(ID, answer);
+        assert_eq!(daemon.outbox.messages.with_untracked(Vec::len), 0);
+    }
+
+    #[test]
+    fn a_new_try_waits_for_the_answer_to_the_cancel() {
+        // Which id goes out, for each answer to the cancel.
+        for (answer, id) in [
+            (Some(true), NEW_ID),
+            (Some(false), ID),
+            // Nobody knows, and the answer to the old id tells.
+            (None, ID),
+        ] {
+            let daemon = stopped();
+            let person = daemon.clone();
+            let mut wire = Fake::new(cancelled);
+            wire.answers_cancel = Box::new(move || {
+                assert!(person.outbox.start(ID).is_none());
+                // The chat is loaded before the answer is here.
+                person.hears_of(&[ID.into()], true);
+                person.hears_of(&[ID.into()], false);
+                answer
+            });
+            assert_eq!(cancel_unwanted(&daemon, &wire), [ID]);
+            assert_eq!(daemon.outbox.start(ID).unwrap().0, id, "{answer:?}");
+        }
+
+        // The person changes their mind once more.
+        let daemon = stopped();
+        let person = daemon.clone();
+        let mut wire = Fake::new(cancelled);
+        wire.answers_cancel = Box::new(move || {
+            person.outbox.start(ID);
+            assert!(person.stop_unsent());
+            Some(true)
+        });
+        assert!(cancel_unwanted(&daemon, &wire).is_empty());
+        assert_eq!(stand(&daemon), Some(Stand::Stopped));
     }
 
     #[test]

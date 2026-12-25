@@ -1568,6 +1568,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What became of the request.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
