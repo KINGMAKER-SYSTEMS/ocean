@@ -1,0 +1,15 @@
+{
+  "fix": "#2589",
+  "fault": "A message that was sent again because its answer got lost started the work a second time.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "steps": [
+    {"turn": {"message_id": "5d7a1d50-6a0e-4c4f-9f6b-0d8a4b1f2c3e"}, "keep": {"first": "turn_id"}},
+    {"reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"message_id": "5d7a1d50-6a0e-4c4f-9f6b-0d8a4b1f2c3e"}, "expect": {"http": 200, "turn_id": "$first", "repeated": true}},
+    {"turn": {"prompt": "Another task."}},
+    {"expect": {"new": {"has": "Another task.", "lacks": "Do the task."}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

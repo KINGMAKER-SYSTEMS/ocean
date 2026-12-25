@@ -1,0 +1,16 @@
+{
+  "fix": "#2627",
+  "fault": "Once an agent had found sixteen tools, it could get no other one, however often it asked.",
+  "prompt": "Do the task.",
+  "model": "openai-compatible/small",
+  "env": {"OCEAN_YOLO": "1", "OCEAN_LOCAL_CONTEXT_WINDOWS": "{\"openai-compatible/small\": 60000}"},
+  "settings": "[[mcp.server]]\nname = \"eval\"\ncommand = \"python3\"\nargs = [\"$fixtures/tool_server.py\", \"apple*8\", \"berry*8\", \"cherry\"]\n",
+  "steps": [
+    {"reply": {"calls": [{"name": "search_tools", "arguments": {"query": "apple"}}]}},
+    {"reply": {"calls": [{"name": "search_tools", "arguments": {"query": "berry"}}]}},
+    {"expect": {"tools": {"has": ["mcp__eval__apple_1", "mcp__eval__apple_8", "mcp__eval__berry_8"]}}, "reply": {"calls": [{"name": "search_tools", "arguments": {"query": "cherry"}}]}},
+    {"expect": {"tools": {"has": ["mcp__eval__cherry", "mcp__eval__berry_8"], "lacks": "mcp__eval__apple_8"}}, "reply": {"calls": [{"name": "mcp__eval__cherry", "arguments": {}}]}},
+    {"expect": {"new": {"has": "cherry ran"}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}
