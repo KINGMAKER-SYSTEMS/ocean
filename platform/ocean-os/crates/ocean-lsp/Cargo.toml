@@ -11,14 +11,21 @@ publish.workspace = true
 # The capability seam we implement. ocean-lsp depends UP into ocean-runtime;
 # ocean-runtime must never depend back on ocean-lsp (same rule as ocean-mcp).
 ocean-runtime = { path = "../ocean-runtime" }
+ocean-protocol = { path = "../ocean-protocol" }
+ocean-spawn = { path = "../ocean-spawn" }
 
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar = "2"
 tokio.workspace = true
 tracing.workspace = true
 url = "2"
+
+[dev-dependencies]
+futures = "0.3"
+tempfile = "3"
 
 # A tiny in-repo stdio LSP server lives at src/bin/fake_lsp.rs (auto-
 # discovered). Cargo builds it for tests and sets CARGO_BIN_EXE_fake_lsp, the

@@ -83,8 +83,15 @@ pub fn find_root(start: &Path, markers: &[&str]) -> Option<PathBuf> {
 /// Servers usable from `cwd`: root marker present AND binary on PATH. Returns
 /// `(def, resolved_root)` pairs.
 pub fn detect(cwd: &Path) -> Vec<(&'static ServerDef, PathBuf)> {
-    SERVERS
-        .iter()
+    detect_among(SERVERS, cwd)
+}
+
+/// The same for other servers than the builtin ones.
+pub(crate) fn detect_among(
+    defs: &'static [ServerDef],
+    cwd: &Path,
+) -> Vec<(&'static ServerDef, PathBuf)> {
+    defs.iter()
         .filter_map(|def| {
             let root = find_root(cwd, def.root_markers)?;
             if binary_on_path(def.command) {

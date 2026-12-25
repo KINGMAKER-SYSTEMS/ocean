@@ -49,7 +49,6 @@ async fn hashline_read_then_edit_roundtrip() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -127,7 +126,6 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -216,7 +214,6 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -299,7 +296,6 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         command_output_minimization: false,
         context_window: None,
         local_only: false,
-        mutation_sink: None,
         resources: Default::default(),
         jobs: None,
     };
@@ -688,119 +684,68 @@ async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A mutation sink sees exactly the files a `hashline_edit` committed — also
-/// when a later write of the same patch fails. `execute` can then only return
-/// a plain error string, which the agent loop turns into an outcome with no
-/// side effects, so the tool itself must report the writes that did land or
-/// their deferred diagnostics and generation fences would go stale. The failing
-/// file itself is never reported.
-///
-/// The failure must be injected at the commit boundary, after preflight.
-/// Preflight canonicalizes and reads every section before any write, so a
-/// directory or a missing file in place of `second.txt` is refused there
-/// (`read second.txt: ...`) and never reaches the commit loop. A read-only
-/// regular file keeps every preflight read intact and refuses only its write.
+/// A patch is saved in all its files or in none, and a listener hears of what was
+/// saved. The second file is read-only, which only its write finds out.
 #[tokio::test]
-async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
-    use async_trait::async_trait;
+async fn a_file_that_cannot_be_written_keeps_the_whole_patch_from_the_disk() {
     use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::round_listener::RoundListener;
     use ocean_runtime::tools::hashline_edit::HashlineEditTool;
-    use ocean_runtime::types::{AgentTool, MutationSink, ToolSideEffect};
+    use ocean_runtime::types::AgentTool;
+    use ocean_runtime::ToolProgress;
+    use std::path::Path;
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Recording {
-        seen: Mutex<Vec<PathBuf>>,
-    }
+    struct Written(Mutex<Vec<PathBuf>>);
 
-    #[async_trait]
-    impl MutationSink for Recording {
-        fn record(&self, mutation: &ToolSideEffect) {
-            let ToolSideEffect::FileMutation { path, .. } = mutation else {
-                panic!("only file mutations are recorded");
-            };
-            self.seen.lock().unwrap().push(path.clone());
-        }
-        async fn drain(&self) -> Option<String> {
-            None
+    impl RoundListener for Written {
+        fn wrote(&self, path: &Path) {
+            self.0.lock().unwrap().push(path.to_owned());
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("ocean-hl-commit-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["first.txt", "second.txt", "third.txt"];
+    let files = names.map(|name| dir.path().join(name));
     let original = "alpha\nbeta\n";
-    for path in ["first.txt", "second.txt", "third.txt"] {
-        std::fs::write(dir.join(path), original).unwrap();
+    for path in &files {
+        std::fs::write(path, original).unwrap();
     }
-    let sink = Arc::new(Recording::default());
+    let written = Arc::new(Written::default());
+    let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
     let edit = HashlineEditTool::new(
-        Some(dir.clone()),
-        Arc::new(Mutex::new(SnapshotStore::default())),
+        Some(dir.path().to_path_buf()),
+        snapshots.clone(),
         Arc::new(Mutex::new(NoopLoopGuard::default())),
-    )
-    .with_mutation_sink(sink.clone());
+    );
     let hash = compute_file_hash(original);
-    let patch = format!(
-        "[first.txt#{hash}]\nSWAP 1:\n+FIRST\n\
-         [second.txt#{hash}]\nSWAP 1:\n+SECOND\n\
-         [third.txt#{hash}]\nSWAP 1:\n+THIRD\n"
+    let patch = names.map(|name| format!("[{name}#{hash}]\nSWAP 1:\n+NEW\n"));
+    let patch = json!({"patch": patch.concat()});
+    let writable = std::fs::metadata(&files[1]).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&files[1], read_only).unwrap();
+
+    let progress = || ToolProgress::heard_by(vec![written.clone()]);
+    let error = edit.execute_reporting("fail", patch.clone(), progress());
+    let error = error.await.err().unwrap();
+    assert_eq!(
+        error,
+        "write second.txt: it is read-only; nothing was written"
     );
-    // Force the second commit to fail: `second.txt` stays a readable regular
-    // file, but read-only, so preflight passes and only its write is refused.
-    let second = dir.join("second.txt");
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(&second).unwrap().permissions();
-    permissions.set_readonly(true);
-    std::fs::set_permissions(&second, permissions.clone()).unwrap();
-    if running_as_root() {
-        // Root writes through mode bits, so this failure cannot be induced
-        // here; the scenario needs an ordinary user.
-        permissions.set_mode(0o644);
-        std::fs::set_permissions(&second, permissions).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        return;
+    for path in &files {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
+    assert!(written.0.lock().unwrap().is_empty());
+    assert!(snapshots.lock().unwrap().head("first.txt").is_none());
 
-    let error = edit
-        .execute("fail", json!({"patch": patch}))
-        .await
-        .expect_err("a failed commit is an error");
-    assert!(
-        error.contains("write second.txt:") && error.contains("already written: [\"first.txt\"]"),
-        "the error still reports the committed path: {error}"
-    );
-    assert!(
-        !error.contains("read second.txt"),
-        "the failure happened at the commit boundary, not in preflight: {error}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("first.txt")).unwrap(),
-        "FIRST\nbeta\n",
-        "the first file was written before the failure"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("third.txt")).unwrap(),
-        original,
-        "nothing after the failing file was written"
-    );
-    assert_eq!(
-        sink.seen.lock().unwrap().as_slice(),
-        [dir.canonicalize().unwrap().join("first.txt")],
-        "the file committed before the failure reaches the mutation sink; the \
-         failing file and the never-attempted one do not"
-    );
-    permissions.set_mode(0o644);
-    std::fs::set_permissions(&second, permissions).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[cfg(unix)]
-fn running_as_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
-
-#[cfg(not(unix))]
-fn running_as_root() -> bool {
-    false
+    std::fs::set_permissions(&files[1], writable).unwrap();
+    let done = edit.execute_reporting("save", patch, progress());
+    done.await.unwrap();
+    let files = files.map(|path| path.canonicalize().unwrap());
+    for path in &files {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "NEW\nbeta\n");
+    }
+    assert_eq!(*written.0.lock().unwrap(), files);
 }

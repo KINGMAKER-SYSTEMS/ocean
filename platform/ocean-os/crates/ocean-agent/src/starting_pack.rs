@@ -3,7 +3,7 @@
 //! `ocean-code` makes it. Here is which chats get one, and that no turn waits for a
 //! repository that is not indexed yet: the work goes on behind it, for the next chat.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ocean_agent_sdk::turn_notes;
@@ -98,17 +98,18 @@ impl AgentRuntime {
             "the first message has the code that the task names"
         );
         if control.hashline_edits {
-            self.remember_shown(session_id, &pack);
+            self.remember_shown(session_id, &pack, cwd);
         }
         turn_notes::looked_up_code(&pack.text)
     }
 
     /// A hashline edit accepts the lines of a pack like those of a `read`.
-    fn remember_shown(&self, session: SessionId, pack: &Pack) {
+    fn remember_shown(&self, session: SessionId, pack: &Pack, cwd: &str) {
         let store = self.capabilities.snapshots_for(&session.to_string());
         let Some(mut store) = store.as_ref().and_then(|store| store.lock().ok()) else {
             return;
         };
+        store.resolve_in(Path::new(cwd));
         for shown in &pack.excerpts {
             let lines = (*shown.lines.start(), *shown.lines.end());
             store.record(&shown.path, &shown.source, [lines]);
