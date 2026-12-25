@@ -135,7 +135,8 @@ def compare(old, new, accepted):
         if before["status"] not in ("passed", "unfinished"):
             continue
         if "unfinished" in (before["status"], now["status"]):
-            unknown.append(f"{case} was not measured: {before['status']} before, now {now['status']}")
+            why = next(at["error"] for at in (now, before) if at["status"] == "unfinished")
+            unknown.append(f"{case} was not measured: {before['status']} before, now {now['status']} ({why})")
             continue
         if now["status"] != "passed":
             if not allowed("lost", case, False):
