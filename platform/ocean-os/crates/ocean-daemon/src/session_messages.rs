@@ -603,7 +603,10 @@ impl SessionMessages {
     /// For the permission policy of a turn that has a row.
     pub(crate) fn permission_hook(self: &Arc<Self>) -> PermissionWaitHook {
         let messages = Arc::clone(self);
-        Arc::new(move |_| messages.changed.notify_waiters())
+        PermissionWaitHook {
+            room: None,
+            tell: Box::new(move |_| messages.changed.notify_waiters()),
+        }
     }
 
     /// Clear old results and remove old rows, now and then every day.

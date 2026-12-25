@@ -347,6 +347,7 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
         let turn = fixture.start().await;
         let first = fixture.question(&turn).await;
         assert_eq!(first.tool, "write");
+        assert!(first.can_always_allow);
         let always = json!({ "decision": "allow_session" });
         let status = fixture.answers(&phone, &first, always).await;
         assert_eq!(status, StatusCode::OK);
@@ -478,6 +479,7 @@ async fn some_calls_are_allowed_one_at_a_time_also_by_a_device() {
                 (PermissionDecision::Allow, StatusCode::OK)
             );
             assert_eq!((question.tool.as_str(), &question.args), (tool, &args));
+            assert!(!question.can_always_allow);
             assert_eq!(told(&mut events), ["allowed from Ana's phone"]);
         }
     }
@@ -563,6 +565,8 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
 
     let check = ask("write");
     let question = fixture.question(&json!({ "turn_id": id })).await;
+    // The list of what waits leads to the room, not to the agent's own chat.
+    assert_eq!(question.room.as_deref(), Some("studio"));
     while waiting().is_none() {
         yield_now().await;
     }

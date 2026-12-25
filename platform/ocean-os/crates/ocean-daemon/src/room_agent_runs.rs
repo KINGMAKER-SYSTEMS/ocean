@@ -394,7 +394,11 @@ pub(crate) async fn watch_runtime_events(
 
 /// Show each permission wait of the turn on its card until it is over.
 pub(crate) fn permission_wait_hook(tracker: Arc<Mutex<RunTracker>>) -> PermissionWaitHook {
-    Arc::new(move |request: Option<&PermissionStatus>| {
+    let room = match tracker.lock() {
+        Ok(guard) => guard.run.room_id.to_string(),
+        Err(poisoned) => poisoned.into_inner().run.room_id.to_string(),
+    };
+    let tell = move |request: Option<&PermissionStatus>| {
         let mut tracker = match tracker.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -403,7 +407,11 @@ pub(crate) fn permission_wait_hook(tracker: Arc<Mutex<RunTracker>>) -> Permissio
             Some(request) => tracker.awaiting_permission(request),
             None => tracker.permission_resolved(),
         }
-    })
+    };
+    PermissionWaitHook {
+        room: Some(room),
+        tell: Box::new(tell),
+    }
 }
 
 fn apply_runtime_event(tracker: &mut RunTracker, event: &AgentEvent) {
@@ -639,6 +647,8 @@ mod tests {
             args: json!({"reason": "stuck", "ref": "job-7"}),
             created_at: Utc::now(),
             person_required,
+            can_always_allow: false,
+            room: None,
         }
     }
 

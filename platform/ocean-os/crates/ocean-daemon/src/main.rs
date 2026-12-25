@@ -794,7 +794,13 @@ struct DaemonPermissionPolicy {
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
-type PermissionWaitHook = Arc<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
+struct PermissionWaitHook {
+    /// The key of the room whose agent this turn is. None for a chat.
+    room: Option<String>,
+    tell: TellWait,
+}
+
+type TellWait = Box<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
 
 /// How long a call that needs a person waits for one before it is denied.
 const PERSON_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -3748,6 +3754,7 @@ impl DaemonPermissionPolicy {
         // shown it as answered would not ask.
         let permission_id = PermissionId::new_v4();
         let reason = format!("permission required for {tool_name}");
+        let can_always_allow = self.always_counts(tool_name, person_required);
         let status = PermissionStatus {
             permission_id,
             request_id: self.request_id,
@@ -3757,6 +3764,8 @@ impl DaemonPermissionPolicy {
             args: args.clone(),
             created_at: Utc::now(),
             person_required,
+            can_always_allow,
+            room: self.wait_hook.as_ref().and_then(|hook| hook.room.clone()),
         };
         let (tx, rx) = oneshot::channel();
 
@@ -3782,9 +3791,7 @@ impl DaemonPermissionPolicy {
                     // verify) or be rejected 403. NOT placed in `status`, so it
                     // never reaches the public /v1/events SSE below.
                     decision_token: self.decision_token.clone(),
-                    always_allowed: self
-                        .always_counts(tool_name, person_required)
-                        .then(|| self.always_allowed.clone()),
+                    always_allowed: can_always_allow.then(|| self.always_allowed.clone()),
                 },
             );
         }
@@ -3822,10 +3829,11 @@ impl DaemonPermissionPolicy {
                 reason,
                 args: status.args.clone(),
                 person_required,
+                can_always_allow,
             },
         );
         if let Some(hook) = &self.wait_hook {
-            hook(Some(&status));
+            (hook.tell)(Some(&status));
         }
         let _asking = self.notices.as_ref().map(|turn| turn.ask_permission());
 
@@ -3893,7 +3901,7 @@ impl DaemonPermissionPolicy {
             permissions.remove(&permission_id);
         }
         if let Some(hook) = &self.wait_hook {
-            hook(None);
+            (hook.tell)(None);
         }
 
         if matches!(decision, AgentPermissionDecision::Deny { .. }) && self.cancel.is_cancelled() {
@@ -12314,6 +12322,8 @@ mod tests {
                 args: json!({"path": "src/lib.rs"}),
                 created_at,
                 person_required: false,
+                can_always_allow: false,
+                room: None,
             },
             sender: None,
             decision_token: None,
@@ -12331,6 +12341,8 @@ mod tests {
             args: json!({"path": "src/lib.rs"}),
             created_at: Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         }
     }
 
@@ -14758,6 +14770,7 @@ mod tests {
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
                 person_required: false,
+                can_always_allow: false,
             },
         );
         emit(
@@ -21598,6 +21611,8 @@ esac
                     args: json!({"path": "src/lib.rs"}),
                     created_at: Utc::now(),
                     person_required: false,
+                    can_always_allow: false,
+                    room: None,
                 },
                 sender: Some(tx),
                 decision_token: token,
@@ -21823,7 +21838,7 @@ esac
 
         let check = ask();
         let first = asked(&state).await;
-        assert!(first.person_required);
+        assert!(first.person_required && !first.can_always_allow);
         for (decision, by_person) in [
             (PermissionDecisionBody::Allow, false),
             (PermissionDecisionBody::AllowSession, false),
@@ -29978,6 +29993,8 @@ esac
                         args: json!({"path": "src/lib.rs"}),
                         created_at: old,
                         person_required: false,
+                        can_always_allow: false,
+                        room: None,
                     },
                     sender: {
                         let (tx, _rx) = oneshot::channel();
