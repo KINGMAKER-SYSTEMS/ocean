@@ -616,6 +616,14 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+/* A line from Ocean itself between the parts of a reply. */
+.block--notice {
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* Below the last message until Ocean answers it. A quick answer comes before
    "Sending…" shows. */
 .unsent {

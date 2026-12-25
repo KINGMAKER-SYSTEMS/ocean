@@ -427,6 +427,31 @@ async fn exact_model_still_uses_the_next_login_of_the_same_provider() {
     assert!(!events
         .iter()
         .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
+    // Whoever opens the chat later reads the same.
+    assert_eq!(
+        notices(&runtime, response.session_id.unwrap()),
+        [
+            "user",
+            "deepseek login main: rate limited. The turn goes on with login 2",
+            "assistant",
+        ]
+    );
+}
+
+/// The roles of a session's messages, and the text of each notice between them.
+fn notices(runtime: &AgentRuntime, id: SessionId) -> Vec<String> {
+    let window = SessionWindow {
+        limit: Some(9),
+        ..Default::default()
+    };
+    let window = runtime.session_window(id, window).unwrap().unwrap();
+    let entries = window.transcript.into_iter();
+    entries
+        .map(|entry| match entry.role.as_str() {
+            ocean_core::NOTICE_ROLE => entry.text,
+            _ => entry.role,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1049,6 +1074,12 @@ async fn same_model_cross_provider_reroute_is_recorded_and_pins_requested_route(
     let (requested, effective) = reroute.expect("a ModelRerouted event must be emitted");
     assert_eq!(requested, "claude-code/claude-opus-5-5");
     assert_eq!(effective, "anthropic/claude-opus-5-5");
+    let reason = detail.reroute_reason.unwrap();
+    let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, &reason);
+    assert_eq!(
+        notices(&runtime, session_id),
+        ["user", &notice, "assistant"]
+    );
 
     let _ = std::fs::remove_dir_all(config_dir);
 }

@@ -2,7 +2,10 @@
 //! Markdown preview. Opens files from the tree/graph, edits source in place,
 //! Ctrl-S saves, and Ctrl-P flips Markdown tabs between source and preview.
 
+mod question;
+
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -30,6 +33,8 @@ use crate::shell::{
 const GUTTER_W: u16 = 6; // 1 git mark + "{:>4} " line number
 const WHEEL_ROWS: isize = 3;
 const PREVIEW_PAD_X: u16 = 2;
+/// How often the open file is looked at for a change by somebody else.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 pub struct EditorComponent {
     hl: Highlighter,
@@ -41,6 +46,7 @@ pub struct EditorComponent {
     last_body_h: usize,
     last_text_w: usize,
     follow_cursor: bool,
+    next_look: Instant,
     selection_body: Rect,
     selection_top: usize,
     /// Out-of-band kitty graphics requested by the latest editor draw.
@@ -59,6 +65,7 @@ impl EditorComponent {
             last_body_h: 20,
             last_text_w: 80,
             follow_cursor: true,
+            next_look: Instant::now(),
             selection_body: Rect::default(),
             selection_top: 0,
             image_placements: Vec::new(),
@@ -128,6 +135,7 @@ impl EditorComponent {
             if self.tabs[i].markdown_preview {
                 self.markdown.clear();
             }
+            self.follow_disk();
             return;
         }
         let opened = if kitty::is_image_path(&path) {
@@ -148,6 +156,25 @@ impl EditorComponent {
 
     fn tab(&mut self) -> Option<&mut EditorTab> {
         self.tabs.get_mut(self.active)
+    }
+
+    /// Returns whether the screen changed.
+    fn follow_disk(&mut self) -> bool {
+        let hl = &self.hl;
+        let tab = self.tabs.get_mut(self.active);
+        let changed = tab.is_some_and(|tab| tab.follow_disk(hl));
+        if changed {
+            self.text_is_new();
+        }
+        changed
+    }
+
+    /// The tab shows another text than before.
+    fn text_is_new(&mut self) {
+        self.markdown.clear();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.load_git(&self.root);
+        }
     }
 
     /// Stable visual row under a painted editor body cell. Code rows map to
@@ -196,7 +223,11 @@ impl Component for EditorComponent {
         }
         let hl = &self.hl;
         let t = self.tabs.get_mut(self.active)?;
-        if t.image_preview || t.peek || (t.markdown_preview && is_markdown(&t.ext())) {
+        if t.image_preview
+            || t.peek
+            || t.conflict.is_some()
+            || (t.markdown_preview && is_markdown(&t.ext()))
+        {
             return None;
         }
         for c in text.chars() {
@@ -214,6 +245,10 @@ impl Component for EditorComponent {
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         if !self.focused {
             return None;
+        }
+        if self.question().is_some() {
+            self.answer(&key);
+            return Some(Action::Render);
         }
         let vp = self.last_body_h.max(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -261,9 +296,9 @@ impl Component for EditorComponent {
             return None;
         }
         if ctrl && key.code == KeyCode::Char('s') {
-            if let Some(t) = self.tab() {
-                let _ = t.save();
-            }
+            // Without changes of its own, a tab has nothing to ask about.
+            self.follow_disk();
+            self.tab()?.save();
             return None;
         }
         let preview = self
@@ -321,6 +356,17 @@ impl Component for EditorComponent {
         let height = self.last_body_h;
         self.follow_cursor = false;
         let t = self.tabs.get_mut(self.active)?;
+        if let Some(conflict) = t.conflict.as_mut().filter(|asked| asked.both.is_some()) {
+            question::scroll(
+                conflict,
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => -WHEEL_ROWS,
+                    MouseEventKind::ScrollDown => WHEEL_ROWS,
+                    _ => return None,
+                },
+            );
+            return Some(Action::Render);
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if preview {
@@ -351,6 +397,11 @@ impl Component for EditorComponent {
         if let Some(t) = self.tabs.get_mut(self.active) {
             changed = t.settle(hl);
         }
+        let now = Instant::now();
+        if now >= self.next_look {
+            self.next_look = now + LOOK_EVERY;
+            changed |= self.follow_disk();
+        }
         changed.then_some(Action::Render)
     }
 
@@ -375,8 +426,12 @@ impl Component for EditorComponent {
             _ => None,
         };
         let body = panel::draw(frame, area, &title, state, self.focused);
+        let body = match self.tabs.get_mut(self.active) {
+            Some(tab) if body.width > 0 => question::draw(frame, body, tab),
+            _ => body,
+        };
         self.selection_body = body;
-        if body.width == 0 {
+        if body.is_empty() {
             self.selection_top = 0;
             return;
         }
@@ -388,6 +443,11 @@ impl Component for EditorComponent {
             panel::footer(frame, area, " no file open");
             return;
         };
+
+        if question::draw_both(frame, area, body, t) {
+            self.selection_top = 0;
+            return;
+        }
 
         // ── image-file tab: reserve the body for a single full-size pixel preview ──
         if is_image {

@@ -5,13 +5,14 @@ use std::{fmt, time::Duration};
 
 use chrono::{DateTime, Utc};
 use ocean_agent_sdk::AgentSessionId;
+use ocean_core::UntrustedSkills;
 use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
-use super::DaemonClient;
+use super::{DaemonClient, TURN_LIMIT};
 
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 /// The daemon runs `tailscale` up to four times, for at most 20 seconds each.
 const ACCESS_LIMIT: Duration = Duration::from_secs(90);
 /// The daemon asks a machine to clean itself up, which may be off.
@@ -191,7 +192,22 @@ impl DaemonClient {
         request.send().await.map_err(|_| OwnerError::NoAnswer)
     }
 
-    async fn ask_owner<T: DeserializeOwned>(
+    /// A POST of what the person at this terminal asks for. The owner's key proves
+    /// that to an Ocean on this computer, which then does not let it wait behind the
+    /// jobs of programs. Without a key the request is as good, but has no such place.
+    pub(super) async fn post_for_person(&self, url: &str) -> reqwest::RequestBuilder {
+        let (to, file) = (url.to_owned(), self.owner_key.clone());
+        let key = move || ocean_providers::operator_key_for(&to, &file);
+        match tokio::task::spawn_blocking(key).await {
+            Ok(Some(key)) => {
+                let request = self.direct.post(url).header("x-ocean-operator", key);
+                request.timeout(TURN_LIMIT)
+            }
+            _ => self.turn_http.post(url),
+        }
+    }
+
+    pub(super) async fn ask_owner<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -222,6 +238,15 @@ impl DaemonClient {
             (status, "", None) => unclear(status.to_string()),
             (_, code, None) => unclear(code.to_string()),
         })
+    }
+
+    /// Let Ocean use the skills of a project.
+    pub async fn trust_project(&self, skills: &UntrustedSkills) -> Result<(), OwnerError> {
+        let body = Some(json!({ "root": skills.root, "sources": skills.sources }));
+        let path = "/v1/agent/rules/trust";
+        self.ask_owner::<Value>(Method::POST, path, body, LIMIT)
+            .await
+            .map(drop)
     }
 
     pub async fn devices(&self) -> Result<Devices, OwnerError> {
@@ -383,9 +408,27 @@ mod tests {
             client.direct = direct.build().unwrap();
             let refused = client.devices().await.unwrap_err();
             assert_eq!(refused, OwnerError::Elsewhere, "{address}");
+            let turn = client.post_for_person(&address).await.build().unwrap();
+            assert!(!turn.headers().contains_key("x-ocean-operator"));
         }
         let arrived = tokio::time::timeout(Duration::from_millis(200), listener.accept());
         assert!(arrived.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_a_person_asks_for_proves_it_with_the_key() {
+        let key = key();
+        let mut client = DaemonClient::new("http://127.0.0.1:1").unwrap();
+        let asked = async |client: &DaemonClient| {
+            let request = client.post_for_person(client.base_url()).await;
+            let request = request.build().unwrap();
+            assert_eq!(request.method(), Method::POST);
+            request.headers().get("x-ocean-operator").cloned()
+        };
+        assert_eq!(asked(&client).await, None, "without a key it is sent too");
+        client.owner_key = key.path().to_owned();
+        let expected = ocean_providers::read_operator_key(key.path()).unwrap();
+        assert_eq!(asked(&client).await.unwrap(), expected.as_str());
     }
 
     #[tokio::test]

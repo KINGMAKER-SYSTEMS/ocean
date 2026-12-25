@@ -585,6 +585,14 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| ocean_config_dir().join("operator.key"));
 
+    let mut http_json = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(JSON_FORWARD_TIMEOUT);
+    if is_on_this_computer(&daemon_url) {
+        // Requests can carry the owner's key, which no proxy of the system needs to see.
+        http_json = http_json.no_proxy();
+    }
+
     let state = Arc::new(AppState {
         // TASK-71: never follow upstream redirects. A redirect-following
         // reverse proxy is an SSRF primitive waiting on a daemon-side 3xx —
@@ -594,11 +602,7 @@ async fn main() -> anyhow::Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client with no-redirect policy should build"),
-        http_json: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(JSON_FORWARD_TIMEOUT)
-            .build()
-            .expect("reqwest json client should build"),
+        http_json: http_json.build().expect("reqwest json client should build"),
         voice_profile,
         daemon_url,
         default_livekit_room_id,
@@ -1032,6 +1036,11 @@ fn is_loopback_authority(host: &str) -> bool {
         || authority_host
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+fn is_on_this_computer(daemon_url: &str) -> bool {
+    let url = reqwest::Url::parse(daemon_url);
+    url.is_ok_and(|url| url.host_str().is_some_and(is_loopback_authority))
 }
 
 /// In auth-off localhost development an ambient browser request has no
@@ -1475,33 +1484,23 @@ fn config_payload(state: &AppState) -> Value {
 }
 
 /// Reverse-proxy POST /v1/agent/turns to the local daemon.
-async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/agent/turns", None) else {
-        return upstream_path_rewritten();
-    };
-    match state
-        .http_json
-        .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
-    }
+///
+/// The operator key shows the daemon that a person waits for this turn, so it goes
+/// ahead of jobs. It allows nothing else there, and a turn without it only waits
+/// longer: an unreadable key does not stop it, and a daemon on another computer, where
+/// this key proves nothing, does not get it.
+async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let operator_key = is_on_this_computer(&state.daemon_url)
+        .then(|| owner_operator_key(&state).ok().flatten())
+        .flatten();
+    proxy_send_json_as(
+        &state,
+        reqwest::Method::POST,
+        "/v1/agent/turns",
+        body,
+        operator_key,
+    )
+    .await
 }
 
 /// Reverse-proxy POST /v1/agent/sessions to the local daemon.
@@ -1633,7 +1632,7 @@ async fn proxy_send_json(
 }
 
 /// [`proxy_send_json`], attaching the Room operator credential when the
-/// caller resolved one for an owner mutation.
+/// caller resolved one.
 async fn proxy_send_json_as(
     state: &AppState,
     method: reqwest::Method,
@@ -3732,10 +3731,11 @@ mod tests {
     }
 
     /// Owner mutations through the authenticated proxy carry the daemon's Room
-    /// operator key from its mode-0600 file; nothing else does, a browser
-    /// cannot supply its own, and a proxy without login attaches nothing.
+    /// operator key from its mode-0600 file, and so do turns, for their place ahead
+    /// of jobs; nothing else does, a browser cannot supply its own, and a proxy
+    /// without login attaches nothing.
     #[tokio::test]
-    async fn owner_mutations_carry_the_operator_key_only_for_the_logged_in_session() {
+    async fn owner_mutations_and_turns_carry_the_operator_key_only_for_the_logged_in_session() {
         for login in [true, false] {
             let fixture = request_status_fixture(StatusCode::OK, "{}").await;
             let mut state = auth_test_state();
@@ -3765,6 +3765,8 @@ mod tests {
                     "/v1/rooms/persistent/r1/agents/helper/settings",
                     true,
                 ),
+                (Method::POST, "/v1/agent/turns", true),
+                (Method::POST, "/v1/agent/sessions", false),
                 (Method::POST, "/v1/rooms/persistent/r1/messages", false),
                 (
                     Method::POST,
@@ -3840,6 +3842,58 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(fixture.received.lock().unwrap().is_empty());
+
+        // A turn goes on without it, and so it does to another computer.
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/agent/turns")
+                    .header(header::COOKIE, "ocean_session=test-session")
+                    .header("x-ocean-operator", "browser-forged-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = fixture.received.lock().unwrap().pop().expect("forwarded");
+        assert!(!received.headers.contains_key("x-ocean-operator"));
+    }
+
+    /// The name leads to the fixture here, as the name of another computer would to that.
+    #[tokio::test]
+    async fn a_turn_for_a_daemon_on_another_computer_carries_no_key() {
+        let fixture = request_status_fixture(StatusCode::OK, "{}").await;
+        let address: std::net::SocketAddr = fixture.address.to_string().parse().unwrap();
+        let key_path = fixture._dist.path().join("operator.key");
+        write_private_fixture(&key_path, "fixture-operator-key\n");
+        for (host, expected) in [("localhost", true), ("studio.example", false)] {
+            let mut state = auth_test_state();
+            let fixture_state = Arc::get_mut(&mut state).unwrap();
+            fixture_state.operator_key_path = key_path.clone();
+            fixture_state.daemon_url = format!("http://{host}:{}", address.port());
+            fixture_state.http_json = reqwest::Client::builder()
+                .no_proxy()
+                .resolve(host, address)
+                .build()
+                .unwrap();
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agent/turns")
+                .header(header::COOKIE, "ocean_session=test-session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let app = build_app(state, fixture._dist.path());
+            assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+            let received = fixture.received.lock().unwrap().pop().expect("forwarded");
+            let has_key = received.headers.contains_key("x-ocean-operator");
+            assert_eq!(has_key, expected, "{host}");
+        }
     }
 
     #[tokio::test]

@@ -27,7 +27,10 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use ocean_core::{RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind};
+use ocean_core::{
+    usage::{Asker, Purpose},
+    RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind,
+};
 use ocean_store::{RoomStoreError, SummaryWrite, ROOM_SUMMARY_ID};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -138,7 +141,8 @@ pub(super) async fn summarize(
     };
     let runtime = state.runtime.clone();
     let outcome = summarize_room(&state.rooms, input, |alias, system, user| async move {
-        runtime.complete_once(&alias, &system, &user).await
+        let asker = Asker::new(Purpose::Summary);
+        runtime.complete_once(&alias, &system, &user, asker).await
     })
     .await;
     // Post-commit only: the store adapter has returned, so the artifact and the

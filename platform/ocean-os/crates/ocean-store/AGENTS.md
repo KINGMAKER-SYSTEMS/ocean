@@ -5,7 +5,8 @@
 SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
-participant retirement. One database file (`rooms.db`), one owning crate.
+participant retirement. One database file (`rooms.db`), one owning crate. What
+requests to models used is in a second one, `usage.db`.
 Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
@@ -60,8 +61,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   same id to `session_messages`, below the message of the turn, and `finish_job` ends
   both in one transaction and marks the result `owed`. Such a row has no `to_session`,
   so it never holds up a queued message, and `running`, `list` and the start of the
-  daemon leave it out. `StopMessages` says which stops reach jobs. A number is never
-  given out twice.
+  daemon leave it out. `StopMessages` says which stops reach jobs. An older Ocean ends
+  the row of a job that still runs; `reopen_jobs` takes that back when the daemon starts.
+  A number is never given out twice.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
@@ -76,11 +78,19 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
-  result in one update, and the first final state of a row stays. `list` never
+  result in one update, and the first final state of a row stays, but for `reopen_jobs`. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
+  request to a model and keeps it for 90 days, `days` has their sums per UTC day for
+  good. Both change in one transaction. NULL in a row means unknown; `days` counts
+  such rows in `unknown_tokens` and `unknown_cost`. `limits` has the last number of
+  each limit header per login label, and the first reading of another `login_key`
+  under that label removes those of the login before. `src/usage/read.rs` answers from a connection of its own
+  that cannot write. Verify with
+  `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
   Ocean then refuses to start; an added table or column does not need it.

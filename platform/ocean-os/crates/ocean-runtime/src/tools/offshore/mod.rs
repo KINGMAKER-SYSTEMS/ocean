@@ -399,6 +399,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         };
         let fetch = provider
@@ -430,6 +431,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         };
         let fetch = provider

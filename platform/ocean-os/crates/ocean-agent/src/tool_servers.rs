@@ -176,17 +176,27 @@ impl AgentRuntime {
             .unwrap_or_default()
     }
 
-    /// What of `ocean.toml` is not in effect. The tool servers follow the file,
-    /// and everything else is as it was at the start.
+    /// What of `ocean.toml` is not in effect. The tool servers and the hooks follow
+    /// the file, and everything else is as it was at the start.
     pub fn settings_problems(&self) -> Vec<SettingsProblem> {
-        let at_start = self.settings.problems.iter().cloned();
-        let Some(configured) = &self.tool_servers else {
-            return at_start.collect();
-        };
-        let now = configured.problems().into_iter();
-        at_start
-            .filter(|problem| !problem.is_about_tool_servers())
-            .chain(now.filter(SettingsProblem::is_about_tool_servers))
-            .collect()
+        let mut problems = self.settings.problems.clone();
+        let hooks = self.turn_hooks.problems();
+        // Whether turns start depends on the file as it is now.
+        problems.retain(|problem| !problem.is_about_hooks() || hooks.contains(problem));
+        for problem in &mut problems {
+            problem.refuses_turns &= hooks.contains(problem);
+        }
+        for problem in hooks {
+            let new = problem.is_about_hooks() || problem.refuses_turns;
+            if new && !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+        if let Some(configured) = &self.tool_servers {
+            problems.retain(|problem| !problem.is_about_tool_servers());
+            let now = configured.problems().into_iter();
+            problems.extend(now.filter(SettingsProblem::is_about_tool_servers));
+        }
+        problems
     }
 }

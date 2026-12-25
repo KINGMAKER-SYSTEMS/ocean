@@ -39,6 +39,8 @@ pub enum Purpose {
     Shell,
     /// A program and arguments that a model chose, without a shell.
     Program,
+    /// A hook: a program that the owner wants to run when something happens.
+    Hook,
     /// A question that Ocean itself has, such as where a program is.
     Probe,
     /// Git for the undo record: it reads a project and writes to Ocean's own data.
@@ -47,12 +49,64 @@ pub enum Purpose {
     Watcher,
 }
 
+tokio::task_local! {
+    /// Whether the work of this task gives way; see [`giving_way`].
+    static GIVES_WAY: bool;
+}
+
+/// Do `work`. If it `gives_way`, whatever a model starts in it takes processor time
+/// only as far as other programs leave some. On a computer with time to spare it is
+/// as fast as ever.
+pub async fn giving_way<T>(gives_way: bool, work: impl Future<Output = T>) -> T {
+    GIVES_WAY.scope(gives_way, work).await
+}
+
+fn gives_way() -> bool {
+    GIVES_WAY.try_with(|gives_way| *gives_way).unwrap_or(false)
+}
+
+/// `work` for another thread, where it gives way as this task does.
+pub fn on_another_thread<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let gives_way = gives_way();
+    move || GIVES_WAY.sync_scope(gives_way, work)
+}
+
 /// A command that will run `program`. Start it with [`Group::start`].
 ///
-/// The purpose changes nothing yet. Every start names it here, so that a limit on
-/// one kind of program needs no other place.
-pub fn command(program: impl AsRef<OsStr>, _purpose: Purpose) -> Command {
-    Command::new(program)
+/// Every start names its purpose here, so that a limit on one kind of program needs
+/// no other place. Inside [`giving_way`], what a model starts gets a lower priority, also
+/// through the watcher of its command.
+pub fn command(program: impl AsRef<OsStr>, purpose: Purpose) -> Command {
+    let mut command = Command::new(program);
+    let from_a_model = matches!(
+        purpose,
+        Purpose::Shell | Purpose::Program | Purpose::Watcher
+    );
+    if from_a_model && gives_way() {
+        lower_priority(&mut command);
+    }
+    command
+}
+
+/// How much further back than Ocean a program stands that gives way.
+#[cfg(unix)]
+const STEPS_BACK: libc::c_int = 10;
+
+/// Everything that the program starts inherits this. Without Unix priorities it does
+/// nothing.
+fn lower_priority(command: &mut Command) {
+    #[cfg(not(unix))]
+    let _ = command;
+    // SAFETY: the call only takes a number and is allowed between fork and exec.
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            // If this fails, the program still does its work.
+            libc::nice(STEPS_BACK);
+            Ok(())
+        });
+    }
 }
 
 /// The groups that somebody waits for at this moment.
@@ -338,7 +392,7 @@ impl Drop for Group {
 fn lead_session(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     let daemon = std::process::id();
-    // SAFETY: both calls are allowed between fork and exec.
+    // SAFETY: these calls are allowed between fork and exec.
     unsafe {
         command.pre_exec(move || {
             // The process is in its folder now. That can take as long as a disk
@@ -347,11 +401,35 @@ fn lead_session(command: &mut Command) {
             if libc::getppid() != daemon as i32 {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
-            match libc::setsid() {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
+            lower_session();
+            Ok(())
         });
+    }
+}
+
+/// Linux can share the processor out between sessions first, and then a priority
+/// counts only inside its session. So the new session gets the priority of its
+/// leader. Where Linux does not do that, there is no such file. This may be called
+/// between fork and exec.
+#[cfg(target_os = "linux")]
+fn lower_session() {
+    // SAFETY: these calls take numbers, a constant path and a buffer that outlives
+    // them, and are allowed between fork and exec.
+    unsafe {
+        let priority = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if !(1..=19).contains(&priority) {
+            return;
+        }
+        let digits = [b'0' + (priority / 10) as u8, b'0' + (priority % 10) as u8];
+        let file = libc::open(c"/proc/self/autogroup".as_ptr(), libc::O_WRONLY);
+        if file != -1 {
+            libc::write(file, digits.as_ptr().cast(), digits.len());
+            libc::close(file);
+        }
     }
 }
 
@@ -492,6 +570,36 @@ mod tests {
 
     fn tokio_command(program: &str) -> tokio::process::Command {
         command(program, Purpose::Program).into()
+    }
+
+    #[tokio::test]
+    async fn only_what_a_model_starts_in_work_that_gives_way_gets_a_lower_priority() {
+        let priority = |purpose| async move {
+            let mut shell: tokio::process::Command = command("sh", purpose).into();
+            shell.args(["-c", "ps -o nice= -p $$"]);
+            shell.stdout(std::process::Stdio::piped());
+            let (child, mut group) = Group::start(&mut shell).unwrap();
+            let output = timeout(Duration::from_secs(60), child.wait_with_output()).await;
+            group.disarm();
+            let output = output.unwrap().unwrap().stdout;
+            let priority = String::from_utf8(output).unwrap();
+            priority.trim().parse::<i32>().unwrap()
+        };
+        let normal = priority(Purpose::Shell).await;
+        for purpose in [Purpose::Shell, Purpose::Program, Purpose::Watcher] {
+            let lower = giving_way(true, priority(purpose)).await;
+            assert_eq!(lower, normal + STEPS_BACK);
+            assert_eq!(giving_way(false, priority(purpose)).await, normal);
+        }
+        for purpose in [Purpose::Probe, Purpose::Record] {
+            assert_eq!(giving_way(true, priority(purpose)).await, normal);
+        }
+
+        let there = giving_way(true, async { on_another_thread(gives_way) }).await;
+        assert!(std::thread::spawn(there).join().unwrap());
+        assert!(!std::thread::spawn(on_another_thread(gives_way))
+            .join()
+            .unwrap());
     }
 
     /// As in a folder on a disk that does not answer. The test runs again as a

@@ -1,6 +1,6 @@
 //! Edit-preview **diff cards** — the OMP `Diff.diffWords` rendering ported to
 //! ratatui (docs/specs/2026-07-03-omp-port-map.md, Slice 4) — and the patches
-//! of `/diff`, which get the same rows.
+//! of `/diff` and of the editor, which get the same rows.
 //!
 //! When a tool call is an edit tool the chat surface renders its card as a diff
 //! instead of raw output. This module owns the *pure* classification — args →
@@ -19,6 +19,8 @@
 //!
 //! Everything here is defensive: malformed / missing args return `None` so the
 //! caller falls back to the plain tool card, and nothing indexes unchecked.
+
+use std::time::Duration;
 
 use serde_json::Value;
 use similar::{ChangeTag, DiffTag, TextDiff};
@@ -82,6 +84,9 @@ const WORD_SIMILARITY_FLOOR: f32 = 0.5;
 
 /// Longer pairs, as in minified files, take too long to compare word by word.
 const WORD_DIFF_MAX_BYTES: usize = 4_000;
+
+/// After this time a comparison of files settles for more changed lines than needed.
+const LONGEST_DIFF: Duration = Duration::from_secs(1);
 
 /// Names this module renders as a diff card. Anything else → plain card.
 pub(crate) fn is_edit_tool(name: &str) -> bool {
@@ -228,6 +233,14 @@ fn push_seg(segs: &mut Vec<DiffSeg>, seg: DiffSeg) {
         }
     }
     segs.push(seg);
+}
+
+/// Only the lines that differ between two files, each change with three lines around it.
+pub(crate) fn changed_rows(old: &str, new: &str) -> Vec<DiffRow> {
+    let diff = TextDiff::configure()
+        .timeout(LONGEST_DIFF)
+        .diff_lines(old, new);
+    patch_rows(&diff.unified_diff().to_string())
 }
 
 /// Render the hunks of a unified diff. Its `@@` lines and remarks become

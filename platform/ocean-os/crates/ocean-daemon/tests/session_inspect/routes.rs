@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     app_router,
-    tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK},
+    tests::{capture_sent_tools, fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK},
     AllowedHosts, BrowserOrigins,
 };
 use axum::{body::Body, http::Request, Router};
@@ -198,4 +198,117 @@ async fn the_rules_of_a_folder_are_listed_without_a_session() {
         (status, &body["ok"]),
         (StatusCode::BAD_REQUEST, &json!(false))
     );
+}
+
+#[tokio::test]
+async fn only_the_owner_trusts_the_skills_of_a_project() {
+    let fixture = Fixture::new().await;
+    let work = fixture.work.path().canonicalize().unwrap();
+    let skill = work.join(".claude/skills/zorp/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(&skill, "---\nname: zorp\n---\nPrivate text\n").unwrap();
+    let rules = format!("/v1/agent/rules?cwd={}", fixture.work());
+    let (_, body) = fixture.get(&rules).await;
+    let root = work.display().to_string();
+    let offered = json!({"root": root, "count": 1, "sources": ["claude"]});
+    assert_eq!(body["untrusted_skills"], offered);
+
+    let trust = async |headers: &[(&str, &str)], body: Value| {
+        let mut request =
+            Request::post("/v1/agent/rules/trust").header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        fixture
+            .send(request.body(Body::from(body.to_string())))
+            .await
+            .0
+    };
+    let owner = ("x-ocean-operator", "test-room-operator");
+    let yes = json!({"root": root, "sources": ["claude"]});
+    let settings = fixture.config.path().join("ocean.toml");
+    for (headers, body, expected) in [
+        (vec![], yes.clone(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            vec![("x-ocean-operator", "wrong")],
+            yes.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![owner, ("cookie", "a=b")],
+            yes.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (vec![owner], offered, StatusCode::BAD_REQUEST),
+        (
+            vec![owner],
+            json!({"root": "/no/such", "sources": ["claude"]}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(trust(&headers, body).await, expected, "{headers:?}");
+        assert!(!settings.exists());
+    }
+
+    assert_eq!(trust(&[owner], yes).await, StatusCode::OK);
+    let (_, body) = fixture.get(&rules).await;
+    assert_eq!(body["untrusted_skills"], Value::Null);
+}
+
+/// Each way to start a turn tells the agent of the skill its prompt names, and
+/// none does with the switch off.
+#[tokio::test]
+async fn every_turn_route_gives_skill_hints() {
+    let _lock = AUTO_CONVENE_ENV_LOCK.lock().await;
+    let names = [
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_LONGHOUSE_MODE",
+        "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+    ];
+    let _restore = TestEnvRestore::capture(&names);
+    std::env::remove_var("OCEAN_LONGHOUSE_MODE");
+    let config = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let work = work.path().canonicalize().unwrap();
+    std::fs::create_dir_all(work.join("skills/zorp")).unwrap();
+    std::fs::write(work.join("skills/zorp/SKILL.md"), "# Zorp\n").unwrap();
+    let mut state = fake_convene_state(&config);
+    capture_sent_tools(&mut state);
+    let model = ocean_runtime::FAKE_TOOL_MODEL;
+    state.runtime.set_model(model).unwrap();
+    let codex = [ProjectSource::Codex];
+    skills::trust(state.runtime.config_dir(), &work, &codex).unwrap();
+    let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+        .with_state(state.clone());
+
+    for (switch, hints) in [("1", 1), ("0", 0)] {
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", switch);
+        for route in ["/v1/prompt", "/v1/requests", "/v1/agent/turns"] {
+            let id = state
+                .runtime
+                .create_session(&work.display().to_string(), None);
+            let id = id.unwrap().0;
+            let body = json!({"prompt": "use zorp", "session_id": id, "cwd": work});
+            let request = Request::post(route)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{route}");
+            let answer = response.into_body().collect().await.unwrap().to_bytes();
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(answer.contains("\"ok\":true"), "{route}: {answer}");
+            // The turn holds its session until it has ended.
+            let limit = std::time::Duration::from_secs(60);
+            let ended = tokio::time::timeout(limit, state.runtime.session_operation(id));
+            drop(ended.await.expect("the turn ends"));
+            let folders = std::fs::read_dir(config.path().join("sessions")).unwrap();
+            let mut files = folders.map(|one| one.unwrap().path().join(format!("{id}.json")));
+            let saved = files.find(|file| file.exists()).expect("the session file");
+            let saved = std::fs::read_to_string(saved).unwrap();
+            assert_eq!(saved.matches("- skill://zorp").count(), hints, "{route}");
+        }
+    }
 }

@@ -1,13 +1,33 @@
 //! Directory-scoped Longhouse prepare, inspect, and workflow HTTP adapters.
 //!
-//! Route composition, turn-time prompt preparation, librarian/spec compatibility,
-//! and Longhouse governance remain in `main.rs`; ranking and cache authority remain
-//! in `ocean-longhouse`.
+//! Route composition, librarian/spec compatibility, and Longhouse governance remain
+//! in `main.rs`. The skills and their ranking belong to `ocean-skills`; what a turn
+//! hears of them belongs to `ocean_agent::skills`.
 
-use super::longhouse_turn_preparation::longhouse_prepare_enabled;
-use super::SkillConfigDir;
+use std::env;
+
+use super::{skill_index, SkillConfigDir};
 use axum::{extract::State, Json};
+use ocean_longhouse::LonghouseMode;
 use serde_json::json;
+
+/// Whether an agent is told of the skills that a prompt names. Yes, unless
+/// `OCEAN_LONGHOUSE_PREPARE` is `0`, `false`, `no` or `off`, or
+/// `OCEAN_LONGHOUSE_MODE` is `disabled` (issue #313).
+///
+/// Read for each turn, so that tests can scope it. A hint is text that opens
+/// nothing and grants nothing.
+pub(super) fn longhouse_prepare_enabled() -> bool {
+    // Startup refuses `local` / `remote` and unknown values, so only `disabled`
+    // can be read here.
+    let mode = env::var("OCEAN_LONGHOUSE_MODE");
+    if mode.is_ok_and(|mode| LonghouseMode::parse(mode) == Some(LonghouseMode::Disabled)) {
+        return false;
+    }
+    let switch = env::var("OCEAN_LONGHOUSE_PREPARE").unwrap_or_default();
+    let switch = switch.trim().to_ascii_lowercase();
+    !matches!(switch.as_str(), "0" | "false" | "no" | "off")
+}
 
 /// Request body for `POST /v1/longhouse/prepare`.
 ///
@@ -24,12 +44,11 @@ pub(super) struct LonghousePrepareRequest {
     #[serde(default)]
     pub(super) session_id: Option<String>,
     /// Working directory of the turn. When set, the skill index also scans the
-    /// repo-local `./skills` dir under it (`SkillRoots::for_cwd`), on top of the
-    /// documented home libraries.
+    /// skills of its project, if the owner trusts that, before the user's own.
     #[serde(default)]
     pub(super) cwd: Option<String>,
-    /// Which client is steering ("tui", "surface", "voice"). Reserved for future
-    /// client-aware SOP reminders; unused in v1 ranking.
+    /// Which client is steering ("tui", "factory"). Of a prompt from `factory`
+    /// only the marked task is ranked.
     #[serde(default)]
     pub(super) client_type: Option<String>,
     /// Cap on how many compact skill briefs to return. Defaults to
@@ -66,21 +85,6 @@ struct LonghouseInspectWorkflowBrief {
 
 impl From<ocean_longhouse::WorkflowBrief> for LonghouseInspectWorkflowBrief {
     fn from(brief: ocean_longhouse::WorkflowBrief) -> Self {
-        Self {
-            name: brief.name,
-            description: brief.description,
-        }
-    }
-}
-
-#[derive(serde::Serialize)]
-struct LonghouseInspectSopBrief {
-    name: String,
-    description: String,
-}
-
-impl From<ocean_longhouse::SopBrief> for LonghouseInspectSopBrief {
-    fn from(brief: ocean_longhouse::SopBrief) -> Self {
         Self {
             name: brief.name,
             description: brief.description,
@@ -129,7 +133,8 @@ impl From<ocean_longhouse::ExplainedWorkflowMatch> for LonghouseInspectWorkflowM
 #[derive(serde::Serialize)]
 struct LonghouseInspectPrep {
     skills: Vec<LonghouseInspectSkillBrief>,
-    sops: Vec<LonghouseInspectSopBrief>,
+    /// Always empty. Clients of earlier versions expect it.
+    sops: [(); 0],
     workflows: Vec<LonghouseInspectWorkflowBrief>,
 }
 
@@ -137,7 +142,7 @@ impl From<ocean_longhouse::TurnPrep> for LonghouseInspectPrep {
     fn from(prep: ocean_longhouse::TurnPrep) -> Self {
         Self {
             skills: prep.skills.into_iter().map(Into::into).collect(),
-            sops: prep.sops.into_iter().map(Into::into).collect(),
+            sops: [],
             workflows: prep.workflows.into_iter().map(Into::into).collect(),
         }
     }
@@ -181,17 +186,10 @@ pub(super) async fn longhouse_prepare(
     };
     let top_n = req.top_n;
 
-    // Rank against the CACHED skill index on a blocking thread: a cold/stale load
-    // walks ~/.spawner/skills, ~/.codex/skills (+ repo-local ./skills when a cwd
-    // is given), which is filesystem I/O we must not run on the async scheduler;
-    // a warm cache hit just ranks an already-loaded index (OCEAN-283). Both load
-    // and rank are fail-open, so a JoinError (the only way this can fail)
-    // collapses to an empty prep — never a 500 — preserving the contract that
-    // consulting Longhouse can't block a turn.
+    // On a blocking thread, because it looks at the disk. A JoinError (the only way
+    // this can fail) collapses to an empty prep, never a 500.
     let prep = tokio::task::spawn_blocking(move || {
-        let roots =
-            super::longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
-        let index = ocean_longhouse::cached_index_for(&roots);
+        let index = skill_index(&config_dir, brief.cwd.as_deref());
         let skills_indexed = index.len();
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),
@@ -216,7 +214,7 @@ pub(super) async fn longhouse_prepare(
         // How many skills the index held this call (diagnostic: distinguishes
         // "no library on disk" from "library present, nothing matched").
         "skills_indexed": skills_indexed,
-        "prep": prep,
+        "prep": { "skills": prep.skills, "sops": [], "workflows": prep.workflows },
     }))
 }
 
@@ -237,13 +235,10 @@ pub(super) async fn longhouse_inspect(
     };
     let top_n = req.top_n;
 
-    // Identical cwd-confined roots and process-wide cache as `/prepare`. Only
-    // native skills, granted project manifests and cwd workflows are considered;
-    // source paths remain internal and are redacted from the response below.
+    // The same skills and workflows as `/prepare`. Source paths remain internal and
+    // are redacted from the response below.
     let inspection = tokio::task::spawn_blocking(move || {
-        let roots =
-            super::longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
-        let index = ocean_longhouse::cached_index_for(&roots);
+        let index = skill_index(&config_dir, brief.cwd.as_deref());
         match top_n {
             Some(n) => index.inspect_top_n(&brief, n),
             None => index.inspect(&brief),
@@ -319,9 +314,7 @@ pub(super) async fn workflows_prepare(
     // A missing dir returns an empty index (fail-open), and a JoinError (the
     // only way this can fail) collapses to workflows:[] — never a 500.
     let workflows = tokio::task::spawn_blocking(move || {
-        let roots =
-            super::longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
-        let index = ocean_longhouse::cached_index_for(&roots);
+        let index = skill_index(&config_dir, brief.cwd.as_deref());
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),
             None => index.prepare(&brief),
