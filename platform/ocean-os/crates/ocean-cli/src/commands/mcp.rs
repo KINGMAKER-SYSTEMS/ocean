@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context};
 use ocean_agent::{config_dir_from_env, settings_file, without_value, Settings, ToolServers};
-use ocean_mcp::{Logins, McpServerConfig, ServerStatus, SignInPage, SignInState};
+use ocean_mcp::{Logins, McpServerConfig, McpTransportKind, ServerStatus, SignInPage, SignInState};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -99,6 +99,22 @@ pub struct Add {
 struct Typed {
     #[command(subcommand)]
     command: Option<McpCommand>,
+}
+
+/// Where the server of an entry of the file is, whatever Ocean has against the rest.
+fn address(entry: &Value) -> Option<String> {
+    let text = |key: &str| entry[key].as_str().map(str::to_owned);
+    let transport = match entry["transport"].as_str() {
+        Some("http") => McpTransportKind::Http,
+        _ => McpTransportKind::Stdio,
+    };
+    let server = McpServerConfig {
+        url: text("url"),
+        command: text("command"),
+        transport,
+        ..McpServerConfig::default()
+    };
+    server.address().map(str::to_owned)
 }
 
 /// Where the commands are typed and answered.
@@ -237,18 +253,17 @@ impl Front<'_> {
 
     async fn remove(&self, name: &str) -> anyhow::Result<()> {
         self.check_place()?;
-        let mut servers = Settings::load(&self.config_dir).config.mcp.server;
-        let index = servers.iter().position(|server| server.name == name);
-        let entry = index.map(|index| servers.remove(index));
+        let entries = settings_file::read(&self.config_dir, LIST)?;
+        let (entry, others): (Vec<_>, Vec<_>) = entries.iter().partition(|e| e["name"] == name);
         let removed = settings_file::remove(&self.config_dir, LIST, name)?;
         ensure!(removed, "there is no tool server `{name}`");
         self.say(format!("`{name}` is removed"));
         // First, so that no sign-in that still waits can save a login afterwards.
         self.tell_daemon(&[]).await;
-        let address = entry.as_ref().and_then(McpServerConfig::address);
-        let shared = |address| servers.iter().any(|s| s.address() == Some(address));
-        if let Some(address) = address.filter(|address| !shared(address)) {
-            if Logins::in_dir(&self.config_dir).remove(address).await? {
+        let shared = |place: &String| others.iter().any(|e| address(e).as_ref() == Some(place));
+        let place = entry.first().and_then(|entry| address(entry));
+        if let Some(place) = place.filter(|place| !shared(place)) {
+            if Logins::in_dir(&self.config_dir).remove(&place).await? {
                 self.say("Its login is forgotten.");
             }
         }
