@@ -1,18 +1,17 @@
 //! What a chat hears of saved notes: in its first message those that fit what was
 //! asked, and later what it looks for.
 
-use std::{
-    collections::HashSet,
-    path::{Component, Path},
-};
+use std::{collections::HashSet, path::Path};
 
 use ocean_agent_sdk::turn_notes::ADVICE_START;
 use ocean_core::clients;
-use ocean_memory::{Doubt, FoundNote, NoteQuery, NoteReach, NoteSource, MAX_WORDS};
+use ocean_memory::{is_in_folder, Doubt, FoundNote, NoteQuery, NoteReach, NoteSource, MAX_WORDS};
 use ocean_skills::TurnBrief;
 use uuid::Uuid;
 
-use crate::{memory_tools::MemoryToolsFactory, session::probe_git, AgentRuntime};
+use crate::{
+    git_project::GitProjects, memory_tools::MemoryToolsFactory, session::probe_commit, AgentRuntime,
+};
 
 /// So many notes the first message tells, and so much of each, in characters.
 const TOLD: usize = 5;
@@ -62,35 +61,57 @@ pub(crate) struct NoteChat {
     pub(crate) client: Option<String>,
     /// The top folder of the turn's working copy.
     pub(crate) root: Option<String>,
+    pub(crate) disk: GitProjects,
 }
 
 impl NoteChat {
-    /// Asks Git, so it can take two seconds.
+    /// Asks Git and the disk, so it can take some seconds. Never hold the store meanwhile.
     pub(crate) fn source(&self, text: &str) -> NoteSource {
-        let root = self.root.as_deref().map(Path::new);
+        let text = text.to_owned();
+        let look = move |root: &Path| (probe_commit(root), files_in(root, &text));
+        let (commit, files) = self.ask(look).unwrap_or_default();
         NoteSource {
             session: self.session_id,
             client: Some(clients::client(self.client.as_deref()).name.to_owned())
                 .filter(|name| !name.is_empty()),
-            commit: root.and_then(|root| probe_git(root).1),
-            files: root.map_or_else(Vec::new, |root| named_files(text, root)),
+            commit,
+            files,
             ..NoteSource::default()
         }
     }
+
+    /// Those of these files that are gone from the working copy. None of them when its disk
+    /// does not answer: nobody knows then. Never hold the store meanwhile.
+    pub(crate) fn gone(&self, files: Vec<String>) -> HashSet<String> {
+        if files.is_empty() {
+            return HashSet::new();
+        }
+        let gone = move |root: &Path| {
+            let is_gone = |file: &&String| !root.join(file).exists();
+            files.iter().filter(is_gone).cloned().collect()
+        };
+        self.ask(gone).unwrap_or_default()
+    }
+
+    /// None without a working copy, or when its disk does not answer.
+    fn ask<T: Send + 'static>(
+        &self,
+        question: impl Fn(&Path) -> T + Send + Sync + 'static,
+    ) -> Option<T> {
+        self.disk.ask_one(self.root.as_deref()?, question)
+    }
 }
 
-/// The files of the working copy that a text names with their folder.
-pub(crate) fn named_files(text: &str, root: &Path) -> Vec<String> {
+/// The files of the working copy that a text names with their folder. Waits for its disk.
+pub(crate) fn files_in(root: &Path, text: &str) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let word = word.trim_matches(|char: char| !char.is_alphanumeric() && char != '_');
         // `src/lib.rs:12` names a line of it.
         let file = word.split(':').next().unwrap_or_default();
-        let mut parts = Path::new(file).components();
-        if file.contains('/')
-            && parts.all(|part| matches!(part, Component::Normal(_)))
-            && root.join(file).exists()
+        if is_in_folder(file)
             && !files.iter().any(|known| known == file)
+            && root.join(file).exists()
         {
             files.push(file.to_owned());
         }
@@ -154,34 +175,34 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// The lines for the first message of a chat. `asked` is the prompt as somebody
+/// The lines for the first message of this chat. `asked` is the prompt as somebody
 /// wrote it.
 pub(crate) async fn tell(
     store: &MemoryToolsFactory,
     reach: &NoteReach,
-    root: Option<String>,
-    client_type: Option<&str>,
+    chat: &NoteChat,
     asked: &str,
 ) -> Option<String> {
     let brief = TurnBrief {
-        client_type: client_type.map(str::to_owned),
+        client_type: chat.client.clone(),
         ..TurnBrief::from_prompt(asked)
     };
     let words = words(&brief.asked());
     if words.is_empty() {
         return None;
     }
-    let (reach, now) = (reach.clone(), unix_secs());
-    let found = store.with_store(move |store| {
+    let now = unix_secs();
+    let own = store.local(reach.clone(), chat.clone());
+    let find = move || {
         let query = NoteQuery {
             words: &words,
             limit: TOLD,
             only_fitting: true,
-            root: root.as_deref().map(Path::new),
         };
-        store.find_notes(&reach, &query, now)
-    });
-    let found = match found.await {
+        own.find(&query, now)
+    };
+    let found = tokio::task::spawn_blocking(find).await;
+    let found = match found.unwrap_or_else(|error| Err(error.to_string())) {
         Ok(found) => found,
         Err(error) => {
             tracing::warn!(%error, "no saved notes for this chat");
@@ -258,7 +279,7 @@ mod tests {
         }
         let text = "See (`src/lib.rs:12`), src/lib.rs and src/gone.rs, _a.rs, ../secret or \
                     /etc/hosts at https://example.com/src/lib.rs.";
-        assert_eq!(named_files(text, &root), ["src/lib.rs"]);
+        assert_eq!(files_in(&root, text), ["src/lib.rs"]);
     }
 
     #[test]
