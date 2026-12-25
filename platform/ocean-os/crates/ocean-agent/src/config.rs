@@ -341,6 +341,15 @@ impl ProjectSource {
     /// Compatibility spelling for existing command and daemon consumers.
     #[allow(non_upper_case_globals)]
     pub const OpenCode: Self = Self::Opencode;
+
+    /// The word for it in `ocean.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Opencode => "opencode",
+        }
+    }
 }
 
 impl DaemonConfig {

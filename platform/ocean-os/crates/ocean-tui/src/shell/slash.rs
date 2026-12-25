@@ -216,7 +216,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/rules",
-        desc: "which instruction files are loaded, in order",
+        desc: "which instruction files are loaded; trust a project's skills",
         group: "intel",
     },
     // ── agent ──────────────────────────────────────────────────────────────

@@ -4001,6 +4001,13 @@ impl AgentRuntime {
         } else {
             session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
         };
+        let skill_hint = if !reuse_accepted_user && !native_cli && control.wants_skill_hints() {
+            let client = req.client_type.as_deref();
+            let asked = display_title.as_deref().unwrap_or(&req.prompt);
+            skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
+        } else {
+            None
+        };
         let user_text = {
             let flag = client.flag;
             let mut out = String::new();
@@ -4009,6 +4016,10 @@ impl AgentRuntime {
             }
             out.push_str(&format!("[{flag}] "));
             out.push_str(&notes);
+            if let Some(hint) = skill_hint {
+                out.push_str(&hint);
+                out.push_str("\n\n");
+            }
             out.push_str(&req.prompt);
             out
         };
@@ -4145,6 +4156,7 @@ impl AgentRuntime {
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
+            skill_hints: _,
             agent_instructions,
             extra_tools,
             requested_model: _,
@@ -4167,6 +4179,7 @@ impl AgentRuntime {
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
             mutation_sink: undo.clone().map(|undo| undo as _),
+            resources: skills::addresses(&self.config_dir, &req.cwd),
         };
         let mut missing_tools = std::collections::BTreeSet::new();
         let mut tools = if tools_disabled {
@@ -5222,6 +5235,9 @@ pub struct PromptControl {
     /// don't set it; the read side then derives and cleans the label from the
     /// first user message. Set via [`PromptControl::with_display_title`].
     pub display_title: Option<String>,
+    /// Tell the agent of the skills that the prompt names, as somebody wrote it
+    /// ([`Self::display_title`]).
+    skill_hints: bool,
     /// A folder-as-agent's resolved `instructions.md`, delivered as SYSTEM-level
     /// context for this turn (framed by the same `[folder-agent instructions]`
     /// sentinels the daemon used to prepend to the user message). The system
@@ -5567,6 +5583,7 @@ impl PromptControl {
             command_output_minimization: false,
             structural_edits: false,
             display_title: None,
+            skill_hints: false,
             agent_instructions: None,
             extra_tools: Vec::new(),
             requested_model: None,
@@ -5800,6 +5817,21 @@ impl PromptControl {
     pub fn with_display_title(mut self, title: Option<String>) -> Self {
         self.display_title = title.filter(|t| !t.trim().is_empty());
         self
+    }
+
+    /// Tell the agent of the skills that the prompt names.
+    pub fn with_skill_hints(mut self, skill_hints: bool) -> Self {
+        self.skill_hints = skill_hints;
+        self
+    }
+
+    /// Whether this turn's agent can open what a hint names.
+    fn wants_skill_hints(&self) -> bool {
+        let named = [&self.tool_allowlist, &self.strict_tool_allowlist];
+        let mut named = named.into_iter().flatten();
+        self.skill_hints
+            && !self.tools_disabled
+            && named.all(|names| names.iter().any(|name| name == "read"))
     }
 
     /// Deliver a folder-as-agent's instructions as system-level context for
@@ -6978,6 +7010,7 @@ mod tests {
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    mod skills;
     mod steady_prompt;
     #[cfg(unix)]
     mod tool_servers;
@@ -17520,11 +17553,11 @@ mod client_text;
 pub mod project_command;
 pub mod project_instruction;
 mod project_mcp;
+pub mod skills;
 mod system_prompt;
 mod tool_servers;
 mod undo;
 pub use config::{ProjectCompatibility, ProjectSource};
-pub use project_instruction::project_skill_markdown;
 use tool_servers::ConfiguredServers;
 pub use tool_servers::ToolServers;
 

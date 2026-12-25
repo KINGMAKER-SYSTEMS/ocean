@@ -26,10 +26,11 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_core::{
-    CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
-    PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
-    PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse,
-    RequestId, RulesFile, SessionDiff, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
+    CompactResponse, ContextBreakdown, EventEnvelope, FolderRules, HandoffFile, HandoffRequest,
+    HealthResponse, PermissionControlResponse, PermissionDecision, PermissionDecisionRequest,
+    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
+    PermissionsResponse, RequestId, SessionDiff, SessionGoal, SessionGoalUpdate,
+    SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -1906,13 +1907,13 @@ impl DaemonClient {
         self.ask("/diff", self.http.get(url), "/diff").await
     }
 
-    /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
-    pub async fn rules(&self, cwd: &str) -> Result<Vec<RulesFile>, String> {
+    /// `GET /v1/agent/rules`: what a turn in `cwd` loads.
+    pub async fn rules(&self, cwd: &str) -> Result<FolderRules, String> {
         let request = self
             .http
             .get(format!("{}/v1/agent/rules", self.base))
             .query(&[("cwd", cwd), ("client_type", "tui")]);
-        self.ask("/rules", request, "/files").await
+        self.ask("/rules", request, "").await
     }
 
     /// `POST /v1/sessions/{id}/handoff`: write a handover of the session.

@@ -30,7 +30,10 @@ async fn each_command_asks_the_daemon_for_its_own_part() {
 
     assert_eq!(client.session_context(id).await, Ok(None));
     assert_eq!(client.session_diff(id).await.unwrap().root, "/w");
-    assert_eq!(client.rules("/w").await.unwrap()[0].path, "/w/AGENTS.md");
+    assert_eq!(
+        client.rules("/w").await.unwrap().files[0].path,
+        "/w/AGENTS.md"
+    );
     assert_eq!(client.lsp("/w").await.unwrap()[0].name, "gopls");
     let written = client.write_handoff(id, Some("then ship".into())).await;
     assert_eq!(written.unwrap().path, "/w/h.handoff.md");
@@ -219,4 +222,53 @@ async fn a_new_chat_continues_from_the_newest_handover() {
     app.session_id = Some(id(2));
     app.dispatch(finished(None, "", Ok(Some(handover()))));
     assert_eq!(app.chat.composer_text(), "");
+}
+
+/// `y` sends what the panel shows, with the owner's key, and shows the rules
+/// again. Any other time it does nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_rules_panel_trusts_the_project_it_shows() {
+    let skills = json!({"root": "/w", "count": 6, "sources": ["claude"]});
+    let answers = [
+        json!({"files": [], "untrusted_skills": skills}),
+        json!({"ok": true}),
+        json!({"files": []}),
+    ];
+    let answers = answers.map(|body| ("200 OK", body.to_string()));
+    let (mut client, server) = prepared_daemon(answers.to_vec()).await;
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), "test-operator-key").unwrap();
+    client.owner_key = key.path().to_owned();
+    let mut app = offline_app();
+    app.client = client;
+    app.workspace_root = "/w".into();
+
+    app.dispatch(Action::Inspect(Topic::Rules));
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(
+        shown.contains("Trust this project's 6 skills? y"),
+        "{shown}"
+    );
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(shown.contains("No instruction files"), "{shown}");
+    assert!(!shown.contains("Trust this"), "{shown}");
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    assert!(app.inspect.is_some());
+
+    let requests = server.await.unwrap();
+    let rules = "GET /v1/agent/rules?cwd=%2Fw&client_type=tui HTTP/1.1".to_string();
+    let trust = json!({"root": "/w", "sources": ["claude"]});
+    assert_eq!(
+        requests,
+        [
+            (rules.clone(), Value::Null),
+            ("POST /v1/agent/rules/trust HTTP/1.1".into(), trust),
+            (rules, Value::Null),
+        ]
+    );
 }

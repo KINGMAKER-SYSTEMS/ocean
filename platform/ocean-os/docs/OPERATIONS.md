@@ -894,22 +894,35 @@ including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local
 settings and project registration do not grant compatibility trust.
 
-The same grants enable project skill manifests: `codex` reads
-`.agents/skills/<skill>/SKILL.md`, `opencode` reads
-`.opencode/skills/<skill>/SKILL.md`, and `claude` reads
-`.claude/skills/<skill>/SKILL.md` at the granted checkout root. OpenCode
-has no instruction-file fallback. Imports require YAML frontmatter with
-nonempty string `name` and `description`; identity is the trimmed,
-case-insensitive name. Native Ocean and repo-local definitions win over
-imports. Ambiguous foreign identities are skipped rather than arbitrarily
-chosen. Query diagnostics identify the origin and error class without
-printing file contents. The fetch ID remains the indexed source path.
+## Skills
 
-Only regular, unlinked UTF-8 Markdown up to 64 KiB is imported; scripts,
-adjacent resources and foreign home settings are not imported by this
-mechanism. The existing home skill libraries are unchanged. The daemon
-re-resolves grants and reads current project manifests on every consultation,
-query and fetch.
+A skill is a folder with a `SKILL.md`, or a `skill.yaml`, that says how to do
+something. Ocean finds yours in `skills` in the config folder (`OCEAN_SKILLS_DIR`
+names another one) and in `~/.agents/skills`, `~/.claude/skills`,
+`~/.codex/skills` and `~/.spawner/skills`. A link counts when it leads to the
+folder of a skill. A file gives the name as `name:` or `skill:`, or else in its
+first heading.
+
+A project's own skills count when you trust the project: with an entry for it in
+`[[project_compatibility]]`, `skills` counts, and with the source `codex`,
+`claude` or `opencode` also `.agents/skills`, `.claude/skills` or
+`.opencode/skills`. `/rules` in the terminal offers to write that entry, for the
+owner on the same computer. The entry also enables what the source stands for
+above. A project cannot use links for its skills.
+
+If a prompt names a skill, the agent gets a line such as
+`skill://docker: when to use it` with the message: at most three, each once in a
+chat and again after a summary. It opens one with `read skill://docker` and
+another file of that folder with `read skill://docker/setup.md`. Nothing outside
+the folder opens that way, and a skill is text that grants no rights. Of a job
+from AgentsWorld only the task between `<!--task-->` and `<!--/task-->` counts; a
+job without these marks gets no hint. `OCEAN_LONGHOUSE_PREPARE=0` turns the hints
+off.
+
+If several skills have the same address, the project's counts first, then
+Ocean's, then those in `.agents`, `.claude`, `.codex` and `.spawner`. The daemon
+looks for changes every minute and before it opens a skill. A file that it cannot
+use is named once in its log, and in the `diagnostics` of `POST /v1/skills/query`.
 
 ## macOS supervised daemon
 

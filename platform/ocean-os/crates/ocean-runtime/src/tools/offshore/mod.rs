@@ -399,6 +399,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         };
         let fetch = provider
             .tools(&ctx)
@@ -429,6 +430,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         };
         let fetch = provider
             .tools(&unbound)

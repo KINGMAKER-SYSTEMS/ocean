@@ -51,6 +51,7 @@ fn session_ctx(cwd: std::path::PathBuf, id: &str) -> SessionContext {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        resources: Default::default(),
     }
 }
 

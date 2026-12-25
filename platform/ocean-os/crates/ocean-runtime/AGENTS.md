@@ -578,7 +578,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
   token validation errors, per-kind path limits, and exact byte recovery for
-  valid UTF-8, invalid UTF-8, and empty resources.
+  valid UTF-8, invalid UTF-8, and empty resources. A turn brings further
+  resolvers in `SessionContext::resources`; `read` runs them on the blocking pool.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte

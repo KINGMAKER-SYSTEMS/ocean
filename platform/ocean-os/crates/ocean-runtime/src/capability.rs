@@ -260,6 +260,8 @@ pub struct SessionContext {
     /// Not `Debug`-printed: the sink is an opaque trait object, so the manual
     /// `Debug` impl below reports only whether one is bound.
     pub mutation_sink: Option<crate::types::SharedMutationSink>,
+    /// What `read` can open by an address besides artifacts, such as `skill://`.
+    pub resources: crate::tools::resource_uri::ResourceRegistry,
 }
 
 impl std::fmt::Debug for SessionContext {
@@ -276,6 +278,7 @@ impl std::fmt::Debug for SessionContext {
             )
             .field("context_window", &self.context_window)
             .field("mutation_sink", &self.mutation_sink.is_some())
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -307,6 +310,7 @@ impl Default for SessionContext {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         }
     }
 }
@@ -571,7 +575,7 @@ impl CapabilityProvider for BuiltinProvider {
                                 None => read.with_artifacts(self.artifacts_for(session_id)),
                             };
                         }
-                        *tool = Arc::new(read);
+                        *tool = Arc::new(read.with_more_resources(&ctx.resources));
                     }
                     "write" => {
                         *tool = Arc::new(
@@ -966,11 +970,12 @@ impl AgentTool for SpillingTool {
         // retrieving the full thing. So this one call bypasses the decorator and
         // returns the (windowed) artifact bytes verbatim. The agent loop's
         // transcript cap is the backstop against an unbounded full read.
+        // `read` gives a skill in pages of the same size.
         let is_artifact_read = self.inner.name() == "read"
             && args
                 .get("path")
                 .and_then(|p| p.as_str())
-                .map(|p| p.starts_with("artifact://"))
+                .map(|p| p.starts_with("artifact://") || p.starts_with("skill://"))
                 .unwrap_or(false);
         // Minimizer M2 identity comes only from the already-authorized direct
         // argv or a strictly tokenized simple single-command string, derived
@@ -1116,6 +1121,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         }
     }
 
@@ -1613,6 +1619,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         };
         let got = provider.tools(&no_sess).await;
         let wait = got
@@ -1677,6 +1684,7 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             mutation_sink: None,
+            resources: Default::default(),
         };
         let got = provider.tools(&no_sess).await;
         let tool = got

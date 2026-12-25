@@ -63,10 +63,9 @@ pub use evidence::{
 };
 pub use longhouse_provider::{LonghouseProvider, LonghouseRegistryHandle};
 pub use ocean_skills::{
-    cached_index, cached_index_for, cached_workflows_for, clear_index_cache, clear_workflow_cache,
-    ExplainedSkillMatch, ExplainedWorkflowMatch, ProjectSkill, SkillBrief, SkillDiagnostic,
-    SkillIndex, SkillRoots, SkillSource, SopBrief, TurnBrief, TurnPrep, TurnPrepInspection,
-    WorkflowBrief, WorkflowIndex, WorkflowRoots, CACHE_TTL, DEFAULT_TOP_N,
+    ExplainedSkillMatch, ExplainedWorkflowMatch, SkillBrief, SkillDiagnostic, SkillIndex,
+    SkillSource, TurnBrief, TurnPrep, TurnPrepInspection, WorkflowBrief, WorkflowIndex,
+    WorkflowRoots, DEFAULT_TOP_N,
 };
 pub use planner::{EscalationReason, PlanOutcome, ReviewAction, ReviewPlanner};
 pub use quorum::{

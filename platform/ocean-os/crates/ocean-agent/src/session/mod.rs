@@ -2062,9 +2062,9 @@ mod history_search_tests {
 mod title_tests {
     use super::*;
 
-    /// The first byte-for-byte prefix of the daemon's real Longhouse advisory
-    /// block (see `render_longhouse_prep` in ocean-daemon). The strip fallback
-    /// anchors on this marker, so the test uses the real text.
+    /// The header of the advisory block as saved chats of earlier versions have
+    /// it. The strip fallback anchors on how it starts, like today's
+    /// (`ocean_skills::hints`).
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \
@@ -2472,8 +2472,8 @@ mod title_tests {
 mod body_strip_tests {
     use super::*;
 
-    /// The real daemon Longhouse advisory header (see `render_longhouse_prep`);
-    /// the body strip anchors on its `Longhouse consult (advisory` prefix.
+    /// The advisory header in saved chats of earlier versions; the body strip
+    /// anchors on its `Longhouse consult (advisory` prefix.
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \

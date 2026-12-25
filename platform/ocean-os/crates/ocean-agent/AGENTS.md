@@ -376,6 +376,15 @@ transcripts by session id.
   `[[project_compatibility]]` allowlist enables named sources. Project records
   and session metadata confer no import authority. See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/skills.rs` says which folders of skills count for a turn: the user's own,
+  and before them a project's own once a `[[project_compatibility]]` entry names its
+  root. A turn's message names the skills that its prompt asks for, from the list in
+  memory; `read` answers `skill://`, from the disk. Hints go into the new message
+  only, never into the system prompt, so a changed skill costs no provider cache.
+  What was told is read from the messages the model still sees. An agent without
+  `read` and a command-line model get no hints. See
+  [Skills](../../docs/OPERATIONS.md#skills) and run
+  `cargo test --locked -p ocean-agent --lib skills`.
 - `src/project_mcp.rs` imports project stdio servers per turn. In operator
   `ocean.toml`, add one `[[project_mcp]]` per server with `root`, `source`, `name`,
   absolute `command`, and matching `args`. Use an existing project/source grant.
@@ -872,8 +881,7 @@ transcripts by session id.
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test --locked -p ocean-agent --lib project_instruction::` covers direct
-  workspace boundary resolution, ancestor traversal, and confined reads, as
-  well as project skill snapshots.
+  workspace boundary resolution, ancestor traversal, and confined reads.
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
   truncation and message ID bounds; sourced list/read/search data, readable
@@ -892,25 +900,6 @@ transcripts by session id.
 ## Child devlog Index
 
 No child boundaries defined within `ocean-agent/` at this time.
-
-- Project skill discovery uses the same exact-root grant resolver. Sources
-  `codex`, `opencode`, and `claude` enable respectively
-  `.agents/skills`, `.opencode/skills`, and `.claude/skills` under the
-  granted root. Only direct skill-directory `SKILL.md` manifests, regular
-  unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
-  settings are loaded. See the operator guide's project instructions section.
-
-- `project_instruction::project_skill_files(cwd, grants)` is the independently
-  testable snapshot API: exact checkout grants, 256 entries per source (an
-  incomplete granted source withholds all combined project candidates), and
-  64 KiB nontruncated UTF-8 Markdown without forbidden controls. Results carry source/path and text or fixed safe errors. It reuses
-  the instruction resolver and no-follow regular/single-link reads; it loads
-  no config or home settings and grants no execution authority. This API is
-  wired into daemon preparation and read-only skill adapters through fresh
-  runtime-directory grants. Native definitions survive incomplete project
-  listings; only fixed content-free source diagnostics remain. Validate with
-  `cargo test --locked -p ocean-agent --lib project_skill` and
-  `cargo test --locked -p ocean-agent --lib project_instruction`.
 
 Issue #655 allows first-turn admission under a reserved session lease before
 provider selection. Dispatch fills the inherited model route when it first

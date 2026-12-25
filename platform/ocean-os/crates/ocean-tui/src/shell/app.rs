@@ -35,7 +35,7 @@ use crossterm::event::{
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
 use ocean_core::{
     HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
-    SessionGoalUpdate,
+    SessionGoalUpdate, UntrustedSkills,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -1759,6 +1759,14 @@ impl App {
         // The panel of `/context`, `/diff`, `/rules` and `/lsp` is modal and has
         // no text sink, so a paste must not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
+            let trusted = match &evt {
+                CrosstermEvent::Key(key) => panel.trusted_by(key),
+                _ => None,
+            };
+            if let Some(skills) = trusted {
+                self.trust_project(skills);
+                return;
+            }
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
                 CrosstermEvent::Mouse(mouse) => panel.mouse(mouse),
@@ -6749,6 +6757,23 @@ impl App {
                 (Topic::Context | Topic::Changes, None) => return,
             };
             let answer = answer.map(Arc::new);
+            let _ = tx.send(Action::InspectLoaded { request, answer });
+        });
+    }
+
+    /// Trust the project that the open `/rules` panel shows, then show its rules
+    /// again.
+    fn trust_project(&mut self, skills: UntrustedSkills) {
+        let request = self.inspect_request;
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let answer = match client.trust_project(&skills).await {
+                Ok(()) => client.rules(&cwd).await,
+                Err(error) => Err(error.to_string()),
+            };
+            let answer = answer.map(|rules| Arc::new(Answer::Rules(rules)));
             let _ = tx.send(Action::InspectLoaded { request, answer });
         });
     }

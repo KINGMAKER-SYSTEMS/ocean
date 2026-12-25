@@ -37,7 +37,7 @@ crates/ocean-runtime/src/tools/browser/contract_cases.rs::every_browser_answers_
 crates/ocean-runtime/src/tools/browser/delta.rs::actions_report_what_they_changed_in_a_real_browser Starts a real Chrome.
 crates/ocean-runtime/src/tools/browser/mod.rs::browser_tools_drive_the_leased_browser_and_release_it Starts a real Chrome.
 crates/ocean-runtime/tests/search_parity.rs::real_folder Replays a private list of searches on a folder of your choice.
-crates/ocean-skills/src/prepare.rs::real_skill_libraries_parse Reads the skill libraries in the home folder of whoever runs it.
+crates/ocean-skills/src/library.rs::real_skill_libraries_parse Reads the skill libraries in the home folder of whoever runs it.
 crates/ocean-tui/src/shell/client.rs::live_turn_streams_events Sends a turn to the daemon that runs on this computer, which costs money.
 crates/ocean-walker/tests/perf.rs::perf_walk_candidates_path_order_no_gitignore Measures time; needs a release build and nothing beside it.
 crates/ocean-walker/tests/perf.rs::perf_walk_candidates_unordered_gitignore Measures time; needs a release build and nothing beside it.

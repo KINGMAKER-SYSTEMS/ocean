@@ -3517,6 +3517,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-skills",
  "reqwest 0.12.28",
  "rusqlite",
  "rustix",
@@ -3531,7 +3532,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4046,13 +4046,14 @@ dependencies = [
 name = "ocean-skills"
 version = "0.1.0"
 dependencies = [
- "ocean-providers",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "tracing",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

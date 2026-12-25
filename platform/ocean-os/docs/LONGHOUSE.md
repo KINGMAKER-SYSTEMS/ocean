@@ -86,10 +86,11 @@ Existing embedded daemon routes (live in `crates/ocean-daemon/src/main.rs`):
   id. Returns `{ "ok": true, "topic": {...} }`; `400` with a typed `{ ok, error }`
   body when `topic_id` is not a valid UUID, `404` when the id is unknown — never
   a panic.
-- `POST /v1/longhouse/prepare` — read-only pre-turn skill/SOP preparation.
+- `POST /v1/longhouse/prepare` — read-only choice of skills and workflows; `sops`
+  is always empty.
 - `POST /v1/longhouse/inspect` — read-only inspection of that exact preparation
-  ranking. It accepts the same brief and `top_n`, uses the same cwd-scoped cached
-  indexes, scorer, floor, de-duplication, and tie-breaks, and returns indexed and
+  ranking. It accepts the same brief and `top_n`, uses the same
+  lists, scorer, floor and tie-breaks, and returns indexed and
   candidate counts plus the selected compact briefs, scores, deterministic
   contributing prompt terms, the `exact_name_phrase` bonus flag, and a
   path-redacted projection of the exact ordinary `prep`. The response reports
@@ -136,14 +137,9 @@ This creates value without allowing Longhouse to perform local side effects.
 
 ## Skill Librarian
 
-Longhouse indexes and queries (implemented — `ocean-skills/src/prepare.rs`):
-
-- `skills/**` in the config folder in use, `~/.config/ocean-rs` by default —
-  Ocean's native user skill pack library (either format below;
-  `OCEAN_SKILLS_DIR` overrides the location)
-- `~/.spawner/skills/**/skill.yaml`
-- `~/.codex/skills/**/SKILL.md`
-- repo-local `./skills/**`
+The list and the choice belong to `ocean-skills`; which folders count, and in which
+order, is in [`OPERATIONS.md`](OPERATIONS.md#skills). Workflows come from
+`docs/orchestrator/workflows` in the folder of the request, for the routes only.
 
 Selection path:
 
@@ -158,8 +154,8 @@ Selection path:
    order, then apply the existing relevance floor and stable score/name/path
    tie-break. Exact matching intentionally does not stem `deploy` into
    `deployment` or singulars into plurals.
-4. Return up to `top_n` compact briefs (default: five); daemon injects them into
-   the main Ocean agent under the existing advisory framing.
+4. Return up to `top_n` compact briefs (default: three). A turn's message gets
+   them as `skill://` addresses under the existing advisory framing.
 
 Model-based reranking is future work; the shipped preparation path makes no LLM call.
 The explained selection can be inspected through `POST /v1/longhouse/inspect`;

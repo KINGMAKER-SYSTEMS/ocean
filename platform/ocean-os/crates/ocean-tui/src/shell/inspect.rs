@@ -7,7 +7,9 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ocean_core::{ContextBreakdown, DiffFile, FileChange, RulesFile, SessionDiff};
+use ocean_core::{
+    ContextBreakdown, DiffFile, FileChange, FolderRules, RulesFile, SessionDiff, UntrustedSkills,
+};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -63,7 +65,7 @@ impl Topic {
 pub enum Answer {
     Context(Option<ContextBreakdown>),
     Changes(Changes),
-    Rules(Vec<RulesFile>),
+    Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
 }
 
@@ -115,6 +117,21 @@ impl Panel {
             self.answer = Some(answer.clone());
             self.page = Page::default();
         }
+    }
+
+    /// The project that `key` says yes to. The panel waits for a new answer then.
+    pub fn trusted_by(&mut self, key: &KeyEvent) -> Option<UntrustedSkills> {
+        let Some(Ok(answer)) = &self.answer else {
+            return None;
+        };
+        let Answer::Rules(rules) = &**answer else {
+            return None;
+        };
+        let skills = rules.untrusted_skills.clone();
+        let skills = skills.filter(|_| key.code == KeyCode::Char('y'))?;
+        self.answer = None;
+        self.page = Page::default();
+        Some(skills)
     }
 
     /// Handles a key, and returns whether it closes the panel.
@@ -227,7 +244,7 @@ impl Panel {
                 Answer::Context(Some(context)) => page.context(context),
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
-                Answer::Rules(files) => page.rules(files, &self.home),
+                Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
             },
         }
@@ -505,11 +522,29 @@ impl Page {
         }
     }
 
-    fn rules(&mut self, files: &[RulesFile], home: &Path) {
-        if files.is_empty() {
+    fn rules(&mut self, rules: &FolderRules, home: &Path) {
+        if rules.files.is_empty() {
             self.say("No instruction files apply to this folder.", theme::COMMENT);
-            return;
+        } else {
+            self.rules_files(&rules.files, home);
         }
+        if let Some(skills) = &rules.untrusted_skills {
+            self.blank();
+            let ask = format!("Trust this project's {}? y", count(skills.count, "skill"));
+            self.say(&ask, theme::YELLOW);
+            let names = skills.sources.iter().map(|source| match source.as_str() {
+                "codex" => "Codex",
+                "claude" => "Claude",
+                "opencode" => "OpenCode",
+                other => other,
+            });
+            let names = names.collect::<Vec<_>>().join(" and ");
+            let more = format!("Then its instructions and commands for {names} count too.");
+            self.say(&more, theme::COMMENT);
+        }
+    }
+
+    fn rules_files(&mut self, files: &[RulesFile], home: &Path) {
         let loaded = files.iter().map(|file| file.loaded_bytes).sum();
         let about = format!(
             "{}, {} loaded at every turn{}",
