@@ -6,7 +6,8 @@ A `planned` part does not exist yet. The change that builds it changes its mark.
 A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
 table, `session_messages`, and delivers it. So far this works for programs, the
-terminal and the web app: a turn that is sent with a `message_id` is such a message.
+terminal and the web app: a turn that is sent with a `message_id` is such a message, and
+so is a person's turn that [waits for a provider](#waiting-for-a-provider).
 A command that goes on in the background of a chat is one too, and its result reaches
 that chat once. Ocean can also queue work for a session, and stop a message with
 everything beneath it. Sessions cannot send each other messages yet, so nothing uses
@@ -68,12 +69,12 @@ whoever was told that a turn started finds its message again after a power cut.
 | `state` | One of the states below | `built` |
 | `reason` | Why it did not end as `done` | `built` |
 | `turn_id` | The turn that works on it now | `built` |
-| `attempt` | 1, and 2 once a restart has resumed it | `built` |
+| `attempt` | 1, and one more for each turn after a restart or a wait | `built` |
 | `created_ms` | When it was saved | `built` |
 | `started_ms` | When its newest turn started | `built` |
 | `finished_ms` | When it ended | `built` |
 | `result` | The text and how the turn ended | `built` |
-| `body` | The request, only while Ocean may still run it | `built` |
+| `body` | The request, only while Ocean may still run it, and what is known about its last wait | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
 | `kind` | `task` or `job`. Questions and notes come later | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
@@ -82,7 +83,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `origin` | The first message of the chain | `built` |
 | `depth` | How many messages are above it | `built` |
 | `deadline_ms` | When it has to be finished | `built` |
-| `not_before_ms` | When it may start. Until then it keeps its place, and what was queued later for its session waits behind it. Nothing sets it yet | `built` |
+| `not_before_ms` | When it may start, or go on after a wait for a provider. Until then it keeps its place, and what was queued later for its session waits behind it | `built` |
 | `reply` | Whether its result has reached the sending session: `owed`, then `seen`. So far only a job sets it | `built` |
 | `reply_turn` | The turn that carries the result there | `planned` |
 | `reply_tries` | How often Ocean has tried | `planned` |
@@ -94,10 +95,10 @@ whoever was told that a turn started finds its message again after a power cut.
 | --- | --- | --- |
 | `queued` | Saved, not started | `built` |
 | `running` | The turn in `turn_id` works on it | `built` |
-| `waiting` | That turn has ended, but the task is still open. Its session takes no queued message, and a cancel or a deadline ends it. Nothing brings a message into this state yet | `built` |
+| `waiting` | That turn has ended, but the task is still open. Its session takes no queued message, and a cancel or a deadline ends it. So far only a message that waits for a provider gets here, with the reason `provider_limit` | `built` |
 | `done` | Finished. The `stop_reason` in its result tells whether the turn reached its round limit (`max_turns`) or kept repeating a step (`repeat`). What that is worth is up to the sender | `built` |
 | `failed` | Finished with an error, or never started because Ocean cannot run it. Out of time, the reason is `deadline` | `built` |
-| `cancelled` | Stopped on request, or by Ocean itself with the reason `by_ocean` | `built` |
+| `cancelled` | Stopped on request, by Ocean itself with the reason `by_ocean`, or `replaced` because its chat went on without it while it waited | `built` |
 | `interrupted` | A restart cut it off, and Ocean does not run it again | `built` |
 
 The last four are final, and the first of them that a message gets stays. There is one
@@ -115,6 +116,7 @@ has the full contract of what is `built`.
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
 | `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
 | `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs | `built` |
+| `POST /v1/requests/{id}/start` | Lets a message go on now that waits for a provider, with another model if `model_id` names one | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
 | `POST /v1/messages/cancel` | Stops everything that one session has running or waiting, jobs too | `built` |
 | `POST /v1/messages/{id}/answer` | Answers a question | `planned` |
@@ -177,15 +179,60 @@ A queued message starts like any other turn, with the settings that were saved
 with it. A person who is faster takes the session, and the message goes on
 waiting. When its agent or its model is gone, it ends as `failed` with that
 reason, and the next one has its chance. A chat that a restart cut off first goes
-on with its own turn. The rest of this section is `planned`.
+on with its own turn.
+
+### Waiting for a provider
+
+Everything here is `built`.
+
+When every route that a turn may use refuses it, and a limit that ends is why, the
+turn ends and its message becomes `waiting` until the first of the routes is back. If
+the model that the person chose is only down and its stand-ins are at a limit, the
+message waits for that model, as after a wait.
+This is only for the chats of a person whose client shows it: the terminal and the
+web app, also on a connected device. A turn that was sent without an id gets a row
+then. If the request had shown that a person waits for it, the next turn takes one of
+the slots that programs leave to people. Every other caller has the refusal at once, with the time in its text and as
+`free_again_ms` in the result.
+
+At that time the dispatcher gives the message its next turn. It adds no text to the
+chat and asks the one round that nobody answered, so no finished tool runs again.
+If it is refused again, or the provider is down for longer than a round is repeated,
+it waits again, for at least 1 minute, then 2, 4 and so on up to 30, and for 24 hours
+in all since a round was last finished. The same holds when the login hub does not
+answer then, or when the login has ended and its issuer cannot be reached. A login that
+is missing or was rejected ends the message with that reason. A reset that is later than
+those 24 hours is not waited for. A deadline that the message came with holds while it waits and in its next turn.
+
+It goes on earlier when another chat got an answer on one of the routes, when the
+person signed in with another account, or when they start it, with the same model
+or another one. Ocean looks at this and at the clock every 30 seconds as long as
+something waits, so a computer that slept is half a minute late at most. When the
+clock was set back to before the wait began, the turn simply asks again. When Ocean
+does not run at the time, the turn starts once it does, up to a day later.
+
+The next turn of the chat takes the place of the one that waits, and has the
+unfinished work in its history. The [jobs](#jobs) of the chat go on, also when the
+person cancels the wait. What they left meanwhile, the chat gets between two steps of
+the turn that goes on, or with the next message. Taking back changes ends the wait too. A turn that
+an older Ocean ran meanwhile is noticed when the time comes. That Ocean shows the
+message as `waiting` and ends it when its deadline passes, a day after its time.
+
+Clients read what waits in `GET /v1/running`. `GET /v1/agent/events` has the event
+`ocean.turn_waiting` before the turn ends and at every change, with `null` when the
+chat no longer waits.
+
+### Waking a session
+
+The rest of this section is `planned`.
 
 A wake goes on with the same task and the settings that its sender saved. A result
 has arrived once the model has answered the wake. When the model cannot be
 reached, Ocean tries again a few times and then marks the result `undelivered`;
 `session_list` still shows it. No wake starts once the daemon shuts down.
 
-What a person types into a waiting session is an ordinary turn and does not
-finish the task. When a person stops a session, everything that it has running or
+What a person types into a session that waits for its helpers is an ordinary turn
+and does not finish the task. When a person stops a session, everything that it has running or
 waiting stops too, with all tasks beneath (`built`).
 
 This is what a woken session reads. A closing tag inside the text is escaped.
@@ -226,7 +273,8 @@ on. A runner that was killed leaves its job `lost`.
 | Who stops | What happens to jobs |
 | --- | --- |
 | A person stops a turn | The command that its call waits for is killed. Jobs go on |
-| A person stops a chat where no turn runs (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
+| A person stops a chat where no turn runs and none waits for a provider (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
+| A chat no longer waits for a provider, because a person cancels that or writes something else, or because it cannot go on | Jobs go on |
 | A message is cancelled or runs out of time | Jobs that its turns started are killed |
 | `/jobs stop`, the tool `jobs`, `POST /v1/jobs/{n}/stop` | That job is killed |
 | A connected device is removed or its time is over | Jobs that its turns started are killed, at the next start if Ocean was not running |
@@ -257,7 +305,7 @@ their middle.
 | A turn that Ocean resumes for a program or starts from the queue has nobody to ask, so whatever needs an approval is denied at once. What a person wrote asks that person | `built` |
 | The same holds for a wake | `planned` |
 | A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device while a turn of the message runs cancels it with everything beneath it. After that Ocean neither resumes the message nor starts it from the queue, where it ends as `failed` with `device_not_connected` | `built` |
-| Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
+| Removing the device also ends its `waiting` messages, within half a minute, as `failed` with `device_not_connected` | `built` |
 | Work can be queued with a list of tools. It holds for the first turn and a resume, whatever the agent lists by then, and what the agent has lost since is lost. No call over HTTP can set it | `built` |
 | Tasks go down only, to a new helper or to one of the sender's own. Questions go up only. So two sessions can never wait for each other | `planned` |
 | Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
@@ -279,7 +327,7 @@ guesses. The time that a task waits for an answer does not count against it.
 | A result is kept | 7 days | `built` |
 | A message is kept | 90 days | `built` |
 | Queued messages for one session | 16 | `built` |
-| Turn slots kept free for people | 4 | `built` |
+| Turn slots that only people get, of 24 | 4 | `built` |
 | Depth of a chain | 2 | `planned` |
 | Open tasks of one sender | 8 | `planned` |
 | Tasks and questions in one chain | 50 | `planned` |
@@ -307,6 +355,8 @@ guesses. The time that a task waits for an answer does not count against it.
 | The turn that sent helpers fails | Its task stays `waiting`. The helpers go on and wake it | `planned` |
 | A task is cancelled, runs out of time or is interrupted | Everything beneath it is cancelled | `built` |
 | Ocean stops while messages are queued | The next start goes on with them. What ran out of time meanwhile ends as `failed` with `deadline` | `built` |
+| Ocean stops while a message waits for a provider | It goes on waiting. If its time came meanwhile, it starts now, or ends as `failed` with `deadline` when that was more than a day ago | `built` |
+| That a message waits cannot be saved | Its turn ends as failed, as for any other caller | `built` |
 | A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `planned` |
 | A message ends without a turn, or its deadline stops its turn | Its sender is told, or it stands among what needs a person in `GET /v1/running` | `planned` |
@@ -364,9 +414,9 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 - The limits and rules bind the session tools. They do not contain an agent with
   a shell, which acts as the user that runs the daemon.
-- The clock of a deadline stands still while the computer sleeps. Ocean notices a
-  deadline that passed meanwhile when the rest of the time is over, or as soon as
-  it has something else to do.
+- The clock of a deadline stands still while the computer sleeps, unless something
+  waits for a provider. Ocean notices a deadline that passed meanwhile when the rest
+  of the time is over, or as soon as it has something else to do.
 - Two helpers that write in the same folder can get in each other's way.
 - A session cannot send a message to a session on another machine. Rooms carry those.
 
@@ -379,6 +429,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
+| Waiting for a provider | [`ocean-daemon/src/provider_wait.rs`](../crates/ocean-daemon/src/provider_wait.rs) | `cargo test --locked -p ocean-daemon provider_wait` |
 | Sending once and waiting, for Ocean's own clients | [`ocean-cli/src/once.rs`](../crates/ocean-cli/src/once.rs) | `cargo test --locked -p ocean-cli --test lost_answers` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |
 

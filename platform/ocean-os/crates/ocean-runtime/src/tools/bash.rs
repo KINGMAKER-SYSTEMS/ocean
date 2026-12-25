@@ -23,6 +23,7 @@ use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult}
 
 mod job;
 mod login_path;
+mod printed;
 mod readers;
 mod script;
 
@@ -233,6 +234,15 @@ pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
 /// Whether an argv-mode call only shows what is already there.
 pub(crate) fn only_reads(args: &Value) -> bool {
     parse_argv_mode_args(args).is_ok_and(|invocation| invocation.only_reads())
+}
+
+/// The file that a call prints, if it prints one and does nothing else.
+pub(crate) fn printed_file(args: &Value, cwd: &std::path::Path) -> Option<PathBuf> {
+    let commands = match parse_argv_mode_args(args).ok()? {
+        Invocation::Command(command) => script::commands(command)?,
+        Invocation::Argv(argv) => vec![argv.into_iter().map(script::Word::literal).collect()],
+    };
+    printed::file(&commands, cwd)
 }
 
 impl Default for BashTool {

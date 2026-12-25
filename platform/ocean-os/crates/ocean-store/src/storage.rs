@@ -36,6 +36,7 @@ pub enum Part {
     Chats,
     Rooms,
     Notes,
+    Usage,
     Observatory,
     Agents,
     SharedBrowser,
@@ -66,6 +67,11 @@ impl Part {
                 false,
             ),
             Self::Notes => ("notes of agents and titles", "you", false),
+            Self::Usage => (
+                "what requests to models have used",
+                "Ocean, all but the sums of days after 90 days",
+                false,
+            ),
             Self::Observatory => ("the Observatory's record", "Ocean, after 7 days", false),
             Self::Agents => ("agents, assistants and skills", "you", false),
             Self::SharedBrowser => ("the browser that agents share", "you", false),
@@ -276,6 +282,7 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
         (Part::Rooms, places::rooms_database(config)),
         (Part::Notes, config.join("memory.sqlite")),
         (Part::Notes, places::titles_database(config)),
+        (Part::Usage, config.join("usage.db")),
         (Part::Observatory, config.join("observatory.db")),
         (Part::Chats, config.join("session-index.db")),
     ] {
@@ -367,6 +374,8 @@ mod tests {
             "room-attachments/room/file",
             "memory.sqlite",
             "observatory.db",
+            "usage.db",
+            "usage.db-wal",
             "skills/docker/SKILL.md",
             "chrome-profile/Cache",
             "artifacts/chat/a.artifact",
@@ -434,6 +443,7 @@ mod tests {
             (Part::Speech, 1),
             (Part::ToolResults, 1),
             (Part::Undo, 1),
+            (Part::Usage, 2),
         ];
         assert_eq!(files(&spaces), expected);
         assert!(spaces.is_sorted_by(|a, b| a.bytes >= b.bytes));

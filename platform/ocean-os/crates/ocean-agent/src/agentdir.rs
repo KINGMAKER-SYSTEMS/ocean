@@ -90,6 +90,9 @@ pub struct AgentConfig {
     /// daemon's permission mode; [`validate`] reports it.
     #[serde(default)]
     pub yolo: Option<bool>,
+    /// Only models on the owner's own computers may serve this agent's turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 impl AgentConfig {
@@ -717,7 +720,7 @@ fn only_for_rooms(entry: &str) -> bool {
     let name = entry.strip_prefix("builtin:").unwrap_or(entry);
     entry.starts_with("device:")
         || crate::ROOM_RESERVED_TOOL_NAMES.contains(&name)
-        || crate::ROOM_TURN_TOOL_NAMES.contains(&name)
+        || crate::ROOM_TURN_TOOL_NAMES.contains(&name) && name != crate::DEVICE_ACTION_TOOL
 }
 
 /// Lint a resolved [`AgentDef`] and return all findings.
@@ -787,7 +790,7 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
                 ),
             ));
         }
-        if !builtins.contains(tool.as_str()) {
+        if !builtins.contains(tool.as_str()) && !crate::TURN_GATED_TOOL_NAMES.contains(&&*tool) {
             let mut names: Vec<_> = builtins.iter().copied().collect();
             names.sort_unstable();
             diags.push(Diagnostic::warn_at(
@@ -1185,7 +1188,7 @@ mod tests {
             (
                 "permissions = 'none'\n",
                 "line 1: unknown field `permissions`, expected one of `model`, `fallback`, \
-                 `description`, `tools`, `capabilities`, `subprocess_capability`, `yolo`",
+                 `description`, `tools`, `capabilities`, `subprocess_capability`, `yolo`, `local_only`",
             ),
         ] {
             fs::write(folder.join("agent.toml"), config).unwrap();
@@ -1611,6 +1614,9 @@ mod tests {
             "capabilities = ['room_post', 'subprocess:scrape', 'lsp', 'recall']",
             "capabilities = ['room_post']\n[[subprocess_capability]]\ncommand = 'scrape'",
             "tools = []\ncapabilities = ['room_post']",
+            // A chat has it when the owner has machines.
+            "tools = ['read', 'device_action']",
+            "capabilities = ['device_action']",
         ] {
             assert_eq!(findings(fine), [""; 0], "{fine}");
         }

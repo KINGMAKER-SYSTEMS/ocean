@@ -5,7 +5,8 @@
 SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
-participant retirement. One database file (`rooms.db`), one owning crate.
+participant retirement. One database file (`rooms.db`), one owning crate. What
+requests to models used is in a second one, `usage.db`.
 Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
@@ -68,7 +69,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
   `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
-  asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
+  asked to stop, and `resume` leaves such a row alone. A `waiting` row with
+  `not_before_ms` waits for a provider and has the queries of its own in
+  `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
   there, and the running ones are returned for the daemon to tell. Opening the
@@ -82,13 +85,23 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
+  request to a model and keeps it for 90 days, `days` has their sums per UTC day for
+  good. Both change in one transaction. NULL in a row means unknown; `days` counts
+  such rows in `unknown_tokens` and `unknown_cost`. `limits` has the last number of
+  each limit header per login label, and the first reading of another `login_key`
+  under that label removes those of the login before. `src/usage/read.rs` answers from a connection of its own
+  that cannot write. Verify with
+  `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
   Ocean then refuses to start; an added table or column does not need it.
   Opening the store never lowers the number.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
-  limit. Missing preferences and legacy bodies default to unarchived.
+  limit. Missing preferences and legacy bodies default to unarchived. An older Ocean
+  refuses a body with a field that it does not know, so a new preference gets a table
+  of its own, as `room_local_only` has (`src/room_local_only.rs`).
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately

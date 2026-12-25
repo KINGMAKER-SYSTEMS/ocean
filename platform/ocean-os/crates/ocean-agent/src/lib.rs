@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+use ocean_core::usage::{Asker, Purpose};
 use ocean_core::{
     clients::{self, HarnessProfile, ProfileSource},
     HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
@@ -39,7 +40,7 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    BadEnding, FileEdits, Session as StoredSession, SessionGoalError, SessionOverview,
+    BadEnding, FileEdits, SavedJob, Session as StoredSession, SessionGoalError, SessionOverview,
     SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
@@ -53,6 +54,7 @@ pub use config::{
     SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 mod settings;
+mod shaped_answer;
 pub use settings::{Settings, SettingsProblem};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -62,7 +64,9 @@ pub mod advisor_activity;
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
 mod context_record;
+mod device_tool;
 mod durable;
+pub use device_tool::DeviceToolHandle;
 pub use durable::replace as replace_file;
 mod folder_rules;
 mod git_project;
@@ -70,13 +74,19 @@ pub use git_project::ProjectIndex;
 mod failover;
 mod handoff;
 mod hook_log;
+mod lend;
+pub use lend::lend;
+mod local_only;
+mod local_window;
 pub use handoff::HandoffError;
 pub use hook_log::{Hooks, NotedRun};
 mod memory_tools;
+mod meter;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
 mod web_search;
+use local_window::WatchedWindow;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
@@ -110,6 +120,9 @@ pub use room_resources::{
 mod rooms;
 mod sent_history;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
+mod resting;
+pub use ocean_providers::RestingRoute;
+pub use resting::{rounds_left, Resting, RestingRoutes};
 
 /// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -267,11 +280,14 @@ pub struct SessionModelConfig {
     pub title_source: Option<TitleSource>,
     /// The session goal, active or done. `None` when there is none.
     pub goal: Option<SessionGoal>,
+    /// No request of this chat leaves its owner's own computers.
+    pub local_only: bool,
 }
 
 impl SessionModelConfig {
     fn from_session(session: session::Session) -> Self {
         Self {
+            local_only: session.stays_local(),
             model: session.model,
             provider: session.provider,
             config_revision: session.config_revision,
@@ -696,6 +712,8 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_meter`].
+    meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
     /// capabilities are assembled.
     tool_servers: Option<Arc<ConfiguredServers>>,
@@ -807,6 +825,7 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -931,7 +950,9 @@ impl AgentRuntime {
         let built = build_capability_registry(
             &self.config_dir,
             &self.settings,
-            longhouse,
+            longhouse.map(|board| {
+                ocean_longhouse::LonghouseProvider::new(board).with_meter(self.meter.clone())
+            }),
             &self.owned_plugins,
         )
         .await;
@@ -1051,6 +1072,13 @@ impl AgentRuntime {
         let freed = NotifyOnDrop(Arc::clone(&self.session_freed));
         let guard = self.session_lock(id).lock_owned().await;
         SessionOperationLease::new(id, guard, freed)
+    }
+
+    /// Whether something has the session now or waits for it. To look changes nothing,
+    /// while a lease that is given back at once wakes [`Self::session_freed`].
+    pub fn is_in_use(&self, id: SessionId) -> bool {
+        let locks = self.session_locks.lock().unwrap_or_else(|p| p.into_inner());
+        locks.get(&id).is_some_and(|it| Arc::strong_count(it) > 1)
     }
 
     /// Wait until some session was given up since the last call. For one caller
@@ -1431,15 +1459,60 @@ impl AgentRuntime {
     ///
     /// This is the seam the daemon's advisor observer runs on: it deliberately
     /// does not touch the runtime's global state, so an advisor pass is a pure
-    /// side call that can never perturb an operator turn. Errors (bad alias,
+    /// side call that can never perturb an operator turn. `asker` says whose call it
+    /// is. Errors (bad alias,
     /// missing credential, provider failure) are returned to the caller, which
     /// logs and drops them — the advisor is fully best-effort.
+    ///
+    /// With `local_only` the text is from a chat or a room that stays on its owner's
+    /// computers, and a model elsewhere is an error.
     pub async fn complete_once(
         &self,
         model_spec: &str,
         system_prompt: &str,
         user_text: &str,
+        local_only: bool,
+        asker: Asker,
     ) -> anyhow::Result<(String, String)> {
+        let state = self.state_for_one_call(model_spec, local_only).await?;
+        let ctx = ocean_protocol::Context {
+            system_prompt: Some(system_prompt.to_string()),
+            messages: vec![Message::user_text(user_text)],
+            ..Default::default()
+        };
+        let options = self.request_options(&state, local_only, asker);
+        let stream = self.stream_once(&state, &ctx, &options).await?;
+        let (text, _usage) = read_reply(stream).await?;
+        Ok((text, state.model.id))
+    }
+
+    /// [`Self::complete_once`] for an answer of the given shape.
+    pub async fn complete_shaped<T: serde::de::DeserializeOwned>(
+        &self,
+        model_spec: &str,
+        system_prompt: &str,
+        user_text: &str,
+        shape: ocean_protocol::AnswerShape,
+        local_only: bool,
+        asker: Asker,
+    ) -> anyhow::Result<(T, String)> {
+        let state = &self.state_for_one_call(model_spec, local_only).await?;
+        let options = self.request_options(state, local_only, asker);
+        let ask = |ctx, options| async move {
+            read_reply(self.stream_once(state, &ctx, &options).await?).await
+        };
+        let answer =
+            shaped_answer::shaped_answer(shape, system_prompt, user_text, options, ask).await?;
+        Ok((answer.0, state.model.id.clone()))
+    }
+
+    async fn state_for_one_call(
+        &self,
+        model_spec: &str,
+        local_only: bool,
+    ) -> anyhow::Result<RuntimeState> {
+        self.resolve_state_for_model(model_spec)?
+            .ensure_stays_local(local_only)?;
         let state = self
             .state_with_fresh_login(Some(model_spec), &self.turn_env())
             .await?;
@@ -1448,17 +1521,7 @@ impl AgentRuntime {
                 anyhow::bail!("{reason}");
             }
         }
-        let ctx = ocean_protocol::Context {
-            system_prompt: Some(system_prompt.to_string()),
-            messages: vec![Message::user_text(user_text)],
-            tools: Vec::new(),
-            dynamic_tool_declarations: Vec::new(),
-            tool_choice: ocean_protocol::ToolChoice::Auto,
-        };
-        let options = self.request_options(&state);
-        let stream = self.stream_once(&state, &ctx, &options).await?;
-        let (text, _usage) = read_reply(stream).await?;
-        Ok((text, state.model.id))
+        Ok(state)
     }
 
     /// Send one request outside the agent loop, with the login that can answer.
@@ -1477,9 +1540,15 @@ impl AgentRuntime {
     }
 
     /// The address and credentials of a request outside the agent loop.
-    fn request_options(&self, state: &RuntimeState) -> ocean_protocol::StreamOptions {
+    fn request_options(
+        &self,
+        state: &RuntimeState,
+        local_only: bool,
+        asker: Asker,
+    ) -> ocean_protocol::StreamOptions {
         let provider = &state.provider_config.selection.provider;
         let mut options = ocean_protocol::StreamOptions {
+            local_only,
             api_key: state.api_key.clone(),
             readiness_provider: Some(provider.as_str().into()),
             readiness_observer: Some(readiness_observer(
@@ -1487,6 +1556,7 @@ impl AgentRuntime {
                 provider.clone(),
                 false,
             )),
+            meter: self.meter_for(state, asker),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
             auth: AuthMethod::of(state.provider_config.credential.as_ref()),
@@ -1659,7 +1729,11 @@ impl AgentRuntime {
             chat_route.as_deref(),
         ) {
             Ok(state) => state,
-            Err(error) => return provider_unavailable(error),
+            Err(error) => {
+                self.wait_until_ready(&env, &requested, &control, lease)
+                    .await;
+                return provider_unavailable(error);
+            }
         };
         if let Some(credential) = &effective.provider_config.credential {
             use ocean_providers::CredentialSource;
@@ -1700,8 +1774,12 @@ impl AgentRuntime {
         }
         // Existing sessions are admitted only after pure preflight. Fresh
         // sessions acquire their marker at their first transcript checkpoint.
+        let mut failure = FailedTurnOutput::default();
         let admission = (|| -> anyhow::Result<()> {
-            if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
+            let session = session::load_resumable(&self.config_dir, lease.id)?;
+            let serves = &effective.provider_config.selection;
+            control.settle_local_only(lease.id, session.as_ref(), &requested.selection, serves)?;
+            if let Some(session) = session {
                 // The daemon may compose advisory context after recording the
                 // original prompt. Only the lease that recorded it can do so.
                 let admitted = *lease.admitted_request.lock().unwrap() == Some(request_id);
@@ -1713,15 +1791,23 @@ impl AgentRuntime {
                     .to_owned();
                 self.admit_turn(session, request_id, &prompt)?;
             }
+            if let Some(request) = control.goes_on_after {
+                failure.earlier_rows = Some(self.take_over_request(lease, request)?);
+            }
             Ok(())
         })();
         if let Err(error) = admission {
+            let stop_reason = if error.is::<local_only::WouldLeave>() {
+                local_only::WouldLeave::STOP_REASON
+            } else {
+                "invalid_request"
+            };
             return PromptResponse {
                 ok: false,
                 request_id: Some(request_id),
                 session_id: req.session_id,
                 code: Some(409),
-                stop_reason: "invalid_request".into(),
+                stop_reason: stop_reason.into(),
                 model_rounds: 0,
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
@@ -1754,11 +1840,13 @@ impl AgentRuntime {
             tried.push(requested);
         }
 
+        let is_new = control.goes_on_after.is_none();
         let opened = match &hooks {
             Some(hooks) => {
                 let model = &effective.model;
                 hooks.runs_on(&model.id);
                 let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
+                let prompt = is_new.then_some(prompt);
                 let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
@@ -1768,7 +1856,6 @@ impl AgentRuntime {
             self.turn_hooks.started(lease.id);
         }
         control.hooks = hooks.clone();
-        let mut failure = FailedTurnOutput::default();
         let result = match opened {
             Ok(()) => {
                 let req = req.clone();
@@ -1887,9 +1974,9 @@ impl AgentRuntime {
         let turn_budget = effective_max_turns(req.max_turns);
         for round in 0..MAX_STOP_HOOK_CONTINUATIONS {
             let said = self.last_reply(session_id);
-            let Some(reason) = hooks.stop(round > 0, &said).await else {
+            if !hooks.goes_on(round > 0, &said).await {
                 break;
-            };
+            }
             let remaining = turn_budget.saturating_sub(model_rounds);
             if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
                 tracing::info!(
@@ -1905,12 +1992,14 @@ impl AgentRuntime {
             }
             tracing::info!(
                 %session_id,
-                reason_len = reason.len(),
                 remaining_rounds = remaining,
                 "stop hook blocked turn release; continuing session with hook reason"
             );
             let mut follow = req.clone();
-            follow.prompt = reason;
+            // The person has said nothing and shown nothing new. The hook's words are in
+            // the context of the hooks, which is a part of the message.
+            follow.prompt = String::new();
+            follow.images = None;
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
@@ -1959,6 +2048,7 @@ impl AgentRuntime {
                 }
             }
         }
+        self.keep_last_lines(session_id, hooks);
         (
             session_id,
             stdout,
@@ -2359,6 +2449,7 @@ impl AgentRuntime {
         let Some(mut session) = session::load_resumable(&self.config_dir, id)? else {
             return Ok(None);
         };
+        session.local_only = self.mark_of_choice(&session, &model, &provider);
         session.set_model(model, provider);
         session::save(&self.config_dir, &session)?;
         Ok(Some(session::session_detail(session)))
@@ -2422,7 +2513,8 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
         let lease = self.session_operation(id).await;
-        self.sync_session_with_lease(&lease)
+        let synced = self.sync_session_with_lease(&lease, None)?;
+        Ok(synced.map(|(snapshot, _)| snapshot))
     }
 
     /// Persist admission for an existing session before handing off execution.
@@ -2834,15 +2926,22 @@ impl AgentRuntime {
             .unwrap_or(0))
     }
 
-    /// Read a synchronized public snapshot while the caller retains the
-    /// matching operation lease across daemon-side fence capture.
+    /// Read a synchronized public snapshot, and a window of the same state if
+    /// asked, while the caller retains the matching operation lease across
+    /// daemon-side fence capture.
     pub fn sync_session_with_lease(
         &self,
         lease: &SessionOperationLease,
-    ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
-        Ok(session::load_resumable(&self.config_dir, lease.id)?
-            .as_ref()
-            .map(session::session_sync_snapshot))
+        window: Option<SessionWindow>,
+    ) -> anyhow::Result<Option<(ocean_core::SessionSyncSnapshot, Option<SessionDetail>)>> {
+        let session = session::load_resumable(&self.config_dir, lease.id)?;
+        Ok(session.map(|session| {
+            let snapshot = session::session_sync_snapshot(&session);
+            (
+                snapshot,
+                window.map(|window| session::session_window(session, window)),
+            )
+        }))
     }
 
     /// Let a model-written summary stand for the older messages of a session in
@@ -2863,7 +2962,7 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let lease = self.session_operation(id).await;
-        self.compact_session_with_lease(&lease).await
+        self.compact_session_with_lease(&lease, false).await
     }
 
     /// Non-blocking compact admission. `Err(SessionOperationBusy)` means some
@@ -2873,12 +2972,14 @@ impl AgentRuntime {
         id: SessionId,
     ) -> Result<anyhow::Result<ocean_core::CompactResponse>, SessionOperationBusy> {
         let lease = self.try_session_operation(id)?;
-        Ok(self.compact_session_with_lease(&lease).await)
+        Ok(self.compact_session_with_lease(&lease, false).await)
     }
 
+    /// `for_person` as in [`PromptControl::with_person`].
     pub async fn compact_session_with_lease(
         &self,
         lease: &SessionOperationLease,
+        for_person: bool,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
@@ -2902,6 +3003,15 @@ impl AgentRuntime {
         let pinned = config.is_session_pinned(&self.snapshot().model.id);
         let model_spec = pinned.then(|| config.model_spec());
         let env = self.turn_env();
+        let asked = match &model_spec {
+            Some(spec) => self.resolve_state_for_model(spec),
+            None => Ok(self.snapshot()),
+        };
+        let local_only = session.stays_local();
+        let stays = asked.and_then(|state| state.ensure_stays_local(local_only));
+        if let Err(error) = stays {
+            return Ok(fail(format!("compact: {error}"), &start));
+        }
         let snapshot = self.state_with_fresh_login(model_spec.as_deref(), &env);
         let mut snapshot = match snapshot.await {
             Ok(state) => state,
@@ -3042,7 +3152,11 @@ impl AgentRuntime {
             ));
         }
 
-        let mut options = self.request_options(&snapshot);
+        let asker = Asker {
+            for_person,
+            ..meter::about_chat(Purpose::Summary, id, session.client_type.as_deref())
+        };
+        let mut options = self.request_options(&snapshot, local_only, asker);
         options.max_tokens = Some(summary_max_tokens);
         // Keeps provider prompt-cache routing stable for the session.
         options.session_id = Some(id.to_string());
@@ -3220,6 +3334,7 @@ impl AgentRuntime {
         control: &PromptControl,
         snapshot: &RuntimeState,
     ) {
+        session.local_only = Some(control.local_only);
         // A daemon-created admission has no route until dispatch selects one.
         // Preserve the requested route on failover, just as for direct creation.
         if session.model.is_empty() && session.provider.is_empty() && session.durable_turn.is_some()
@@ -3239,7 +3354,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         let session_id = req.session_id.unwrap_or_else(SessionId::new_v4);
 
@@ -3412,7 +3527,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         // Session label for a first-turn (the daemon-supplied pre-composition
         // prompt). Read before `control` is destructured for the toolset below so
@@ -3575,7 +3690,8 @@ impl AgentRuntime {
                 + &hook_context_of(&control)
                 + &session.workspace_line()
         };
-        let skill_hint = if carried.is_none() && !native_cli && control.wants_skill_hints() {
+        let is_asked = carried.is_none() && !req.prompt.is_empty();
+        let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
             let asked = display_title.as_deref().unwrap_or(&req.prompt);
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
@@ -3653,6 +3769,10 @@ impl AgentRuntime {
         }
 
         session.mark_request_accepted();
+        if let Some(notice) = control.reroute_notice.clone() {
+            session.add_notice(notice);
+        }
+        keep_hook_lines(&mut session, control.hooks.as_deref());
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -3673,6 +3793,7 @@ impl AgentRuntime {
             mut stderr,
             usage: earlier_usage,
             model_rounds: earlier_rounds,
+            earlier_rows,
             ..
         } = carried.cloned().unwrap_or_default();
 
@@ -3727,6 +3848,7 @@ impl AgentRuntime {
             (Vec::new(), Vec::new())
         });
 
+        let device_tool = control.admitted_device_tool();
         let PromptControl {
             permission,
             cancel,
@@ -3738,6 +3860,7 @@ impl AgentRuntime {
             agent_model: _,
             agent_fallback: _,
             exact_model: _,
+            local_only,
             tool_allowlist,
             strict_tool_allowlist,
             agent_name,
@@ -3748,12 +3871,14 @@ impl AgentRuntime {
             room_resources,
             room_mail,
             room_turn_tools,
+            device_tool: _,
             tools_disabled,
             hashline_edits,
             artifact_spill,
             code_intelligence,
             command_output_minimization,
             structural_edits,
+            for_person,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -3763,8 +3888,11 @@ impl AgentRuntime {
             requested_model: _,
             requested_provider: _,
             reroute_reason: _,
+            reroute_notice: _,
             steering,
             notices,
+            goes_on_after,
+            resting: _,
             permission_mode: _,
             hooks,
             jobs,
@@ -3782,6 +3910,7 @@ impl AgentRuntime {
             structural_edits,
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
+            local_only,
             mutation_sink: undo.clone().map(|undo| undo as _),
             resources: skills::addresses(&self.config_dir, &req.cwd),
             jobs: jobs.clone(),
@@ -3913,6 +4042,8 @@ impl AgentRuntime {
                 tools.extend(room.tools(session_id));
             }
         }
+        // Behind the others, so that they stay as they were.
+        tools.extend(device_tool);
 
         if !tools_disabled {
             known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
@@ -4014,7 +4145,9 @@ impl AgentRuntime {
         cfg.undo = undo;
         cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
+        cfg.goes_on = goes_on_after.is_some();
         cfg.tool_hooks = hooks
+            .clone()
             .filter(|hooks| hooks.listen_to_tools())
             .map(|hooks| hooks as _);
         // Without `read` the model could not follow a link into the store.
@@ -4062,6 +4195,7 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
         }
+        cfg.stream_options.local_only = local_only;
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.retry_config = Some(provider_retry_config(
             &self.settings.config.provider_retry,
@@ -4076,6 +4210,14 @@ impl AgentRuntime {
             snapshot.provider_config.selection.provider.clone(),
             true,
         ));
+        cfg.stream_options.meter = self.meter_for(
+            snapshot,
+            Asker {
+                turn: req.request_id.map(|id| id.to_string()),
+                for_person,
+                ..meter::about_chat(Purpose::Turn, session_id, req.client_type.as_deref())
+            },
+        );
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
         cfg.stream_options.auth = AuthMethod::of(snapshot.provider_config.credential.as_ref());
@@ -4119,6 +4261,8 @@ impl AgentRuntime {
             let session_id = Some(session_id.to_string());
             if let Some(pool) = self.account_pool(snapshot, Some(tx.downgrade()), session_id) {
                 cfg = cfg.with_provider(std::sync::Arc::new(pool));
+            } else if let Some(local) = WatchedWindow::of(snapshot, self.turn_env()) {
+                cfg = cfg.with_provider(std::sync::Arc::new(local));
             }
         }
         // Parent-side durable transcript. The runtime sends only completed-round
@@ -4135,8 +4279,11 @@ impl AgentRuntime {
         // drop, allowing ghost tools to keep running after the session lock and
         // persistence owner disappear.
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
-            async move { run_agent_with_history(&cfg_cloned, history, Some(tx)).await }
-                .instrument(tracing::Span::current()),
+            async move {
+                let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                ocean_spawn::giving_way(!for_person, turn).await
+            }
+            .instrument(tracing::Span::current()),
         ));
 
         // Whether the round under way has shown anything: assistant text, thinking, a
@@ -4156,6 +4303,20 @@ impl AgentRuntime {
                 AgentEvent::RequestMeasured { request, .. } => {
                     session.context =
                         Some(context_record::measured(&request, rules, &snapshot.model));
+                }
+                AgentEvent::AccountSwitched {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    ..
+                } => {
+                    use ocean_agent_sdk::notices::account_switched;
+                    session.add_notice(account_switched(&provider, &from, &to, &reason));
+                    // The round can still fail, and then nothing else saves it.
+                    if let Err(error) = session::save(&self.config_dir, &session) {
+                        tracing::warn!(%session_id, %error, "a switch of login was not saved");
+                    }
                 }
                 AgentEvent::NativeUsage { usage, .. } => {
                     // A program that used tokens has worked, seen or not.
@@ -4242,6 +4403,7 @@ impl AgentRuntime {
                     session.edits.add(&messages, Path::new(&req.cwd));
                     let rows = messages.len();
                     session.messages.extend(messages);
+                    keep_hook_lines(&mut session, hooks.as_deref());
                     session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
                     session.updated_ms = ocean_protocol::now_ms();
                     let saved =
@@ -4268,7 +4430,8 @@ impl AgentRuntime {
                 // A native program that went silent may have done anything. Only its
                 // own refusal says that it did not start.
                 streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
-                let mut usage_messages = session.messages[turn_start..].to_vec();
+                let own_rows = earlier_rows.unwrap_or(turn_start);
+                let mut usage_messages = session.messages[own_rows..].to_vec();
                 if let Some(usage) = native_usage {
                     usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
                         usage,
@@ -4499,6 +4662,8 @@ fn unwrap_turn_failure(err: anyhow::Error) -> anyhow::Error {
 #[derive(Clone, Default)]
 struct FailedTurnOutput {
     session_id: Option<SessionId>,
+    /// The rows that the turn found when it goes on for an earlier one.
+    earlier_rows: Option<usize>,
     stdout: String,
     stderr: String,
     usage: TokenUsage,
@@ -4667,6 +4832,9 @@ pub struct PromptControl {
     agent_fallback: Option<agentdir::ModelFallback>,
     /// The caller asked for this model or a failure, never another provider.
     exact_model: bool,
+    /// See [`PromptControl::with_local_only`]. From admission on it holds for the
+    /// whole chat.
+    local_only: bool,
     /// A folder-as-agent's declared tier-1 subprocess capabilities plus the agent
     /// folder they resolve relative to (A2 capability binding). When `Some`, the
     /// turn launches each spec as an `ocean-plugin` subprocess and merges its
@@ -4697,6 +4865,8 @@ pub struct PromptControl {
     /// appended only after the ambient capability intersection.
     room_mail: Option<AdmittedRoomMail>,
     room_turn_tools: Option<AdmittedRoomTurnTools>,
+    /// The owner's machines, for a chat. See [`PromptControl::with_device_tool`].
+    device_tool: Option<DeviceToolHandle>,
     /// Fail-closed per-turn control that suppresses every tool source, including
     /// dynamically registered and folder-agent subprocess capabilities.
     pub tools_disabled: bool,
@@ -4732,6 +4902,8 @@ pub struct PromptControl {
     pub command_output_minimization: bool,
     /// Daemon opt-in for clients that show exact structural edit previews.
     structural_edits: bool,
+    /// See [`PromptControl::with_person`].
+    for_person: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -4771,6 +4943,8 @@ pub struct PromptControl {
     /// reroute-created session to the requested ROUTE, not the substitute.
     pub requested_provider: Option<String>,
     pub reroute_reason: Option<String>,
+    /// What the chat says about the last move, until a dispatch has saved it.
+    reroute_notice: Option<String>,
     /// Mid-turn steering inbox for this operator turn (see
     /// `ocean_runtime::AgentConfig::steering`). The daemon owns it: it creates
     /// one per turn, registers it for its steer route, and closes it when the
@@ -4781,12 +4955,32 @@ pub struct PromptControl {
     /// Tells the `Notification` hooks when this turn needs a person. `None` for
     /// direct callers.
     notices: Option<TurnNotices>,
+    /// See [`PromptControl::going_on_after`].
+    goes_on_after: Option<usize>,
+    /// Which routes to wait for if none can serve this turn.
+    pub resting: RestingRoutes,
     /// How the turn asks for approval, for the hooks. The policy decides about it.
     permission_mode: Option<ocean_core::PermissionMode>,
     /// The hooks that the turn waits for, if there are any.
     hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+}
+
+/// A message needs words: those of whoever sent it, or of a hook that makes the turn go
+/// on.
+fn ensure_words(req: &PromptRequest, control: &PromptControl) -> anyhow::Result<()> {
+    let goes_on = control.hooks.as_ref().is_some_and(|hooks| hooks.went_on());
+    let has_words = goes_on || !req.prompt.trim().is_empty();
+    anyhow::ensure!(has_words, "prompt cannot be empty");
+    Ok(())
+}
+
+/// Keep what the chat has shown about hooks since the last save.
+fn keep_hook_lines(session: &mut session::Session, hooks: Option<&step_hooks::StepHooks>) {
+    for line in hooks.into_iter().flat_map(|hooks| hooks.take_lines()) {
+        session.add_notice(line);
+    }
 }
 
 /// What the hooks add to the message that starts a turn.
@@ -4835,8 +5029,10 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 6] = [
+/// Built-in tools a turn offers only under its harness profile or workspace, or
+/// only when the owner has machines.
+const TURN_GATED_TOOL_NAMES: [&str; 7] = [
+    DEVICE_ACTION_TOOL,
     "jobs",
     "lsp",
     "hashline_edit",
@@ -4969,7 +5165,7 @@ fn apply_admitted_room_tools(
 }
 
 /// The reserved name of the daemon-owned device action tool (#526). Only the
-/// opaque admitted handle below can supply it.
+/// opaque admitted handle below can supply it, and [`DeviceToolHandle`] in a chat.
 pub const DEVICE_ACTION_TOOL: &str = "device_action";
 
 /// Daemon-admitted room voice tools and, for a binding that holds a device
@@ -5086,6 +5282,7 @@ impl PromptControl {
             agent_model: None,
             agent_fallback: None,
             exact_model: false,
+            local_only: false,
             agent_capabilities: None,
             authorized_capabilities: None,
             memory: PromptMemory::Operator,
@@ -5093,6 +5290,7 @@ impl PromptControl {
             room_resources: None,
             room_mail: None,
             room_turn_tools: None,
+            device_tool: None,
             tools_disabled: false,
             hashline_edits: false,
             artifact_spill: false,
@@ -5101,6 +5299,7 @@ impl PromptControl {
             code_intelligence: true,
             command_output_minimization: false,
             structural_edits: false,
+            for_person: false,
             display_title: None,
             skill_hints: false,
             agent_instructions: None,
@@ -5108,8 +5307,11 @@ impl PromptControl {
             requested_model: None,
             requested_provider: None,
             reroute_reason: None,
+            reroute_notice: None,
             steering: None,
             notices: None,
+            goes_on_after: None,
+            resting: RestingRoutes::default(),
             permission_mode: None,
             hooks: None,
             jobs: None,
@@ -5167,6 +5369,14 @@ impl PromptControl {
     /// the surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_code_intelligence(mut self, on: bool) -> Self {
         self.code_intelligence = on;
+        self
+    }
+
+    /// Whether a person waits for this turn, of which the daemon needs proof. Its
+    /// requests then go first at a login that was just rate limited. The commands of
+    /// every other turn give way to other programs.
+    pub fn with_person(mut self, for_person: bool) -> Self {
+        self.for_person = for_person;
         self
     }
 
@@ -5304,8 +5514,9 @@ impl PromptControl {
     }
 
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
-        self.fallback_policy()
-            .is_none_or(|policy| policy.allows(selection))
+        let stays = !self.local_only || ocean_providers::selection_stays_local(selection);
+        let policy = self.fallback_policy();
+        stays && policy.is_none_or(|policy| policy.allows(selection))
     }
 
     pub fn yolo(allow_mutating: bool) -> Self {
@@ -5505,7 +5716,7 @@ fn search_engine(setting: &str) -> SearchEngine {
 async fn build_capability_registry(
     config_dir: &Path,
     settings: &Settings,
-    longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
+    longhouse: Option<ocean_longhouse::LonghouseProvider>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
     let cfg = &settings.config;
@@ -5612,8 +5823,8 @@ async fn build_capability_registry(
     // daemon's PermissionPolicy exactly like bash/write/edit and MCP/plugin
     // tools — agents never bypass the gate (post-OCEAN-54). When no handle is
     // supplied (tests / non-daemon embedders) the provider is simply omitted.
-    if let Some(registry) = longhouse {
-        providers.push(Arc::new(ocean_longhouse::LonghouseProvider::new(registry)));
+    if let Some(longhouse) = longhouse {
+        providers.push(Arc::new(longhouse));
     }
 
     BuiltCapabilities {
@@ -6511,10 +6722,13 @@ mod tests {
     mod compact_session;
     mod context_checkpoint;
     mod cut_results;
+    mod device_tool;
     mod failover;
     mod folder_rules;
     mod git_projects;
+    mod local_only;
     mod logins;
+    mod meter;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
@@ -10499,6 +10713,8 @@ mod tests {
             .with_event_sink(sink);
         let cancel_the_load = async {
             let first = events.recv().await;
+            assert!(matches!(first, Some(AgentEvent::LocalOnly { .. })));
+            let first = events.recv().await;
             let Some(AgentEvent::ProviderWaiting { phase, .. }) = first else {
                 panic!("{first:?}");
             };
@@ -12053,6 +12269,7 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -12503,6 +12720,7 @@ done
             title: None,
             title_source: None,
             goal: None,
+            local_only: false,
         };
 
         assert!(config(1).is_session_pinned("fake-ok"));
@@ -12532,6 +12750,7 @@ done
                 title: None,
                 title_source: None,
                 goal: None,
+                local_only: false,
             };
             assert_eq!(config.model_spec(), format!("{provider}/{model}"));
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
@@ -13753,7 +13972,13 @@ done
 
             // A title or the advisor knows the refusal too.
             let (text, _) = runtime
-                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .complete_once(
+                    "openai-codex/gpt-6-astra",
+                    "",
+                    "third",
+                    false,
+                    Asker::new(Purpose::Advisor),
+                )
                 .await
                 .unwrap();
             assert!(text.contains("backup served"));

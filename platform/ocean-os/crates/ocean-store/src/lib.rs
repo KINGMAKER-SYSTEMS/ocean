@@ -105,6 +105,7 @@ mod room_cards;
 mod room_connection;
 mod room_context;
 mod room_damage;
+mod room_local_only;
 mod room_mail_drafts;
 mod room_message_ids;
 mod room_profile;
@@ -113,6 +114,8 @@ mod room_retirement;
 mod session_messages;
 pub mod snapshot;
 pub mod storage;
+mod usage;
+
 pub use agent_definitions::RoomOfAgent;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
 pub use jobs::{Job, JobEnd, JobNews, JobState};
@@ -140,6 +143,7 @@ pub use room_retirement::{
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
+pub use usage::{LoginReadings, UsageDatabase, UsageReader, USAGE_SCHEMA_VERSION};
 
 /// What to change in a room artifact; None keeps what it has.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2503,6 +2507,8 @@ impl SqliteRoomStore {
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
+        self.conn
+            .execute_batch(room_local_only::ROOM_LOCAL_ONLY_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
         // Serialize inspection and ALTER across concurrent store openers.
         let tx = self

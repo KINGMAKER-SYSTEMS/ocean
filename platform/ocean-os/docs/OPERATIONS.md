@@ -177,12 +177,51 @@ one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
 (`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
 its own order, but only routes that have answered a turn with the key or on the plan
 you have now. Each provider is asked once. The client shows every move. When all refuse, the
-turn ends with the first refusal and names the others.
+turn ends with the first refusal, names the others and says when the first of them can
+answer again.
+
+A chat in the terminal or the web app then waits and goes on by itself at that time, if it
+is less than a day away: "waiting for Claude until 14:20". It repeats nothing that it
+finished, and a restart of Ocean does not change it. Meanwhile you can
+
+- cancel it: Esc in the terminal, or Cancel;
+- let it go on now: `/now`, or Go on now;
+- choose another model, which goes on at once;
+- write something else, which takes its place and has the unfinished work before it.
+
+A login without credit, a rejected login and a model outside the plan do not come back by
+themselves, so nothing waits for those.
 
 Never replaced: a model asked for with `exact_model`, a model whose agent sets
 `fallback = "none"`, and a local model by a hosted one. An agent whose model does not
 exist stops and says so. The Grok, Cursor and Antigravity programs can hand a turn
 over before they have done anything, but never take one.
+
+### Chats that stay on your own computers
+
+A chat that starts on a local model stays on your own computers, and the client says
+so: "This chat stays on your own computers." No request of it goes to a hosted model:
+not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
+gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+with that reason. The chat may leave again when you choose a hosted model for it, with
+`/model`, in the web app or in the editor, and the client says that too. The web app
+keeps its model when you open another chat, which is no choice for that chat. It then
+offers "Let it leave" when a message was refused.
+
+Your own computers are this one, those on your network or tailnet and your mesh peers.
+A local engine behind a public address is not one of them, and neither is a model of
+Ollama's cloud (`...:cloud`, `...-cloud`), which an Ollama server on this computer only
+passes on.
+
+An agent and a room can have the same mark:
+
+- `local_only = true` in the `agent.toml` of an agent.
+- `PUT /v1/rooms/persistent/{key}/prefs` with `{"local_only":true}` for a room. Its
+  agents and its summary then need a local model, so name one as `summarize` in
+  `[roles]`.
+
+Nobody can choose these away in a chat. The mark is about requests to models. Tools
+still do what you allow them to, such as a web search, and so does speech.
 
 ### Backup accounts for one provider
 
@@ -199,7 +238,8 @@ provider.
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
 and keeps one turn on its starting login across rounds unless that login is
-refused. Unset it or set it to `0` to retain priority-order behavior.
+refused. Unset it or set it to `0` to retain priority-order behavior. Requests that a
+[login hub](#login-hub) serves for other hosts always start in priority order.
 
 A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in
@@ -246,11 +286,12 @@ exits gives up its place. Cloud providers are not gated. By default one request
 per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
 as comma-separated `url=n` entries by base URL or `*` for every server, for
 example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
-`OCEAN_LOCAL_GATE_WAIT_SECS` caps how long a turn waits in that line; a turn
-still waiting after that many seconds fails as a busy local model (message
+A request waits in that line for five minutes at most, and at a mesh peer as well;
+`OCEAN_LOCAL_GATE_WAIT_SECS` sets another limit in seconds, and `0` none. After that
+the turn fails as a busy local model (message
 starting `local model unavailable:`) and moves on to `OCEAN_LOCAL_FALLBACK`
 instead of queueing, never to a hosted model. A cancelled wait is not counted
-as busy. Unset or `0` waits without limit.
+as busy.
 `OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
@@ -280,7 +321,8 @@ Add a backup login in either of these ways:
   it would share the limits. (A Claude login saved by an earlier Ocean does not say
   which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
   `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
-  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
+  replaces it. `/logout` in the TUI or
+  `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
@@ -302,35 +344,57 @@ another server, for a local stand-in when testing this.
 
 A login hub lets hosts without their own provider logins borrow the logins of
 one Ocean daemon. The hub is the mini's daemon by default; it needs its own
-provider logins and never relays through another hub. It must be reachable from the other hosts on the private network or tailnet,
-never from the public Internet. Exposing a daemon off loopback needs explicit
-operator approval (see the trust boundary in
-[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
+provider logins and never relays through another hub.
 
-A supervised hub is not supported yet. The shipped LaunchAgent leaves
-`OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
-hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
-loopback listener, which `ops/install-ocean-daemon.sh` needs for its `/health`
-and `/ready` checks. Until the daemon can listen on both, run the hub as an
-operator-started daemon outside launchd, in place of the supervised daemon on
-that host, with the approved `OCEAN_BIND` on its tailnet address and the
-caller-facing hostname in `OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay
-supervised.
+On the hub, make a key for every host that borrows. It is printed once, works at
+once, and opens the hub's one route and nothing else:
+
+```bash
+ocean hub key new rt-host       # and `ocean hub key list`
+ocean hub key remove rt-host    # it stops working at once
+```
+
+The hub must be reachable from the other hosts on the private network or tailnet,
+never from the public Internet. `OCEAN_BIND` takes several addresses, separated by
+commas. Name the loopback address first, which this machine's own programs and the
+installer use, and then the private one:
+
+```bash
+OCEAN_BIND=127.0.0.1:4780,<private address>:4780
+OCEAN_ALLOWED_HOSTS=mini
+```
+
+A supervised daemon reads both from `~/.config/ocean-rs/mesh.env` too
+([launcher setup](../ops/README.md#login-hub)). `OCEAN_ALLOWED_HOSTS` holds the name
+by which the hosts call the hub. The first address has to be there when the daemon
+starts. A later one may come up afterwards, as that of a VPN does; the daemon looks
+for it every five seconds. Every address serves the whole daemon, and most routes ask
+for no key, so opening one needs explicit operator approval (see the trust boundary in
+[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
 
 On every other host set:
 
 - `OCEAN_LOGIN_HUB_URL` — the hub daemon's base URL, for example
   `http://mini:4780` (not a model-server `/v1` URL).
-- `OCEAN_LOGIN_HUB_KEY` — the hub daemon's operator bearer key. Blank or absent
-  uses the owner-only `operator.key` in this daemon's config directory.
+- `OCEAN_LOGIN_HUB_KEY` — the key that the hub made for this host.
 
 Supervised daemons read both from `~/.config/ocean-rs/mesh.env`
 ([launcher setup](../ops/README.md#login-hub)).
 
+A hub takes its operator key only from its own machine. To a host without a hub key it
+answers 401 and says how to make one; the host's turn goes on with another provider if
+it may. A hub from before the hub keys takes only its operator key. So update the hub
+first and then give each host its key; a host may stay on an older Ocean. Without `OCEAN_LOGIN_HUB_KEY` a host still sends the
+`operator.key` in its config directory, for a hub that has not been updated.
+
 Only the model call is relayed, through the hub's
 `POST /v1/hub/model-stream`. The agent loop, code, files, tools and tests stay
 on the job's machine; the hub never runs the job, and provider credentials
-never leave the hub.
+never leave the hub. The host names a provider and a model, and the hub looks both up
+in its own table: it alone decides the address, the protocol and the login. It refuses
+a model that is not in there, for example one that only a newer Ocean knows. Several
+logins of one provider take each other's place on the hub as in its own turns, and the
+host learns why a request was refused and when the limit ends.
 
 A host with its own login for a provider keeps using it; the hub is used only
 when no local login exists, so a local login is chosen before the hub is
@@ -359,7 +423,7 @@ one that began before Ocean had titles.
   of programs or of rooms.
 - The words go to the provider that has just answered in this chat, to its
   cheapest model that is ready, and to no other provider. A chat on a local model
-  asks that same model. When the provider is not ready, and in a chat on the Grok,
+  asks that same model. An answer of the wrong shape is asked for once more. When the provider is not ready, and in a chat on the Grok,
   Cursor or Antigravity CLI, the first words stay.
 - A call that fails, or takes longer than 20 seconds, is not repeated. A refusal
   does not change which providers and logins count as ready.
@@ -374,6 +438,118 @@ this into `<config_dir>/ocean.toml` and restart the daemon:
 [titles]
 automatic = false
 ```
+
+## What requests use
+
+`usage.db` in the config directory has a row for each request to a model: who asked
+(chat, turn, round, client and purpose), the route, the model and the login, the
+tokens, the time to the first word and to the end, the cost, and for a failure its
+kind, status, code and reset. It never holds the text of a request, a key or an
+account name; a login is there by a hash and by its label in Ocean.
+
+| Column | Meaning |
+|---|---|
+| `purpose` | `turn`, `title`, `summary`, `advisor`, `council` (a Longhouse worker) or `relay` (sent for another Ocean through this one's login) |
+| `pays` | `plan` for a subscription, `key` for an account that is billed by token, `local` for a model on your own machines |
+| `fresh`, `cached`, `written`, `output` | Tokens, each counted once. `reasoning` is a part of `output` |
+| `nano_usd` | Billionths of a US dollar at the provider's list price of the day `price_read_on`. For a plan that is what the same work costs without it |
+| `tries` | How often Ocean sent the request. A second login or another model is a row of its own |
+
+An empty field is not known, which is not zero: a cancelled reply does not say what
+it used, and a model whose provider publishes no price has no cost. Prices are in
+Ocean itself, and an old row keeps the price of its day. Two costs are estimates.
+DeepSeek's price at peak hours also counts on China's public holidays, and Grok's
+own CLI reports a whole run, so the higher price of a long prompt is left out.
+
+Rows stay for 90 days. The table `days` keeps their sums per day (UTC), model,
+login, client and purpose for good.
+
+No turn waits for this file. When it cannot be written, turns go on, `problems` in
+`/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
+missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
+
+`/spend` in the terminal shows what this chat, today and the last seven days used,
+the cost for each login, and what is left of the limits. Two routes answer the same
+for other programs. They need `usage_rows` of `1` or more in `/health`.
+
+```bash
+# by=model (the default), login, client or session; since in Unix milliseconds;
+# session=<id> for one chat
+curl -fsS "http://127.0.0.1:4780/v1/usage?by=login&since=1798156800000"
+curl -fsS http://127.0.0.1:4780/v1/limits
+```
+
+`/v1/usage` has a `total` and up to 1,000 `groups`, the most expensive ones first;
+`left_out` counts the others. `tokens` and `nano_usd` are null when no request of the
+group said it, and `unknown_tokens` and `unknown_cost` count the requests that are
+missing in them. `since_ms` says where the sums begin. For a time from which rows are
+gone, that is the start of its day in UTC. Chats are only in the rows, so their sums
+go back 90 days at most.
+
+A [connected device](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices) gets neither route.
+
+### What is left of a limit
+
+`/v1/limits` lists each login whose last answers name a window that is still open, with
+all such windows: the share used, the reset, its length, and when the provider said
+so (`read_at_ms`). Ocean sends no request of its own for this. It reads:
+
+| Login | Where the numbers come from |
+|---|---|
+| Claude and Anthropic | The headers `anthropic-ratelimit-*` of each answer. A plan has windows such as `5h` and `7d` |
+| ChatGPT plan | The headers `x-codex-primary-*` and `x-codex-secondary-*` of each answer |
+| OpenAI and others with an API key | The headers `x-ratelimit-*` of each answer |
+| Antigravity and Grok | `agy usage --json` and `grok usage --json`, when a client asks for the limits, at most every five minutes and for 15 seconds at most |
+
+So a login that has not answered lately has an old reading or none, and use outside
+Ocean shows with its next answer. After you sign in with another account under the same
+label, the readings of the one before stay until the first answer of the new one. A window is gone after its reset, because nobody has
+said yet how the next one is used. A header that is missing or that Ocean does not
+understand is no reading. `problem` says why a program gave none.
+
+The table `limits` in `usage.db` has the name and the number of every limit header
+that arrived last, also of those that Ocean does not use:
+
+```bash
+sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, value,
+  datetime(at_ms / 1000, 'unixepoch') FROM limits"
+```
+
+## People first
+
+Jobs and people share one Ocean. When there is not enough for everybody, people
+do not wait for the jobs:
+
+- Of the 24 turns that can run at once, four are only for people. A job that would
+  be the 21st is refused with 429, as before when all 24 were taken.
+  [`OCEAN_MAX_CONCURRENT_TURNS`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) changes the limit.
+- When a model of a login was rate limited, the requests that wait for it stand in a
+  line, those of people first. One goes when the limit ends, and each one that gets
+  through lets two more go, until nobody waits. A request stands there a minute at
+  most. If a request has used up its attempts at the limit, the programs behind it are
+  refused with it and move on to the next login or provider, also when the provider
+  refused that one only for its size. A login that Ocean only
+  tries before it moves to another provider is asked at once.
+- Shell commands that the agents of programs run get a lower processor priority
+  (10 steps of `nice`). On a computer with time to spare that changes nothing.
+
+A client counts as a person's when its name does so in the table of clients
+(`ocean-core/src/clients.rs`) and the request proves whose it is. A name alone proves
+nothing, because every program can use any. Proof is what the owner's own routes
+accept: a connected device, or the owner's key in the header `X-Ocean-Operator`. The
+terminal and the editor bridge send the key to an Ocean on the same computer, and the
+web server of Ocean Surface sends it for whoever is signed in there. A turn without
+proof runs like a program's and is refused nothing else. That is so for:
+
+- a terminal or an editor that is connected to an Ocean on another computer
+- a Surface web server with its login off, one that cannot read the key, or one whose
+  Ocean runs on another computer
+- the Surface desktop app and the browser extension
+- AgentsWorld, also its chat, until it sends the key
+- turns that go on after a restart, unless a connected device sent them
+
+A program that runs as the owner and reads the key out of its file on purpose is not
+stopped by this.
 
 ## Projects
 
@@ -663,7 +839,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
 undo record, the output of jobs, the log and the reports of the watchdog stay where
@@ -795,6 +971,7 @@ look at the disk, that finds nothing wrong. A mistake in `[copies]` is in
 | `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
 | `disk-low` | Less than 5 GB are free, so only one copy a day is made; see [Disk space](#disk-space). |
 | `storage-limit` | What Ocean deletes by itself needs more than its limit, and the rest of it cannot go yet. |
+| `usage-not-saved` | What requests to models have used is not written down; see [What requests use](#what-requests-use). |
 | `delete-guard-broken` | Bash refuses every command; see [When it is `broken`](#when-it-is-broken). |
 | `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
 
@@ -887,8 +1064,8 @@ limit_gb = 40
 
 The limit never deletes the newest copy, what the last day changed in the undo record,
 a job that runs or whose result its chat has not read, or files that Ocean did not
-make. All other data, such as chats, notes, rooms with their files and agents, does not
-count and is never deleted for it. If that leaves too much, `problems` in `/health` has
+make. All other data, such as chats, notes, rooms with their files, agents and
+[what requests use](#what-requests-use), does not count and is never deleted for it. If that leaves too much, `problems` in `/health` has
 `storage-limit`. There is no limit, and nothing is deleted for it, with a mistake in
 `[storage]`, with a name of a section that Ocean does not know and no `[storage]`
 beside it, and while the file is not TOML.

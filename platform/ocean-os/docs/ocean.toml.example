@@ -130,6 +130,12 @@ timeout_secs = 15
 # [titles]
 # automatic = false
 
+# While you look away, the terminal calls you for a question of the chat you have
+# open; see "The terminal's own alert" in docs/HOOKS.md. To stop either way:
+# [alerts]
+# bell = false
+# desktop = false
+
 # The delete guard keeps bash commands from deleting protected folders. These
 # lists only add protection; see "Delete guard" in docs/OPERATIONS.md.
 # [delete_guard]

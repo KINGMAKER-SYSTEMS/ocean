@@ -1,11 +1,11 @@
 //! Sign-out keeps ChatGPT registration identity but detaches all credentials.
 use crate::{login_env, login_key, store, OAuthProvider};
 use anyhow::{anyhow, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteRevocation {
     NotRequired,

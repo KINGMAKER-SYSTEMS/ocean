@@ -50,6 +50,8 @@ qrcode = { version = "0.14", default-features = false }
 # Kitty graphics protocol payload encoding (inline image display).
 base64.workspace = true
 sha2.workspace = true
+# The editor writes a new file beside the old one and renames it.
+tempfile = "3"
 crc32fast = "1"
 libc.workspace = true
 png = "0.17.16"
@@ -61,6 +63,3 @@ ocean-providers.workspace = true
 # ALSA development headers into the Linux workspace/MSRV lanes.
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.15"
-
-[dev-dependencies]
-tempfile = "3"

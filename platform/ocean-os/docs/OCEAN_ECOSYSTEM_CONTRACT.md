@@ -145,6 +145,17 @@ of `1` or more; an older daemon knows only `factory-console`.
 - `agentsworld-thread`: a background chat. Nobody can answer a question there.
 - `agentsworld-wake`: a report or a reminder. It is a wake.
 
+### Turns of people
+
+`POST /v1/agent/turns` and `POST /v1/sessions/{id}/compact` take an optional header
+`X-Ocean-Operator` with the owner's key. A client that a person uses sends it, but
+only to an Ocean on the same computer. With it and the name of a person's client the
+turn gets a slot that programs have to leave, and goes first at a login that was rate
+limited. A missing or wrong key refuses nothing: the turn then counts as a program's.
+The web server of Ocean Surface sends the key with the turns of whoever is signed in.
+A connected device needs no key. Programs must not send it; see
+[People first](OPERATIONS.md#people-first).
+
 ### Sending a turn again after a lost reply
 
 This section and the two after it describe how a program gives work to a session
@@ -262,19 +273,21 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "reason": null,               # why, when the turn is not done
       "session_id": "<id>",
       "turn_id": "<id>",
-      "attempt": 1,                 # 2 once a restart has resumed the turn
+      "attempt": 1,                 # one more for each turn after a restart or a wait
       "from_label": "acp-zed",      # the client_type of the request
       "created_ms": 1797940800000,
       "started_ms": 1797940800000,
       "finished_ms": 1797940860412,
       "parent_id": null,            # the message that its sender worked on
       "deadline_ms": null,          # when it has to be finished
+      "not_before_ms": null,        # until when it waits
       "cancel_ms": null,            # when it was asked to stop
       "question": null,             # always null for now
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
         "text": "All tests pass now.\n",
         "error": null,              # the message of a failed turn
+        "free_again_ms": 1798208400000,  # only when a limit stopped it: when to try again
         "truncated": false,
         "stop_reason": "completed",
         "model_rounds": 3,
@@ -303,6 +316,11 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   text is never saved, so after an hour or a restart `error` is only the kind of
   failure, such as `provider returned an error (status 429)`. `reason` is a short
   code, such as `provider_rejected`, and stays the same.
+- `free_again_ms` is there when no route could serve the turn and at least one will
+  be back when its limit ends (`session_messages` of `6` or more). A program decides itself whether to send the work
+  again then. A person's chat in the terminal or the web app does it by itself: its
+  message is `waiting` with the reason `provider_limit`
+  ([design](SESSION_MESSAGES.md#waiting-for-a-provider)).
 - `result` is cleared 7 days after the turn. It is also null when Ocean stopped
   before it had saved the result. The session still has the text.
 - After 90 days the message is removed, and its id would start a new turn. An
@@ -349,7 +367,7 @@ and `crates/ocean-store` (`RoomStore` trait for lifecycle, inherent access-proje
 
 Routes (all registered by `room_routes()` in `crates/ocean-daemon/src/main.rs`; JSON routes use typed `{ ok, error }` bodies with 400 on a bad key and 404 on an unknown or soft-closed room; SSE is streaming; retry returns strict status codes). The table below is the COMPLETE room surface — one row per registered method and path, in the order `room_routes()` registers them — and it is executable, not descriptive: `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs` fails if the router registers a `/v1/rooms` route this table does not carry, if this table carries a row the router does not register (a wrong method is such a row), or if the rows fall out of registration order. `GET`/`PUT /v1/me`, the daemon owner identity, share the router group but are not room routes; `OCEAN_RUNTIME_OPERATOR_GUIDE.md` documents them beside the full daemon quick reference.
 
-The **Auth** column names what a caller must present BEYOND reaching the daemon. `Loopback trust only` is the honest reading of most rows: the daemon is a local trust boundary with no HTTP authentication of its own (see `OCEAN_BIND` and the browser trust set in `OCEAN_RUNTIME_OPERATOR_GUIDE.md`), so on those routes reaching the socket IS the grant. Three global layers apply to every row and are not repeated per row: every request needs an allowlisted `Host` (421 `host_not_allowed`, `crates/ocean-daemon/src/host_guard.rs`); every non-GET/HEAD/OPTIONS request is refused when it carries a `Cookie` or a present `Origin`/`Referer` outside that trust set (403 `ambient_credential_rejected` / `foreign_origin_rejected`, `crates/ocean-daemon/src/cross_site_write.rs`), so a browser page cannot drive a roster-asserted write directly; and an absent `Origin` passes, so a write laundered through a surface proxy is that proxy's gate, not this table's. All of this describes the owner's port: the door for connected devices, port 4783, serves only the routes that `crates/ocean-daemon/src/devices/door.rs` names, those in `RULES` for every connected device and those in `SEND` for one with the `send` right, and the checks in that file replace both the loopback trust and the three layers, so a device's write carries its cookie and the door's own `Origin`, and a wrong `Host` is 403 `wrong_address`. `Roster-asserted <field>` means the caller NAMES an identity and the daemon checks that name against the live roster inside the same store guard as the write, refusing an Agent's or System's identity with a typed 403 — an assertion the room can refuse, not a credential the client holds. `X-Ocean-Operator` is the header-only operator key (`crates/ocean-daemon/src/room_operator.rs`): a cookie-bearing or foreign-origin request is refused on its shape before the value is compared, a wrong key is 403 `operator_credential_invalid`, and where the header is the only authority a missing header or an unconfigured key file is 503 (`operator_credential_missing` / `operator_identity_unavailable`) rather than a fall back to loopback trust. `+ decision_id` marks the operator mutations that also demand a replay-safe decision id (a replay with different content is a 409). `Daemon-held room bearer` marks the federation lanes: the room's Bedrock credential stays in this process and no client-supplied bearer is ever read. `Loopback trust only; per-reader room state` marks the four routes that read or replace state belonging to the local reader alone and never to the room — the read cursor (what this reader has read) and the per-room prefs (`{ muted }`, whether this reader wants the room's attention signals) — and the rule is by design: the operator key marks owner authority OVER the room (its agent bindings, resources, profile, roster retirement, run permissions and per-room agent settings), not a login for the reader's own view, so these routes carry no operator gate, no other member or federation peer ever sees the values (the store keeps them local, `ocean_core::RoomPrefs` is "owner-local; never federated"), and every first-party surface writes them without the key (the Surface web proxy lends the operator key only on `PUT /v1/me`, the run-permission decision and the agent-settings PUT). The daemon's `router_contract_operator_gates_match_the_room_route_table` test holds this column against the router: every row claiming `X-Ocean-Operator` as its only authority refuses a header-less request with 503 `operator_credential_missing`, no other row answers with that refusal, the rows marked per-reader are exactly those four, and the operator-ungated mutations are pinned as a list, so a new mutation lands here with its real auth rule or fails the test.
+The **Auth** column names what a caller must present BEYOND reaching the daemon. `Loopback trust only` is the honest reading of most rows: the daemon is a local trust boundary with no HTTP authentication of its own (see `OCEAN_BIND` and the browser trust set in `OCEAN_RUNTIME_OPERATOR_GUIDE.md`), so on those routes reaching the socket IS the grant. Three global layers apply to every row and are not repeated per row: every request needs an allowlisted `Host` (421 `host_not_allowed`, `crates/ocean-daemon/src/host_guard.rs`); every non-GET/HEAD/OPTIONS request is refused when it carries a `Cookie` or a present `Origin`/`Referer` outside that trust set (403 `ambient_credential_rejected` / `foreign_origin_rejected`, `crates/ocean-daemon/src/cross_site_write.rs`), so a browser page cannot drive a roster-asserted write directly; and an absent `Origin` passes, so a write laundered through a surface proxy is that proxy's gate, not this table's. All of this describes the owner's port: the door for connected devices, port 4783, serves only the routes that `crates/ocean-daemon/src/devices/door.rs` names, those in `RULES` for every connected device and those in `SEND` for one with the `send` right, and the checks in that file replace both the loopback trust and the three layers, so a device's write carries its cookie and the door's own `Origin`, and a wrong `Host` is 403 `wrong_address`. `Roster-asserted <field>` means the caller NAMES an identity and the daemon checks that name against the live roster inside the same store guard as the write, refusing an Agent's or System's identity with a typed 403 — an assertion the room can refuse, not a credential the client holds. `X-Ocean-Operator` is the header-only operator key (`crates/ocean-daemon/src/room_operator.rs`): a cookie-bearing or foreign-origin request is refused on its shape before the value is compared, a wrong key is 403 `operator_credential_invalid`, and where the header is the only authority a missing header or an unconfigured key file is 503 (`operator_credential_missing` / `operator_identity_unavailable`) rather than a fall back to loopback trust. `+ decision_id` marks the operator mutations that also demand a replay-safe decision id (a replay with different content is a 409). `Daemon-held room bearer` marks the federation lanes: the room's Bedrock credential stays in this process and no client-supplied bearer is ever read. `Loopback trust only; per-reader room state` marks the four routes that read or replace state belonging to the local reader alone and never to the room — the read cursor (what this reader has read) and the per-room prefs (`{ muted }`, whether this reader wants the room's attention signals) — and the rule is by design: the operator key marks owner authority OVER the room (its agent bindings, resources, profile, roster retirement, run permissions and per-room agent settings), not a login for the reader's own view, so these routes carry no operator gate, no other member or federation peer ever sees the values (the store keeps them local, `ocean_core::RoomPrefs` is "owner-local; never federated"), and every first-party surface writes them without the key (the Surface web proxy lends the operator key only on `PUT /v1/me`, the run-permission decision and the agent-settings PUT, and with a turn as proof that a person waits). The daemon's `router_contract_operator_gates_match_the_room_route_table` test holds this column against the router: every row claiming `X-Ocean-Operator` as its only authority refuses a header-less request with 503 `operator_credential_missing`, no other row answers with that refusal, the rows marked per-reader are exactly those four, and the operator-ungated mutations are pinned as a list, so a new mutation lands here with its real auth rule or fails the test.
 
 | Method | Path | Purpose | Auth |
 | --- | --- | --- | --- |
@@ -409,7 +427,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `PUT` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Replace the per-room agent overrides; empty fields clear them. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Case-insensitive chat-message body search (`?q=&limit=`), newest first. | Loopback trust only |
 | `GET` | `/v1/rooms/inbox` | Mentions of, and thread replies to, the local owner across the most recently active open rooms (`?limit=`). | Loopback trust only; "me" is daemon-derived |
-| `GET` | `/v1/rooms/persistent/{key}/prefs` | The local reader's per-room prefs `{ muted }`; local only, never federated. | Loopback trust only; per-reader room state |
+| `GET` | `/v1/rooms/persistent/{key}/prefs` | The local reader's per-room prefs `{ muted, archived, local_only }`; kept here, never federated. `local_only` keeps the room's agents and summary on models on the owner's own computers. | Loopback trust only; per-reader room state |
 | `PUT` | `/v1/rooms/persistent/{key}/prefs` | Replace the local reader's per-room prefs (strict body, 400 `invalid_request`); the mute is this reader's attention setting, not a room setting other members see. | Loopback trust only; per-reader room state — by design no operator gate, like the read cursor; the Surface writes it without the key |
 | `GET` | `/v1/rooms/persistent/{key}/events` | Merged SSE: the initial full `room_access` projection, then id-bearing `room_message` replay from `?after_seq=` or `Last-Event-ID`, plus the access, read-cursor and agent-run tails; open non-`call:` rooms only. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/read-cursor` | The daemon-owned read-cursor projection for a Local room, or the mirrored upstream cursor for a Live room; other access states are 409 `room_read_cursor_unsupported`. | Loopback trust only; per-reader room state; the Live mirror rides the daemon-held room bearer (403 `membership_revoked` from upstream) |

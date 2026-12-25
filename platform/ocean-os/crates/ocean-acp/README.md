@@ -149,11 +149,23 @@ You should get back an `initialize` result (`"protocolVersion":1`) and a
 ACP turns use the daemon's normal permission policy. With the default gated
 configuration, the bridge subscribes to the daemon control stream before turn
 submission, forwards each turn-scoped `PermissionRequest` to the editor as
-`session/request_permission`, and posts the editor's allow/deny decision to
+`session/request_permission`, and posts the editor's answer to
 `POST /v1/permissions/{id}/decision`. Each turn carries a private decision token
 so a permission decision is bound to the submitting bridge. If the editor
 cancels or the permission round-trip fails, the bridge denies the request so the
 daemon waiter is released.
+
+The request offers these options:
+
+| Option id | Kind | Meaning |
+|---|---|---|
+| `allow` | `allow_once` | This call may run |
+| `allow_always` | `allow_always` | This call may run, and later calls of the same tool until the run ends |
+| `deny` | `reject_once` | This call may not run |
+
+`allow_always` is missing where such an answer would not count: for a call that
+always needs a person, and when the daemon asks about every call. A later call that
+always needs a person is asked about even after it.
 
 The request's title and content both hold every field of the call. An allow is
 posted with `by_person: true`, because it is the answer given in the editor. A
@@ -161,6 +173,10 @@ call that always needs a person also has `_meta.ocean.person_required: true`: an
 editor that can answer by itself must leave that request to a person. Ocean
 cannot tell a person from an editor that ignores the mark, so do not combine such
 calls with an editor setting that allows every tool.
+
+To an Ocean on the same computer the bridge sends the owner's key with each turn. It
+proves that a person waits for the answer, so the turn does not have to wait behind
+the jobs of programs. Without a key the turn is sent all the same.
 
 Questions do not wait for each other. When the daemon settles a call without the
 editor, for example after ten minutes without an answer, the bridge marks the

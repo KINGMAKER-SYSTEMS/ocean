@@ -11,6 +11,7 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod logins;
 mod owner;
 
 use std::{
@@ -26,6 +27,7 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_cli::once::{self, SendError};
+use ocean_core::usage_answers::{LoginLimits, UsageReport};
 use ocean_core::{
     extensions::{read_extensions, ListedExtension},
     CompactResponse, ContextBreakdown, EventEnvelope, FolderRules, HandoffFile, HandoffRequest,
@@ -41,7 +43,10 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
-pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
+pub use self::logins::{ProviderLogins, SignedOut};
+pub use self::owner::{
+    Access, Asking, Code, Device, Devices, Joining, JoiningState, Machine, OwnerError,
+};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
@@ -56,6 +61,9 @@ pub(super) struct DaemonHealth {
     #[serde(default)]
     pub web_app: Option<bool>,
 }
+
+/// The deadman of a turn that Ocean has not acknowledged.
+const TURN_LIMIT: Duration = Duration::from_secs(1800);
 
 /// Submission certainty matters because a turn may contain side-effecting
 /// tools. Only `DefinitelyUnsent` is safe to retry/restore automatically;
@@ -96,6 +104,13 @@ pub struct DaemonClient {
     permissions_wanted: Arc<Notify>,
 }
 
+/// Where the settings and the owner's key of this account are.
+pub(super) fn config_dir() -> PathBuf {
+    // A test must not find those of whoever runs it.
+    let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test));
+    config.unwrap_or_else(|| PathBuf::from(".ocean-rs"))
+}
+
 impl DaemonClient {
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -111,7 +126,7 @@ impl DaemonClient {
         // any request that may have reached the daemon.
         let turn_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(1800))
+            .timeout(TURN_LIMIT)
             .pool_max_idle_per_host(0)
             .build()?;
         let direct = reqwest::Client::builder()
@@ -119,13 +134,11 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()?;
-        let config =
-            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
             direct,
-            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
+            owner_key: config_dir().join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
             permissions_wanted: Arc::default(),
         })
@@ -170,7 +183,8 @@ impl DaemonClient {
         req: &AgentTurnRequest,
         on_retry: impl FnMut(usize, usize),
     ) -> Result<AgentTurnResponse, TurnSubmitError> {
-        let sent = once::send(&self.turn_http, &self.base, req, on_retry).await;
+        let post = self.post_for_person(&once::turns_at(&self.base)).await;
+        let sent = once::send_by(&self.turn_http, &self.base, post, req, on_retry).await;
         sent.map_err(|error| match error {
             SendError::Unsent(error) => TurnSubmitError::DefinitelyUnsent(format!(
                 "daemon unreachable after {} attempts: {error}",
@@ -665,9 +679,42 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE)])
+            .await
+    }
+
+    /// What a chat holds that is being opened. While a turn runs in it, the answer
+    /// is not `ok` and has a `window` and no snapshot.
+    pub async fn open_session(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE), ("running", "true")])
+            .await
+    }
+
+    /// The messages of a session before the one that `before` names.
+    pub async fn session_page(
+        &self,
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+    ) -> Result<ocean_core::SessionDetail, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/sessions/{}", self.base, session_id.0))
+            .query(&[("limit", SESSION_PAGE), ("before", &String::from(before))]);
+        self.ask("PageUp", request, "/session").await
+    }
+
+    async fn synchronize(
+        &self,
+        session_id: AgentSessionId,
+        query: &[(&str, &str)],
+    ) -> Result<SessionSyncResponse, CompactFailure> {
         let response = self
             .http
             .get(format!("{}/v1/sessions/{}/sync", self.base, session_id.0))
+            .query(query)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -683,11 +730,15 @@ impl DaemonClient {
                 message: format!("session sync failed: {error}"),
                 transcript_may_have_changed: true,
             })?;
-        if sync.session_id != session_id.0 {
+        let window = sync.window.as_ref().map(|window| window.id);
+        if sync.session_id != session_id.0 || window.is_some_and(|id| id != session_id.0) {
             return Err(CompactFailure {
                 message: "session sync response named a different session".into(),
                 transcript_may_have_changed: true,
             });
+        }
+        if status == reqwest::StatusCode::CONFLICT && window.is_some() {
+            return Ok(sync);
         }
         if !status.is_success() || !sync.ok {
             return Err(CompactFailure {
@@ -735,12 +786,10 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<CompactResponse, CompactFailure> {
+        let url = format!("{}/v1/sessions/{}/compact", self.base, session_id.0);
         let response = self
-            .http
-            .post(format!(
-                "{}/v1/sessions/{}/compact",
-                self.base, session_id.0
-            ))
+            .post_for_person(&url)
+            .await
             .send()
             .await
             .map_err(|error| CompactFailure {
@@ -908,15 +957,10 @@ impl DaemonClient {
     pub async fn permission_decision(
         &self,
         permission_id: PermissionId,
-        allow: bool,
+        decision: PermissionDecision,
         by_person: bool,
         decision_token: Option<String>,
     ) -> Result<(), String> {
-        let decision = if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny { reason: None }
-        };
         let body = PermissionDecisionRequest {
             permission_id,
             decision,
@@ -1404,6 +1448,9 @@ pub enum ModelPullStatus {
     Pulling {
         completed_bytes: u64,
         total_bytes: u64,
+        /// The model whose download runs first.
+        #[serde(default)]
+        waits_behind: Option<String>,
     },
     Creating {
         context_tokens: Option<u32>,
@@ -1414,6 +1461,8 @@ pub enum ModelPullStatus {
     },
     Failed {
         context_tokens: Option<u32>,
+        #[serde(default)]
+        error: Option<String>,
     },
 }
 
@@ -1506,6 +1555,8 @@ fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubm
     })
 }
 
+/// How many messages a chat opens with, and reads back at a time.
+const SESSION_PAGE: &str = "200";
 const UNREADABLE: &str = "could not read the daemon's answer";
 
 fn too_old(command: &str) -> String {
@@ -1681,7 +1732,7 @@ impl DaemonClient {
                 .map(|started| started.job)
                 .map_err(|_| "The daemon returned an invalid download job.".into()),
             reqwest::StatusCode::CONFLICT => {
-                Err("This machine is already downloading a model.".into())
+                Err("Too many downloads already wait for this machine.".into())
             }
             reqwest::StatusCode::BAD_REQUEST => {
                 Err("Check the model name, context, and Ollama machine.".into())
@@ -1732,6 +1783,15 @@ impl DaemonClient {
             .json()
             .await
             .map_err(|_| "The daemon returned invalid download progress.".to_owned())
+    }
+
+    /// Stop a download. Whoever polls it learns how that went.
+    pub async fn cancel_model_pull(&self, job: uuid::Uuid) {
+        let path = format!("{}/v1/models/pull/{}", self.base, job.simple());
+        let request = self.http.delete(path).timeout(Duration::from_secs(10));
+        if let Err(error) = request.send().await {
+            tracing::warn!(%error, "could not cancel a model download");
+        }
     }
 
     /// Preloading uses the owner's key.
@@ -1879,6 +1939,28 @@ impl DaemonClient {
     pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
         let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
         self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/usage`: what the requests since `since_ms` used, by login, all of
+    /// them or those of one session.
+    pub async fn usage(
+        &self,
+        since_ms: i64,
+        session: Option<AgentSessionId>,
+    ) -> Result<UsageReport, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/usage", self.base))
+            .query(&[("by", "login")])
+            .query(&[("since", since_ms)])
+            .query(&session.map(|id| [("session", id.to_string())]));
+        self.ask("/spend", request, "/usage").await
+    }
+
+    /// `GET /v1/limits`: what is left of each login's limits.
+    pub async fn limits(&self) -> Result<Vec<LoginLimits>, String> {
+        let request = self.http.get(format!("{}/v1/limits", self.base));
+        self.ask("/spend", request, "/limits").await
     }
 
     /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
@@ -3937,7 +4019,12 @@ pub(crate) mod tests {
 
         let refused = DaemonClient::new(&format!("http://{address}"))
             .unwrap()
-            .permission_decision(permission_id, true, true, Some("token".into()))
+            .permission_decision(
+                permission_id,
+                PermissionDecision::Allow,
+                true,
+                Some("token".into()),
+            )
             .await;
 
         assert_eq!(refused.unwrap_err(), "A person has to answer this.");

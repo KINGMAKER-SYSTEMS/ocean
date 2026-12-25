@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    config_dir_from, CredentialKind, CredentialSource, ProviderEnv, ProviderId, ResolvedCredential,
-    SecretString, OPERATOR_KEY_FILE,
+    config_dir_from, resolve_model_selection, select_alias, CredentialKind, CredentialSource,
+    ModelSelection, ProviderEnv, ProviderId, ResolvedCredential, SecretString, OPERATOR_KEY_FILE,
 };
 
 pub const LOGIN_HUB_URL_ENV: &str = "OCEAN_LOGIN_HUB_URL";
@@ -53,11 +53,10 @@ pub fn valid_login_hub_key(raw: &str) -> bool {
     raw.trim().bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-pub(crate) fn resolve(
-    env: &ProviderEnv,
-    provider: &ProviderId,
-) -> Option<(HubRoute, Option<ResolvedCredential>)> {
-    if !matches!(
+/// Whether another machine can borrow a login for `provider`. A vendor's own program
+/// has its login itself, and a model server needs none.
+fn lendable(provider: &ProviderId) -> bool {
+    matches!(
         provider,
         ProviderId::ClaudeCode
             | ProviderId::Anthropic
@@ -69,7 +68,22 @@ pub(crate) fn resolve(
             | ProviderId::KimiCoding
             | ProviderId::Xai
             | ProviderId::OpenAi
-    ) {
+    )
+}
+
+/// What this Ocean, as a hub, sends a borrowed request to: `model` at `provider` as its
+/// own table has them. `None` for a pair that is not in it or that is not lent.
+pub fn lent_selection(env: &ProviderEnv, provider: &str, model: &str) -> Option<ModelSelection> {
+    let env = select_alias(env, &format!("{provider}/{model}"));
+    let selection = resolve_model_selection(&env).ok()?;
+    (selection.provider.as_str() == provider && lendable(&selection.provider)).then_some(selection)
+}
+
+pub(crate) fn resolve(
+    env: &ProviderEnv,
+    provider: &ProviderId,
+) -> Option<(HubRoute, Option<ResolvedCredential>)> {
+    if !lendable(provider) {
         return None;
     }
     let base_url = parse_login_hub_url(env.get(LOGIN_HUB_URL_ENV)?).ok()??;
@@ -161,7 +175,7 @@ pub(crate) fn healthy(base_url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::healthy;
+    use super::{healthy, lent_selection, ProviderEnv};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -196,6 +210,52 @@ mod tests {
                 .to_owned()
         });
         (base_url, handle)
+    }
+
+    #[test]
+    fn a_hub_lends_the_models_of_its_own_table_only() {
+        let vars = [
+            ("OCEAN_GLM_BASE_URL", "http://127.0.0.1:9/glm"),
+            ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+            ("OCEAN_MESH_PEERS", "studio=http://127.0.0.1:9/v1"),
+            // A pin for the turns of the hub itself.
+            ("OCEAN_PROVIDER", "deepseek"),
+        ];
+        let env = ProviderEnv {
+            vars: vars.map(|(k, v)| (k.into(), v.into())).into(),
+            ..ProviderEnv::default()
+        };
+        for (provider, model, address) in [
+            ("glm", "glm-5.4", "http://127.0.0.1:9/glm"),
+            (
+                "claude-code",
+                "claude-sonnet-5-6",
+                "https://api.anthropic.com",
+            ),
+            ("deepseek", "deepseek-flash", "https://api.deepseek.com/v1"),
+        ] {
+            let selection = lent_selection(&env, provider, model).unwrap();
+            assert_eq!(selection.provider.as_str(), provider);
+            assert_eq!(selection.base_url, address);
+        }
+        for (provider, model) in [
+            ("no-such-provider", "model"),
+            ("", "glm-5.4"),
+            ("GLM", "glm-5.4"),
+            ("xai", "no-such-model"),
+            ("anthropic", "gpt-6-astra"),
+            ("glm", "glm-5.4@studio"),
+            ("glm", "x/y"),
+            ("mesh", "model@studio"),
+            ("ollama", "qwen4:35b"),
+            ("openai-compatible", "model"),
+            ("openai-codex", "gpt-6-astra"),
+            ("grok", "grok-4.7"),
+            ("fake", "fake-ok"),
+        ] {
+            let lent = lent_selection(&env, provider, model);
+            assert_eq!(lent, None, "{provider}/{model}");
+        }
     }
 
     #[test]

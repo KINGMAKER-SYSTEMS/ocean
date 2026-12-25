@@ -188,6 +188,8 @@ fn price(pricing: &Value) -> Option<Price> {
         cache_write: per_million(&pricing["input_cache_write"]).unwrap_or(input),
         output,
         long_prompt,
+        changes: None,
+        source: None,
     })
 }
 
@@ -282,6 +284,8 @@ mod tests {
                             input_factor: 2.0,
                             output_factor: 1.0,
                         }),
+                        changes: None,
+                        source: None,
                     }),
                 },
             ),
@@ -312,6 +316,8 @@ mod tests {
                             input_factor: 2.0,
                             output_factor: 1.5,
                         }),
+                        changes: None,
+                        source: None,
                     }),
                 },
             ),

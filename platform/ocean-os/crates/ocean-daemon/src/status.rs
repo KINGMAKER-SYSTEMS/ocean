@@ -6,7 +6,7 @@ use ocean_agent::SettingsProblem;
 use ocean_runtime::tools::delete_guard::{self, GuardState};
 use serde::Serialize;
 
-use crate::{copies, storage, AppState};
+use crate::{copies, storage, usage, AppState};
 
 #[derive(Serialize)]
 pub(crate) struct Status {
@@ -37,6 +37,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> Json<Status> {
 pub(crate) fn problems() -> Vec<String> {
     let mut problems = copies::problems();
     problems.extend(storage::problems().into_iter().map(str::to_owned));
+    problems.extend(usage::problem());
     if delete_guard::status().state == GuardState::Broken {
         problems.push("delete-guard-broken".into());
     }

@@ -1605,7 +1605,9 @@ impl FederationSupervisor {
         }
         let slot = self.slot_for(&key).await;
         let _guard = slot.credential_lock.lock().await;
-        with_rooms_handle(&self.inner.rooms, |store| {
+        // The reply says what was saved here. The room's task, started below, may have
+        // moved it on already.
+        let access = with_rooms_handle(&self.inner.rooms, |store| {
             // Two existence probes, not two record loads: neither arm reads a
             // roster or a transcript, and `get` would have decoded the oldest
             // MAX_TRANSCRIPT_LIMIT rows into each answer.
@@ -1667,8 +1669,6 @@ impl FederationSupervisor {
         })?;
         publish_room_access_wake_on(&self.inner.access_wakes, &key);
         self.start_room(key.clone()).await;
-        let access = with_rooms_handle(&self.inner.rooms, |store| store.room_access(&key))
-            .map_err(|_| IntentError::Store)?;
         Ok(RedeemedInvite {
             room_key: key,
             access,
@@ -8371,6 +8371,48 @@ mod tests {
             .unwrap();
         assert_eq!(credential.bearer_token, bearer);
         assert_eq!(credential.local_human_member_id, member);
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_redeemed_invite_connects_whatever_the_rooms_task_finds_meanwhile() {
+        let key = RoomKey::new("fast-failure-room");
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let (pending, _) = store
+            .get_or_insert_pending_redemption(
+                "fast-failure-code",
+                "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                &"F".repeat(43),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let fake = ControlBedrock::new(key.as_str());
+        let (base, server) = start_control_bedrock(fake).await;
+        let supervisor = test_control_supervisor(&base, rooms.clone());
+
+        // Holds the start of the room's task back until the state has moved on.
+        let slot = supervisor.slot_for(&key).await;
+        let not_yet = slot.state.lock().await;
+        let redeem = supervisor.recover_pending(pending);
+        let fails = async {
+            while !with_rooms_handle(&rooms, |s| s.list_pending_redemptions())
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            with_rooms_handle(&rooms, |s| {
+                s.update_room_access_safe(&key, Some(RoomAccessState::Recovering), None, None)
+            })
+            .unwrap();
+            drop(not_yet);
+        };
+        let both = async { tokio::join!(redeem, fails) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+        let (redeemed, ()) = both.expect("the invite is redeemed");
+        assert_eq!(redeemed.unwrap().access.state, RoomAccessState::Connecting);
         supervisor.shutdown().await;
         server.abort();
     }

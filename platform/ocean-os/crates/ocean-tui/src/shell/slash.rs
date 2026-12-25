@@ -82,12 +82,12 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/connect",
-        desc: "connect a phone or laptop to Ocean",
+        desc: "connect a phone, a laptop or a machine to Ocean",
         group: "session",
     },
     SlashCommand {
         name: "/devices",
-        desc: "connected phones and laptops: what they may do, remove one",
+        desc: "connected phones, laptops and machines: what they may do, remove one",
         group: "session",
     },
     SlashCommand {
@@ -111,6 +111,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "session",
     },
     SlashCommand {
+        name: "/now",
+        desc: "let a chat that waits for a provider go on now",
+        group: "session",
+    },
+    SlashCommand {
         name: "/advisor",
         desc: "pick a post-turn advisor model (or off) — a second opinion each turn",
         group: "session",
@@ -118,6 +123,11 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/login",
         desc: "provider logins (popup) or /login [claude|codex|chatgpt] [label] browser flow",
+        group: "session",
+    },
+    SlashCommand {
+        name: "/logout",
+        desc: "sign out of a provider (Claude, Codex, ChatGPT)",
         group: "session",
     },
     // ── workspace ──────────────────────────────────────────────────────────
@@ -211,6 +221,11 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/diff",
         desc: "what this session changed in its folder",
+        group: "context",
+    },
+    SlashCommand {
+        name: "/spend",
+        desc: "tokens and cost of this chat, today and seven days, and what is left",
         group: "context",
     },
     // ── intel ──────────────────────────────────────────────────────────────

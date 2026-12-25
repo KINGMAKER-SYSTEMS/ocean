@@ -27,9 +27,10 @@ use toml_edit::{
 
 use crate::{
     config::{
-        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, GithubSection, McpSection,
-        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, StorageSection, TitlesSection,
-        VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+        AlertsSection, BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection,
+        GithubSection, McpSection, OffshoreSection, ProjectCompatibility, ProjectMcpApproval,
+        StorageSection, TitlesSection, VoiceSection, VoiceSttConfig, VoiceTtsConfig,
+        WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -37,7 +38,8 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 16] = [
+const SECTIONS: [&str; 17] = [
+    "alerts",
     "browser",
     "copies",
     "delete_guard",
@@ -356,6 +358,7 @@ impl<'d> Reader<'d> {
             } else {
                 None
             },
+            alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -773,6 +776,7 @@ match = ["silent"]
         assert!(settings.config.browser.is_some());
         assert!(settings.config.voice.tts.is_some());
         assert!(settings.config.titles.unwrap().automatic);
+        assert_eq!(settings.config.alerts, Some(AlertsSection::default()));
         assert!(settings
             .config
             .hooks
@@ -822,6 +826,7 @@ match = ["silent"]
             ("[github]\nuse_gh = 'yes'", "github"),
             ("[titles]\nautomatic = 'no'", "titles"),
             ("[storage]\nlimit_gb = 0", "storage"),
+            ("[alerts]\nbel = false", "alerts"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -836,6 +841,9 @@ match = ["silent"]
 
     #[test]
     fn a_broken_table_is_not_replaced_by_its_default() {
+        let quiet = parsed("[alerts]\nbell = false\n").config.alerts.unwrap();
+        assert_eq!((quiet.bell, quiet.desktop), (false, true));
+        assert_eq!(parsed("[alerts]\nbell = 'no'\n").config.alerts, None);
         let off = parsed("[titles]\nautomatic = false\n");
         assert!(!off.config.titles.unwrap().automatic);
         assert!(!off.config.github.use_gh);

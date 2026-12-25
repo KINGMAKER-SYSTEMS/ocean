@@ -90,6 +90,7 @@ pub mod surface;
 /// Surface convergent-merge layer — the CRDT-lite that lets the operator and an
 /// agent edit the same canvas concurrently without clobbering (OCEAN-258, E10-P3).
 /// See [`surface_merge`] for the version-vector / Lamport-clock merge types.
+pub mod notices;
 pub mod surface_merge;
 pub mod turn_notes;
 
@@ -2209,8 +2210,10 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/rename",
     "/model",
     "/thinking",
+    "/now",
     "/advisor",
     "/login",
+    "/logout",
     "/cd",
     "/files",
     "/flow",
@@ -2229,6 +2232,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/compact",
     "/context",
     "/diff",
+    "/spend",
     "/lsp",
     "/mcp",
     "/rules",

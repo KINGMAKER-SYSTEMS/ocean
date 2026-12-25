@@ -116,8 +116,29 @@ enum Need {
     Refused(String),
 }
 
-/// A renewal under way, or when the last one failed. `None` after a success.
-type Renewal = Shared<BoxFuture<'static, Option<Instant>>>;
+/// How a renewal ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renewed {
+    /// Nothing is left to do for the login that had to be renewed.
+    Done,
+    /// The issuer refused, so the person has to sign in.
+    Rejected,
+    /// Nobody could say. A later try can work.
+    PutOff,
+}
+
+impl Renewed {
+    fn failed(error: &ocean_protocol::Error) -> Self {
+        match error.http_status() {
+            Some(408 | 429) => Self::PutOff,
+            Some(400..=499) => Self::Rejected,
+            _ => Self::PutOff,
+        }
+    }
+}
+
+/// A renewal under way, or how the last one ended, and when.
+type Renewal = Shared<BoxFuture<'static, (Renewed, Instant)>>;
 /// The latest renewal of each login, by its file and its name in there.
 type Renewals = HashMap<(PathBuf, String), Renewal>;
 
@@ -129,14 +150,17 @@ fn renewals() -> MutexGuard<'static, Renewals> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Start `work`, which says whether the login is fine now, unless a renewal of the
-/// same login is under way or has just failed. That one is returned instead.
-fn start(login: (PathBuf, String), work: impl Future<Output = bool> + Send + 'static) -> Renewal {
+/// Start `work`, unless a renewal of the same login is under way or has just failed.
+/// That one is returned instead.
+fn start(
+    login: (PathBuf, String),
+    work: impl Future<Output = Renewed> + Send + 'static,
+) -> Renewal {
     let mut renewals = renewals();
     if let Some(latest) = renewals.get(&login) {
         let counts = match latest.peek() {
             None => true,
-            Some(failed) => failed.is_some_and(|at| at.elapsed() < FAILURE_COOLDOWN),
+            Some((ended, at)) => *ended != Renewed::Done && at.elapsed() < FAILURE_COOLDOWN,
         };
         if counts {
             return latest.clone();
@@ -144,7 +168,7 @@ fn start(login: (PathBuf, String), work: impl Future<Output = bool> + Send + 'st
     }
     let renewal = AssertUnwindSafe(work)
         .catch_unwind()
-        .map(|fine| (!fine.unwrap_or(false)).then(Instant::now))
+        .map(|ended| (ended.unwrap_or(Renewed::PutOff), Instant::now()))
         .boxed()
         .shared();
     // The task ends the renewal also when nobody waits for it any more. Without it
@@ -159,6 +183,13 @@ fn start(login: (PathBuf, String), work: impl Future<Output = bool> + Send + 'st
 /// Never fails: without a renewal the login is what it was.
 pub async fn ensure_login_fresh(env: &ProviderEnv, provider: &ProviderId) {
     renew(env, provider, Need::Expiring).await;
+}
+
+/// Whether a login of `provider` has ended and could not be renewed just now, although
+/// its issuer did not refuse. After [`ensure_login_fresh`] this asks nobody again.
+pub(crate) async fn renewal_is_put_off(env: &ProviderEnv, provider: &ProviderId) -> bool {
+    let renewed = renew(env, provider, Need::Expiring).await;
+    renewed.contains(&Renewed::PutOff)
 }
 
 /// Renew the login of `provider` whose access token `token` was refused, and wait
@@ -181,11 +212,13 @@ pub async fn finish_login_renewals(wait: Duration) {
     }
 }
 
-async fn renew(env: &ProviderEnv, provider: &ProviderId, need: Need) {
-    join_all(begin(env, Some(login_blocks(provider)), &need).await).await;
+async fn renew(env: &ProviderEnv, provider: &ProviderId, need: Need) -> Vec<Renewed> {
+    let renewals = begin(env, Some(login_blocks(provider)), &need).await;
+    let mut ended = join_all(renewals).await;
     if *provider == ProviderId::ClaudeCode {
-        renew_native_claude(env, need).await;
+        ended.extend(renew_native_claude(env, need).await);
     }
+    ended.into_iter().map(|(ended, _)| ended).collect()
 }
 
 /// Begin the renewals that `need` asks for in Ocean's file: of `blocks` and their
@@ -258,16 +291,16 @@ fn trimmed<'a>(block: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// One exchange for the block `key`, when it still has to be renewed.
-async fn renew_block(env: ProviderEnv, path: PathBuf, key: String, need: Need) -> bool {
+async fn renew_block(env: ProviderEnv, path: PathBuf, key: String, need: Need) -> Renewed {
     let due = due_blocks(&path, &need).await;
     let Some(due) = due.into_iter().find(|due| due.key == key) else {
-        return true;
+        return Renewed::Done;
     };
     let endpoint = due.def.endpoint(&env);
     let issued = trimmed(&due.block, "client_id");
     let client_id = issued.unwrap_or(due.def.client_id(&env));
     if client_id.is_empty() {
-        return true;
+        return Renewed::Done;
     }
     let refresh = trimmed(&due.block, "refresh").expect("a due block has one");
     let fresh = if due.def.block == "openai-chatgpt" {
@@ -292,7 +325,7 @@ async fn renew_block(env: ProviderEnv, path: PathBuf, key: String, need: Need) -
                 status,
                 "OAuth refresh failed; leaving block as-is (60s cooldown)"
             );
-            return false;
+            return Renewed::failed(&error);
         }
     };
     let health = HealthStore::for_env(&env);
@@ -310,7 +343,7 @@ async fn renew_block(env: ProviderEnv, path: PathBuf, key: String, need: Need) -
             if applied {
                 tracing::info!(%block, "persisted refreshed OAuth token");
             }
-            true
+            Renewed::Done
         }
         Ok(Err(error)) => {
             tracing::warn!(
@@ -318,14 +351,14 @@ async fn renew_block(env: ProviderEnv, path: PathBuf, key: String, need: Need) -
                 published = error.published(),
                 "OAuth refresh persistence unconfirmed (60s cooldown)"
             );
-            false
+            Renewed::PutOff
         }
         Err(_) => {
             tracing::warn!(
                 class = "storage_worker",
                 "OAuth refresh persistence unconfirmed (60s cooldown)"
             );
-            false
+            Renewed::PutOff
         }
     }
 }
@@ -349,13 +382,11 @@ fn keep_health(health: &HealthStore, old: &str, new: &str) {
 }
 
 /// Renew the file login of the Claude CLI, when it is the one in use.
-async fn renew_native_claude(env: &ProviderEnv, need: Need) {
-    let Some(login) = due_native_claude(env, &need).await else {
-        return;
-    };
+async fn renew_native_claude(env: &ProviderEnv, need: Need) -> Option<(Renewed, Instant)> {
+    let login = due_native_claude(env, &need).await?;
     let path = login.path().to_path_buf();
     let work = exchange_native_claude(env.clone(), path.clone(), need);
-    start((path, "claudeAiOauth".into()), work).await;
+    Some(start((path, "claudeAiOauth".into()), work).await)
 }
 
 async fn due_native_claude(env: &ProviderEnv, need: &Need) -> Option<NativeClaudeRefresh> {
@@ -369,11 +400,11 @@ async fn due_native_claude(env: &ProviderEnv, need: &Need) -> Option<NativeClaud
     login.await.ok().flatten()
 }
 
-async fn exchange_native_claude(env: ProviderEnv, path: PathBuf, need: Need) -> bool {
+async fn exchange_native_claude(env: ProviderEnv, path: PathBuf, need: Need) -> Renewed {
     let login = due_native_claude(&env, &need).await;
     // The link of a profile can have changed meanwhile.
     let Some(login) = login.filter(|login| login.path() == path) else {
-        return true;
+        return Renewed::Done;
     };
     let issuer = &BLOCKS[0];
     let result = exchange(ocean_protocol::oauth::refresh_token(
@@ -392,7 +423,7 @@ async fn exchange_native_claude(env: ProviderEnv, path: PathBuf, need: Need) -> 
                 status,
                 "borrowed Claude login refresh failed (60s cooldown)"
             );
-            return false;
+            return Renewed::failed(&error);
         }
     };
     let Some(expires_ms) = fresh
@@ -401,7 +432,7 @@ async fn exchange_native_claude(env: ProviderEnv, path: PathBuf, need: Need) -> 
         .and_then(|secs| unix_secs().checked_add(secs))
         .and_then(|secs| secs.checked_mul(1000))
     else {
-        return false;
+        return Renewed::PutOff;
     };
     let health = HealthStore::for_env(&env);
     let published = tokio::task::spawn_blocking(move || {
@@ -426,13 +457,13 @@ async fn exchange_native_claude(env: ProviderEnv, path: PathBuf, need: Need) -> 
             durability_unconfirmed,
             "renewed borrowed Claude login"
         );
-        true
+        Renewed::Done
     } else {
         tracing::warn!(
             credential_source = "claude_code_cli_auth_file",
             "borrowed Claude login renewal not published (60s cooldown)"
         );
-        false
+        Renewed::PutOff
     }
 }
 
@@ -467,7 +498,7 @@ fn refresh_error_class(error: &ocean_protocol::Error) -> (&'static str, Option<u
         Error::Io(_) => ("io", None),
         Error::MissingApiKey(_) => ("missing_credential", None),
         Error::UnsupportedProvider(_) => ("unsupported_provider", None),
-        Error::Other(_) => ("other", None),
+        Error::LeavesOwnComputers { .. } | Error::Other(_) => ("other", None),
     }
 }
 

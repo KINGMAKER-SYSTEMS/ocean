@@ -112,6 +112,8 @@ pub struct ArtifactStore {
     pinned: HashSet<String>,
     /// Durable root backing this session, when the runtime was given one.
     durable: Option<DurableArtifacts>,
+    /// The hashes of the source files whose outline the session has.
+    outlined: HashSet<[u8; 32]>,
 }
 
 impl Default for ArtifactStore {
@@ -135,7 +137,14 @@ impl ArtifactStore {
             max_entries,
             pinned: HashSet::new(),
             durable: None,
+            outlined: HashSet::new(),
         }
+    }
+
+    /// Remember that the session gets the outline of a source file. Returns whether
+    /// it has none yet.
+    pub(crate) fn is_new_outline(&mut self, version: [u8; 32]) -> bool {
+        self.outlined.insert(version)
     }
 
     /// Use provider-wide artifact IDs so recreating an evicted session cannot

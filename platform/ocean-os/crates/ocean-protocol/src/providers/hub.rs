@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{unterminated_stream_error, Provider};
 use crate::error::{Error, Result};
-use crate::failure::Failure;
+use crate::failure::{Failure, FailureClass};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model,
@@ -131,6 +131,7 @@ impl Provider for HubProvider {
             .bearer_auth(api_key)
             .header("accept", "application/x-ndjson")
             .json(&HubStreamRequest::new(model, context, options));
+        crate::meter::sending();
         let send = request.send();
         let response = match options.cancel.as_ref() {
             Some(cancel) => tokio::select! {
@@ -219,6 +220,8 @@ impl Provider for HubProvider {
     }
 }
 
+/// The hub looks `provider` and `model_id` up in its own table. `api` and `base_url`
+/// say what this side would call, which only a hub from before that reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubStreamRequest {
     pub provider: String,
@@ -257,8 +260,9 @@ const PROVIDER_ERROR: &str = "hub_provider_error";
 
 /// What the hub answers when the provider behind it refuses a request: what the
 /// refusal means, never the provider's own text or status. A bare 401 would look
-/// as if the hub had refused the operator key. Before the reply it is the body of
-/// a 502, inside a reply the `error_message` of the `error` event.
+/// as if the hub had refused its own key. Before the reply it is the body of
+/// a 502, inside a reply the `error_message` of the `error` event. A request that the
+/// hub itself cannot serve gets one with a `message`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HubRefusal {
     error: String,
@@ -266,6 +270,9 @@ pub struct HubRefusal {
     pub(crate) failure: Failure,
     /// How many requests the hub sent, when it gave up repeating them.
     attempts: Option<u32>,
+    /// The hub's own words for a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 impl HubRefusal {
@@ -278,6 +285,22 @@ impl HubRefusal {
                 Error::RetryExhausted { attempts, .. } => Some(*attempts),
                 _ => None,
             },
+            message: None,
+        }
+    }
+
+    /// The hub cannot serve this request, for a reason that waiting does not change.
+    pub fn unserved(provider: &str, class: FailureClass, message: String) -> Self {
+        Self {
+            error: PROVIDER_ERROR.into(),
+            provider: provider.into(),
+            failure: Failure {
+                class,
+                resets_in: None,
+                wait_helps: false,
+            },
+            attempts: None,
+            message: Some(message),
         }
     }
 

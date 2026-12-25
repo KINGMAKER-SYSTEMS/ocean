@@ -11,10 +11,15 @@ pub mod clients;
 pub mod extensions;
 mod inspect;
 mod permission;
+mod permission_card;
+pub mod private_files;
 pub mod speech;
+pub mod usage;
+pub mod usage_answers;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
+pub use permission_card::{always_allow, permission_card, CardLine, CardLineKind, PermissionCard};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -352,6 +357,12 @@ pub struct SessionSyncResponse {
     pub snapshot: Option<SessionSyncSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<SessionEventFence>,
+    /// With `?limit=`: the session at the fence as clients show it, with its tool
+    /// calls, bounded as `GET /v1/sessions/{id}?limit=` bounds it. With
+    /// `?running=true` an answer that the session has an active operation has it
+    /// too, and the fence: what the turn finished so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Box<SessionDetail>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -603,6 +614,10 @@ pub struct ImageMeta {
     pub mime_type: String,
 }
 
+/// The `role` of an entry that is one line of Ocean itself, such as a switch to
+/// another login. Only a bounded read has them. They are no messages.
+pub const NOTICE_ROLE: &str = "notice";
+
 /// One display-ready transcript entry derived from a persisted session message.
 ///
 /// A `user` entry with neither `text` nor `images` is a note the runtime gave
@@ -628,6 +643,11 @@ pub struct SessionTranscriptEntry {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    /// For a tool result of a bounded read: which call of
+    /// [`SessionDetail::tool_context`] it answers. An id does not say it, because
+    /// some models number their calls anew in every round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<usize>,
 }
 
 /// Stands in the `text` of every call that needed an approval and was denied

@@ -263,6 +263,11 @@ pub struct StreamOptions {
     /// daemon-owned skip-all policy. Not inferred from tool schemas or API keys.
     pub native_cli_authorized: bool,
     pub native_cli_cwd: Option<std::path::PathBuf>,
+    /// The request belongs to a chat, an agent or a room that stays on its owner's own
+    /// computers. [`crate::stream_simple`] refuses one that would leave them.
+    pub local_only: bool,
+    /// The answer has to be JSON of this shape, as far as the provider can enforce it.
+    pub answer_shape: Option<crate::AnswerShape>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,
@@ -270,6 +275,9 @@ pub struct StreamOptions {
     pub readiness_provider: Option<String>,
     /// Optional persistence seam; standalone protocol users remain side-effect free.
     pub readiness_observer: Option<crate::ReadinessObserver>,
+    /// Who asks and where the row of this request goes. Without one nothing is
+    /// measured.
+    pub meter: Option<crate::Meter>,
     pub reasoning: Option<ThinkingLevel>,
     /// Stable identity for one agent session. Providers may use this for prompt
     /// cache routing and request correlation across multiple model rounds.
@@ -296,6 +304,9 @@ pub struct StreamOptions {
     /// Request-specific retry policy. Daemon callers use this for provider/model
     /// overrides; standalone callers retain the process-wide environment policy.
     pub retry_config: Option<crate::retry::RetryConfig>,
+    /// Go at once also at a login that was just rate limited, because the caller has
+    /// another way if it refuses.
+    pub skips_line: bool,
 }
 
 impl StreamOptions {

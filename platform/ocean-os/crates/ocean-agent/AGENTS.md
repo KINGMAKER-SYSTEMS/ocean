@@ -248,14 +248,15 @@ transcripts by session id.
   auth file, its backups, or the borrowed file login of the Claude CLI. There are
   two reasons: the token ends within five minutes, or a provider refused it.
   - `ensure_login_fresh(env, provider)` is the only entry for the first reason: turns,
-    the advisor, compaction, the model list, the hub relay and `/ready` call it before
+    the advisor, compaction, the model list, `lend` and `/ready` call it before
     they resolve a credential. It waits for a renewal that another caller began, and
     never for the login of another provider. A turn begins the other renewals and
     waits for a stand-in's login only when it needs one (`failover::renew_stand_ins`).
   - Each login has one renewal at a time, in a task of its own, so a caller that stops
     waiting never loses a rotated refresh token. The daemon calls
     `finish_login_renewals` at shutdown for the same reason. A failed one rests for
-    60 seconds.
+    60 seconds. `Renewed` tells a refusal by the issuer, which needs the person, from a
+    failure that passes.
   - Network work holds no auth-file custody. A response is merged after a fresh read
     under `ocean-providers::lock_auth_file`, only into the exact block that it renews.
     Removed or changed blocks are never resurrected. Blocking work stays off the
@@ -371,6 +372,9 @@ transcripts by session id.
   says that an earlier version dropped older rows. A session stored without the
   two gets both from the rows it has left, and `/diff` then says that the record
   may have a gap.
+- `src/session/saved_job.rs` reads a factory job from its session file for
+  `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
+  (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,
@@ -549,7 +553,10 @@ transcripts by session id.
 - Hub-routed turns keep the agent loop and tools local. The relay receives
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
-  `cargo test -p ocean-agent hub_route`.
+  `cargo test -p ocean-agent hub_route`. The other side is `src/lend.rs`: one request
+  of another Ocean with the logins of this one, through the same account pool, always
+  in priority order: a borrowed turn is one request per round. Its
+  answers end a rest but do not make a route count as one that ran a turn here.
 - Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
   outage, a timeout, a spent quota or balance (HTTP 402), a rejected login and a
@@ -573,8 +580,37 @@ transcripts by session id.
   When every route refuses, the first refusal is reported and the others are named.
   When a stand-in fails in another way, its error also says why the model that was
   asked for did not run.
+- `src/resting.rs`: when every route refuses, `PromptControl::resting` gets those whose
+  limit ends, and the daemon decides whether the chat waits. The turn that goes on
+  hours later is another one (`going_on_after`): it takes over the request's
+  `accepted_user_boundary`, adds no message, and counts only its own rounds and
+  tokens, because the turn before it has reported the others. Its first round waits as
+  long as a later one, and an outage beyond that puts it back to waiting. So does a
+  route that is not ready before the turn for a reason that passes by itself
+  (`failover::is_out_of_reach`): a login hub that does not answer, or a login that could
+  not be renewed just now. Such a turn takes over the request all the same.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
+- `src/local_only.rs` decides whether a chat stays on its owner's own computers.
+  `Session::local_only` holds the answer, and every request of the chat carries it in
+  `StreamOptions::local_only`, which `ocean_protocol::stream_simple` enforces. A new
+  small call about a chat or a room takes the mark as a parameter
+  (`complete_once`, `complete_shaped`) and must never leave it out. The route of the
+  first turn decides, then only a choice for the chat itself (`set_session_model`, the
+  config PATCH), never the `model_id` of a turn, which a client may have left from
+  another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
+  which no choice takes away. A room's own sessions follow nothing but that. A tool
+  that asks models itself reads `SessionContext::local_only`. Verify with
+  `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
+  ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
+  local_only`.
+- `src/local_window.rs` asks a local server for its window again before every round
+  after the first. A round that no longer fits is not sent, and `failover.rs` runs it
+  once more with the history fitted to the new window, as it does after a server's own
+  refusal for lack of room.
+- `src/shaped_answer.rs`: an answer that Ocean reads itself comes as JSON of an
+  `AnswerShape`, never from the words of a model. One of the wrong shape gets one more
+  try.
 - A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
   eligible alternate reports “The mesh model is not answering.” Verify with
@@ -669,6 +705,12 @@ transcripts by session id.
   therefore names a message by row and time, and clients send it back unread. Windows that meet repeat nothing, miss
   nothing, and agree on which components are on screen. Verify with
   `cargo test --locked -p ocean-agent --lib session::window`.
+- What a chat tells people about itself is one line in the live chat and the same
+  line when it is read again. `ocean_agent_sdk::notices` words it for both, and
+  `src/session/notices.rs` puts it before the row it belongs to, in windows only.
+  A switch of model or login and what hooks stopped are saved once in `Session.notices`;
+  jobs, summaries and changes that `/rewind` made follow from rows that are saved anyway. Verify with
+  `cargo test --locked -p ocean-agent --lib notice`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.
@@ -828,6 +870,11 @@ transcripts by session id.
   against ambient providers. The daemon checks authority for each operation,
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
+- `device_tool.rs`: a chat of the owner gets `device_action` through
+  `PromptControl::with_device_tool`, added last and only after the reserved names were
+  removed. A Room turn, `without_tools()`, and a tool list or a capability limit that
+  does not name it leave it out. Verify with
+  `cargo test --locked -p ocean-agent --lib device_tool`.
 
 - `src/account_pool.rs` wraps the HTTP provider route of a turn, and of a
   request of its own (the advisor, a title, a compaction), when
@@ -971,7 +1018,7 @@ execution context while retaining the original durable prompt.
   brings a third one. The rules hold for every change here: only a chat whose
   client is a person's, never one that a Room used; only the provider that has
   just answered, checked again on the resolved route; one call at a time, 20
-  seconds, sent once to one login, and its refusal is recorded nowhere, because
+  seconds, sent to one login and again only for an answer of the wrong shape, and its refusal is recorded nowhere, because
   the small model can have limits of its own. Neither a title nor the error of such a call may reach a log
   line, because both can hold the words of a chat. Saving never queues for the
   session lane: it would get the lane just when the person's next message comes.
