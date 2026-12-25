@@ -26,6 +26,7 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_cli::once::{self, SendError};
+use ocean_core::usage_answers::{LoginLimits, UsageReport};
 use ocean_core::{
     extensions::{read_extensions, ListedExtension},
     CompactResponse, ContextBreakdown, EventEnvelope, FolderRules, HandoffFile, HandoffRequest,
@@ -56,6 +57,9 @@ pub(super) struct DaemonHealth {
     #[serde(default)]
     pub web_app: Option<bool>,
 }
+
+/// The deadman of a turn that Ocean has not acknowledged.
+const TURN_LIMIT: Duration = Duration::from_secs(1800);
 
 /// Submission certainty matters because a turn may contain side-effecting
 /// tools. Only `DefinitelyUnsent` is safe to retry/restore automatically;
@@ -111,7 +115,7 @@ impl DaemonClient {
         // any request that may have reached the daemon.
         let turn_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(1800))
+            .timeout(TURN_LIMIT)
             .pool_max_idle_per_host(0)
             .build()?;
         let direct = reqwest::Client::builder()
@@ -119,8 +123,9 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()?;
-        let config =
-            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
+        // A test must not find the key of whoever runs it.
+        let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test));
+        let config = config.unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
@@ -170,7 +175,8 @@ impl DaemonClient {
         req: &AgentTurnRequest,
         on_retry: impl FnMut(usize, usize),
     ) -> Result<AgentTurnResponse, TurnSubmitError> {
-        let sent = once::send(&self.turn_http, &self.base, req, on_retry).await;
+        let post = self.post_for_person(&once::turns_at(&self.base)).await;
+        let sent = once::send_by(&self.turn_http, &self.base, post, req, on_retry).await;
         sent.map_err(|error| match error {
             SendError::Unsent(error) => TurnSubmitError::DefinitelyUnsent(format!(
                 "daemon unreachable after {} attempts: {error}",
@@ -735,12 +741,10 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<CompactResponse, CompactFailure> {
+        let url = format!("{}/v1/sessions/{}/compact", self.base, session_id.0);
         let response = self
-            .http
-            .post(format!(
-                "{}/v1/sessions/{}/compact",
-                self.base, session_id.0
-            ))
+            .post_for_person(&url)
+            .await
             .send()
             .await
             .map_err(|error| CompactFailure {
@@ -1879,6 +1883,28 @@ impl DaemonClient {
     pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
         let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
         self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/usage`: what the requests since `since_ms` used, by login, all of
+    /// them or those of one session.
+    pub async fn usage(
+        &self,
+        since_ms: i64,
+        session: Option<AgentSessionId>,
+    ) -> Result<UsageReport, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/usage", self.base))
+            .query(&[("by", "login")])
+            .query(&[("since", since_ms)])
+            .query(&session.map(|id| [("session", id.to_string())]));
+        self.ask("/spend", request, "/usage").await
+    }
+
+    /// `GET /v1/limits`: what is left of each login's limits.
+    pub async fn limits(&self) -> Result<Vec<LoginLimits>, String> {
+        let request = self.http.get(format!("{}/v1/limits", self.base));
+        self.ask("/spend", request, "/limits").await
     }
 
     /// `GET /v1/jobs`: the commands that a chat runs or had in the background.

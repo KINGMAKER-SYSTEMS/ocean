@@ -468,16 +468,17 @@ So the `sessions` folder only grows, and pictures take most of the room; `du -sh
 
 The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
 
-Five SQLite databases and the files of rooms live beside the sessions:
+Six SQLite databases and the files of rooms live beside the sessions:
 
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
 - `observatory.db` — the recorded events behind the Observatory.
+- `usage.db` — what each request to a model used and cost; see [What requests use](OPERATIONS.md#what-requests-use).
 - `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
 
-The daemon copies all of this except `session-index.db` every 15 minutes, and does not start on a database from a newer Ocean; see [Copies](OPERATIONS.md#copies).
+The daemon copies all of this except `usage.db` and `session-index.db` every 15 minutes, and does not start on a `rooms.db`, `memory.sqlite` or `titles.db` from a newer Ocean; see [Copies](OPERATIONS.md#copies).
 
 ### Federated-room Bedrock bridge
 
@@ -673,6 +674,11 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
+- `usage_rows` is the level of [what requests use](OPERATIONS.md#what-requests-use)
+  (`1`: `GET /v1/usage` and `GET /v1/limits` answer).
+- `usage_rows_lost` counts requests to a model that are missing in `usage.db`
+  since the daemon started. `0` is healthy; see
+  [What requests use](OPERATIONS.md#what-requests-use).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
 - `web_app` is true if this Ocean has the web app for connected devices.
 - Says nothing about whether a provider/credential is configured. A daemon with
@@ -797,7 +803,7 @@ offshore and device tools. A private browser goes on until the next start ends i
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
-The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Work that Ocean itself queues for a session leaves the last 4 slots to people; with a limit of 5 or less it starts only while no other turn runs. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
+The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Four of the 24 slots are only for [people](OPERATIONS.md#people-first): programs, and work that Ocean itself queues for a session, get the other 20. Another limit keeps a sixth of its slots for people, at least one and at most four; a limit of 1 keeps none. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
 
 ```bash
 (cd "$HOME" && OCEAN_MAX_CONCURRENT_TURNS=8 "$OCEAN_DAEMON_BIN")
@@ -1187,6 +1193,10 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 
 # Room media — retained independently from the retired projection API
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
+
+# What models used
+GET    /v1/usage                          tokens and list-price cost (?by=model|login|client|session&since=<Unix ms>&session=<id>)
+GET    /v1/limits                         what each login's provider last said is used of its limits
 
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)

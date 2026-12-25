@@ -69,7 +69,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    inspect::{self, Answer, Topic},
+    inspect::{self, spend, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     running::{self, FlowPoll},
@@ -6744,8 +6744,13 @@ impl App {
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
+            let show = |answer: Result<Answer, String>| {
+                let answer = answer.map(Arc::new);
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
             let answer = match (topic, session_id) {
                 (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
+                (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6758,8 +6763,7 @@ impl App {
                     return
                 }
             };
-            let answer = answer.map(Arc::new);
-            let _ = tx.send(Action::InspectLoaded { request, answer });
+            show(answer);
         });
     }
 

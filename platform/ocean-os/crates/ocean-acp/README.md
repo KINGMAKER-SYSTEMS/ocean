@@ -162,6 +162,10 @@ editor that can answer by itself must leave that request to a person. Ocean
 cannot tell a person from an editor that ignores the mark, so do not combine such
 calls with an editor setting that allows every tool.
 
+To an Ocean on the same computer the bridge sends the owner's key with each turn. It
+proves that a person waits for the answer, so the turn does not have to wait behind
+the jobs of programs. Without a key the turn is sent all the same.
+
 Questions do not wait for each other. When the daemon settles a call without the
 editor, for example after ten minutes without an answer, the bridge marks the
 question's tool call as failed with the reason, and a late answer is dropped.

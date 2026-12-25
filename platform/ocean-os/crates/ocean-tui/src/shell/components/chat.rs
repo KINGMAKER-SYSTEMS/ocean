@@ -3595,6 +3595,7 @@ impl ChatComponent {
                 },
                 _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
             }),
+            "/spend" => Some(Action::Inspect(Topic::Spend)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/mcp" => Some(Action::Mcp(args.to_string())),

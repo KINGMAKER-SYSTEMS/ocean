@@ -31,6 +31,8 @@ type IoByteStream = Pin<Box<dyn Stream<Item = std::io::Result<bytes::Bytes>> + S
 pub struct DaemonClient {
     base_url: String,
     http: reqwest::Client,
+    /// Follows no proxy and no redirect, for what carries the owner's key.
+    direct: reqwest::Client,
 }
 
 impl DaemonClient {
@@ -40,6 +42,28 @@ impl DaemonClient {
             // No global timeout: the SSE stream is long-lived. Per-request
             // timeouts could be applied on the unary calls if needed.
             http: reqwest::Client::new(),
+            direct: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("an HTTP client"),
+        }
+    }
+
+    /// A POST of what the person in the editor asks for. The owner's key proves that
+    /// to an Ocean on this computer, which then does not let it wait behind the jobs
+    /// of programs.
+    async fn post_for_person(&self, url: &str) -> reqwest::RequestBuilder {
+        let to = url.to_owned();
+        let key = tokio::task::spawn_blocking(move || {
+            // A test must not find the key of whoever runs it.
+            let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test))?;
+            let file = config.join(ocean_providers::OPERATOR_KEY_FILE);
+            ocean_providers::operator_key_for(&to, &file)
+        });
+        match key.await {
+            Ok(Some(key)) => self.direct.post(url).header("x-ocean-operator", key),
+            _ => self.http.post(url),
         }
     }
 
@@ -267,8 +291,8 @@ impl DaemonClient {
 
         let url = format!("{}/v1/agent/turns", self.base_url);
         let resp = self
-            .http
-            .post(&url)
+            .post_for_person(&url)
+            .await
             .json(&body)
             .send()
             .await

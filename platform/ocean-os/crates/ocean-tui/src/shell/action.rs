@@ -462,8 +462,8 @@ pub enum Action {
     /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
     /// that the chat has, which is what `/stop` means where no turn runs.
     StopJobs(Option<i64>),
-    /// `/context`, `/diff`, `/extensions`, `/jobs`, `/rules` or `/lsp` — open the
-    /// read-only panel and ask the daemon what it shows.
+    /// `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules` or `/lsp` —
+    /// open the read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
     /// it says.

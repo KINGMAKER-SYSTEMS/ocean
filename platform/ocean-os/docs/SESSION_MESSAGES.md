@@ -278,7 +278,7 @@ guesses. The time that a task waits for an answer does not count against it.
 | A result is kept | 7 days | `built` |
 | A message is kept | 90 days | `built` |
 | Queued messages for one session | 16 | `built` |
-| Turn slots kept free for people | 4 | `built` |
+| Turn slots that only people get, of 24 | 4 | `built` |
 | Depth of a chain | 2 | `planned` |
 | Open tasks of one sender | 8 | `planned` |
 | Tasks and questions in one chain | 50 | `planned` |

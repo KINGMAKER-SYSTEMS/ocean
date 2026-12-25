@@ -627,6 +627,20 @@ async fn what_a_device_sends_comes_from_the_web_app_whatever_it_says() {
 }
 
 #[tokio::test]
+async fn a_device_gets_a_turn_slot_that_programs_have_to_leave() {
+    let fixture = Fixture::new(&[]).await;
+    let (_, phone) = join(&fixture.ocean.state.devices, "Ana's phone", true);
+    let slots = &fixture.ocean.state.turn_limiter;
+    let _programs: Vec<_> = std::iter::from_fn(|| slots.try_acquire_for(false).ok()).collect();
+    // A program on this computer gets none, even with the owner's key.
+    let (status, _) = fixture.ocean.owner(TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, turn) = fixture.device(&phone, TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    fixture.ended(&turn).await;
+}
+
+#[tokio::test]
 async fn removing_a_device_stops_its_turns_and_nobody_elses() {
     for message in [None, Some(Uuid::new_v4().to_string())] {
         let work = tempfile::tempdir().unwrap();

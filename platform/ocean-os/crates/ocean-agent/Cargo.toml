@@ -41,6 +41,7 @@ ocean-hooks.workspace = true
 ocean-longhouse.workspace = true
 ocean-skills.workspace = true
 ocean-protocol.workspace = true
+ocean-spawn = { path = "../ocean-spawn" }
 # Consuming the provider's `AssistantMessageEventStream` in the one-shot
 # `complete_once` advisor path needs `StreamExt::next` (same 0.3 line the
 # protocol crate already pulls in).

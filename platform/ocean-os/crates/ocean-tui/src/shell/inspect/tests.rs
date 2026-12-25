@@ -544,3 +544,149 @@ fn it_closes_on_escape_and_on_a_click_beside_it() {
     assert!(!click((50, 19)));
     assert!(click((0, 0)));
 }
+
+mod spend {
+    use super::*;
+    use crate::shell::inspect::spend::Spend;
+    use ocean_core::usage::Tokens;
+    use ocean_core::usage_answers::{
+        LimitWindow, LoginLimits, UsageBy, UsageGroup, UsageReport, UsageSums,
+    };
+
+    fn sums(requests: u64, tokens: Option<u64>, nano_usd: Option<i64>) -> UsageSums {
+        UsageSums {
+            requests,
+            tokens: tokens.map(|fresh| Tokens {
+                fresh,
+                ..Tokens::default()
+            }),
+            nano_usd,
+            ..UsageSums::default()
+        }
+    }
+
+    fn report(total: UsageSums, groups: Vec<UsageGroup>) -> UsageReport {
+        UsageReport {
+            by: UsageBy::Login,
+            since_ms: 0,
+            total,
+            groups,
+            left_out: 0,
+        }
+    }
+
+    fn group(provider: &str, login: Option<&str>, pays: &str, nano_usd: Option<i64>) -> UsageGroup {
+        UsageGroup {
+            provider: Some(provider.into()),
+            login: login.map(str::to_owned),
+            pays: Some(pays.into()),
+            sums: sums(1, None, nano_usd),
+            ..UsageGroup::default()
+        }
+    }
+
+    fn window(name: &str, used_percent: f64, resets_in: Option<i64>) -> LimitWindow {
+        let now = chrono::Utc::now().timestamp_millis();
+        LimitWindow {
+            name: name.into(),
+            used_percent,
+            resets_at_ms: resets_in.map(|minutes| now + minutes * MINUTE_MS + 30_000),
+            seconds: None,
+            read_at_ms: now - 5 * MINUTE_MS,
+        }
+    }
+
+    fn limits(provider: &str, login: Option<&str>, windows: Vec<LimitWindow>) -> LoginLimits {
+        LoginLimits {
+            provider: provider.into(),
+            login: login.map(str::to_owned),
+            windows,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn every_number_is_there_and_what_nobody_knows_is_not_zero() {
+        let week = UsageSums {
+            unknown_cost: 3,
+            ..sums(2_100, Some(123_456_789), Some(310_004_000_000))
+        };
+        let spend = Spend {
+            chat: Some(report(sums(2, None, None), vec![])),
+            today: report(sums(0, None, None), vec![]),
+            week: report(
+                week,
+                vec![
+                    group("claude-code", Some("main"), "plan", Some(310_000_000_000)),
+                    group("glm", Some("work"), "key", Some(4_000_000)),
+                    group("ollama", None, "local", None),
+                ],
+            ),
+            limits: Some(Ok(vec![
+                limits(
+                    "claude-code",
+                    Some("main"),
+                    vec![
+                        window("5h", 42.4, Some(125)),
+                        window("7d", 91.0, Some(0)),
+                        window("7d_opus", 0.0, None),
+                    ],
+                ),
+                LoginLimits {
+                    problem: Some("`grok usage --json` failed; is it signed in?".into()),
+                    ..limits("grok", None, vec![])
+                },
+            ])),
+        };
+        let mut open = panel(Topic::Spend, Answer::Spend(spend.into()));
+        let rows = screen(&mut open, 100, 40);
+        for row in [
+            "                 cost   tokens  requests",
+            " This chat   no price  unknown         2",
+            " Today          $0.00        0         0",
+            " Seven days   $310.00   123.5m     2,100",
+            "    $310.00  claude-code main, plan",
+            "     <$0.01  glm work, billed by token",
+            "   no price  ollama, your own machines",
+            " claude-code main",
+            "     42% used  5h, resets in 2h, said 5m ago",
+            "     91% used  7d, resets in a moment, said 5m ago",
+            "      0% used  7d_opus, said 5m ago",
+            " grok",
+            "   `grok usage --json` failed; is it signed in?",
+        ] {
+            assert!(rows.iter().any(|shown| shown == row), "{row}\n{rows:#?}");
+        }
+        let shown = rows
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains("3 requests left no known cost"), "{shown}");
+        // The sums stay whole in the smallest window.
+        let rows = screen(&mut open, 47, 40);
+        let row = " Seven days   $310.00   123.5m     2,100";
+        assert!(rows.iter().any(|shown| shown == row), "{rows:#?}");
+    }
+
+    #[test]
+    fn no_reading_is_said_as_such() {
+        let nothing = || report(UsageSums::default(), vec![]);
+        for (limits, expected) in [
+            (None, "asking…"),
+            (Some(Ok(vec![])), "No login has said yet."),
+            (Some(Err("no answer".into())), "no answer"),
+        ] {
+            let spend = Spend {
+                chat: None,
+                today: nothing(),
+                week: nothing(),
+                limits,
+            };
+            let mut open = panel(Topic::Spend, Answer::Spend(spend.into()));
+            let shown = screen(&mut open, 100, 40).join("\n");
+            assert!(shown.contains(expected), "{expected}\n{shown}");
+            assert!(!shown.contains("This chat"), "{shown}");
+        }
+    }
+}

@@ -374,6 +374,118 @@ this into `<config_dir>/ocean.toml` and restart the daemon:
 automatic = false
 ```
 
+## What requests use
+
+`usage.db` in the config directory has a row for each request to a model: who asked
+(chat, turn, round, client and purpose), the route, the model and the login, the
+tokens, the time to the first word and to the end, the cost, and for a failure its
+kind, status, code and reset. It never holds the text of a request, a key or an
+account name; a login is there by a hash and by its label in Ocean.
+
+| Column | Meaning |
+|---|---|
+| `purpose` | `turn`, `title`, `summary`, `advisor`, `council` (a Longhouse worker) or `relay` (sent for another Ocean through this one's login) |
+| `pays` | `plan` for a subscription, `key` for an account that is billed by token, `local` for a model on your own machines |
+| `fresh`, `cached`, `written`, `output` | Tokens, each counted once. `reasoning` is a part of `output` |
+| `nano_usd` | Billionths of a US dollar at the provider's list price of the day `price_read_on`. For a plan that is what the same work costs without it |
+| `tries` | How often Ocean sent the request. A second login or another model is a row of its own |
+
+An empty field is not known, which is not zero: a cancelled reply does not say what
+it used, and a model whose provider publishes no price has no cost. Prices are in
+Ocean itself, and an old row keeps the price of its day. Two costs are estimates.
+DeepSeek's price at peak hours also counts on China's public holidays, and Grok's
+own CLI reports a whole run, so the higher price of a long prompt is left out.
+
+Rows stay for 90 days. The table `days` keeps their sums per day (UTC), model,
+login, client and purpose for good.
+
+No turn waits for this file. When it cannot be written, turns go on, `problems` in
+`/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
+missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
+
+`/spend` in the terminal shows what this chat, today and the last seven days used,
+the cost for each login, and what is left of the limits. Two routes answer the same
+for other programs. They need `usage_rows` of `1` or more in `/health`.
+
+```bash
+# by=model (the default), login, client or session; since in Unix milliseconds;
+# session=<id> for one chat
+curl -fsS "http://127.0.0.1:4780/v1/usage?by=login&since=1798156800000"
+curl -fsS http://127.0.0.1:4780/v1/limits
+```
+
+`/v1/usage` has a `total` and up to 1,000 `groups`, the most expensive ones first;
+`left_out` counts the others. `tokens` and `nano_usd` are null when no request of the
+group said it, and `unknown_tokens` and `unknown_cost` count the requests that are
+missing in them. `since_ms` says where the sums begin. For a time from which rows are
+gone, that is the start of its day in UTC. Chats are only in the rows, so their sums
+go back 90 days at most.
+
+A [connected device](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices) gets neither route.
+
+### What is left of a limit
+
+`/v1/limits` lists each login whose last answers name a window that is still open, with
+all such windows: the share used, the reset, its length, and when the provider said
+so (`read_at_ms`). Ocean sends no request of its own for this. It reads:
+
+| Login | Where the numbers come from |
+|---|---|
+| Claude and Anthropic | The headers `anthropic-ratelimit-*` of each answer. A plan has windows such as `5h` and `7d` |
+| ChatGPT plan | The headers `x-codex-primary-*` and `x-codex-secondary-*` of each answer |
+| OpenAI and others with an API key | The headers `x-ratelimit-*` of each answer |
+| Antigravity and Grok | `agy usage --json` and `grok usage --json`, when a client asks for the limits, at most every five minutes and for 15 seconds at most |
+
+So a login that has not answered lately has an old reading or none, and use outside
+Ocean shows with its next answer. After you sign in with another account under the same
+label, the readings of the one before stay until the first answer of the new one. A window is gone after its reset, because nobody has
+said yet how the next one is used. A header that is missing or that Ocean does not
+understand is no reading. `problem` says why a program gave none.
+
+The table `limits` in `usage.db` has the name and the number of every limit header
+that arrived last, also of those that Ocean does not use:
+
+```bash
+sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, value,
+  datetime(at_ms / 1000, 'unixepoch') FROM limits"
+```
+
+## People first
+
+Jobs and people share one Ocean. When there is not enough for everybody, people
+do not wait for the jobs:
+
+- Of the 24 turns that can run at once, four are only for people. A job that would
+  be the 21st is refused with 429, as before when all 24 were taken.
+  [`OCEAN_MAX_CONCURRENT_TURNS`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) changes the limit.
+- When a model of a login was rate limited, the requests that wait for it stand in a
+  line, those of people first. One goes when the limit ends, and each one that gets
+  through lets two more go, until nobody waits. A request stands there a minute at
+  most. If a request has used up its attempts at the limit, the programs behind it are
+  refused with it and move on to the next login or provider, also when the provider
+  refused that one only for its size. A login that Ocean only
+  tries before it moves to another provider is asked at once.
+- Shell commands that the agents of programs run get a lower processor priority
+  (10 steps of `nice`). On a computer with time to spare that changes nothing.
+
+A client counts as a person's when its name does so in the table of clients
+(`ocean-core/src/clients.rs`) and the request proves whose it is. A name alone proves
+nothing, because every program can use any. Proof is what the owner's own routes
+accept: a connected device, or the owner's key in the header `X-Ocean-Operator`. The
+terminal and the editor bridge send the key to an Ocean on the same computer, and the
+web server of Ocean Surface sends it for whoever is signed in there. A turn without
+proof runs like a program's and is refused nothing else. That is so for:
+
+- a terminal or an editor that is connected to an Ocean on another computer
+- a Surface web server with its login off, one that cannot read the key, or one whose
+  Ocean runs on another computer
+- the Surface desktop app and the browser extension
+- AgentsWorld, also its chat, until it sends the key
+- turns that go on after a restart, unless a connected device sent them
+
+A program that runs as the owner and reads the key out of its file on purpose is not
+stopped by this.
+
 ## Projects
 
 The Git repository of a chat is a project by itself. It is known in every client,
@@ -662,7 +774,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
 undo record, the output of jobs, the log and the reports of the watchdog stay where

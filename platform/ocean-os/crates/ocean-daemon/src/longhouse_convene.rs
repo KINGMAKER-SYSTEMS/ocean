@@ -68,7 +68,7 @@ pub(super) async fn longhouse_convene(
     let titles = state.titles.clone();
     let federation = parse_federation(req.federation.as_deref());
 
-    let convene_req = match ocean_longhouse::ConveneRequest::new(
+    let mut convene_req = match ocean_longhouse::ConveneRequest::new(
         req.question.clone(),
         federation,
         req.models.unwrap_or_default(),
@@ -97,6 +97,7 @@ pub(super) async fn longhouse_convene(
         }));
     }
 
+    convene_req.meter = state.runtime.meter_sink().cloned();
     let topic_hint = convene_req.question.clone();
     let clock = ocean_longhouse::SystemClock;
     // Emit each longhouse event onto the agent bus, exactly as the demo does

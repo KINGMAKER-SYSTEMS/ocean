@@ -5,7 +5,8 @@
 //! name is a field of its [`Client`]: add a field, never a second list.
 //!
 //! A name is only what the sender calls itself. It decides how a chat is shown
-//! and which tools suit it, never what the sender may do.
+//! and which tools suit it, never what the sender may do. Before a person's client
+//! goes ahead of a program, the daemon wants proof (`people.rs` there).
 
 use self::HarnessProfile::{Acp, Cli, Tui, Voice, Web};
 use crate::SessionKind::{self, Chat, Foreman, Headless};

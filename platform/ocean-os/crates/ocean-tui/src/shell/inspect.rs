@@ -1,6 +1,8 @@
-//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/rules`, `/lsp` and
-//! `/mcp`: what the daemon knows about the session, its folder, the tool servers or
-//! itself, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules`,
+//! `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the use of
+//! the models, the tool servers or itself, to read and scroll through.
+
+pub mod spend;
 
 use std::{
     ops::Range,
@@ -45,6 +47,7 @@ pub enum Topic {
     Context,
     Extensions,
     Changes,
+    Spend,
     Jobs,
     Rules,
     LanguageServers,
@@ -57,6 +60,7 @@ impl Topic {
             Self::Context => "CONTEXT",
             Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Spend => "SPEND",
             Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
@@ -79,6 +83,7 @@ pub enum Answer {
     Context(Option<ContextBreakdown>),
     Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Spend(Box<spend::Spend>),
     Jobs(Vec<Job>),
     Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
@@ -277,6 +282,7 @@ impl Panel {
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Spend(spend) => page.spend(spend),
                 Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),

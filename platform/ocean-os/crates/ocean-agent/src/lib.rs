@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+use ocean_core::usage::{Asker, Purpose};
 use ocean_core::{
     clients::{self, HarnessProfile, ProfileSource},
     HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
@@ -73,6 +74,7 @@ mod hook_log;
 pub use handoff::HandoffError;
 pub use hook_log::{Hooks, NotedRun};
 mod memory_tools;
+mod meter;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
@@ -696,6 +698,8 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_meter`].
+    meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
     /// capabilities are assembled.
     tool_servers: Option<Arc<ConfiguredServers>>,
@@ -807,6 +811,7 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -931,7 +936,9 @@ impl AgentRuntime {
         let built = build_capability_registry(
             &self.config_dir,
             &self.settings,
-            longhouse,
+            longhouse.map(|board| {
+                ocean_longhouse::LonghouseProvider::new(board).with_meter(self.meter.clone())
+            }),
             &self.owned_plugins,
         )
         .await;
@@ -1431,7 +1438,8 @@ impl AgentRuntime {
     ///
     /// This is the seam the daemon's advisor observer runs on: it deliberately
     /// does not touch the runtime's global state, so an advisor pass is a pure
-    /// side call that can never perturb an operator turn. Errors (bad alias,
+    /// side call that can never perturb an operator turn. `asker` says whose call it
+    /// is. Errors (bad alias,
     /// missing credential, provider failure) are returned to the caller, which
     /// logs and drops them — the advisor is fully best-effort.
     pub async fn complete_once(
@@ -1439,6 +1447,7 @@ impl AgentRuntime {
         model_spec: &str,
         system_prompt: &str,
         user_text: &str,
+        asker: Asker,
     ) -> anyhow::Result<(String, String)> {
         let state = self
             .state_with_fresh_login(Some(model_spec), &self.turn_env())
@@ -1455,7 +1464,7 @@ impl AgentRuntime {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
-        let options = self.request_options(&state);
+        let options = self.request_options(&state, asker);
         let stream = self.stream_once(&state, &ctx, &options).await?;
         let (text, _usage) = read_reply(stream).await?;
         Ok((text, state.model.id))
@@ -1477,7 +1486,7 @@ impl AgentRuntime {
     }
 
     /// The address and credentials of a request outside the agent loop.
-    fn request_options(&self, state: &RuntimeState) -> ocean_protocol::StreamOptions {
+    fn request_options(&self, state: &RuntimeState, asker: Asker) -> ocean_protocol::StreamOptions {
         let provider = &state.provider_config.selection.provider;
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
@@ -1487,6 +1496,7 @@ impl AgentRuntime {
                 provider.clone(),
                 false,
             )),
+            meter: self.meter_for(state, asker),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
             auth: AuthMethod::of(state.provider_config.credential.as_ref()),
@@ -2863,7 +2873,7 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let lease = self.session_operation(id).await;
-        self.compact_session_with_lease(&lease).await
+        self.compact_session_with_lease(&lease, false).await
     }
 
     /// Non-blocking compact admission. `Err(SessionOperationBusy)` means some
@@ -2873,12 +2883,14 @@ impl AgentRuntime {
         id: SessionId,
     ) -> Result<anyhow::Result<ocean_core::CompactResponse>, SessionOperationBusy> {
         let lease = self.try_session_operation(id)?;
-        Ok(self.compact_session_with_lease(&lease).await)
+        Ok(self.compact_session_with_lease(&lease, false).await)
     }
 
+    /// `for_person` as in [`PromptControl::with_person`].
     pub async fn compact_session_with_lease(
         &self,
         lease: &SessionOperationLease,
+        for_person: bool,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
@@ -3042,7 +3054,11 @@ impl AgentRuntime {
             ));
         }
 
-        let mut options = self.request_options(&snapshot);
+        let asker = Asker {
+            for_person,
+            ..meter::about_chat(Purpose::Summary, id, session.client_type.as_deref())
+        };
+        let mut options = self.request_options(&snapshot, asker);
         options.max_tokens = Some(summary_max_tokens);
         // Keeps provider prompt-cache routing stable for the session.
         options.session_id = Some(id.to_string());
@@ -3754,6 +3770,7 @@ impl AgentRuntime {
             code_intelligence,
             command_output_minimization,
             structural_edits,
+            for_person,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -4076,6 +4093,14 @@ impl AgentRuntime {
             snapshot.provider_config.selection.provider.clone(),
             true,
         ));
+        cfg.stream_options.meter = self.meter_for(
+            snapshot,
+            Asker {
+                turn: req.request_id.map(|id| id.to_string()),
+                for_person,
+                ..meter::about_chat(Purpose::Turn, session_id, req.client_type.as_deref())
+            },
+        );
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
         cfg.stream_options.auth = AuthMethod::of(snapshot.provider_config.credential.as_ref());
@@ -4135,8 +4160,11 @@ impl AgentRuntime {
         // drop, allowing ghost tools to keep running after the session lock and
         // persistence owner disappear.
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
-            async move { run_agent_with_history(&cfg_cloned, history, Some(tx)).await }
-                .instrument(tracing::Span::current()),
+            async move {
+                let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                ocean_spawn::giving_way(!for_person, turn).await
+            }
+            .instrument(tracing::Span::current()),
         ));
 
         // Whether the round under way has shown anything: assistant text, thinking, a
@@ -4732,6 +4760,8 @@ pub struct PromptControl {
     pub command_output_minimization: bool,
     /// Daemon opt-in for clients that show exact structural edit previews.
     structural_edits: bool,
+    /// See [`PromptControl::with_person`].
+    for_person: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -5101,6 +5131,7 @@ impl PromptControl {
             code_intelligence: true,
             command_output_minimization: false,
             structural_edits: false,
+            for_person: false,
             display_title: None,
             skill_hints: false,
             agent_instructions: None,
@@ -5167,6 +5198,14 @@ impl PromptControl {
     /// the surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_code_intelligence(mut self, on: bool) -> Self {
         self.code_intelligence = on;
+        self
+    }
+
+    /// Whether a person waits for this turn, of which the daemon needs proof. Its
+    /// requests then go first at a login that was just rate limited. The commands of
+    /// every other turn give way to other programs.
+    pub fn with_person(mut self, for_person: bool) -> Self {
+        self.for_person = for_person;
         self
     }
 
@@ -5505,7 +5544,7 @@ fn search_engine(setting: &str) -> SearchEngine {
 async fn build_capability_registry(
     config_dir: &Path,
     settings: &Settings,
-    longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
+    longhouse: Option<ocean_longhouse::LonghouseProvider>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
     let cfg = &settings.config;
@@ -5612,8 +5651,8 @@ async fn build_capability_registry(
     // daemon's PermissionPolicy exactly like bash/write/edit and MCP/plugin
     // tools — agents never bypass the gate (post-OCEAN-54). When no handle is
     // supplied (tests / non-daemon embedders) the provider is simply omitted.
-    if let Some(registry) = longhouse {
-        providers.push(Arc::new(ocean_longhouse::LonghouseProvider::new(registry)));
+    if let Some(longhouse) = longhouse {
+        providers.push(Arc::new(longhouse));
     }
 
     BuiltCapabilities {
@@ -6515,6 +6554,7 @@ mod tests {
     mod folder_rules;
     mod git_projects;
     mod logins;
+    mod meter;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
@@ -12053,6 +12093,7 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -13753,7 +13794,12 @@ done
 
             // A title or the advisor knows the refusal too.
             let (text, _) = runtime
-                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .complete_once(
+                    "openai-codex/gpt-6-astra",
+                    "",
+                    "third",
+                    Asker::new(Purpose::Advisor),
+                )
                 .await
                 .unwrap();
             assert!(text.contains("backup served"));

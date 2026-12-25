@@ -548,12 +548,12 @@ impl runtime_jobs::Job for SavedJob {
         let (jobs, running) = (Arc::clone(&self.jobs), Arc::clone(&self.running));
         self.starting = true;
         // It hangs in a folder on a disk that does not answer.
-        let started = spawn_blocking(move || {
+        let start = ocean_spawn::on_another_thread(move || {
             let error = jobs.start(&running, &command, limit).err()?;
             tracing::warn!(%error, "no runner for a job; its command runs without one");
             Some(command)
         });
-        let started = started.await;
+        let started = spawn_blocking(start).await;
         self.starting = false;
         started.map_err(|error| error.to_string())
     }

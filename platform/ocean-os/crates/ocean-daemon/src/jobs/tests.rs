@@ -374,6 +374,21 @@ async fn a_shutdown_leaves_the_command_to_the_next_daemon() {
     assert_eq!(fixture.told().await, None);
 }
 
+#[tokio::test]
+async fn the_command_of_a_job_gives_way_as_its_turn_does() {
+    let fixture = Fixture::new().await;
+    let turn = fixture.turn(fixture.chat, None);
+    let priority = async |file: &str| {
+        let command = format!("ps -o nice= -p $$ > {file}");
+        let number = fixture.start(&turn, &command).await;
+        fixture.ended(number).await;
+        fixture.line(file).await.trim().parse::<i32>().unwrap()
+    };
+    let normal = priority("normal").await;
+    let lower = ocean_spawn::giving_way(true, priority("lower")).await;
+    assert_eq!(lower, normal + 10);
+}
+
 /// Somebody went back to an older Ocean while a job ran, and then came forward again.
 #[tokio::test]
 async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {

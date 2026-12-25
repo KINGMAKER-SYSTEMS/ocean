@@ -126,6 +126,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   a terminal of three sizes.
 - Requests that need the owner's key go through `DaemonClient::owner`
   (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
+  Turns and `/compact` go through `post_for_person` there, which adds the key as
+  proof of a person where it can and works without one.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -361,7 +363,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and commands come from `ocean_core::extensions`; the web client shows the same.
   ↑ and ↓ select one, and Enter copies its command. The panel sends one GET and
   never a change. Tool servers are another thing and do not belong in it.
-- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+- `/context`, `/diff`, `/spend`, `/rules` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
@@ -370,6 +372,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
+  limits when the daemon has asked the programs that know them. "Today" begins at
+  midnight here, so this client says when. What is not known is shown as `no price`
+  or `unknown`, never as zero. Verify `cargo test --locked -p ocean-tui spend`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
   and shows its text in the same panel. A command goes on when the panel is
   closed, and its last line is also a notice. Add a command there, not here.
@@ -683,8 +689,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   outcome-unknown only while the TUI lacks acknowledgement. An authoritative
   failed `TurnFinished` is definitive, must never claim an unknown outcome, and
   must state that any completed tool checkpoints remain saved.
-- Each submission has a `message_id` of its own, and `ocean_cli::once::send` sends the
-  same request again until the daemon answers. When an answer comes so late that the
+- Each submission has a `message_id` of its own, and `ocean_cli::once::send_by` sends
+  the same request again until the daemon answers, each time with what
+  `post_for_person` has put into it: the owner's key, for a daemon on this computer. When an answer comes so late that the
   turn has ended, `TurnEndedUnheard` reads the session again, because no stream may
   tell, unless the next message is already on its way. A daemon below level 5 of
   `session_messages` would not resume the turn after a restart, so it gets the request

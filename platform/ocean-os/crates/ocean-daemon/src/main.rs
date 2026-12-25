@@ -199,6 +199,8 @@ mod ocean_buddy;
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
+/// Whom a turn is for, when there is not enough for everybody.
+mod people;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
@@ -262,6 +264,8 @@ mod turn_log;
 /// The store where turns record what they change, and the routes that take turns
 /// back.
 mod undo;
+/// A row in `usage.db` for each request to a model.
+mod usage;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -326,6 +330,7 @@ use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
+use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
@@ -994,6 +999,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
         .merge(room_routes())
+        .route("/v1/usage", get(usage::usage))
+        .route("/v1/limits", get(usage::limits))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
@@ -1323,11 +1330,13 @@ async fn serve() -> anyhow::Result<()> {
     })
     .await;
     let undo_store = undo::open();
+    let usage = usage::Usage::start(&session_config_dir);
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::with_settings(session_config_dir, settings)?
+            .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
             .with_undo(undo_store.clone()),
@@ -1890,6 +1899,7 @@ async fn serve() -> anyhow::Result<()> {
         plugin_shutdown.finish_turn_hooks(),
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    usage.finish().await;
     // Last, because the connections to tool servers go on until now.
     ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
@@ -2310,6 +2320,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
         "POST /v1/rooms/persistent/{key}/outbox/discard",
+        "GET /v1/usage",
+        "GET /v1/limits",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2533,6 +2545,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
             "POST /v1/rooms/persistent/{key}/outbox/discard",
+            "GET /v1/usage",
+            "GET /v1/limits",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2706,6 +2720,12 @@ struct HealthEnvelope {
     /// `delete_guard`.
     #[serde(default)]
     problems: Vec<String>,
+    /// See [`usage::LEVEL`].
+    #[serde(default)]
+    usage_rows: u32,
+    /// Requests to a model whose row is not in `usage.db`; `0` when healthy.
+    #[serde(default)]
+    usage_rows_lost: u64,
     /// What of `ocean.toml` was not in effect when the daemon started. Additive;
     /// it names a section and a line, never what the file says.
     #[serde(default)]
@@ -2819,7 +2839,12 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
-        problems: copies::problems(),
+        problems: copies::problems()
+            .into_iter()
+            .chain(usage::problem())
+            .collect(),
+        usage_rows: usage::LEVEL,
+        usage_rows_lost: usage::rows_lost(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
     })
@@ -5831,6 +5856,7 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
 async fn compact_session(
     State(state): State<AppState>,
     Path(session_id): Path<SessionId>,
+    Proven(for_person): Proven,
 ) -> (StatusCode, Json<CompactResponse>) {
     let fail = |stderr: String| CompactResponse {
         ok: false,
@@ -5844,7 +5870,7 @@ async fn compact_session(
 
     // Gate: same concurrency limiter as prompt/requests. Reject-at-capacity,
     // permit held for the whole handler so every exit path releases it.
-    let _turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let _turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -5898,7 +5924,8 @@ async fn compact_session(
         .emit_session_fence(AgentSessionId(session_id));
     emit_session_changed(&state.agent_events, AgentSessionId(session_id));
 
-    match state.runtime.compact_session_with_lease(&lease).await {
+    let runtime = &state.runtime;
+    match runtime.compact_session_with_lease(&lease, for_person).await {
         Ok(mut response) => {
             if response.ok {
                 response.fence = Some(fence);
@@ -7126,11 +7153,13 @@ async fn submit_agent_turn(
     let session_messages::TurnSubmission {
         request: req,
         device,
+        proven,
         ..
     } = submission;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
-    let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let for_person = proven.is_person(req.client_type.as_deref());
+    let turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -7169,7 +7198,7 @@ fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
-    _turn_permit: TurnPermit,
+    turn_permit: TurnPermit,
     // Of a turn that Ocean starts itself: it goes on with one that a restart cut
     // off, or starts a queued message.
     held_lease: Option<ocean_agent::SessionOperationLease>,
@@ -8204,6 +8233,7 @@ pub(crate) async fn agent_turn_admission(
     // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
     .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
+    .with_person(turn_permit.for_person())
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the
@@ -8305,7 +8335,7 @@ pub(crate) async fn agent_turn_admission(
         // Hold the turn permit for the full turn duration; released when this
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
-        let _permit = _turn_permit;
+        let _permit = turn_permit;
         let _ends_with_device = ends_with_device;
         // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
         // The RAII guard decrements metrics.in_flight on drop — including on a
@@ -8463,7 +8493,12 @@ pub(crate) async fn agent_turn_admission(
                                 assistant_response: assistant_text,
                             },
                             move |alias, system, user| async move {
-                                runtime.complete_once(&alias, &system, &user).await
+                                let asker = usage::about_turn(
+                                    ocean_core::usage::Purpose::Advisor,
+                                    session_id,
+                                    turn_id,
+                                );
+                                runtime.complete_once(&alias, &system, &user, asker).await
                             },
                         )
                         .await;
@@ -20631,15 +20666,8 @@ esac
         let state = capped_turn_state(cap);
 
         // Simulate `cap` turns already in flight by holding their permits.
-        let held: Vec<_> = (0..cap)
-            .map(|_| {
-                state
-                    .turn_limiter
-                    .clone()
-                    .try_acquire_owned()
-                    .expect("permit available up to the cap")
-            })
-            .collect();
+        let limiter = state.turn_limiter.clone();
+        let held = limiter.acquire_many_owned(cap as u32).await.unwrap();
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
         // The next intake must be rejected immediately with 429 + ok:false.
@@ -21293,7 +21321,8 @@ esac
         let state = permission_test_state();
         let ghost = SessionId::new_v4();
 
-        let (status, Json(body)) = compact_session(State(state.clone()), Path(ghost)).await;
+        let (status, Json(body)) =
+            compact_session(State(state.clone()), Path(ghost), Proven::default()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.ok, "unknown session must report ok:false");
         assert_eq!(body.session_id, ghost);
@@ -21315,7 +21344,8 @@ esac
             cwd: tmp.path().to_string_lossy().into_owned(),
         });
 
-        let (status, Json(compact)) = compact_session(State(state.clone()), Path(session_id)).await;
+        let (status, Json(compact)) =
+            compact_session(State(state.clone()), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(compact.ok);
         assert_eq!(compact.sync.as_ref().unwrap().session_id, session_id);
@@ -21696,7 +21726,8 @@ esac
             .try_session_operation(session_id)
             .expect("hold session lane");
 
-        let (status, Json(body)) = compact_session(State(state), Path(session_id)).await;
+        let (status, Json(body)) =
+            compact_session(State(state), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!body.ok);
         assert!(body.stderr.contains("active operation"));
@@ -21718,8 +21749,12 @@ esac
             .expect("one permit");
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
-        let (status, Json(body)) =
-            compact_session(State(state.clone()), Path(SessionId::new_v4())).await;
+        let (status, Json(body)) = compact_session(
+            State(state.clone()),
+            Path(SessionId::new_v4()),
+            Proven::default(),
+        )
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap compact must report ok:false");
         assert!(body.stderr.contains("capacity"));
@@ -34293,7 +34328,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 207 = 158 (through local background Ollama preloading, #1026) plus
+        // 209 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34303,10 +34338,11 @@ esac
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
         // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal and the list of hooks.
+        // two of an agent's renewal, the list of hooks, and the usage of the models
+        // with what is left of the limits.
         assert_eq!(
             banner.len(),
-            207,
+            209,
             "route baseline changed; review the manifest"
         );
 

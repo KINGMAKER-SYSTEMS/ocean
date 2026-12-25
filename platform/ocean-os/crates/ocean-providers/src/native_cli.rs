@@ -163,7 +163,8 @@ fn split_model_row(line: &str) -> (&str, &str) {
     (id.trim(), label.trim())
 }
 
-pub(crate) fn native_cli_executable_with(
+/// [`native_cli_executable`] with the variables of another environment.
+pub fn native_cli_executable_with(
     provider: &ProviderId,
     vars: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {

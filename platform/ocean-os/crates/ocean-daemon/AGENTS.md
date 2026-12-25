@@ -436,7 +436,7 @@ target.
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
   slot in hand, unattended, and only on a model that is there. It never starts a
   message while its session has an open row, a lease or an owed continuation, and
-  leaves `DISPATCH_RESERVED_SLOTS` free. A tool list saved with the message travels
+  takes only a program's slot. A tool list saved with the message travels
   in `MessageClaim`, never in a request, and is the strict list of every turn of it.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
@@ -552,6 +552,30 @@ target.
   a daemon whose `/health` waits. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
+- `usage.rs` saves a row for each request to a model in `usage.db`, through
+  `ocean_store::UsageDatabase`. One thread writes every 250 ms, and prices the rows.
+  Senders never wait: a full queue or a failed save loses rows and counts them in
+  `usage_rows_lost` of `/health`, and `problems` has `usage-not-saved` until a save
+  works. The file never stops the start of the daemon. Every caller of
+  `stream_simple` sets `StreamOptions::meter`, so a new one names its
+  `ocean_core::usage::Purpose`. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon usage` and
+  `--test usage_rows`.
+- `usage/routes.rs` serves `GET /v1/usage` and `GET /v1/limits`; raise `usage::LEVEL`
+  (`usage_rows` in `/health`) when a client has to know that they answer more. The
+  door keeps both closed to connected devices. `usage/programs.rs` asks `agy` and
+  `grok` what is left of their plans: only when a client asks for the limits, at most
+  every five minutes, for 15 seconds at most, and without passing on what they print.
+  A test uses a stand-in, never the real program.
+- `people.rs` decides whether a person waits for a turn: the client's row says
+  `person`, and the request is `Proven` by a connected device or the owner's key.
+  Never decide it by the name alone, or by a `decision_token`, which every program
+  sends. `turn_limiter.rs` gives such a turn one of the slots that programs leave,
+  the `TurnPermit` remembers for whom it is, and `agent_turn_admission` passes that
+  on with `PromptControl::with_person`. A new route that takes a slot uses
+  `try_acquire_owned`, a program's, unless it has that proof. Verify with
+  `cargo test --locked -p ocean-daemon --test people_first` and
+  `--bin ocean-daemon turn_limiter`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -1323,6 +1347,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
+  On the same terms, and only to a daemon on its own computer, the web proxy sends the
+  key with `POST /v1/agent/turns`, where it is no authority and only shows that a
+  person waits (`people.rs`).
   A connected device from the device list may answer room approvals through the
   device door, "always allow" included (the operator's decision, 2026-12-23), with
   `POST /v1/permissions/{id}/decision` and never with this key.
