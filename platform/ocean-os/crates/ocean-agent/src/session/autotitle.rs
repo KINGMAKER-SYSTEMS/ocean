@@ -17,7 +17,7 @@ use std::{fmt, sync::OnceLock, time::Duration};
 use ocean_core::{clients, is_interactive_session, SessionId};
 use ocean_protocol::{Content, Context, Message, ThinkingLevel, Usage};
 use ocean_providers::{
-    mesh_wire_model, model_facts, model_routes, ModelTier, ProviderId, RefusalStore,
+    mesh_wire_model, model_facts, model_routes, HealthStore, ModelTier, ProviderId,
 };
 use tokio::{runtime::Handle, sync::Mutex, task::spawn_blocking, time};
 
@@ -25,9 +25,7 @@ use super::{
     count_real_user_messages, real_user_text, strip_continuation_preamble, truncate_title, Session,
     TitleSource,
 };
-use crate::{
-    account_pool::shared_cooldowns, read_reply, AgentRuntime, RuntimeState, SessionOperationLease,
-};
+use crate::{read_reply, AgentRuntime, RuntimeState, SessionOperationLease};
 
 /// The chat gets its second and last title once this many messages were typed.
 const SECOND_TITLE_AT: usize = 6;
@@ -244,14 +242,15 @@ impl AgentRuntime {
             .collect();
         priced.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         let own = format!("{}/{}", call.provider, call.model);
-        let refusals = RefusalStore::in_config_dir(&self.config_dir).projection();
+        let env = self.turn_env();
+        let health = HealthStore::for_env(&env).table();
         let usable = |state: &RuntimeState| {
             let config = &state.provider_config;
             // A native CLI is a whole agent, not a model to ask.
             state.model.api != "native-cli"
                 && config.selection.provider != ProviderId::Fake
                 && config.selection.provider.as_str() == call.provider
-                && config.readiness_with_refusals(&refusals).ok
+                && config.readiness_with_health(&env, &health).ok
         };
         let models = priced.into_iter().map(|(_, id)| id).chain([own]);
         models
@@ -264,6 +263,8 @@ impl AgentRuntime {
         state: &RuntimeState,
         excerpt: &str,
     ) -> anyhow::Result<(String, Usage)> {
+        use ocean_protocol::Provider as _;
+
         let context = Context {
             system_prompt: Some(SYSTEM_PROMPT.into()),
             messages: vec![Message::user_text(format!(
@@ -283,17 +284,16 @@ impl AgentRuntime {
         if let Some(provider) = &self.test_turn_provider {
             return read_reply(provider.0.stream(&state.model, &context, &options).await?).await;
         }
-        let provider = &state.provider_config.selection.provider;
-        let logins = match state.provider_config.hub {
-            Some(_) => Vec::new(),
-            None => ocean_providers::provider_accounts(&self.turn_env(), provider),
+        // One login is asked: the chat does not wait for its title.
+        let stream = match self.account_pool(state, None, None) {
+            Some(pool) => {
+                let ready = pool.first_ready(&state.model.id);
+                let ready = ready.ok_or_else(|| anyhow::anyhow!("no login is ready"))?;
+                ready.stream(&state.model, &context, &options).await?
+            }
+            None => ocean_protocol::stream_simple(&state.model, &context, &options).await?,
         };
-        if logins.len() > 1 {
-            options = shared_cooldowns()
-                .options_for_ready(provider.as_str(), logins, &options)
-                .ok_or_else(|| anyhow::anyhow!("no login is ready"))?;
-        }
-        read_reply(ocean_protocol::stream_simple(&state.model, &context, &options).await?).await
+        read_reply(stream).await
     }
 
     /// Save the title once no turn holds the chat. This looks again now and then

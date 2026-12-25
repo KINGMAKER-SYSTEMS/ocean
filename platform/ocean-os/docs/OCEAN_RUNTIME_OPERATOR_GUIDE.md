@@ -312,15 +312,15 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 | The same, when the turn has a finished round and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
 | Any other failure, in the last round of a turn | After `500` ms and `1` s |
 
-A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. Before the first finished round another provider can take the turn, so Ocean does not wait long. After it, failover would repeat tool effects, so waiting is the only way to keep the work. Halt ends a wait at once.
+A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. A new provider has to read the whole conversation again without its cache, so a turn with finished rounds waits longer before it moves. After the wait [another provider](OPERATIONS.md#when-a-provider-stops) takes the round. Halt ends a wait at once.
 
 With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait, also inside a reply, and passes a broken reply on as a broken one. After a long wait the hub sends one request too. A hub that shuts down counts as an overload, or as a dropped stream when a reply was already under way. A hub older than this rule reports every refusal as an overload, and a reply that fails behind it is not sent again, so update the hub first.
 
 #### Spent accounts are not retried
 
-`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper nor the round retry sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
+`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper nor the round retry sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, the turn moves to another provider.
 
-A `429` that spends the account is remembered until its stated reset, or for 30 minutes when the provider stated none, so automatic fallback skips the provider meanwhile. An explicit request still goes out and clears the record when it succeeds.
+A refusal of the account is remembered in `provider-health.json`, also over a restart, so automatic fallback skips the provider meanwhile. It lasts until the stated reset. Without one it lasts a minute first and doubles up to 30 minutes with every further refusal. An explicit request still goes out and ends it when it succeeds. See [Model and provider selection](OPERATIONS.md#model-and-provider-selection).
 
 #### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
 
@@ -462,7 +462,7 @@ ocean mcp import              # take over the servers of Claude Code
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
-A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
+A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them, or, when a running turn moves to another model, all that was asked in that turn; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
 
 So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it. Next to the chats, the [undo record](OPERATIONS.md#undo-record) takes about 2 GB at most, or more after a day with many changes. What a chat changed stays there for up to 14 days, also after you delete the chat.
 
@@ -684,6 +684,8 @@ curl -fsS http://127.0.0.1:4780/health
 - Body when **not** ready (e.g. no credential for a provider that needs one):
   `{"ok":false,...,"credential_present":false,"error":{"code":"MISSING_CREDENTIAL",...}}` —
   still HTTP 200.
+- A login at a provider's limit also answers `ok:false`, with `unready_reason` and
+  `ready_again_at`. Turns may still run, on another login or provider.
 - Therefore an ops probe must inspect the **`ok` field of the body**, not the
   status code, to detect a dead-provider daemon:
 
@@ -1182,7 +1184,7 @@ GET    /v1/auth/providers                 OAuth status of every provider (never 
 POST   /v1/auth/providers/{provider}/login start a login: attempt id + authorize URL
 GET    /v1/auth/providers/{provider}/login/{attempt_id} poll login state
 DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
-POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
+POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block (?account=<label>: a backup login)
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Connected devices (X-Ocean-Operator)

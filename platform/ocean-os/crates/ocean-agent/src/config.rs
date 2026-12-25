@@ -930,10 +930,11 @@ mod tests {
             };
             let picked = ocean_providers::resolve_provider_config(&env).unwrap();
             assert_eq!(route(&picked.selection), (first.0.into(), first.1.into()));
-            let next: Vec<_> = ocean_providers::fallback_candidates_for(&env, &picked.selection)
-                .iter()
-                .map(|c| route(&c.selection))
-                .collect();
+            let next: Vec<_> =
+                ocean_providers::turn_fallback_candidates(&env, &[picked], None, false, |_| true)
+                    .iter()
+                    .map(|c| route(&c.selection))
+                    .collect();
             assert_eq!(next, vec![(backup.0.into(), backup.1.into())]);
         }
     }

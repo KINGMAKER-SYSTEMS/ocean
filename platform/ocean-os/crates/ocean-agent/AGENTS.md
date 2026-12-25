@@ -65,8 +65,12 @@ transcripts by session id.
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
 
-- Status and hosted fallback read the runtime refusal store. Explicit turn
-  admission uses configuration readiness so a real turn can clear a refusal.
+- `src/failover.rs` moves a turn to another provider, `src/tests/failover.rs`
+  and `src/tests/carry_on.rs` test it. It, the account pool, status and the model list read the one health
+  file of `ocean-providers`, and the observer on every request writes it. The answer
+  to a title, a summary or another helper ends a rest but is no proof that a turn
+  can run there. Explicit
+  turn admission uses configuration readiness so a real turn can end a rest.
 - Named project command catalogs are invocable only when every granted source
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but
@@ -220,29 +224,28 @@ transcripts by session id.
 - In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
   provider or exact `provider/model`; exact routes win. Missing fields fall back
   to the process-wide `OCEAN_RETRY_*` policy and then protocol defaults.
-- `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
-  for the daemon model catalog and for turns with a resolved Claude primary
-  or eligible fallback after primary failure.
-  Bounded exchange/publication tasks survive cancelled waiters; singleflight and
-  60s failure cooldowns are scoped to the resolved credential file. Publish via
-  compare-before-write snapshots off async workers, leaving Ocean auth.json and
-  keychain logins untouched. Report published-but-not-durable results as success.
-  Selection logs identify the login source without paths or secrets.
-- Ocean auth-file OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
-- Turn-time OAuth refresh performs network work without auth-file custody, then
-  fresh-reads under `ocean-providers::lock_auth_file` and merges only the exact
-  original provider block/token identity. Removed or changed blocks/files are
-  never resurrected; unrelated latest provider edits survive. Blocking custody
-  runs off the async worker and retains existing refresh singleflight/cooldowns.
-- Provider-owned catalog requests may call `ensure_oauth_provider_fresh` for
-  only the provider block they need; this uses the same expiry checks,
-  singleflight, cooldown and compare-before-publish refresh path as turns.
+- `src/oauth_refresh.rs` is the one place that renews a login: a block of Ocean's
+  auth file, its backups, or the borrowed file login of the Claude CLI. There are
+  two reasons: the token ends within five minutes, or a provider refused it.
+  - `ensure_login_fresh(env, provider)` is the only entry for the first reason: turns,
+    the advisor, compaction, the model list, the hub relay and `/ready` call it before
+    they resolve a credential. It waits for a renewal that another caller began, and
+    never for the login of another provider. A turn begins the other renewals and
+    waits for a stand-in's login only when it needs one (`failover::renew_stand_ins`).
+  - Each login has one renewal at a time, in a task of its own, so a caller that stops
+    waiting never loses a rotated refresh token. The daemon calls
+    `finish_login_renewals` at shutdown for the same reason. A failed one rests for
+    60 seconds.
+  - Network work holds no auth-file custody. A response is merged after a fresh read
+    under `ocean-providers::lock_auth_file`, only into the exact block that it renews.
+    Removed or changed blocks are never resurrected. Blocking work stays off the
+    async workers. Keychain logins are never written. A borrowed login that is
+    published but not durable counts as renewed.
+  Verify with `cargo test --locked -p ocean-agent --lib -- logins oauth_refresh`.
 - `/ready` calls `AgentRuntime::renew_login_for_readiness`: a selected model
   without a credential gets its own provider's login renewed through the same
-  paths as a turn, then its snapshot is resolved again. It does nothing while
-  the model has a credential. The renewal is one shared task, so a caller that
-  stops waiting never loses a rotated refresh token; the daemon calls
-  `finish_login_renewal` at shutdown for the same reason.
+  path as a turn, then its snapshot is resolved again. It does nothing while
+  the model has a credential.
 - `openai-chatgpt` refresh uses the issued `client_id` in its OAuth block and a
   form-encoded grant with `resource=https://api.openai.com/v1`; it preserves
   account metadata and persists rotated access/refresh/id tokens under the
@@ -263,8 +266,8 @@ transcripts by session id.
   `SteeringInbox` together, one entry per session, and returns a
   `SteeringRegistration` whose drop closes and unregisters it (only its own
   entry, by pointer). `PromptControl::steering` carries the inbox into every
-  attempt of the turn, so a pre-stream failover retry delivers what the failed
-  attempt never read. `AgentRuntime::steer` checks the optional expected turn
+  attempt of the turn, so the next route delivers what the failed attempt never
+  read. `AgentRuntime::steer` checks the optional expected turn
   and pushes under the same registry lock, then returns the accepting turn ID.
   Missing, mismatched and closed targets return `Closed`. Room, subagent and
   direct turns carry no inbox and cannot be steered. Verify with
@@ -475,11 +478,12 @@ transcripts by session id.
   earlier versions cut sessions without one to 200 rows. On one route, a request
   starts with the bytes of the one before until a rewind or a step: the provider's
   cache needs that.
-  - `ContextHistory::hide_oldest` limits what is sent, at the start of a turn (see
+  - `ContextHistory::hide_oldest` limits what is sent, when a turn starts or moves to another route (see
     `ocean-runtime`). `compact_history` blanks old tool output instead, only where
     `context_budget` is `None` and the route is not a native CLI: small windows.
   - `session::is_request` tells a person's request from Ocean's own user rows. The
-    handover, `/compact` and a hide step repeat the latest request by it.
+    handover, `/compact` and a hide step repeat the latest request by it; a hide step in a turn that
+    moved repeats all of that turn's requests.
   - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
     that ran into its output limit.
   - Session files are never deleted for their age unless the operator sets
@@ -493,14 +497,28 @@ transcripts by session id.
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
   `cargo test -p ocean-agent hub_route`.
-- Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
-- Failover reads `ocean_protocol`'s failure table (`Error::failure`). Besides
-  rate limits, server errors and transport failures, a spent quota, an empty
-  balance (HTTP 402) and a model outside the plan move a turn that has shown no
-  output to another provider. A rejected login or request does not, and a native
-  CLI stays on its provider once it was launched.
-- Automatic failover skips native CLI candidates that would reject the turn's
-  controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
+- Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
+- Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
+  outage, a timeout, a spent quota or balance (HTTP 402), a rejected login and a
+  model outside the plan move the turn on. A bad request, refused content and a
+  cancel do not. The round retry has done its waiting by then.
+- A turn moves in any round, as long as that round showed nothing
+  (`TurnFailure::streamed_output`). The rounds before it are checkpointed, so the
+  next attempt loads them from the saved session (`dispatch_turn`'s `carried`),
+  answers only that round, and never runs a finished tool again. Output, usage,
+  round count, tool activity, `accepted_user_boundary`, undo and runtime notes
+  cover the whole turn. The prompt, tools, pictures, window and hide step are
+  built for the new route. A native CLI moves on only when it refused before any
+  text, step or token use; one that went silent never does.
+- Each route is asked at most once, in the order of
+  `ocean_providers::turn_fallback_candidates`: where this chat last finished a turn
+  (`Session::finished_route`), the last good route of all chats, then the list.
+  When every route refuses, the first refusal is reported and the others are named.
+  When a stand-in fails in another way, its error also says why the model that was
+  asked for did not run.
+  Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
+  and `cargo test --locked -p ocean-daemon --test provider_moves`.
+- A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
   eligible alternate reports “The mesh model is not answering.” Verify with
   `cargo test --locked -p ocean-agent --lib mesh_fallback`.
@@ -508,12 +526,12 @@ transcripts by session id.
   or `fallback = ["model-id", "provider/model-id"]` to allow exact stand-ins from
   the daemon's ordered candidates. An id that its provider retired allows the
   model that took its place. Omission preserves daemon-wide behavior.
-  Apply the policy before provider deduplication on selection-time and pre-stream
+  Apply the policy before provider deduplication on selection-time and in-turn
   failover, including local/mesh routes. A blocked reroute ends before a tool
   call and reports the requested model and reason. The selected model,
   explicit per-turn overrides, and same-provider account retries keep their
-  normal precedence. An unresolvable package model fails the turn when the
-  package declares a fallback policy. Verify the package policy with
+  normal precedence. An unresolvable agent model always fails the turn.
+  Verify the package policy with
   `cargo test --locked -p ocean-agent --lib -- fallback`.
 - `AgentTurnRequest::exact_model` runs one turn on the requested model or fails,
   whatever the daemon or the package policy allows. It never uses another
@@ -524,7 +542,7 @@ transcripts by session id.
   (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
   fails too. The TUI and web apps do not set it. Verify with
   `cargo test --locked -p ocean-agent --lib -- exact_model`.
-- Selection-time and pre-stream failover reroutes persist additive optional
+- Selection-time and in-turn failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them
   as `None`). `model`/`provider` are the session's AUTHORITATIVE pin (read by
@@ -541,7 +559,7 @@ transcripts by session id.
   reached`, `no balance`, `model unavailable`, `server error`, `connection
   failed`, `timed out`, `missing credential`, …), never a raw
   provider error body; the operator's ORIGINAL requested model is preserved
-  across a second-stage (pre-stream) reroute. A failover substitution must
+  across a second reroute. A failover substitution must
   never become a durable selection change: the next turn re-selects the
   pinned (requested) model, and an ordinary claude-code turn must not rewrite
   the OAuth provider pin to the wire model's protocol provider.
@@ -565,14 +583,11 @@ transcripts by session id.
   environment from the same source (`turn_env()`). Outside tests each call is a
   fresh `ProviderEnv::from_process()` read (not one cached snapshot per turn);
   under `cfg(test)` both see the injected hermetic env.
-- Observed primary or alternate provider 401/403 refusals suppress that provider
-  as a fallback for 300 seconds in one runtime's clone-shared memory. Filter
-  both selection-time and pre-stream fallback and their ready-label projection;
-  keep explicit ready-primary attempts, single-alternate bounds and current
-  model/catalog resolution. Successful service clears that provider's refusal;
-  expiry restores eligibility. Availability, cancellation and other errors do
-  not quarantine. New diagnostics carry provider/status/TTL only, no bodies or
-  credentials; this memory neither probes nor edits credential files.
+- A provider whose logins all rest is no fallback, at selection time, in a turn and
+  in the list of `/ready`. An explicit ready primary is still asked.
+  The log line of a new rest names the
+  provider, reason, refusals in a row and length, never a body, a credential or
+  an account.
 - Track-0 room prompt guidance is retired; prompt assembly must not infer a closed room role from agent-turn input.
 - Desktop Surface guidance is exclusively `surface-tauri` and uses the shared
   Leptos component contract; do not add parallel desktop prompt families.
@@ -757,17 +772,21 @@ transcripts by session id.
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
-- `src/account_pool.rs` wraps a turn's HTTP provider route when
-  `ocean_providers::provider_accounts` returns more than one login. A request
+- `src/account_pool.rs` wraps the HTTP provider route of a turn, and of a
+  request of its own (the advisor, a title, a compaction), when
+  `ocean_providers::provider_accounts` returns more than one login, or one whose
+  token can be renewed. Before each request it renews a token that ends soon. When
+  a provider refuses a token, it takes the one that the login files hold now, after
+  a renewal if they still hold the refused one, and sends the request once more. The
+  logins of a turn stay the same; only their tokens change. A request
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
-  moves to the next login with the same model and context. Limited logins rest
-  in daemon-wide memory until a bounded reset, and a burst limit rests for a
-  minute at least. A login that lacks the model does
-  not rest; the turn only stops asking it for that model. Rejected credentials
-  are skipped for the daemon's lifetime and appear as rejected in login status.
-  A fresh token under the same label is eligible again. Each turn starts in
-  priority order by default.
+  moves to the next login with the same model and context. The pool holds no
+  memory of its own: `HealthStore` says which login rests, also after a restart,
+  and a login that lacks the model rests for that model only. A rejected
+  credential is not asked while it rests. A new token under the same label is
+  eligible at once; `src/oauth_refresh.rs` carries the limits over to a token that
+  it renews. Each turn starts in priority order by default.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
@@ -775,21 +794,13 @@ transcripts by session id.
   that is back first, once if a ready one was asked before it. When that one
   refuses too, the refusal of the login that is back first reaches the turn and
   cross-provider failover applies as before, so a turn that waits for a limit to
-  lift waits for the right login. Native CLI routes and single
-  logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
-  sub-second rounding, and daemon-wide shared-state reporting. Verify with
+  lift waits for the right login. The title of a chat asks only the first ready
+  login (`first_ready`). Native CLI routes and a single API key are untouched. Verify
+  with
   `cargo test --locked -p ocean-agent --lib account_pool`.
-- Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
-  expiry, single-flight, cooldown and compare-before-publish rules.
 
 ## Work Guidance
 
-- Issue #29's bounded restore owns only `src/lib.rs` and this contract: private
-  refusal memory and filtering over the current provider candidates, primary/
-  alternate outcome recording, and synthetic scripted dispatch/clock fixtures.
-  No provider/catalog API, session schema, dependency, route or metric changes.
-  Root owns actual Cargo, review, reconciliation and hosted builds; source
-  implementation does not lift #22 migration or #48 client acceptance holds.
 - Filename validation uses the private Unix `validated_entry_name` seam for
   complete CStr UTF-8 and 255-character checks in the descriptor listing.
   Preserve refusal codes, check order,
@@ -845,9 +856,8 @@ transcripts by session id.
 - `cargo test -p ocean-agent production_model_validation --locked`
 
 - `cargo test -p ocean-agent provider_refusal --locked` — synthetic primary and
-  alternate 401/403 sequences, later availability failures, exact expiry,
-  successful recovery and runtime isolation without sleeps or provider calls.
-- `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
+  alternate 401 sequences, later availability failures and recovery, without
+  sleeps or provider calls.
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon -- tests::ready_ a_renewal_that_ready_began` — `/ready` of an idle daemon with an expired login: renewed, slow, refused, and cut off by shutdown.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
 - `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,

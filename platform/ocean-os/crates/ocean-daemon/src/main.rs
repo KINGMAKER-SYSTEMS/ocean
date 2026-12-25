@@ -1846,8 +1846,8 @@ async fn main() -> anyhow::Result<()> {
     // manager's exit window. Then close every per-session browser and give
     // leased browser computers back to the pool (bounded; see
     // `shutdown_browsers`), so nothing outlives the daemon. The hooks of the
-    // turns that have just ended run beside that, and so does a login renewal
-    // that a readiness check began.
+    // turns that have just ended run beside that, and so do the login renewals
+    // under way.
     let release = async {
         let plugins = plugin_shutdown.shutdown_plugins().await;
         tokio::join!(
@@ -1859,7 +1859,7 @@ async fn main() -> anyhow::Result<()> {
     let (plugins, (), ()) = tokio::join!(
         release,
         plugin_shutdown.finish_turn_hooks(),
-        plugin_shutdown.finish_login_renewal(SHUTDOWN_LOGIN_WAIT)
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     plugins?;
     Ok(())
@@ -7516,11 +7516,12 @@ pub(crate) async fn agent_turn_admission(
     // logged and announced global while executing the pin).
     //
     // A spoken turn that nothing else picks a model for uses `[roles] voice`. It
-    // travels as an agent model, so one that can't run falls back to the global
-    // model instead of leaving the speaker with an error.
+    // travels as an agent model. One that names nothing is left out, so that the
+    // speaker gets the global model instead of an error.
     let agent_model = agent_model.or_else(|| {
         voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
+            .filter(|model| state.runtime.model_is_routable(model))
             .map(str::to_string)
     });
     let model_resolution = resolve_turn_model(
@@ -19052,7 +19053,7 @@ mod tests {
             .renew_login_for_readiness(std::time::Duration::from_millis(50))
             .await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "valid-refresh");
-        runtime.finish_login_renewal(SHUTDOWN_LOGIN_WAIT).await;
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "rotated");
         assert_eq!(issuer.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
