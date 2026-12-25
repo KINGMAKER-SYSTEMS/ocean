@@ -906,6 +906,14 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/extensions/{id}/disable",
             post(extension_registry::mutation::disable),
         )
+        .route(
+            "/v1/extensions/{id}/update",
+            post(extension_registry::mutation::update),
+        )
+        .route(
+            "/v1/extensions/{id}",
+            axum::routing::delete(extension_registry::mutation::remove),
+        )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
         // the live Slack Canvas API; a `GET` queries the stored fulfillment per
@@ -2133,6 +2141,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/extensions/{id}/trust",
         "POST /v1/extensions/{id}/enable",
         "POST /v1/extensions/{id}/disable",
+        "POST /v1/extensions/{id}/update",
+        "DELETE /v1/extensions/{id}",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2335,6 +2345,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/extensions/{id}/trust",
             "POST /v1/extensions/{id}/enable",
             "POST /v1/extensions/{id}/disable",
+            "POST /v1/extensions/{id}/update",
+            "DELETE /v1/extensions/{id}",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -35132,16 +35144,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 186 = 158 (through local background Ollama preloading, #1026) plus
+        // 188 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
-        // status reads, installing, trusting, enabling and disabling one, the
-        // owner's device action, the seven owner routes for connected
-        // devices, the four routes of session_inspect, the tool server list,
-        // GET /v1/host-sessions, the two message reads and the two undo routes.
+        // status reads, the six changes of one, the owner's device action, the
+        // seven owner routes for connected devices, the four routes of
+        // session_inspect, the tool server list, GET /v1/host-sessions, the
+        // two message reads and the two undo routes.
         assert_eq!(
             banner.len(),
-            186,
+            188,
             "route baseline changed; review the manifest"
         );
 

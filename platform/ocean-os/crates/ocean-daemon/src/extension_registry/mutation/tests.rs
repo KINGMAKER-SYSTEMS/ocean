@@ -5,11 +5,17 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
+    os::unix::fs::symlink,
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
-use axum::{body::Body, extract::ConnectInfo, http::HeaderValue};
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{HeaderValue, Method},
+};
 use http_body_util::BodyExt as _;
 use ocean_agent::AgentRuntime;
 use serde_json::Value;
@@ -128,6 +134,29 @@ impl Daemon {
         let arrived = tokio::time::timeout(PATIENCE, arrival).await;
         arrived.expect("the change never got there").unwrap();
         (change, go_on)
+    }
+
+    /// The folder with the data, cache and temporary files of `id`.
+    fn state_folder(&self, id: &str) -> PathBuf {
+        self.fixture.root().join("state").join(id)
+    }
+
+    /// Whether the registry holds `id`, and trusts what is installed.
+    async fn trusts(&self, id: &str) -> Option<bool> {
+        let (_, listed) = self.get("/v1/extensions").await;
+        let listed = listed["extensions"].as_array().unwrap().iter();
+        listed
+            .map(|entry| &entry["extension"])
+            .find(|extension| extension["id"] == id)
+            .map(|extension| extension["trusted"].as_bool().unwrap())
+    }
+
+    /// Nothing of an unfinished change is left.
+    #[track_caller]
+    fn assert_no_leftovers(&self) {
+        for left in ["staging", "transactions", "quarantine"] {
+            assert!(self.fixture.entries(left).is_empty(), "{left}");
+        }
     }
 
     async fn get(&self, uri: &str) -> Answer {
@@ -255,9 +284,30 @@ fn change(uri: &str, body: &Value) -> Request {
 }
 
 fn install(path: &str, revision: u64) -> Request {
+    change("/v1/extensions/install", &local(path, revision))
+}
+
+fn update(id: &str, path: &str, revision: u64) -> Request {
+    change(
+        &format!("/v1/extensions/{id}/update"),
+        &local(path, revision),
+    )
+}
+
+fn local(path: &str, revision: u64) -> Value {
     let source = json!({"kind": "local-path", "path": path});
-    let body = json!({"expected_state_revision": revision, "source": source});
-    change("/v1/extensions/install", &body)
+    json!({"expected_state_revision": revision, "source": source})
+}
+
+fn remove(id: &str, revision: u64, purge_state: bool) -> Request {
+    let body = json!({"expected_state_revision": revision, "purge_state": purge_state});
+    delete(id, &body)
+}
+
+fn delete(id: &str, body: &Value) -> Request {
+    let mut request = change(&format!("/v1/extensions/{id}"), body);
+    *request.method_mut() = Method::DELETE;
+    request
 }
 
 fn enable(id: &str, revision: u64) -> Request {
@@ -302,7 +352,13 @@ fn assert_refused(
     assert_eq!(status.as_u16(), expected, "{body}");
     let operation = &body["mutation"]["operation_id"];
     let mut error = json!({"code": code, "message": describe(code).1});
-    if ["acquisition_capacity", "extension_state_busy"].contains(&code) {
+    if [
+        "acquisition_capacity",
+        "extension_state_busy",
+        "reconciliation_in_progress",
+    ]
+    .contains(&code)
+    {
         error["retryable"] = json!(true);
     }
     assert_eq!(
@@ -323,6 +379,8 @@ fn assert_refused(
 /// `reconciliation` and `reap` of a commit that stopped nothing.
 const DONE: [&str; 2] = ["complete", "not_required"];
 const REAPED: [&str; 2] = ["complete", "complete"];
+/// Files of a removed package are left.
+const FILES_LEFT: [&str; 2] = ["complete", "pending"];
 /// There is no supervisor.
 const UNFOLLOWED: [&str; 2] = ["blocked", "not_required"];
 
@@ -358,6 +416,8 @@ async fn every_mutation_is_operator_authenticated_and_reads_stay_credential_free
             change(&format!("/v1/extensions/{ID}/trust"), &preview),
             enable(ID, 0),
             disable(ID, 0),
+            update(ID, &path, 0),
+            remove(ID, 0, true),
         ]
     };
     for (key, status, code) in [
@@ -528,6 +588,7 @@ async fn strict_bodies_and_git_sources_fail_before_any_acquisition() {
     let path = daemon.fixture.package("noop", ID, "1.0.0");
     let url = "https://example.com/repo.git";
     let installing = "/v1/extensions/install";
+    let updating = format!("/v1/extensions/{ID}/update");
     let mut bodies = vec![
         (installing.to_owned(), json!("not an object")),
         (
@@ -543,7 +604,8 @@ async fn strict_bodies_and_git_sources_fail_before_any_acquisition() {
         json!({"kind": "tarball", "path": path}),
     ] {
         let body = json!({"expected_state_revision": 0, "source": source});
-        bodies.push((installing.to_owned(), body));
+        bodies.push((installing.to_owned(), body.clone()));
+        bodies.push((updating.clone(), body));
     }
     for scope in [
         json!("global"),
@@ -567,11 +629,23 @@ async fn strict_bodies_and_git_sources_fail_before_any_acquisition() {
         let refused = daemon.send(change(&uri, &body)).await;
         assert_refused(refused, 400, "invalid_request", UNREAD);
     }
+    // Whether the data goes too is never a guess.
+    for body in [
+        json!({"expected_state_revision": 0}),
+        json!({"expected_state_revision": 0, "purge_state": null}),
+        json!({"purge_state": false}),
+        json!({"expected_state_revision": 0, "purge_state": false, "force": true}),
+    ] {
+        let refused = daemon.send(delete(ID, &body)).await;
+        assert_refused(refused, 400, "invalid_request", UNREAD);
+    }
 
     let source = json!({"kind": "git", "url": url, "revision": "0".repeat(40)});
     let body = json!({"expected_state_revision": 0, "source": source});
-    let refused = daemon.send(change(installing, &body)).await;
-    assert_refused(refused, 501, "git_connection_pinning_unavailable", UNREAD);
+    for uri in [installing, &updating] {
+        let refused = daemon.send(change(uri, &body)).await;
+        assert_refused(refused, 501, "git_connection_pinning_unavailable", UNREAD);
+    }
     let created: Vec<_> = fs::read_dir(daemon.fixture.config.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -738,9 +812,13 @@ fn a_commit_is_200_only_when_nothing_is_left_to_do() {
         (Blocked { owned: true }, true, (202, ["blocked", "pending"])),
         (Blocked { owned: true }, false, (202, UNFOLLOWED)),
     ] {
-        let (status, reconciliation, reap) = progress(followed, ended);
-        let got = (status.as_u16(), [reconciliation, reap]);
-        assert_eq!(got, expected, "{followed:?}, ended: {ended}");
+        let got = |files_left| {
+            let (status, reconciliation, reap) = progress(followed, ended, files_left);
+            (status.as_u16(), [reconciliation, reap])
+        };
+        assert_eq!(got(false), expected, "{followed:?}, ended: {ended}");
+        let [reconciliation, _] = expected.1;
+        assert_eq!(got(true), (202, [reconciliation, "pending"]));
     }
 }
 
@@ -751,12 +829,24 @@ async fn a_refusal_at_proven_revision_0_reports_0() {
         let body = json!({"expected_state_revision": revision, "digest": "sha256:00"});
         change(&format!("/v1/extensions/{ID}/trust"), &body)
     };
-    for request in [preview(0), enable(ID, 0), disable(ID, 0)] {
+    let path = daemon.fixture.package("noop", ID, "1.0.0");
+    for request in [
+        preview(0),
+        enable(ID, 0),
+        disable(ID, 0),
+        update(ID, &path, 0),
+        remove(ID, 0, true),
+    ] {
         let refused = daemon.send(request).await;
         assert_refused(refused, 404, "extension_not_installed", kept(0));
     }
-    let path = daemon.fixture.package("noop", ID, "1.0.0");
-    for request in [preview(1), enable(ID, 1), install(&path, 1)] {
+    for request in [
+        preview(1),
+        enable(ID, 1),
+        install(&path, 1),
+        update(ID, &path, 1),
+        remove(ID, 1, true),
+    ] {
         let refused = daemon.send(request).await;
         assert_refused(refused, 409, "state_revision_conflict", kept(0));
     }
@@ -799,6 +889,11 @@ async fn committed_202_is_authoritative_and_a_retry_conflicts_instead_of_recommi
     assert_refused(unseen, 409, "grant_confirmation_mismatch", kept(1));
     let untrusted = daemon.send(enable(ID, 1)).await;
     assert_refused(untrusted, 409, "trust_required", kept(1));
+    // Nobody can tell whether it is stopped.
+    for request in [update(ID, &path, 1), remove(ID, 1, false)] {
+        let refused = daemon.send(request).await;
+        assert_refused(refused, 409, "extension_active", kept(1));
+    }
     assert_eq!(daemon.fixture.revision(), 1);
     daemon.fixture.assert_no_canary_ran();
 }
@@ -949,14 +1044,183 @@ async fn http_lifecycle_reconciles_supervisor_and_disable_reaps_before_200() {
     assert_committed(trusted, 200, 7, DONE);
     let third = daemon.service(ID).await;
 
+    // While it is on, it can be neither replaced nor removed.
+    let next = daemon.fixture.package("next", ID, "2.0.0");
+    for request in [update(ID, &next, 7), remove(ID, 7, true)] {
+        let refused = daemon.send(request).await;
+        assert_refused(refused, 409, "extension_active", kept(7));
+    }
+    assert_eq!(daemon.service(ID).await, third);
+
     let disabled = daemon.send(disable(ID, 7)).await;
     assert!(!third.alive(), "answered before the process was gone");
     let disabled = assert_committed(disabled, 200, 8, REAPED);
     assert_eq!(disabled["effective"], false);
     assert_eq!(services().await, json!([]));
 
+    // An update takes the trust back, and trust and enable are separate again.
+    let updated = daemon.send(update(ID, &next, 8)).await;
+    let updated = assert_committed(updated, 200, 9, DONE);
+    assert_eq!(updated["id"], ID);
+    assert_ne!(updated["digest"], *digest);
+    assert_eq!(updated["effective"], false);
+    assert_eq!(daemon.trusts(ID).await, Some(false));
+    let untrusted = daemon.send(enable(ID, 9)).await;
+    assert_refused(untrusted, 409, "trust_required", kept(9));
+
+    // The way back is an update to the old folder.
+    let updated = daemon.send(update(ID, &path, 9)).await;
+    let updated = assert_committed(updated, 200, 10, DONE);
+    assert_eq!(updated["digest"], *digest);
+    assert_eq!(daemon.trusts(ID).await, Some(false));
+    let trusted = daemon.trust(ID, digest, granted(), 10).await;
+    assert_committed(trusted, 200, 11, DONE);
+    assert_eq!(services().await, json!([]));
+    assert_committed(daemon.send(enable(ID, 11)).await, 200, 12, DONE);
+    let fourth = daemon.service(ID).await;
+    assert_committed(daemon.send(disable(ID, 12)).await, 200, 13, REAPED);
+    assert!(!fourth.alive());
+
+    // A removal takes everything but the data, and leaves the other package.
+    let starts = daemon.state_folder(ID).join("data/starts");
+    let kept_starts = fs::read(&starts).unwrap();
+    let removed = daemon.send(remove(ID, 13, false)).await;
+    let removed = assert_committed(removed, 200, 14, DONE);
+    assert_eq!(removed["id"], ID);
+    assert_eq!(removed["digest"], Value::Null);
+    assert_eq!(removed["effective"], false);
+    assert_eq!(daemon.trusts(ID).await, None);
+    assert_eq!(daemon.fixture.entries("store"), [OTHER]);
+    assert_eq!(daemon.fixture.entries(&format!("state/{ID}")), ["data"]);
+    let again = daemon.send(remove(ID, 14, true)).await;
+    assert_refused(again, 404, "extension_not_found", kept(14));
+    assert_committed(daemon.send(install(&path, 14)).await, 200, 15, DONE);
+    assert_eq!(daemon.trusts(ID).await, Some(false));
+    assert_eq!(fs::read(&starts).unwrap(), kept_starts);
+    assert_committed(daemon.send(remove(ID, 15, true)).await, 200, 16, DONE);
+    assert!(!daemon.state_folder(ID).exists());
+    assert_eq!(daemon.trusts(OTHER).await, Some(false));
+    daemon.assert_no_leftovers();
+
     daemon.stop().await;
     daemon.fixture.assert_no_canary_ran();
+}
+
+/// Every way to fail before the commit point, the last ones by damage that the
+/// writer meets halfway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_update_keeps_the_installed_version_trust_and_data() {
+    let daemon = Daemon::start().await;
+    let first = daemon.activate(ID).await;
+    assert_committed(daemon.send(disable(ID, 3)).await, 200, 4, REAPED);
+    let root = daemon.fixture.root();
+    let data = daemon.state_folder(ID).join("data");
+    let installed = || {
+        let registry = ["installs", "trust", "enabled", "service-grants"];
+        let registry = registry.map(|name| fs::read(root.join(name).with_extension("json")));
+        (
+            registry.map(Result::unwrap),
+            daemon.fixture.entries(&format!("store/{ID}")),
+            fs::read(data.join("starts")).unwrap(),
+        )
+    };
+    let before = installed();
+    let unchanged = |step: &str| {
+        assert!(installed() == before, "{step}");
+        daemon.assert_no_leftovers();
+    };
+
+    let next = daemon.fixture.package("next", ID, "2.0.0");
+    let other = daemon.fixture.package("other", OTHER, "2.0.0");
+    let broken = daemon.fixture.package("broken", ID, "2.0.0");
+    fs::write(PathBuf::from(&broken).join("ocean-extension.toml"), "{").unwrap();
+    for (path, revision, status, code, facts) in [
+        (&next, 3, 409, "state_revision_conflict", kept(4)),
+        (&broken, 4, 400, "package_invalid", UNREAD),
+        (&other, 4, 400, "package_identity_mismatch", kept(4)),
+    ] {
+        let refused = daemon.send(update(ID, path, revision)).await;
+        assert_refused(refused, status, code, facts);
+        unchanged(code);
+    }
+
+    let away = daemon.fixture.config.path().join("away");
+    let staged = |name: &str| {
+        let operation = &daemon.fixture.entries("staging")[0];
+        root.join("staging").join(operation).join(name)
+    };
+    let journals = root.join("transactions");
+    let source = PathBuf::from(&next).join("run-me");
+    let damage = |point| match point {
+        // The folder to copy loses a file.
+        CrashPoint::DuringCopy => fs::rename(&source, &away).unwrap(),
+        // The journal cannot be written.
+        CrashPoint::BeforeJournal => {
+            fs::rename(&journals, &away).unwrap();
+            fs::write(&journals, "").unwrap();
+        }
+        // The copy cannot be put in place.
+        CrashPoint::AfterJournal => fs::rename(staged("artifact"), staged("gone")).unwrap(),
+        // The first of the registry's files cannot be put in place.
+        _ => fs::write(staged("service-grants.json"), "").unwrap(),
+    };
+    let repair = |point| match point {
+        CrashPoint::DuringCopy => fs::rename(&away, &source).unwrap(),
+        CrashPoint::BeforeJournal => {
+            fs::remove_file(&journals).unwrap();
+            fs::rename(&away, &journals).unwrap();
+        }
+        _ => (),
+    };
+    for point in [
+        CrashPoint::DuringCopy,
+        CrashPoint::BeforeJournal,
+        CrashPoint::AfterJournal,
+        CrashPoint::AfterStorePublish,
+    ] {
+        let (updating, go_on) = daemon.hold(update(ID, &next, 4), point).await;
+        damage(point);
+        go_on.send(()).unwrap();
+        let (status, refused) = updating.await.unwrap();
+        repair(point);
+        assert!(status.is_client_error() || status.is_server_error());
+        assert_eq!(refused["mutation"]["committed"], false, "{refused}");
+        unchanged(&format!("{point:?}: {refused}"));
+    }
+
+    // It is still trusted, so it only has to be enabled.
+    assert_committed(daemon.send(enable(ID, 4)).await, 200, 5, DONE);
+    assert_ne!(daemon.service(ID).await.pid, first.pid);
+    daemon.stop().await;
+    daemon.fixture.assert_no_canary_ran();
+}
+
+/// A pass may still start what it read before the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_and_remove_refuse_while_a_pass_is_in_flight() {
+    let daemon = Daemon::start().await;
+    let path = daemon.fixture.package("noop", ID, "1.0.0");
+    let next = daemon.fixture.package("next", ID, "2.0.0");
+    assert_committed(daemon.send(install(&path, 0)).await, 200, 1, DONE);
+
+    let held = daemon.supervisor().hold_passes().await;
+    let pass = tokio::spawn({
+        let supervisor = daemon.state.extension_supervisor.clone().unwrap();
+        async move { supervisor.update_project_snapshot(HashSet::new()).await }
+    });
+    eventually("the pass begins", || {
+        daemon.supervisor().snapshot(ID).reconciling
+    })
+    .await;
+    for request in [update(ID, &next, 1), remove(ID, 1, true)] {
+        let refused = daemon.send(request).await;
+        assert_refused(refused, 409, "reconciliation_in_progress", kept(1));
+    }
+    drop(held);
+    pass.await.unwrap().unwrap();
+    assert_committed(daemon.send(update(ID, &next, 1)).await, 200, 2, DONE);
+    assert_committed(daemon.send(remove(ID, 2, true)).await, 200, 3, DONE);
+    daemon.stop().await;
 }
 
 /// The service goes on for the other project. It is restarted for its new scope,
@@ -1066,6 +1330,111 @@ async fn an_enable_after_an_unfinished_disable_starts_a_new_activation() {
     assert_committed(daemon.send(enable(ID, 4)).await, 200, 5, REAPED);
     assert!(!first.alive());
     assert_ne!(daemon.service(ID).await.epoch, first.epoch);
+    daemon.stop().await;
+}
+
+// What a removal deletes.
+
+/// The retry deletes what the removal left, but not the data of a package that
+/// was installed again in the meantime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_reinstalled_after_a_pending_removal_keeps_its_data() {
+    let daemon = Daemon::start().await;
+    let path = daemon.fixture.package("noop", ID, "1.0.0");
+    let notes = daemon.state_folder(ID).join("data/notes");
+    let state = daemon.fixture.root().join("state");
+    let away = daemon.fixture.config.path().join("away");
+    // While every state folder is behind a link, nothing there can be deleted.
+    let install_then_remove = async |daemon: &Daemon, revision| {
+        let installed = daemon.send(install(&path, revision)).await;
+        assert_committed(installed, 200, revision + 1, DONE);
+        fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, "kept").unwrap();
+        let removal = remove(ID, revision + 1, true);
+        let (removing, go_on) = daemon.hold(removal, CrashPoint::AfterJournal).await;
+        fs::rename(&state, &away).unwrap();
+        symlink(&away, &state).unwrap();
+        go_on.send(()).unwrap();
+        assert_committed(removing.await.unwrap(), 202, revision + 2, FILES_LEFT);
+        assert_eq!(daemon.trusts(ID).await, None);
+        assert_eq!(daemon.fixture.entries("transactions").len(), 1);
+    };
+    let unblock = || {
+        fs::remove_file(&state).unwrap();
+        fs::rename(&away, &state).unwrap();
+    };
+
+    install_then_remove(&daemon, 0).await;
+    assert_committed(daemon.send(install(&path, 2)).await, 200, 3, DONE);
+    unblock();
+    daemon.stop().await;
+    let daemon = daemon.restart().await;
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "kept");
+    assert_committed(daemon.send(remove(ID, 3, false)).await, 200, 4, DONE);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "kept");
+    daemon.assert_no_leftovers();
+
+    install_then_remove(&daemon, 4).await;
+    unblock();
+    daemon.stop().await;
+    let daemon = daemon.restart().await;
+    assert!(!daemon.state_folder(ID).exists());
+    daemon.assert_no_leftovers();
+    daemon.stop().await;
+}
+
+/// A package can put links into its folders, or have one of its folders
+/// replaced by one. The link goes; what it names is somebody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_deletes_links_and_never_what_they_name() {
+    let daemon = Daemon::start().await;
+    let path = daemon.fixture.package("noop", ID, "1.0.0");
+    let outside = tempfile::tempdir().unwrap();
+    let theirs = outside.path().join("data/theirs");
+    fs::create_dir(outside.path().join("data")).unwrap();
+    fs::write(&theirs, "theirs").unwrap();
+    let folder = daemon.state_folder(ID);
+    let payloads = daemon.fixture.root().join("store").join(ID);
+
+    let mut revision = 0;
+    for purge in [false, true] {
+        let installed = daemon.send(install(&path, revision)).await;
+        assert_committed(installed, 200, revision + 1, DONE);
+        fs::create_dir_all(folder.join("data")).unwrap();
+        fs::create_dir_all(folder.join("tmp")).unwrap();
+        fs::hard_link(&theirs, folder.join("data/same")).unwrap();
+        for link in ["data/link", "cache", "tmp/lifecycle"] {
+            symlink(outside.path(), folder.join(link)).unwrap();
+        }
+        let removed = daemon.send(remove(ID, revision + 1, purge)).await;
+        assert_committed(removed, 200, revision + 2, DONE);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        if purge {
+            assert!(!folder.exists());
+        } else {
+            assert_eq!(daemon.fixture.entries(&format!("state/{ID}")), ["data"]);
+            fs::remove_dir_all(&folder).unwrap();
+        }
+
+        // Both of its folders become links after the last look at them.
+        let installed = daemon.send(install(&path, revision + 2)).await;
+        assert_committed(installed, 200, revision + 3, DONE);
+        fs::create_dir_all(&folder).unwrap();
+        let (removing, go_on) = daemon
+            .hold(remove(ID, revision + 3, purge), CrashPoint::AfterJournal)
+            .await;
+        for (index, own) in [&folder, &payloads].into_iter().enumerate() {
+            let away = format!("{purge}-{index}");
+            fs::rename(own, daemon.fixture.config.path().join(away)).unwrap();
+            symlink(outside.path(), own).unwrap();
+        }
+        go_on.send(()).unwrap();
+        assert_committed(removing.await.unwrap(), 200, revision + 4, DONE);
+        assert!(folder.symlink_metadata().is_err());
+        assert!(payloads.symlink_metadata().is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        revision += 4;
+    }
     daemon.stop().await;
 }
 

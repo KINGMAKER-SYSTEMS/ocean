@@ -49,6 +49,13 @@ digest and descriptor authority.
   has read, because the writer first finishes what an earlier change left behind.
   The answer stays the refusal. A disable that leaves another scope on is a
   `Narrowed` reset, not a `Disabled` one.
+- `reap` is also `pending`, with 202, when a removal could not delete every file.
+  Its journal stays, and every recovery tries again until the package is installed
+  again.
+- A delete never leaves the package's own folders. It goes through descriptors and
+  never follows a link: a link is deleted, and what it names is not. A folder that
+  cannot be opened is left for the retry, so a removal without `purge_state` cannot
+  delete data.
 - Only a project scope reads the project list. The global scope, above all the
   global disable, has to work while `projects.json` is damaged.
 - A change is a task in `AppState::extension_changes` that its handler only waits
@@ -105,7 +112,6 @@ digest and descriptor authority.
 
 ## Work Guidance
 
-- The writer's `update` and `remove` are complete, but no route calls them yet.
 - Preserve all existing reader fixtures and the 22 original A3a fixture groups.
   Add process-wide/canonical-alias capacity, strict journal and truthful
   committed-recovery assertions using disposable files and no-execution canaries.

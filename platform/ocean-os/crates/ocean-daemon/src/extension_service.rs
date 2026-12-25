@@ -887,6 +887,13 @@ impl ExtensionSupervisor {
         stops
     }
 
+    /// While this is held no pass can end. Every pass needs the lock after it
+    /// has asked the obsolete services to stop.
+    #[cfg(test)]
+    pub(crate) async fn hold_passes(&self) -> impl Drop + '_ {
+        self.pending_histories.lock().await
+    }
+
     #[cfg(test)]
     async fn retry_retained_cleanup(&self) -> Result<(), ProjectSnapshotError> {
         if self.retry_retained_cleanup_keys().await.is_empty() {
@@ -4940,9 +4947,8 @@ done
             .unwrap();
         let running = remove();
 
-        // Every pass needs this lock after it asked the obsolete services to
-        // stop, so B can end while the pass cannot.
-        let held = supervisor.pending_histories.lock().await;
+        // B can end while the pass cannot.
+        let held = supervisor.hold_passes().await;
         let reconcile = tokio::spawn({
             let supervisor = Arc::clone(&supervisor);
             async move {
@@ -5492,9 +5498,7 @@ done
         fixture.wait_starts("a", 1).await;
         fixture.wait_starts("b", 1).await;
         fixture.commit(8, &["example.b"]);
-        // Every pass needs this lock after it asked the obsolete services to
-        // stop, so this one cannot end.
-        let held = supervisor.pending_histories.lock().await;
+        let held = supervisor.hold_passes().await;
         let change = tokio::spawn({
             let supervisor = Arc::clone(&supervisor);
             async move {

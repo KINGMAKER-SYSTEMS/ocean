@@ -940,7 +940,6 @@ impl RegistryWriter {
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
     pub(crate) fn update(
         &self,
         id: &str,
@@ -1140,7 +1139,6 @@ impl RegistryWriter {
     /// acknowledgement, bindings, and enablement; post-commit it deletes every
     /// unreferenced payload for the id, `cache/`, `tmp/`, and with
     /// `purge_state` also `data/`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
     pub(crate) fn remove(
         &self,
         id: &str,
@@ -2643,9 +2641,10 @@ fn apply_cleanup(root: &File, journal: &TransactionJournal) -> bool {
                     complete &= fsync_dir(&package).is_ok();
                 }
                 Ok(None) => {}
-                // A planted non-directory at the package state name is
-                // unlinked without being followed.
-                Err(_) => complete &= remove_tree_at(&state, &id, 0).is_ok(),
+                // Not a directory that can be opened. `unlink_at` deletes a
+                // link or a file by this name and refuses a directory, whose
+                // data has to stay.
+                Err(_) => complete &= unlink_at(&state, &id).is_ok(),
             }
         }
         complete &= fsync_dir(&state).is_ok();
@@ -2664,8 +2663,15 @@ fn purge_unreferenced_payloads(root: &File, id: &str, id_name: &CStr) -> Step<()
     let Some(store) = open_optional_dir(root, c"store")? else {
         return Ok(());
     };
-    let Some(id_dir) = open_optional_dir(&store, id_name)? else {
-        return Ok(());
+    let id_dir = match open_optional_dir(&store, id_name) {
+        Ok(Some(id_dir)) => id_dir,
+        Ok(None) => return Ok(()),
+        // As in `apply_cleanup`: a link goes, and what it names stays.
+        Err(_) => {
+            return unlink_at(&store, id_name)
+                .and_then(|()| fsync_dir(&store))
+                .map_err(unavailable);
+        }
     };
     for name in raw_names(&id_dir).map_err(unavailable)? {
         let keep = name.to_str().is_ok_and(|name| referenced.contains(name));

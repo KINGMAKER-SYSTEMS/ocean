@@ -953,8 +953,10 @@ Every applied mutation returns the same post-commit envelope:
 
 HTTP `200` means reconciliation required by the operation is complete. HTTP
 `202` means a coherent registry commit succeeded but startup reconciliation or
-reap remains `pending|blocked`; it is never encoded as a pre-commit error and the
-committed revision is immediately authoritative. If the irreversible commit
+reap remains `pending|blocked`; it is never encoded as a pre-commit error and
+the committed revision is immediately authoritative. A removal whose files could
+not all be deleted answers `202` with `reap:"pending"`; the next recovery
+retries them. If the irreversible commit
 point was crossed but journal-proven roll-forward cannot restore a coherent
 four-file generation, HTTP `500` uses
 `{"ok":false,"mutation":{"operation_id":"<uuid>","committed":true,"state_revision":9},"error":{"code":"registry_recovery_required","message":"extension registry recovery is required"}}`.
@@ -1098,10 +1100,10 @@ those tests. A later slice may not be smuggled into an earlier review boundary.
 **Canonical monorepo status (2026-12-23):** A1–A2b are accepted here. A3a
 implementation is present in public source, but its slice remains unaccepted;
 A3a is the next acceptance gate. Of A3b, startup recovery, the list and status
-reads, revision-serialized reconciliation, and the install, trust, enable and
-disable routes are present; the update and remove routes and the CLI mutations
-are not. A3b–A5 remain unaccepted and require their own public implementation,
-review, checks, and operator acceptance.
+reads, revision-serialized reconciliation, and the routes of all six local
+changes are present; the CLI mutations are not. A3b–A5 remain unaccepted and
+require their own public implementation, review, checks, and operator
+acceptance.
 
 ## 19. Acceptance matrix and precise test gates
 
