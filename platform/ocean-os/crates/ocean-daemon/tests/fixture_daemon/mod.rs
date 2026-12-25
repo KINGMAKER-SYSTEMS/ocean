@@ -1,5 +1,8 @@
 //! The real daemon on a folder of its own, with the fake provider.
 
+// Each test file compiles this and uses a part of it.
+#![allow(dead_code)]
+
 use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
@@ -29,7 +32,15 @@ impl Daemon {
         response.error_for_status().unwrap().json().await.ok()
     }
 
+    /// Run a turn in `cwd` and return how it ended.
+    pub async fn prompt(&self, cwd: &Path) -> Value {
+        let request = self.client.post(format!("{}/v1/prompt", self.base));
+        let request = request.json(&json!({"prompt": "hello", "cwd": cwd}));
+        request.send().await.unwrap().json().await.unwrap()
+    }
+
     /// Ask the daemon to stop, as a supervisor does, and wait until it ended.
+    #[cfg(unix)]
     pub async fn stop(&mut self) -> ExitStatus {
         // SAFETY: the daemon is a child that nobody waited for yet.
         let asked = unsafe { libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM) };
@@ -61,13 +72,14 @@ pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon 
     let member = format!("fixture-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));
     command.env_clear();
-    for key in ["PATH", "TMPDIR"] {
+    for key in ["PATH", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
     command
         .env("HOME", root)
+        .env("USERPROFILE", root)
         .env("XDG_CONFIG_HOME", root.join("xdg"))
         .env("OCEAN_CONFIG_DIR", root.join("config"))
         .env("OCEAN_AUTH_FILE", root.join("auth.json"))
@@ -95,7 +107,7 @@ pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon 
             .build()
             .unwrap(),
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             assert!(
                 daemon.process.try_wait().unwrap().is_none(),
@@ -114,8 +126,19 @@ pub async fn start(root: &Path, configure: impl FnOnce(&mut Command)) -> Daemon 
     daemon
 }
 
+/// [`start`] a daemon with `settings` as its `ocean.toml`. It waits only a
+/// second for its turns when it stops.
+pub async fn start_with_settings(root: &Path, settings: &str) -> Daemon {
+    std::fs::write(root.join("config/ocean.toml"), settings).unwrap();
+    start(root, |command| {
+        command.env("OCEAN_SHUTDOWN_GRACE_SECS", "1");
+    })
+    .await
+}
+
 /// [`start`] a daemon, run one turn through it, stop it and return what
 /// `daemon.log` holds then.
+#[cfg(unix)]
 pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -> String {
     let mut daemon = start(root, configure).await;
     let turn: Value = daemon

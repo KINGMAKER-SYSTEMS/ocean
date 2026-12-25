@@ -62,7 +62,7 @@ impl BrowserContext {
     }
 }
 
-fn is_chrome_internal(url: &str) -> bool {
+pub(crate) fn is_chrome_internal(url: &str) -> bool {
     url.starts_with("chrome-extension://")
         || url.starts_with("devtools://")
         || url.starts_with("chrome://")
@@ -104,11 +104,7 @@ impl BrowserHandle {
     /// Switch the agent's focus to an existing tab by id. Subsequent page-level
     /// tools (read/click/type) act on this tab until switched again.
     pub async fn switch_tab(&self, id: &TabId) -> Result<()> {
-        let pages = self.snapshot_pages().await?;
-        let page = pages
-            .into_iter()
-            .find(|p| p.target_id().as_ref() == id.0.as_str())
-            .ok_or_else(|| BrowserError::ElementNotFound(format!("tab {id}")))?;
+        let page = self.page_of(id).await?;
         // Bring it to the foreground so it's the visible, active tab — not just
         // the one the agent drives. This is real shell control, not a silent
         // background switch.
@@ -120,11 +116,7 @@ impl BrowserHandle {
     /// Close a tab by id. If it was the active tab, the active-page cache is
     /// cleared so the next page-level call re-resolves a live tab.
     pub async fn close_tab(&self, id: &TabId) -> Result<()> {
-        let pages = self.snapshot_pages().await?;
-        let target = pages
-            .into_iter()
-            .find(|p| p.target_id().as_ref() == id.0.as_str())
-            .ok_or_else(|| BrowserError::ElementNotFound(format!("tab {id}")))?;
+        let target = self.page_of(id).await?;
         target
             .close()
             .await

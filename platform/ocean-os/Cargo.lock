@@ -2587,6 +2587,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+
+[[package]]
 name = "jpeg-encoder"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3574,6 +3580,7 @@ dependencies = [
  "chromiumoxide",
  "futures",
  "libc",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3581,6 +3588,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "tungstenite 0.28.0",
 ]
 
 [[package]]
@@ -3692,6 +3700,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-spawn",
  "ocean-store",
  "ocean-surface-proxy",
  "regex",
@@ -3942,6 +3951,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "eventsource-stream",
@@ -3990,6 +4000,7 @@ dependencies = [
  "futures",
  "glob",
  "ignore",
+ "jpeg-decoder",
  "jpeg-encoder",
  "libc",
  "ocean-agent-sdk",
@@ -3999,6 +4010,7 @@ dependencies = [
  "ocean-minimizer",
  "ocean-protocol",
  "ocean-search",
+ "ocean-spawn",
  "png",
  "proptest",
  "regex",
@@ -4028,6 +4040,15 @@ dependencies = [
  "ocean-walker",
  "regex",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-spawn"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -1,25 +1,21 @@
 //! What the real daemon does with mistakes in `ocean.toml`.
-use real_daemon::Daemon;
-use serde_json::{json, Value};
 
-mod real_daemon;
+mod fixture_daemon;
 
-async fn health_of(daemon: &Daemon) -> Value {
-    let response = daemon.client.get(format!("{}/health", daemon.base)).send();
-    response.await.unwrap().json().await.unwrap()
-}
+use fixture_daemon::{fixture_root, start_with_settings};
+use serde_json::json;
 
 #[tokio::test]
 async fn a_mistake_in_the_settings_is_shown_and_only_a_missing_policy_stops_turns() {
     let home = tempfile::tempdir().unwrap();
-    let root = home.path();
+    let root = &fixture_root(&home);
     let guarded = "[delete_guard]\nprotect = [\"~/keep\"]\n";
-    let daemon = Daemon::start(
+    let daemon = start_with_settings(
         root,
         &format!("{guarded}[provider_round_timeout_secs]\nglm = 0\n"),
     )
     .await;
-    let health = health_of(&daemon).await;
+    let health = daemon.get("/health").await.unwrap();
     assert_eq!(
         health["settings_problems"],
         json!([{
@@ -34,8 +30,8 @@ async fn a_mistake_in_the_settings_is_shown_and_only_a_missing_policy_stops_turn
     drop(daemon);
 
     let rule = "[[hooks.Stop]]\ncommand = \"check\"\non_failure = \"block\"\n";
-    let daemon = Daemon::start(root, &format!("{guarded}{rule}broken =\n")).await;
-    let health = health_of(&daemon).await;
+    let daemon = start_with_settings(root, &format!("{guarded}{rule}broken =\n")).await;
+    let health = daemon.get("/health").await.unwrap();
     let problem = &health["settings_problems"][0];
     assert_eq!(problem["section"], "ocean.toml");
     assert_eq!(problem["line"], 6);
@@ -53,7 +49,8 @@ async fn a_mistake_in_the_settings_is_shown_and_only_a_missing_policy_stops_turn
     assert_eq!(turn["stop_reason"], "policy_hook_broken");
     drop(daemon);
 
-    let daemon = Daemon::start(root, guarded).await;
-    assert_eq!(health_of(&daemon).await["settings_problems"], json!([]));
+    let daemon = start_with_settings(root, guarded).await;
+    let health = daemon.get("/health").await.unwrap();
+    assert_eq!(health["settings_problems"], json!([]));
     assert_eq!(daemon.prompt(root).await["ok"], true);
 }

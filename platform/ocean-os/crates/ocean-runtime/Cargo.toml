@@ -16,6 +16,7 @@ path = "src/lib.rs"
 ocean-minimizer.workspace = true
 ocean-ast = { path = "../ocean-ast" }
 ocean-search = { path = "../ocean-search" }
+ocean-spawn = { path = "../ocean-spawn" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
@@ -26,6 +27,8 @@ glob = "0.3"
 ignore = "0.4"
 # Desktop and phone screenshots too big to send as PNG go to the model as JPEG.
 jpeg-encoder = "=0.6.1"
+# Attached photos are scaled down to what a chat with many pictures can send.
+jpeg-decoder = { version = "0.3.2", default-features = false }
 libc = "0.2.189"
 ocean-protocol = { path = "../ocean-protocol" }
 ocean-agent-sdk = { workspace = true }

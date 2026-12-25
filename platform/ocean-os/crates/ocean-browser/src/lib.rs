@@ -2,30 +2,52 @@
 //!
 //! **Quarantine:** this crate is the legacy Chromium backend and is scheduled
 //! for replacement by the OceanWebKit browser host. Apart from the pure page
-//! scripts and checks in [`perception`] and the key names in [`keys`], it compiles to an inert stub unless the default-off `legacy-chromium` feature is enabled (via
+//! scripts and checks in [`perception`], the parts of a page read in [`reading`]
+//! and the key names in [`keys`], it compiles to an inert stub unless the
+//! default-off `legacy-chromium` feature is enabled (via
 //! `ocean-daemon --features legacy-chromium`); without it, no chromiumoxide
 //! enters the build graph.
 
 #[cfg(feature = "legacy-chromium")]
 pub mod downloads;
 pub mod error;
+#[cfg(feature = "legacy-chromium")]
+mod files;
+#[cfg(feature = "legacy-chromium")]
+mod frames;
 pub mod keys;
 #[cfg(feature = "legacy-chromium")]
 pub mod launch;
+#[cfg(all(
+    feature = "legacy-chromium",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod leftovers;
 #[cfg(feature = "legacy-chromium")]
 pub mod netcap;
 pub mod perception;
 #[cfg(feature = "legacy-chromium")]
+mod process;
+pub mod reading;
+#[cfg(feature = "legacy-chromium")]
 pub mod shell;
 
 #[cfg(feature = "legacy-chromium")]
-pub use downloads::{DownloadInfo, DownloadState};
+pub use downloads::{Download, DownloadList, DownloadState};
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
-pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, TempProfileDir};
+pub use files::{chat_folder, remove_old_files};
 #[cfg(feature = "legacy-chromium")]
-pub use netcap::{CapturedResponse, NetCapture};
+pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, PrivateDir};
+#[cfg(all(
+    feature = "legacy-chromium",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use leftovers::remove_leftovers;
+#[cfg(feature = "legacy-chromium")]
+pub use netcap::{Body, CapturedRequest, CapturedRequests, RequestState};
 pub use perception::{read_budget, ElementRef, PageRead, ReadBudget, Screenshot};
+pub use reading::ReadRequest;
 #[cfg(feature = "legacy-chromium")]
 pub use shell::{BrowserContext, TabId, TabInfo};
 
@@ -34,16 +56,30 @@ pub use shell::{BrowserContext, TabId, TabInfo};
 pub type Result<T> = std::result::Result<T, BrowserError>;
 
 #[cfg(feature = "legacy-chromium")]
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "legacy-chromium")]
+use std::sync::{Arc, PoisonError};
 
+#[cfg(feature = "legacy-chromium")]
+use chromiumoxide::cdp::browser_protocol::emulation::SetFocusEmulationEnabledParams as PretendFocus;
 #[cfg(feature = "legacy-chromium")]
 use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams as KeyEvent, DispatchKeyEventType as KeyEventType,
 };
 #[cfg(feature = "legacy-chromium")]
+use chromiumoxide::layout::Point;
+#[cfg(feature = "legacy-chromium")]
 use chromiumoxide::page::Page;
 #[cfg(feature = "legacy-chromium")]
+use downloads::Place;
+#[cfg(feature = "legacy-chromium")]
+use futures::FutureExt;
+#[cfg(feature = "legacy-chromium")]
 use tokio::sync::Mutex;
+
+/// How much of an address is shown. Some carry whole documents.
+#[cfg(feature = "legacy-chromium")]
+pub(crate) const MAX_URL_CHARS: usize = 2_000;
 
 /// Shared, cloneable handle to one Chrome + its active page. Cloning shares the
 /// same underlying browser (Arc). The active page is mutexed because tools may
@@ -51,73 +87,140 @@ use tokio::sync::Mutex;
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone)]
 pub struct BrowserHandle {
-    inner: Arc<Mutex<LaunchedChrome>>,
-    profile_dir: Option<std::path::PathBuf>,
+    chrome: Arc<LaunchedChrome>,
     page: Arc<Mutex<Option<Page>>>,
-    /// Active network capture (opt-in via `start_netcap`). None until started.
-    netcap: Arc<Mutex<Option<netcap::NetCapture>>>,
-    /// Active download tracking (opt-in via `enable_downloads`). None until on.
-    downloads: Arc<Mutex<Option<downloads::DownloadTracker>>>,
+    /// Set on a handle for one tab, see [`Self::tab`]: it never takes another.
+    one_tab: bool,
+    /// The network capture, once `start_netcap` was called.
+    netcap: Arc<Mutex<Option<netcap::Capture>>>,
+    /// `None` once closed.
+    downloads: Arc<Mutex<Option<downloads::Downloads>>>,
+    /// The last reading of each tab, by the tab's id. The agent can go on with it.
+    readings: Arc<Mutex<HashMap<String, Arc<reading::Reading>>>>,
+    /// The tabs this handle was the driver of, by id.
+    driven: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Held while the mouse or the keyboard is used.
+    input: Arc<Mutex<()>>,
 }
 
 #[cfg(feature = "legacy-chromium")]
 impl BrowserHandle {
     pub async fn launch(cfg: LaunchConfig) -> Result<Self> {
-        Ok(Self::from_chrome(launch(&cfg).await?))
+        Self::from_chrome(launch(&cfg).await?, Place::Chrome).await
     }
 
-    /// Launch a fresh Chrome on its own private profile (one per session).
-    /// See [`launch::launch_isolated`].
+    /// Launch a fresh Chrome on its own private profile (one per session). It puts
+    /// the files that it downloads into `files`, see [`chat_folder`]; without one
+    /// Chrome decides. See [`launch::launch_isolated`].
     pub async fn launch_isolated(
         cfg: LaunchConfig,
         temp_root: Option<std::path::PathBuf>,
         seed_profile: Option<std::path::PathBuf>,
+        files: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let chrome =
-            launch::launch_isolated(&cfg, temp_root.as_deref(), seed_profile.as_deref()).await?;
-        Ok(Self::from_chrome(chrome))
+        let chrome = launch::launch_isolated(
+            &cfg,
+            temp_root.as_deref(),
+            seed_profile.as_deref(),
+            files.as_deref().and_then(std::path::Path::parent),
+        )
+        .await?;
+        let place = match (chrome.incoming_dir(), files) {
+            (Some(incoming), Some(folder)) => Place::Chat {
+                incoming: incoming.to_path_buf(),
+                folder,
+            },
+            _ => Place::Chrome,
+        };
+        Self::from_chrome(chrome, place).await
     }
 
-    /// Drive a Chrome that runs elsewhere through its DevTools websocket URL.
+    /// Drive a Chrome on another computer through its DevTools websocket URL.
     /// See [`launch::connect`].
     pub async fn connect(cdp_ws_url: &str) -> Result<Self> {
-        Ok(Self::from_chrome(launch::connect(cdp_ws_url).await?))
+        Self::from_chrome(launch::connect(cdp_ws_url).await?, Place::Leased).await
     }
 
-    fn from_chrome(chrome: LaunchedChrome) -> Self {
-        Self {
-            profile_dir: chrome.profile_dir().map(std::path::Path::to_path_buf),
-            inner: Arc::new(Mutex::new(chrome)),
+    async fn from_chrome(chrome: LaunchedChrome, place: Place) -> Result<Self> {
+        let chrome = Arc::new(chrome);
+        let downloads = match downloads::Downloads::start(&chrome, place).await {
+            Ok(downloads) => downloads,
+            Err(error) => {
+                chrome.close().await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            chrome,
             page: Arc::new(Mutex::new(None)),
+            one_tab: false,
             netcap: Arc::new(Mutex::new(None)),
-            downloads: Arc::new(Mutex::new(None)),
-        }
+            downloads: Arc::new(Mutex::new(Some(downloads))),
+            readings: Default::default(),
+            driven: Default::default(),
+            input: Default::default(),
+        })
+    }
+
+    /// The same browser, but everything that acts on a page acts on this tab. The
+    /// active tab stays what it is.
+    pub async fn tab(&self, id: &TabId) -> Result<Self> {
+        let page = self.page_of(id).await?;
+        self.drive(&page);
+        Ok(Self {
+            page: Arc::new(Mutex::new(Some(page))),
+            one_tab: true,
+            ..self.clone()
+        })
+    }
+
+    fn drive(&self, page: &Page) {
+        let mut driven = self.driven.lock().unwrap_or_else(PoisonError::into_inner);
+        driven.insert(page.target_id().inner().clone());
+    }
+
+    /// Whether this tab was ever the active one here, or acted on by its id. In a
+    /// browser that a person uses too, the other tabs are theirs.
+    pub fn has_driven(&self, id: &TabId) -> bool {
+        let driven = self.driven.lock().unwrap_or_else(PoisonError::into_inner);
+        driven.contains(&id.0)
     }
 
     /// The private profile directory of an isolated launch (`None` for the
     /// shared-profile and connected modes).
     pub fn profile_dir(&self) -> Option<std::path::PathBuf> {
-        self.profile_dir.clone()
+        self.chrome.profile_dir().map(std::path::Path::to_path_buf)
     }
 
     /// The DevTools websocket URL this handle is connected to.
-    pub async fn websocket_address(&self) -> String {
-        self.inner.lock().await.browser.websocket_address().clone()
+    pub fn websocket_address(&self) -> &str {
+        self.chrome.websocket_address()
     }
 
-    /// End this browser: kill the Chrome this handle launched and delete its
-    /// private profile. Later calls on the handle fail and `is_alive` is false.
+    /// End this browser for good, on every clone of the handle: the connection,
+    /// the Chrome this handle launched, its private profile, and what was
+    /// captured. See [`LaunchedChrome::close`] for who waits for what.
     pub async fn close(&self) {
-        self.page.lock().await.take();
-        self.inner.lock().await.close().await;
+        let ended = self.chrome.close();
+        let forget = async {
+            // Calls in flight hold these locks, but fail now that the connection
+            // is gone.
+            self.page.lock().await.take();
+            self.netcap.lock().await.take();
+            self.downloads.lock().await.take();
+            self.readings.lock().await.clear();
+        };
+        futures::join!(ended, forget);
     }
 
     /// Quick health check: can we reach the browser over CDP?
     /// Returns false if the websocket/process is gone, allowing callers to
     /// drop this handle and re-launch fresh.
     pub async fn is_alive(&self) -> bool {
-        let chrome = self.inner.lock().await;
-        chrome.browser.pages().await.is_ok()
+        match self.chrome.browser() {
+            Ok(browser) => browser.pages().await.is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Get (or create) the active page.
@@ -128,14 +231,17 @@ impl BrowserHandle {
             if p.url().await.is_ok() {
                 return Ok(p.clone());
             }
+            if self.one_tab {
+                return Err(BrowserError::NoTab(p.target_id().inner().clone()));
+            }
         }
-        let chrome = self.inner.lock().await;
+        let browser = self.chrome.browser()?;
         // Prefer an EXISTING real tab — the window the user is actually looking
         // at — over spawning a fresh blank one. This is what stops the agent
         // from opening a brand-new window every turn: when you chat from the
         // side panel, you're already in a browser, so drive that browser's tab.
         // We skip the extension's own pages (chrome-extension://) and devtools.
-        let existing = match chrome.browser.pages().await {
+        let existing = match browser.pages().await {
             Ok(pages) => {
                 // Prefer the tab the user is actually LOOKING AT, not an arbitrary
                 // one. `document.hasFocus()` is true only for the focused tab in
@@ -173,13 +279,44 @@ impl BrowserHandle {
         };
         let page = match existing {
             Some(p) => p,
-            None => chrome
-                .browser
+            None => browser
                 .new_page("about:blank")
                 .await
                 .map_err(|e| BrowserError::Cdp(e.to_string()))?,
         };
+        self.drive(&page);
         *guard = Some(page.clone());
+        Ok(page)
+    }
+
+    /// The active page, ready for the mouse and the keyboard. Chrome never answers
+    /// a click in a tab that is behind another one, and drops what comes before a
+    /// new page was painted.
+    async fn page_for_input(&self) -> Result<InputPage> {
+        use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+        let turn = self.input.clone().lock_owned().await;
+        let page = InputPage {
+            page: self.active_page().await?,
+            _turn: turn,
+        };
+        page.execute(PretendFocus::new(true))
+            .await
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
+        // A page with nothing on it never says that it was painted.
+        let painted = EvaluateParams::builder()
+            .expression(
+                "new Promise((done) => {
+                   const look = () => performance.getEntriesByType('paint').length
+                     || performance.now() > 2000 ? done() : setTimeout(look, 20);
+                   look();
+                 })",
+            )
+            .await_promise(true)
+            .build()
+            .map_err(BrowserError::Cdp)?;
+        page.evaluate_expression(painted)
+            .await
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
         Ok(page)
     }
 
@@ -232,7 +369,12 @@ impl BrowserHandle {
                 y: layout.y,
                 width: layout.width,
                 height: layout.height,
-                scale: perception::capture_scale(layout.width, layout.dpr, max_width),
+                scale: perception::capture_scale(
+                    layout.width,
+                    layout.height,
+                    layout.dpr,
+                    max_width,
+                ),
             };
             let params = CaptureScreenshotParams::builder()
                 .format(CaptureScreenshotFormat::Jpeg)
@@ -260,64 +402,42 @@ impl BrowserHandle {
         Err(BrowserError::ScreenshotTooLarge(size))
     }
 
-    /// Click the one element a CSS selector matches (precise path). Clicks
-    /// nothing when it matches none or several; see
-    /// [`perception::click_decision`].
+    /// Click the one element a CSS selector matches (precise path): a ref in the
+    /// frame it names, any other selector in the page itself. Clicks nothing when
+    /// it matches none or several; see [`perception::click_decision`].
     pub async fn click_selector(&self, selector: &str) -> Result<()> {
-        let page = self.active_page().await?;
-        let matches: i64 = page
-            .evaluate(perception::count_matches_js(selector))
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?
-            .into_value()
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        perception::click_decision(selector, matches)?;
-        let el = page
-            .find_element(selector)
-            .await
-            .map_err(|_| BrowserError::ElementNotFound(selector.to_string()))?;
-        el.click()
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        Ok(())
+        let page = self.page_for_input().await?;
+        let frame = match reading::parse_ref(selector) {
+            Some((id, frame)) => {
+                let readings = self.readings.lock().await;
+                let mut readings = readings.values();
+                let found = readings.find_map(|kept| Some((kept, kept.frame_id(id, frame)?)));
+                let (kept, frame) = found.ok_or(BrowserError::StaleRef)?;
+                if kept.tab != page.target_id().as_ref() {
+                    return Err(BrowserError::RefOfTab(kept.tab.clone()));
+                }
+                Some(frame.to_string())
+            }
+            None => None,
+        };
+        let point = frames::Tab::open(self.websocket_address(), page.target_id().as_ref())
+            .await?
+            .locate(frame.as_deref(), selector)
+            .await?;
+        click(&page, point).await
     }
 
     /// Click a raw viewport coordinate (works on canvas/video/anything).
     pub async fn click_xy(&self, x: f64, y: f64) -> Result<()> {
-        use chromiumoxide::cdp::browser_protocol::input::{
-            DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-        };
-        let page = self.active_page().await?;
-        let press = DispatchMouseEventParams::builder()
-            .r#type(DispatchMouseEventType::MousePressed)
-            .x(x)
-            .y(y)
-            .button(MouseButton::Left)
-            .click_count(1)
-            .build()
-            .map_err(BrowserError::Cdp)?;
-        let release = DispatchMouseEventParams::builder()
-            .r#type(DispatchMouseEventType::MouseReleased)
-            .x(x)
-            .y(y)
-            .button(MouseButton::Left)
-            .click_count(1)
-            .build()
-            .map_err(BrowserError::Cdp)?;
-        page.execute(press)
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        page.execute(release)
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        Ok(())
+        let page = self.page_for_input().await?;
+        click(&page, Point::new(x, y)).await
     }
 
     /// Type text into the currently focused element (real keystrokes). Each
     /// char is dispatched as its own key event, mirroring chromiumoxide's
     /// internal `type_str` — but on the public `Page` via raw CDP.
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        let page = self.active_page().await?;
+        let page = self.page_for_input().await?;
         for ch in text.split("").filter(|s| !s.is_empty()) {
             dispatch_char(&page, ch).await?;
         }
@@ -329,7 +449,7 @@ impl BrowserHandle {
     pub async fn press_key(&self, key: &str) -> Result<()> {
         let chord = keys::parse_key(key).map_err(BrowserError::InvalidKey)?;
         let events = chord_events(&chord)?;
-        let page = self.active_page().await?;
+        let page = self.page_for_input().await?;
         send_keys(&page, events).await
     }
 
@@ -342,17 +462,50 @@ impl BrowserHandle {
         Ok(())
     }
 
-    /// Hybrid structured read of the page, no larger than `budget`.
-    pub async fn read_page(&self, budget: &ReadBudget) -> Result<perception::PageRead> {
+    /// Hybrid structured read of the page and its frames, no larger than `budget`.
+    /// The whole reading is kept until the tab's next one; `request.from` goes on
+    /// in it.
+    pub async fn read_page(
+        &self,
+        budget: &ReadBudget,
+        request: ReadRequest<'_>,
+    ) -> Result<PageRead> {
+        if let Some(from) = request.from {
+            self.chrome.browser()?;
+            let readings = self.readings.lock().await;
+            let kept = readings
+                .values()
+                .find(|kept| kept.goes_on_at(from))
+                .cloned();
+            drop(readings);
+            let kept = kept.ok_or(BrowserError::ReadingOver)?;
+            let mut read = kept.answer(request, budget)?;
+            let now = self.whole_page(&kept.tab, None).await;
+            if !now.is_ok_and(|now| now.same_content(&kept)) {
+                read.note = Some(
+                    "The page has changed since; this is what it said before. \
+                     Call browser_read_page without `from` to read it anew.",
+                );
+            }
+            return Ok(read);
+        }
         let page = self.active_page().await?;
-        let val = page
-            .evaluate(perception::read_page_js(budget))
-            .await
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        let json: String = val
-            .into_value()
-            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        serde_json::from_str(&json).map_err(|e| BrowserError::Cdp(e.to_string()))
+        let id = reading::new_id();
+        let whole = self
+            .whole_page(page.target_id().as_ref(), Some(&id))
+            .await?;
+        let read = whole.answer(request, budget);
+        let tabs = self.snapshot_pages().await?;
+        let mut readings = self.readings.lock().await;
+        self.chrome.browser()?;
+        readings.retain(|tab, _| tabs.iter().any(|page| page.target_id().as_ref() == tab));
+        readings.insert(whole.tab.clone(), Arc::new(whole));
+        read
+    }
+
+    async fn whole_page(&self, tab: &str, mark: Option<&str>) -> Result<reading::Reading> {
+        let opened = frames::Tab::open(self.websocket_address(), tab).await?;
+        opened.read(tab, mark).await
     }
 
     /// Evaluate arbitrary JS, return its result as a JSON string.
@@ -386,24 +539,27 @@ impl BrowserHandle {
     // underlying chromiumoxide Browser. These are crate-internal seams so tab
     // control and page-level tools share one notion of "the active tab".
 
-    /// Snapshot every open page. `chromiumoxide::Browser` isn't `Clone`, so the
-    /// shell can't hold a handle to it — instead we briefly lock `inner`, pull
-    /// the live `Vec<Page>` (pages *are* cloneable), and release. All shell tab
-    /// operations work off that snapshot.
+    /// Snapshot every open page. All shell tab operations work off that
+    /// snapshot.
     pub(crate) async fn snapshot_pages(&self) -> Result<Vec<Page>> {
-        let chrome = self.inner.lock().await;
-        chrome
-            .browser
+        self.chrome
+            .browser()?
             .pages()
             .await
             .map_err(|e| BrowserError::Cdp(e.to_string()))
     }
 
-    /// Open a new page at `url` (locks `inner` briefly). Returns the page.
+    pub(crate) async fn page_of(&self, id: &TabId) -> Result<Page> {
+        let mut pages = self.snapshot_pages().await?.into_iter();
+        pages
+            .find(|page| page.target_id().as_ref() == id.0.as_str())
+            .ok_or_else(|| BrowserError::NoTab(id.0.clone()))
+    }
+
+    /// Open a new page at `url`. Returns the page.
     pub(crate) async fn new_page(&self, url: &str) -> Result<Page> {
-        let chrome = self.inner.lock().await;
-        chrome
-            .browser
+        self.chrome
+            .browser()?
             .new_page(url)
             .await
             .map_err(|e| BrowserError::Cdp(e.to_string()))
@@ -423,6 +579,7 @@ impl BrowserHandle {
 
     /// Make `page` the active page that subsequent page-level tools act on.
     pub(crate) async fn set_active_page(&self, page: Page) {
+        self.drive(&page);
         *self.page.lock().await = Some(page);
     }
 
@@ -438,6 +595,38 @@ impl BrowserHandle {
             *guard = None;
         }
     }
+}
+
+/// A page that behaves as if it was in front and had the focus, until this is
+/// dropped. Every DevTools client sees that, also the one that looks for the tab
+/// in front to show it to a person.
+#[cfg(feature = "legacy-chromium")]
+struct InputPage {
+    page: Page,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl std::ops::Deref for InputPage {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl Drop for InputPage {
+    fn drop(&mut self) {
+        // The first poll puts the command in line, before whatever comes next.
+        let _ = self.page.execute(PretendFocus::new(false)).now_or_never();
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+async fn click(page: &Page, point: Point) -> Result<()> {
+    let clicked = page.click(point).await;
+    clicked.map_err(|error| BrowserError::Cdp(error.to_string()))?;
+    Ok(())
 }
 
 /// CDP's bit for each modifier, in the order they are pressed.

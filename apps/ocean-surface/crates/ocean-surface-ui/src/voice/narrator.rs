@@ -185,6 +185,7 @@ mod tests {
             output: "exit 1".into(),
             status: ToolStatus::Err,
             expanded: false,
+            live: None,
         }
     }
 

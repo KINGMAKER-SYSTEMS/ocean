@@ -1,43 +1,70 @@
-//! Hybrid page perception. Default: a cheap structured read — visible
-//! interactive elements with a one-element `ref` (selector) + role + text, plus the
-//! page's visible text, sized to the model that asked. The caller decides whether
+//! Hybrid page perception. Default: a cheap structured read — interactive
+//! elements with a one-element `ref` (selector) + role + text, plus the page's
+//! text, in parts sized to the model that asked. The caller decides whether
 //! to additionally grab a screenshot (visual pages). Everything here is pure: it
 //! builds scripts and checks answers, and compiles without a browser engine.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::BrowserError;
 
 /// One interactive element the agent can target by `ref`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ElementRef {
-    /// CSS selector usable with click_selector. It names the mark this read put
-    /// on the element, so it matches that one element until the page redraws it
-    /// or the page is read again.
+    /// CSS selector usable with click_selector. It names the mark this reading put
+    /// on the element and the frame it is in, so it matches that one element until
+    /// the page redraws it or the page is read again.
     pub r#ref: String,
     pub role: String,
     pub text: String,
+    /// Whether the window shows it now. Written only when it does not.
+    #[serde(skip_serializing_if = "is_true")]
+    pub on_screen: bool,
 }
 
-/// Structured page read.
-#[derive(Debug, Serialize, Deserialize)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// One part of a [`Reading`](crate::reading::Reading).
+#[derive(Debug, Serialize)]
 pub struct PageRead {
     pub url: String,
     pub title: String,
-    /// Visible interactive elements (links, buttons, inputs).
+    /// Interactive elements (links, buttons, inputs), those on the screen first.
     pub elements: Vec<ElementRef>,
-    /// Trimmed visible text.
+    /// Text of the page, then that of its frames. For a search: the places found.
     pub text: String,
     /// True when the page looks visual (canvas/video heavy) and a screenshot
     /// is recommended over the structured read.
     pub visual_hint: bool,
-    /// Present only when something was left out: how much there was in all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// For a search: how often the words are in the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<usize>,
+    /// Present only when the page has frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames: Option<FrameCounts>,
+    /// Present only when there is more after this part: how much there is in all.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<Truncated>,
+    /// Present only when there is more: the `from` that goes on here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
-/// Totals before a [`ReadBudget`] cut the read short.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct FrameCounts {
+    pub total: usize,
+    /// Frames the page does not show; their text is left out.
+    pub hidden: usize,
+    /// Frames that could not be read; the text names each with the reason.
+    pub not_read: usize,
+}
+
+/// What the whole reading holds.
+#[derive(Debug, Serialize)]
 pub struct Truncated {
     pub elements: usize,
     pub text_chars: usize,
@@ -79,74 +106,121 @@ pub fn read_budget(context_window: Option<u32>) -> ReadBudget {
     }
 }
 
-/// JS that builds a [`PageRead`] as JSON, sized to `budget`. A single expression,
-/// so it can be passed to page.evaluate. Only numbers are put into the script.
+/// JS that reads one document into a [`Document`](crate::reading::Document). It
+/// is called with `mark` (the reading, or null to change nothing on the page),
+/// `frame` (the number of this frame), `view` (left, top, right and bottom of
+/// what the screen shows of it), `maxText`, `maxElements` and `maxElementText`.
 ///
-/// Each listed element is marked with `data-ocean-ref`, and the mark is its ref.
-/// The first half of a mark is random per read, so a ref from an earlier read,
-/// even of another page, cannot match an element of this one.
-pub fn read_page_js(budget: &ReadBudget) -> String {
-    let ReadBudget {
-        max_elements,
-        max_text_chars,
-        max_element_text,
-    } = budget;
-    format!(
-        "({READ_PAGE_FN})({{maxElements:{max_elements},maxText:{max_text_chars},maxElementText:{max_element_text}}})"
-    )
-}
-
-const READ_PAGE_FN: &str = r#"(b) => {
-  const sel = (el) => {
-    if (el.id) return '#' + CSS.escape(el.id);
-    const parts = [];
-    let n = el;
-    while (n && n.nodeType === 1 && parts.length < 4) {
-      let p = n.tagName.toLowerCase();
-      if (n.classList.length) p += '.' + [...n.classList].slice(0,2).map(c=>CSS.escape(c)).join('.');
-      const sibs = n.parentNode ? [...n.parentNode.children].filter(c=>c.tagName===n.tagName) : [];
-      if (sibs.length > 1) p += `:nth-of-type(${sibs.indexOf(n)+1})`;
-      parts.unshift(p);
-      n = n.parentElement;
-    }
-    return parts.join(' > ');
-  };
-  const vis = (el) => {
+/// Each element is marked with `data-ocean-ref`, which is its ref, and the marks
+/// of an earlier reading are removed. `innerText` leaves out shadow roots and what
+/// is put into their slots, so the elements around those are read part by part.
+pub const READ_DOCUMENT_FN: &str = r#"(o) => {
+  const INTERACTIVE = 'a,button,input,textarea,select,[role=button],[role=link]';
+  const found = [];
+  const mixed = new Set();
+  let canvases = 0;
+  const isShown = (el) => {
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;
+    return r.width > 0 && r.height > 0 && el.checkVisibility({ visibilityProperty: true });
   };
-  document.querySelectorAll('[data-ocean-ref]').forEach(el => el.removeAttribute('data-ocean-ref'));
-  const read = Math.random().toString(36).slice(2, 8);
-  const mark = (el, i) => {
-    const id = `${read}-${i}`;
-    try { el.setAttribute('data-ocean-ref', id); } catch (_) { return sel(el); }
-    return `[data-ocean-ref="${id}"]`;
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (o.mark) el.removeAttribute('data-ocean-ref');
+      if (el.matches(INTERACTIVE) && isShown(el)) found.push(el);
+      if (el.matches('canvas,video')) canvases++;
+      if (el.shadowRoot || el.localName === 'slot') {
+        for (let n = el; n && !mixed.has(n); n = n.parentNode || n.host) mixed.add(n);
+      }
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
   };
-  const found = [...document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link]')].filter(vis);
-  const elements = found.slice(0, b.maxElements).map((el, i) => ({
-    ref: mark(el, i),
-    role: el.getAttribute('role') || el.tagName.toLowerCase(),
-    text: (el.innerText || (el.type === 'password' ? '' : el.value) || el.placeholder || el.getAttribute('aria-label') || '').trim().slice(0, b.maxElementText)
-  }));
-  const canvases = document.querySelectorAll('canvas,video').length;
-  const allText = (document.body ? document.body.innerText : '').trim();
-  const out = {
+  walk(document);
+  const textOf = (node) => {
+    if (node.nodeType === 3) return node.data.replace(/\s+/g, ' ');
+    if (node.nodeType !== 1) return '';
+    if (node.localName === 'br') return '\n';
+    const style = getComputedStyle(node);
+    if (style.display === 'none') return '';
+    let text;
+    if (mixed.has(node)) {
+      const inside = node.localName === 'slot'
+        ? node.assignedNodes({ flatten: true })
+        : (node.shadowRoot || node).childNodes;
+      const parts = [];
+      for (const child of inside) {
+        let part = textOf(child);
+        if (child.nodeType === 3) {
+          if (style.visibility !== 'visible') continue;
+          // Between blocks, the white space of the source is not shown.
+          if ((parts.at(-1) ?? '\n').endsWith('\n')) part = part.trimStart();
+        } else if (part.startsWith('\n') && parts.length) {
+          parts.push(parts.pop().replace(/ $/, ''));
+        }
+        if (part) parts.push(part);
+      }
+      text = parts.join('');
+    } else {
+      text = node.innerText ?? node.textContent;
+    }
+    return /^(inline|contents)/.test(style.display) ? text : `\n${text}\n`;
+  };
+  const line = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+  const [left, top, right, bottom] = o.view;
+  const elements = found.slice(0, o.maxElements).map((el, i) => {
+    if (o.mark) el.setAttribute('data-ocean-ref', `${o.mark}-${o.frame}-${i}`);
+    const r = el.getBoundingClientRect();
+    const text = line(textOf(el)) || line(el.type === 'password' ? '' : el.value)
+      || line(el.placeholder) || line(el.getAttribute('aria-label'));
+    return {
+      role: el.getAttribute('role') || el.localName,
+      text: text.slice(0, o.maxElementText).toWellFormed(),
+      on_screen: r.bottom > top && r.top < bottom && r.right > left && r.left < right
+    };
+  });
+  const text = (document.body ? textOf(document.body) : '').replace(/\n{3,}/g, '\n\n').trim();
+  return {
     url: location.href,
     title: document.title,
+    text: text.slice(0, o.maxText).toWellFormed(),
+    text_cut: text.length > o.maxText,
     elements,
-    text: allText.slice(0, b.maxText),
-    visual_hint: canvases > 0 && allText.length < 200
+    found: found.length,
+    canvases
   };
-  if (found.length > b.maxElements || allText.length > b.maxText) {
-    out.truncated = { elements: found.length, text_chars: allText.length };
-  }
-  return JSON.stringify(out);
 }"#;
 
-/// JS that counts what `selector` matches; -1 when it is not a valid selector.
-pub fn count_matches_js(selector: &str) -> String {
-    let literal = serde_json::Value::from(selector);
-    format!("(() => {{ try {{ return document.querySelectorAll({literal}).length }} catch (_) {{ return -1 }} }})()")
+/// JS that looks a selector up in a document and its open shadow roots. It gives
+/// the element when exactly one matches, else how many do, and -1 when it is not
+/// a valid selector.
+pub const FIND_ONE_FN: &str = r#"(selector) => {
+  const found = [];
+  const walk = (root) => {
+    found.push(...root.querySelectorAll(selector));
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  try { walk(document); } catch (_) { return -1; }
+  return found.length === 1 ? found[0] : found.length;
+}"#;
+
+/// JS that says where the first visible part of an element is in its own frame: the
+/// left, upper, right and lower edge.
+pub const AREA_FN: &str = r#"function () {
+  const part = [...this.getClientRects()].find((r) => r.width > 1 && r.height > 1);
+  return part ? [part.left, part.top, part.right, part.bottom] : null;
+}"#;
+
+/// A JS expression that calls `function` with one argument, which cannot break
+/// out of the script.
+pub fn call_js(function: &str, argument: &serde_json::Value) -> String {
+    format!("({function})({argument})")
+}
+
+/// At most `max` characters, with an ellipsis when some are left out.
+pub(crate) fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// Whether a click may go ahead, given how many elements the selector matches.
@@ -176,11 +250,19 @@ pub struct Screenshot {
     pub css_height: f64,
 }
 
-/// The capture scale that makes an area `css_width` wide come out at most
-/// `max_width` pixels wide, and never larger than its CSS size. Chrome
+/// The tallest capture. Claude scales a longer side down to 2,576 pixels, and
+/// refuses one over 3,000 in a chat with many pictures.
+const MAX_CAPTURE_HEIGHT: f64 = 2_560.0;
+
+/// The capture scale that makes an area come out at most `max_width` pixels wide
+/// and [`MAX_CAPTURE_HEIGHT`] tall, and never larger than its CSS size. Chrome
 /// multiplies the scale by the device pixel ratio, so that is divided out.
-pub fn capture_scale(css_width: f64, dpr: f64, max_width: f64) -> f64 {
-    (max_width / css_width.max(1.0)).min(1.0) / dpr.max(0.1)
+pub fn capture_scale(css_width: f64, css_height: f64, dpr: f64, max_width: f64) -> f64 {
+    let fit = |max: f64, side: f64| max / side.max(1.0);
+    fit(max_width, css_width)
+        .min(fit(MAX_CAPTURE_HEIGHT, css_height))
+        .min(1.0)
+        / dpr.max(0.1)
 }
 
 /// Width and height from a JPEG's start-of-frame header.
@@ -222,10 +304,6 @@ mod tests {
         ] {
             assert_eq!(read_budget(window), budget, "{window:?}");
         }
-        assert!(read_page_js(&read_budget(None))
-            .ends_with("({maxElements:120,maxText:6000,maxElementText:120})"));
-        assert!(read_page_js(&read_budget(Some(8_192)))
-            .ends_with("({maxElements:40,maxText:1500,maxElementText:60})"));
     }
 
     #[test]
@@ -252,23 +330,21 @@ mod tests {
     }
 
     #[test]
-    fn a_selector_cannot_break_out_of_the_count_script() {
-        let js = count_matches_js("a\"]); alert(1); (\"");
-        assert!(
-            js.contains(r#"querySelectorAll("a\"]); alert(1); (\"")"#),
-            "{js}"
-        );
+    fn a_selector_cannot_break_out_of_its_script() {
+        let js = call_js("f", &"a\"]); alert(1); (\"".into());
+        assert_eq!(js, r#"(f)("a\"]); alert(1); (\"")"#);
     }
 
     #[test]
-    fn capture_scale_caps_width_and_undoes_the_pixel_ratio() {
-        for (css_width, dpr, max_width, output) in [
-            (800.0, 1.0, 1280.0, 800.0),
-            (800.0, 2.0, 1280.0, 800.0),
-            (2560.0, 1.0, 1280.0, 1280.0),
-            (2560.0, 2.0, 960.0, 960.0),
+    fn capture_scale_caps_both_sides_and_undoes_the_pixel_ratio() {
+        for (css_width, css_height, dpr, max_width, output) in [
+            (800.0, 600.0, 1.0, 1280.0, 800.0),
+            (800.0, 600.0, 2.0, 1280.0, 800.0),
+            (2560.0, 1600.0, 1.0, 1280.0, 1280.0),
+            (2560.0, 1600.0, 2.0, 960.0, 960.0),
+            (1280.0, 12_800.0, 2.0, 1280.0, 256.0),
         ] {
-            let width = css_width * dpr * capture_scale(css_width, dpr, max_width);
+            let width = css_width * dpr * capture_scale(css_width, css_height, dpr, max_width);
             assert!((width - output).abs() < 0.001, "{css_width}@{dpr}: {width}");
         }
     }

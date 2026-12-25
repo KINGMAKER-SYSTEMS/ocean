@@ -295,7 +295,7 @@ impl DaemonClient {
         // the subscription lands after the turn's first deltas. A resumed chat
         // already loaded its transcript from disk — replay would duplicate it.
         let url = format!(
-            "{}/v1/agent/events?session_id={}{}",
+            "{}/v1/agent/events?session_id={}&live_output=1{}",
             self.base,
             session_id,
             if replay_first { "&replay=1" } else { "" }

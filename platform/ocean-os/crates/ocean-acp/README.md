@@ -41,7 +41,8 @@ Daemon `AgentTurnEvent`s map to ACP updates like so:
 | `assistant_text_delta` | `agent_message_chunk` |
 | `thinking_delta` | `agent_thought_chunk` |
 | `tool_call_started` | `tool_call` (kind inferred from tool name) |
-| `tool_call_chunk` / `tool_call_finished` | `tool_call_update` |
+| `tool_call_chunk` | `tool_call_update` with the last 8 KiB that the call printed, because an update replaces the one before |
+| `tool_call_finished` | `tool_call_update` with the result |
 | `component_render` (kanban/table/…) | Markdown summary in `agent_message_chunk` |
 | `turn_finished` | resolves the prompt with a `stopReason` |
 

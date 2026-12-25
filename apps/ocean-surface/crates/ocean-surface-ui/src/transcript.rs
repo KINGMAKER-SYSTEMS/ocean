@@ -19,8 +19,10 @@ use wasm_bindgen::JsCast;
 use crate::components::ComponentView;
 use crate::daemon::Daemon;
 use crate::icons::WaveBadge;
+use crate::live_output::LiveCall;
 use crate::model::{Block, Role, ToolStatus};
 use crate::older::{OlderRows, ReadBack};
+use crate::room_work_card::elapsed_label;
 
 /// A single live-activity descriptor from the reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,6 +833,9 @@ fn ToolGroup(
         })
     });
     let toggle = move |_| user_override.set(Some(!open.get()));
+    let note = Memo::new(move |_| {
+        turns.with(|t| running_note(t.get(turn_idx).into_iter().flat_map(|turn| &turn.blocks)))
+    });
 
     let status_class = move || match agg.get() {
         ToolStatus::Running => "is-running",
@@ -852,6 +857,7 @@ fn ToolGroup(
                 <span class="transcript-disclosure__tick">{glyph}</span>
                 <span class="transcript-disclosure__dot"></span>
                 <span class="transcript-disclosure__label">{move || format!("tools ({})", idxs.with(|ix| ix.len()))}</span>
+                <RunningNote note=note />
                 <span class="transcript-disclosure__status">{status_label}</span>
             </button>
             <Show when=move || open.get()>
@@ -907,6 +913,16 @@ fn MergedToolGroup(
     // Count of failed calls across the whole run — drives the `N failed` label.
     let failed_count = Signal::derive(move || turns.with(|t| tool_run_failed_count(t, anchor)));
     let toggle = move |_| user_override.set(Some(!open.get()));
+    let note = Memo::new(move |_| {
+        let members = members.get();
+        turns.with(|t| {
+            running_note(
+                members
+                    .iter()
+                    .filter_map(|(ti, bi)| t.get(*ti)?.blocks.get(*bi)),
+            )
+        })
+    });
 
     let status_class = move || match agg.get() {
         ToolStatus::Running => "is-running",
@@ -928,6 +944,7 @@ fn MergedToolGroup(
                 <span class="transcript-disclosure__tick">{glyph}</span>
                 <span class="transcript-disclosure__dot"></span>
                 <span class="transcript-disclosure__label">{move || format!("tools ({})", members.with(Vec::len))}</span>
+                <RunningNote note=note />
                 <span class="transcript-disclosure__status">{status_label}</span>
             </button>
             <Show when=move || open.get()>
@@ -1026,6 +1043,59 @@ fn ThinkingGroup(turn_idx: usize, turns: RwSignal<Vec<crate::model::Turn>>) -> i
     }
 }
 
+/// What a running call shows beside its name.
+#[derive(Debug, Clone, PartialEq)]
+struct Note {
+    started_at_ms: Option<u64>,
+    last_line: Option<String>,
+}
+
+impl Note {
+    fn of(call: &LiveCall) -> Self {
+        Self {
+            started_at_ms: call.started_at_ms,
+            last_line: call.last_line().map(|line| line.trim().to_owned()),
+        }
+    }
+}
+
+/// The note of the newest call that is running.
+fn running_note<'a>(blocks: impl Iterator<Item = &'a Block>) -> Option<Note> {
+    let live = blocks.filter_map(|block| match block {
+        Block::ToolCall { live, .. } => live.as_ref(),
+        _ => None,
+    });
+    live.last().map(Note::of)
+}
+
+/// The last line that a running call printed, and how long it has been running.
+#[component]
+fn RunningNote(#[prop(into)] note: Signal<Option<Note>>) -> impl IntoView {
+    move || {
+        note.get().map(|note| {
+            let clock = note.started_at_ms.map(|started| {
+                let now = RwSignal::new(js_sys::Date::now());
+                let tick = move || now.set(js_sys::Date::now());
+                let ticker = set_interval_with_handle(tick, std::time::Duration::from_secs(1)).ok();
+                on_cleanup(move || {
+                    if let Some(ticker) = ticker {
+                        ticker.clear();
+                    }
+                });
+                view! {
+                    <span class="transcript-disclosure__status">
+                        {move || elapsed_label(now.get() - started as f64)}
+                    </span>
+                }
+            });
+            view! {
+                <span class="transcript-disclosure__live">{note.last_line}</span>
+                {clock}
+            }
+        })
+    }
+}
+
 #[component]
 fn BlockView(
     turn_idx: usize,
@@ -1078,6 +1148,7 @@ fn BlockView(
                 output,
                 status,
                 expanded,
+                live,
                 ..
             }) => {
                 let status_class = match status {
@@ -1092,6 +1163,8 @@ fn BlockView(
                 };
                 let glyph = if expanded { "▾" } else { "▸" };
                 let label = format!("{name}({args_preview})");
+                let note = live.as_ref().map(Note::of);
+                let output = live.map_or(output, |live| live.shown());
                 let body = if output.trim().is_empty() {
                     "(no output yet)".to_string()
                 } else {
@@ -1106,6 +1179,7 @@ fn BlockView(
                             <span class="transcript-disclosure__tick">{glyph}</span>
                             <span class="transcript-disclosure__dot"></span>
                             <span class="transcript-disclosure__label">{label}</span>
+                            <RunningNote note=note />
                             <span class="transcript-disclosure__status">{status_label}</span>
                         </button>
                         <Show when=move || expanded>
@@ -1145,6 +1219,7 @@ mod tests {
             output: String::new(),
             status: ToolStatus::Ok,
             expanded: false,
+            live: None,
         }
     }
 
@@ -1247,6 +1322,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_group_shows_the_newest_call_that_is_running() {
+        let call = |started_at_ms: Option<u64>, printed: &str| {
+            let mut block = tool_block("c");
+            if let Block::ToolCall { live, .. } = &mut block {
+                let mut call = LiveCall::new(started_at_ms);
+                call.add(None, printed);
+                *live = Some(call);
+            }
+            block
+        };
+        let blocks = [
+            call(Some(1), "old\n"),
+            call(Some(2), " 10%\r 20%\r"),
+            tool_block("done"),
+        ];
+        let note = Note {
+            started_at_ms: Some(2),
+            last_line: Some("20%".into()),
+        };
+        assert_eq!(running_note(blocks.iter()), Some(note));
+        assert_eq!(running_note([tool_block("done")].iter()), None);
+    }
+
     // ── top_rows / tool-run merging (TASK-64) ───────────────────────────
 
     /// A tool-only assistant turn with the given per-call statuses. Models one
@@ -1266,6 +1365,7 @@ mod tests {
                     output: String::new(),
                     status: *s,
                     expanded: false,
+                    live: None,
                 })
                 .collect(),
         }
@@ -1289,6 +1389,7 @@ mod tests {
                     output: String::new(),
                     status: ToolStatus::Running,
                     expanded: false,
+                    live: None,
                 },
             ],
         }
@@ -1537,6 +1638,7 @@ mod tests {
                 output: String::new(),
                 status: ToolStatus::Running,
                 expanded: false,
+                live: None,
             }],
         }
     }
@@ -1552,6 +1654,7 @@ mod tests {
                 output: "file contents".into(),
                 status: ToolStatus::Ok,
                 expanded: false,
+                live: None,
             }],
         }
     }
@@ -1672,6 +1775,7 @@ mod tests {
                     output: String::new(),
                     status: ToolStatus::Running,
                     expanded: false,
+                    live: None,
                 },
                 Block::Thinking {
                     content: "hmm".into(),
@@ -1742,6 +1846,7 @@ mod tests {
                     output: String::new(),
                     status: ToolStatus::Running,
                     expanded: false,
+                    live: None,
                 },
             ],
         };
@@ -1767,6 +1872,7 @@ mod tests {
                     output: "done".into(),
                     status: ToolStatus::Ok,
                     expanded: false,
+                    live: None,
                 },
                 Block::ToolCall {
                     call_id: "c2".into(),
@@ -1775,6 +1881,7 @@ mod tests {
                     output: String::new(),
                     status: ToolStatus::Running,
                     expanded: false,
+                    live: None,
                 },
                 Block::ToolCall {
                     call_id: "c3".into(),
@@ -1783,6 +1890,7 @@ mod tests {
                     output: "done".into(),
                     status: ToolStatus::Ok,
                     expanded: false,
+                    live: None,
                 },
             ],
         };
@@ -1808,6 +1916,7 @@ mod tests {
                     output: "ok".into(),
                     status: ToolStatus::Ok,
                     expanded: false,
+                    live: None,
                 },
                 Block::ToolCall {
                     call_id: "c2".into(),
@@ -1816,6 +1925,7 @@ mod tests {
                     output: "ok".into(),
                     status: ToolStatus::Ok,
                     expanded: false,
+                    live: None,
                 },
             ],
         };

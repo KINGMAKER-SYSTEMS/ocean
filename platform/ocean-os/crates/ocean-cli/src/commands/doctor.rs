@@ -159,7 +159,8 @@ fn answers(url: &str, health: &Result<Value>) -> Finding {
                 CHECK,
                 format!("no answer at {url}: {}", error.root_cause()),
                 "run `ocean`, which starts it. If it does not start, the file that its \
-                 output goes to says why, under launchd /private/tmp/ocean-daemon.log",
+                 output goes to says why or names the log that does, under launchd \
+                 /private/tmp/ocean-daemon.log",
             )
         }
     };
@@ -375,16 +376,20 @@ fn settings(places: &Places) -> Vec<Finding> {
         return vec![ok(CHECK, "ocean.toml is correct or not there")];
     }
     let file = places.config.join("ocean.toml");
-    let fix = format!("correct {} and restart the daemon", file.display());
     problems
         .iter()
         .map(|problem| {
-            if problem.refuses_turns {
-                fail(CHECK, format!("{problem}; no turn starts"), &fix)
-            } else if problem.section == "ocean.toml" {
-                fail(CHECK, problem.to_string(), &fix)
+            let fix = if problem.is_about_tool_servers() {
+                format!("correct {}; the next turn reads it", file.display())
             } else {
-                warn(CHECK, problem.to_string(), &fix)
+                format!("correct {} and restart the daemon", file.display())
+            };
+            if problem.refuses_turns {
+                fail(CHECK, format!("{problem}; no turn starts"), fix)
+            } else if problem.section == "ocean.toml" {
+                fail(CHECK, problem.to_string(), fix)
+            } else {
+                warn(CHECK, problem.to_string(), fix)
             }
         })
         .collect()

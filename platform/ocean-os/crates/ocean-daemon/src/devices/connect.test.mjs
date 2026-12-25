@@ -217,6 +217,16 @@ test('a waiting page survives a lost connection and a restart of the app', async
   const refused = await open('/connect', [{ ok: true, state: 'refused' }]);
   assert.match(refused.problem(), /did not let/);
   assert.deepEqual(refused.shown(), ['join']);
-  const invited = await open(`/connect#${CODE}`, [{ ok: true, state: 'refused' }]);
-  assert.ok(!invited.problem(), 'a new code is a new try');
+});
+
+test('a link that was used already is not offered again', async () => {
+  for (const [state, text] of [['refused', /did not let/], ['waiting', /no longer knows/]]) {
+    const page = await open(`/connect#${CODE}`, [{ ok: true, state }]);
+    assert.match(page.problem(), text);
+    assert.equal(page.input.value, '');
+
+    const safari = await open(`/connect#${CODE}`, [{ ok: true, state }], { standalone: false });
+    assert.match(safari.problem(), text);
+    assert.match(safari.text('steps'), /type the code from your computer/);
+  }
 });

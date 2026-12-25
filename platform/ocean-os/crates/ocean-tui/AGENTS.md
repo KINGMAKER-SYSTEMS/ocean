@@ -427,6 +427,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   drawer's parent, and `Ctrl+O` remains the global open-all override. Mouse
   routing uses the exact wrapped + scrolled geometry and preserves
   drag-to-select precedence.
+- A running call shows how long it has been running and, under its closed drawer or
+  group, the last line that it printed; its open drawer shows the end of the live
+  output. `LiveCall` in `shell/components/chat.rs` holds that only until the result
+  replaces it. `ChatComponent::clock_moved` repaints once a second while a clock
+  is on screen.
 - Transcript Markdown in `shell/markdown.rs` caches styled lines and metadata
   per assistant or notice entry. A complete blank line outside a backtick
   fence settles the prefix. Unchanged entries reuse the render through EOF.
@@ -564,6 +569,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   brings unread rows into view, and a press inside that second starts it again,
   because terminals send a held key as a run of presses. `press_approval` is the
   only code that sends `by_person`.
+  A settled card shows `ocean_core::permission_answer`, which names the connected
+  device that answered.
   Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).

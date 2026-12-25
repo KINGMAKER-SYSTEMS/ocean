@@ -21,8 +21,9 @@
 //! it never attaches to another session. A request that omits `session_id`
 //! follows `active_browser_session`, and only while agents still share one
 //! Chrome falls back to `<config_dir>/chrome-profile`. Attach reads the live
-//! port from that profile's `DevToolsActivePort`, probes `/json/version`, then
-//! `Browser::connect` + spawns the CDP handler task.
+//! port from that profile's `DevToolsActivePort`, checks in `/json/version` that
+//! it is that profile's Chrome, then `Browser::connect` + spawns the CDP handler
+//! task.
 //!
 //! The client contract below is FROZEN (the wasm client already ships against
 //! it): JPEG quality ~60, `maxWidth` 1280, ACK every frame, frame-pixel
@@ -48,7 +49,6 @@ use chromiumoxide::cdp::browser_protocol::page::{
     StartScreencastParams, StopScreencastParams,
 };
 use chromiumoxide::page::Page;
-use ocean_browser::LaunchConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -175,7 +175,7 @@ async fn resolve_browser(
         runtime.active_browser_session().await
     };
     let shared_profile = if SHARED_BROWSER_IN_USE.load(std::sync::atomic::Ordering::Relaxed) {
-        Some(daemon_launch_config().profile_dir)
+        Some(shared_profile_dir())
     } else {
         None
     };
@@ -558,7 +558,7 @@ async fn ensure_page_locked(s: &mut StreamState) -> Option<Page> {
                 }
                 return None;
             }
-            daemon_launch_config().profile_dir
+            shared_profile_dir()
         }
     };
     if s.attached_profile.as_ref() != Some(&profile) && s.attach.is_some() {
@@ -626,21 +626,11 @@ fn is_devtools_or_internal(url: &str) -> bool {
         || url.starts_with("chrome-untrusted://")
 }
 
-/// Build the SAME `LaunchConfig` the agent uses, so `running_cdp_endpoint` reads
-/// the same `DevToolsActivePort`. Only `profile_dir` matters for attach — it
-/// points at `<config_dir>/chrome-profile`, where `config_dir` is the agent's
-/// env-resolved root (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` →
-/// `~/.config/ocean-rs` → `./.ocean-rs`).
-fn daemon_launch_config() -> LaunchConfig {
-    let config_dir = ocean_agent::config_dir_from_env();
-    LaunchConfig {
-        profile_dir: config_dir.join("chrome-profile"),
-        profile_directory: None,
-        extension_dir: None,
-        chrome_executable: None,
-        headless: false,
-        port: 0,
-    }
+/// The profile of the one Chrome that agents share: `<config_dir>/chrome-profile`,
+/// where `config_dir` is the agent's env-resolved root (`OCEAN_CONFIG_DIR` →
+/// `XDG_CONFIG_HOME/ocean-rs` → `~/.config/ocean-rs` → `./.ocean-rs`).
+fn shared_profile_dir() -> PathBuf {
+    ocean_agent::config_dir_from_env().join("chrome-profile")
 }
 
 // ── input dispatch ──────────────────────────────────────────────────────────

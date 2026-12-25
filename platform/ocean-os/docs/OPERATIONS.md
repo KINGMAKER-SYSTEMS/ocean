@@ -561,8 +561,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 
 Nothing else in the state folder is copied. The log and the reports of the
 watchdog are about this computer and stay where they are after a restore. The
-last good `ocean.toml` in `settings/` is a copy itself, and the next start with a
-correct file renews it.
+last good `ocean.toml` in `settings/` is a copy itself, and the next start or turn
+with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.

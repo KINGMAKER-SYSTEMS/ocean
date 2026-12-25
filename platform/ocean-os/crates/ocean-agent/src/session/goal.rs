@@ -76,7 +76,7 @@ impl Session {
     /// Whether the model still reads a goal as active in this session's history.
     /// The newest stored block answers it, so a daemon that knows nothing about
     /// goals may rewrite the record in between. The saved flag answers it when
-    /// compaction or the row cap has removed that block.
+    /// an earlier version removed that block with older rows.
     fn goal_in_context(&self) -> bool {
         session_goal::newest(&self.messages).map_or(self.goal_in_context, |(_, block)| {
             session_goal::is_active(block)
