@@ -97,12 +97,12 @@ impl Joining {
         shown
     }
 
-    /// End the code or the waiting request. An answered request stays, so the
-    /// device can still ask what the answer was.
-    pub(super) fn cancel(&mut self) {
-        self.attempt.take_if(
-            |attempt| !matches!(&attempt.request, Some(request) if request.answer.is_some()),
-        );
+    /// End the code that ends at `ends_at`, or its waiting request. An answered
+    /// request stays, so the device can still ask what the answer was.
+    pub(super) fn cancel(&mut self, ends_at: DateTime<Utc>, now: Instant) {
+        if self.ends_at(now) == Some(ends_at) {
+            self.attempt = None;
+        }
     }
 
     /// The right code is used up and becomes the waiting request.

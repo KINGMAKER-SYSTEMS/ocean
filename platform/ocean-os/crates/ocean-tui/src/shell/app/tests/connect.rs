@@ -262,7 +262,11 @@ impl Fixture {
 
     /// A key from somebody who has read the card.
     pub(super) fn press(&mut self, key: KeyCode) {
-        let long_ago = Instant::now().checked_sub(Duration::from_secs(1));
+        self.press_after(Duration::from_secs(1), key);
+    }
+
+    pub(super) fn press_after(&mut self, rest: Duration, key: KeyCode) {
+        let long_ago = Instant::now().checked_sub(rest);
         let connect = self.app.connect.iter_mut().map(|view| &mut view.attention);
         let devices = self.app.devices.iter_mut().map(|view| &mut view.attention);
         connect.chain(devices).for_each(|card| {
@@ -436,17 +440,37 @@ async fn whatever_is_in_the_way_is_said_and_can_be_tried_again() {
 
 #[tokio::test]
 async fn some_oceans_cannot_connect_a_device_at_all() {
-    let health = json!({ "ok": true, "service": "ocean", "version": "1", "backend": "native" });
+    let mut health = json!({ "ok": true, "service": "ocean", "version": "1", "backend": "native" });
+    // One that knows devices, but is too old to say whether it has the app.
     let mut fixture = Fixture::new().await;
-    fixture.daemon.answers("GET /health", health);
+    fixture.daemon.answers("GET /health", health.clone());
+    fixture.daemon.says(LOOK, 405, Value::Null);
     fixture.open();
-    let card = fixture.until("built without the web app").await;
-    assert!(card.ends_with("esc close"), "{card}");
+    fixture.until("Update Ocean first with ocean-update.").await;
 
     let mut fixture = Fixture::new().await;
     fixture.daemon.says("GET /v1/devices", 404, Value::Null);
     fixture.open();
     fixture.until("Update Ocean first with ocean-update.").await;
+
+    health["web_app"] = false.into();
+    let mut fixture = Fixture::new().await;
+    fixture.daemon.answers("GET /health", health);
+    fixture.open();
+    let card = fixture.until("This Ocean has no web app").await;
+    assert!(card.ends_with("esc close"), "{card}");
+
+    // The door could not load the app that `/health` saw.
+    let mut fixture = Fixture::new().await;
+    let mut without = access(true);
+    without["web_app"] = false.into();
+    fixture.daemon.answers(TURN_ON, without);
+    fixture.open();
+    fixture.until("Turn phone access on?").await;
+    fixture.type_in("y");
+    fixture.until("This Ocean has no web app").await;
+    let turned_on = (TURN_ON.to_string(), json!({ "on": true }));
+    assert_eq!(fixture.daemon.asked(), [turned_on], "no code");
 
     let mut fixture = Fixture::new().await;
     std::fs::write(&fixture.app.client.owner_key, "another-key").unwrap();
@@ -569,6 +593,9 @@ async fn no_and_esc_keep_the_device_out() {
     for typed in ["", "42\n", "42\n1"] {
         let mut fixture = Fixture::with_device().await;
         fixture.type_in(typed);
+        // Another window makes a code, and this one does not know it yet.
+        let shown = fixture.daemon.0.lock().unwrap().answers[CODE].1.clone();
+        fixture.makes_codes();
         fixture.press(KeyCode::Esc);
         assert!(fixture.app.connect.is_none());
         let cancelled = async {
@@ -581,7 +608,8 @@ async fn no_and_esc_keep_the_device_out() {
             }
         };
         let asked = tokio::time::timeout(Duration::from_secs(20), cancelled).await;
-        let expected = [(CANCEL.to_string(), Value::Null)];
+        let own = json!({ "ends_at": shown["ends_at"] });
+        let expected = [(CANCEL.to_string(), own)];
         assert_eq!(asked.expect("the code is ended"), expected, "{typed:?}");
     }
 }

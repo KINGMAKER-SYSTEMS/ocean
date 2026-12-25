@@ -231,11 +231,11 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc {
-            let open = view.code_ends_at.is_some();
+            let open = view.code_ends_at;
             self.connect = None;
-            if open {
+            if let Some(ends_at) = open {
                 let client = self.client.clone();
-                tokio::spawn(async move { client.cancel_device_code().await });
+                tokio::spawn(async move { client.cancel_device_code(ends_at).await });
             }
             return;
         }
@@ -306,7 +306,7 @@ async fn look_around(
 ) -> Result<Answer, OwnerError> {
     let now = client.devices().await?;
     let health = client.health().await.map_err(|_| OwnerError::NoAnswer)?;
-    if !health.web_app {
+    if !health.web_app.ok_or(OwnerError::TooOld)? {
         return Ok(Answer::NoApp);
     }
     if let (Some(device), Some(ends_at)) = (now.waiting, now.code_ends_at) {
@@ -327,6 +327,10 @@ async fn get_ready(
     visit: Duration,
 ) -> Result<Answer, OwnerError> {
     let access = client.set_access(true).await?;
+    // The door knows better than `/health` whether it could load the app.
+    if access.web_app == Some(false) {
+        return Ok(Answer::NoApp);
+    }
     let visited = client.visit(&page(&access), visit).await;
     let code = client.make_device_code(chat).await?;
     Ok(Answer::Ready {
@@ -377,9 +381,9 @@ impl Connect {
         match answer {
             Answer::On => return true,
             Answer::NoApp => self.go(Step::Stop(
-                "This Ocean was built without the web app, so there is nothing to open on a \
-                 phone. A released Ocean has it. If you build Ocean yourself, install Trunk \
-                 first."
+                "This Ocean has no web app that a phone could open. The npm package of Ocean \
+                 has it. If you build Ocean yourself, install Trunk, then install Ocean \
+                 again. ops/README.md says how."
                     .into(),
             )),
             Answer::Off(access) => self.go(Step::TurnOn(access)),

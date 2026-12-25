@@ -190,7 +190,7 @@ impl Terminal {
 
     /// Keys from a person: one after the other, with a pause before the first.
     fn press(&mut self, keys: &str) {
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(1200));
         for key in keys.chars() {
             self.send(key.encode_utf8(&mut [0; 4]));
             std::thread::sleep(Duration::from_millis(30));
@@ -250,7 +250,7 @@ fn a_phone_joins_in_a_small_and_in_a_large_terminal() {
         // A paste counts for nothing, whether the terminal marks it or not.
         terminal.send("\x1b[200~42\r1\r\x1b[201~");
         terminal.until("Pasted text does not count.");
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(1200));
         terminal.send("42\r1\r\r");
         terminal.until("What may iPhone do?");
         terminal.press("1");

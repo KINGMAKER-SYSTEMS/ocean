@@ -15,8 +15,9 @@ use ratatui::{
 use super::{sanitize_line, theme};
 
 /// How long the keyboard has to rest after a new card comes up. Keys that were
-/// meant for the card before it, a held key and pasted text do not pause.
-const REST: Duration = Duration::from_millis(400);
+/// meant for the card before it and pasted text do not pause. A held key does
+/// before it repeats, often for more than half a second.
+const REST: Duration = Duration::from_secs(1);
 
 /// Whether the person can mean the card on the screen with the next key.
 pub(super) struct Attention {

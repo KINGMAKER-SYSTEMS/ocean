@@ -1131,7 +1131,7 @@ GET    /v1/devices                        list connected devices, the one that w
 GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
 POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
-DELETE /v1/devices/codes                  end the code or the waiting request
+DELETE /v1/devices/codes                  end your code { ends_at } or its waiting request, not a newer one
 POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
 PATCH  /v1/devices/{device}               change { send?, name? }
 DELETE /v1/devices/{device}               remove a device
@@ -1396,9 +1396,10 @@ programs on this one, which can use port 4780 anyway.
 
 The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
 inside the program `ocean-daemon`, so both always have the same version. `web_app` in
-`GET /health` says whether it is there. A released Ocean has it, and one that was built
-from source if the computer had Trunk ([how](../ops/README.md#the-web-app-inside-the-daemon)).
-Without it devices can connect, but there is no app to open.
+`GET /health` says whether it is there. The npm package has it, and an Ocean that was
+built from source if the computer had Trunk
+([how](../ops/README.md#the-web-app-inside-the-daemon)). The daemon inside the desktop
+app does not have it yet. Without it devices can connect, but there is no app to open.
 
 To work on the app, let `OCEAN_WEB_DIR` name the folder that `trunk build --release`
 makes in `apps/ocean-surface` (`dist`). Ocean then takes that one. It reads the folder
@@ -1430,7 +1431,8 @@ one-time code and a yes from the owner. `/connect` does this for you:
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
 
 `code_ends_at` in `GET /v1/devices` belongs to the code that is open or has a device
-waiting. It is a different one for each code, so a window sees when its own is over.
+waiting. It is a different one for each code, so a window sees when its own is over, and
+`DELETE /v1/devices/codes` ends only the code that has the `ends_at` in the request.
 
 A device that is not connected gets to `/connect` from every page of the app.
 

@@ -6,6 +6,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -29,6 +30,13 @@ pub(crate) struct Access {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewCode {
     open: Option<Uuid>,
+}
+
+/// The code that the window made or shows. Another window's stays open.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnCode {
+    ends_at: DateTime<Utc>,
 }
 
 /// Either `{number, send, name}` or `{refuse: true}`.
@@ -115,9 +123,13 @@ pub(crate) async fn make_code(
     ))
 }
 
-pub(crate) async fn cancel_code(State(state): State<AppState>, headers: HeaderMap) -> Reply {
+pub(crate) async fn cancel_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body<OwnCode>,
+) -> Reply {
     operator(&state, &headers)?;
-    state.devices.cancel_code();
+    state.devices.cancel_code(fields(body)?.ends_at);
     Ok(Json(json!({ "ok": true })))
 }
 

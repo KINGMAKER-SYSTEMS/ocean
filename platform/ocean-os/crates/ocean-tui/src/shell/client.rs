@@ -48,9 +48,10 @@ pub(super) struct DaemonHealth {
     _health: HealthResponse,
     pub revision: Option<String>,
     pub release: Option<String>,
-    /// Whether it has the web app that a connected device opens.
+    /// Whether it has the web app that a connected device opens. None if it is
+    /// too old to say.
     #[serde(default)]
-    pub web_app: bool,
+    pub web_app: Option<bool>,
 }
 
 /// Submission certainty matters because a turn may contain side-effecting

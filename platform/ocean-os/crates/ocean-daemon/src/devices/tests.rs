@@ -146,8 +146,10 @@ fn the_end_of_a_code_tells_whether_it_is_still_the_open_one() {
         .connect(&knock.id, knock.number, "iPhone", false)
         .unwrap();
     assert_eq!(open(), None, "answered");
-    devices.make_code(None).unwrap();
-    devices.cancel_code();
+    let (_, third) = devices.make_code(None).unwrap();
+    devices.cancel_code(second);
+    assert_eq!(open(), Some(third), "the code of another window");
+    devices.cancel_code(third);
     assert_eq!(open(), None, "cancelled");
 
     let (mut joining, now) = (Joining::default(), Instant::now());
@@ -163,7 +165,8 @@ fn a_new_code_and_a_cancelled_one_end_the_code_before() {
     let second = joining.start(None, now);
     let old = joining.knock(&first, ANA, HERE, "iPhone", now);
     assert_eq!(refusal(old), "wrong_code");
-    joining.cancel();
+    let ends_at = joining.ends_at(now).unwrap();
+    joining.cancel(ends_at, now);
     let cancelled = joining.knock(&second, ANA, HERE, "iPhone", now);
     assert_eq!(refusal(cancelled), "code_ended");
 }
@@ -295,17 +298,21 @@ fn the_first_answer_counts() {
 #[test]
 fn closing_the_code_window_ends_a_waiting_device_but_not_an_answer() {
     let (_folder, devices) = fixture();
+    let end_the_code = || {
+        let open = devices.overview().unwrap().code_ends_at;
+        devices.cancel_code(open.unwrap());
+    };
     let waiting = knock(&devices);
-    devices.cancel_code();
+    end_the_code();
     assert_eq!(devices.standing(&waiting.secret, ANA), Standing::Unknown);
 
     let chat = Uuid::new_v4();
-    let (code, _) = devices.make_code(Some(chat)).unwrap();
+    let (code, ends_at) = devices.make_code(Some(chat)).unwrap();
     let knock = devices.knock(&code, ANA, HERE, "iPhone").unwrap();
     devices
         .connect(&knock.id, knock.number, "iPhone", false)
         .unwrap();
-    devices.cancel_code();
+    devices.cancel_code(ends_at);
     assert!(matches!(
         devices.standing(&knock.secret, ANA),
         Standing::Connected { open: Some(open), .. } if open == chat
@@ -671,6 +678,31 @@ async fn every_route_needs_the_owner_key_and_refuses_a_cookie() {
     assert!(!state.devices.check(&secret, ANA).unwrap().send);
     let standing = state.devices.standing(&waiting.secret, ANA);
     assert_eq!(standing, Standing::Waiting);
+}
+
+#[tokio::test]
+async fn a_window_ends_only_its_own_code() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_state, app) = daemon(&folder);
+    let make = async || {
+        send(&app, &[OWNER], "POST /v1/devices/codes", json!({}))
+            .await
+            .1
+    };
+    let end = async |body| {
+        let (status, _) = send(&app, &[OWNER], "DELETE /v1/devices/codes", body).await;
+        let (_, now) = send(&app, &[OWNER], "GET /v1/devices", json!({})).await;
+        (status, now["code_ends_at"].clone())
+    };
+    let first = make().await["ends_at"].clone();
+    let second = make().await["ends_at"].clone();
+    for (body, status, open) in [
+        (json!({}), StatusCode::BAD_REQUEST, &second),
+        (json!({ "ends_at": first }), StatusCode::OK, &second),
+        (json!({ "ends_at": second }), StatusCode::OK, &Value::Null),
+    ] {
+        assert_eq!(end(body).await, (status, open.clone()));
+    }
 }
 
 /// Everything the daemon logs on this thread.

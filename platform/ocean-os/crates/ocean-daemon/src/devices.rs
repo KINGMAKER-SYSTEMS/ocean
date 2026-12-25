@@ -216,8 +216,8 @@ impl Devices {
         Ok((code, ends_at))
     }
 
-    fn cancel_code(&self) {
-        self.live().joining.cancel();
+    fn cancel_code(&self, ends_at: DateTime<Utc>) {
+        self.live().joining.cancel(ends_at, Instant::now());
     }
 
     fn overview(&self) -> Result<Overview, ApiError> {

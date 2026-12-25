@@ -116,11 +116,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - `/connect` (`shell/app/connect.rs`) lets a phone or laptop use Ocean, and `/devices`
   (`shell/app/devices.rs`) lists and removes them. The daemon decides and its sentences
   are shown as they are. Both ask in a card (`shell/app/card.rs`), and a key answers a
-  card only if the whole card is on the screen and the keyboard rested since it came up,
-  so that held keys, pasted text and typing for the chat say nothing. Keep new questions
-  behind `Attention::counts`. The daemon never tells the number that a device shows; do
+  card only if the whole card is on the screen and the keyboard rested for a second since
+  it came up, so that held keys, pasted text and typing for the chat say nothing. Keep
+  new questions behind `Attention::counts`. The daemon never tells the number that a device shows; do
   not ask for it. A card with a code looks every two seconds whether the code is still
-  its own, and Esc ends the code. Verify with
+  its own, and Esc ends that code only. A daemon whose `/health` has no `web_app` is
+  too old, not one without the app. Verify with
   `cargo test --locked -p ocean-tui -- connect devices` and
   `cargo test --locked -p ocean-tui --test connect_terminal`, which runs the program in
   a terminal of two sizes.

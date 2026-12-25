@@ -68,6 +68,9 @@ pub struct Access {
     pub address: Option<String>,
     /// None if this computer is signed in to Tailscale by tag.
     pub sign_in: Option<String>,
+    /// Whether the door has the web app. None while it is closed.
+    #[serde(default)]
+    pub web_app: Option<bool>,
     #[serde(default)]
     pub problem: Option<AccessProblem>,
 }
@@ -200,9 +203,10 @@ impl DaemonClient {
             .await
     }
 
-    /// End the open code, or the request of the device that waits.
-    pub async fn cancel_device_code(&self) -> Result<(), OwnerError> {
-        self.ask_owner::<Value>(Method::DELETE, "/v1/devices/codes", None, LIMIT)
+    /// End the code that ends at `ends_at`, or the request of the device that used it.
+    pub async fn cancel_device_code(&self, ends_at: DateTime<Utc>) -> Result<(), OwnerError> {
+        let body = Some(json!({ "ends_at": ends_at }));
+        self.ask_owner::<Value>(Method::DELETE, "/v1/devices/codes", body, LIMIT)
             .await
             .map(drop)
     }
