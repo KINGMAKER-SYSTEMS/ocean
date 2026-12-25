@@ -8,6 +8,11 @@ import subprocess
 COMPONENTS = {'ocean': 'platform/ocean-os', 'surface': 'apps/ocean-surface'}
 INSTALLERS = tuple(f'platform/ocean-os/{folder}/' for folder in ('ops', 'deploy', 'packaging'))
 LINK = re.compile(r'"(\.\./[^"]+)"')
+# A Mac is scarce, so it tests only what may differ there: these paths, and Rust code near a line for one system.
+MAC = tuple(f'platform/ocean-os/{path}' for path in (
+    'Cargo.', 'rust-toolchain', 'crates/ocean-hands/', 'crates/ocean-spawn/', 'integrations/ocean-buddy/',
+    'integrations/ocean-imessage/'))
+MAC_CODE = re.compile(rb'target_os = "(macos|linux)"|target_vendor = "apple"')
 
 
 def under(path, folder):
@@ -69,8 +74,15 @@ def only_read_by_people(path):
     return not grep(*(arg for name in names for arg in ('-e', f'docs/{name}"')), '--', '*.rs')
 
 
+def near_mac_code(base):
+    """Whether the change is within 30 lines of Rust code that a Mac compiles differently."""
+    diff = subprocess.run(['git', 'diff', '-U30', '--no-renames', base, 'HEAD', '--', '*.rs'],
+                          check=True, stdout=subprocess.PIPE)
+    return MAC_CODE.search(diff.stdout) is not None
+
+
 def build_scope(paths):
-    scope = dict.fromkeys([*COMPONENTS, 'installers'], False)
+    scope = dict.fromkeys([*COMPONENTS, 'installers', 'mac'], False)
     inputs = {name: {folder, *links(folder)} for name, folder in COMPONENTS.items()}
     for path in paths:
         if not path or only_read_by_people(path):
@@ -80,13 +92,16 @@ def build_scope(paths):
         for name, folders in inputs.items():
             scope[name] |= any(under(path, folder) for folder in folders)
         scope['installers'] |= path.startswith(INSTALLERS)
+        scope['mac'] |= path.startswith(MAC)
     return scope
 
 
 def main():
-    diff = subprocess.run(['git', 'diff', '--name-only', '--no-renames', '-z', os.environ['BASE_SHA'], 'HEAD'],
+    base = os.environ['BASE_SHA']
+    diff = subprocess.run(['git', 'diff', '--name-only', '--no-renames', '-z', base, 'HEAD'],
                           check=True, stdout=subprocess.PIPE)
     scope = build_scope(diff.stdout.decode().split('\0'))
+    scope['mac'] |= scope['ocean'] and near_mac_code(base)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for name, needed in scope.items():
             print(f'{name}={str(needed).lower()}', file=output)
