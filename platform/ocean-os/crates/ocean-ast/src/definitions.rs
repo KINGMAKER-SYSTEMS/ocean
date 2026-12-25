@@ -31,6 +31,16 @@ pub struct Definition {
     pub is_local: bool,
 }
 
+impl Definition {
+    /// The name, if a reader of the file would look for it: not of a variable inside
+    /// a function, and no pattern such as `{ a, b }`.
+    pub fn plain_name(&self) -> Option<&str> {
+        let name = self.names.first().filter(|_| !self.is_local)?;
+        let is_plain = |c: char| !matches!(c, '{' | '[' | '"' | '\'') && !c.is_whitespace();
+        name.chars().all(is_plain).then_some(name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definitions {
     pub items: Vec<Definition>,

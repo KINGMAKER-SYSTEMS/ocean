@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use anyhow::Result;
+use ocean_ast::{fit_outline, OutlineLine};
 
 use crate::git::grep;
 use crate::index::{texts, Entry, Files, Index};
@@ -216,7 +217,11 @@ impl Index {
                     entry.lines.end(),
                     excerpt(text, &entry.lines)
                 ),
-                _ => format!("{path}:{}\n\n", bare(entry)),
+                // In a file with errors, whose lines may be wrong.
+                _ => {
+                    let line = entry.lines.start();
+                    format!("{path}:{line} {} {}\n\n", entry.kind, entry.name)
+                }
             };
             if pack.add(&part) {
                 pack.definitions.insert(path.clone());
@@ -328,42 +333,22 @@ fn excerpt(text: &str, lines: &RangeInclusive<usize>) -> String {
     shown
 }
 
-/// A definition in a file with errors.
-fn bare(entry: &Entry) -> String {
-    format!("{} {} {}", entry.lines.start(), entry.kind, entry.name)
-}
-
-/// One line for each definition but the tests. When there are too many, those that
-/// stand deepest go first, and then the last ones.
+/// One line for each definition but the tests.
 fn outline(entries: Vec<Entry>) -> Vec<String> {
-    let mut entries: Vec<_> = entries.into_iter().filter(|entry| !entry.is_test).collect();
-    let mut depths: Vec<usize> = entries.iter().map(|entry| entry.depth).collect();
-    depths.sort_unstable();
-    let total = entries.len();
-    if let Some(deepest) = depths.get(MAX_OUTLINE_LINES) {
-        let above = depths.iter().filter(|depth| *depth < deepest).count();
-        let mut left = MAX_OUTLINE_LINES - above;
-        entries.retain(|entry| {
-            let kept = entry.depth < *deepest || (entry.depth == *deepest && left > 0);
-            left -= usize::from(kept && entry.depth == *deepest);
-            kept
-        });
-    }
-    let line = |entry: &Entry| {
-        let indent = "  ".repeat(entry.depth);
-        match &entry.signature {
-            Some(signature) => {
-                let (first, last) = (entry.lines.start(), entry.lines.end());
-                format!("{indent}{first}-{last} {signature}")
-            }
-            None => indent + &bare(entry),
-        }
-    };
-    let mut lines: Vec<String> = entries.iter().map(line).collect();
-    if total > lines.len() {
-        lines.push(format!("… {} more", total - lines.len()));
-    }
-    lines
+    let entries = entries.iter().filter(|entry| !entry.is_test);
+    let lines: Vec<OutlineLine> = entries
+        .map(|entry| {
+            let signature = entry.signature.as_deref();
+            OutlineLine::new(
+                entry.depth,
+                &entry.lines,
+                &entry.kind,
+                &entry.name,
+                signature,
+            )
+        })
+        .collect();
+    fit_outline(&lines, MAX_OUTLINE_LINES)
 }
 
 fn is_test_file(path: &str) -> bool {

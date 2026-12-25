@@ -27,10 +27,12 @@
 
 mod definitions;
 mod lang;
+mod outline;
 mod query;
 mod summary;
 
 pub use definitions::{definitions, Definition, Definitions};
 pub use lang::Lang;
+pub use outline::{fit_outline, outline, OutlineLine};
 pub use query::{query_targets, validate_syntax};
 pub use summary::{summarize_code, SegmentKind, Summary, SummaryOptions, SummarySegment};

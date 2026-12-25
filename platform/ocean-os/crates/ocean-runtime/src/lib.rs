@@ -23,6 +23,7 @@ pub mod progress;
 mod repeat_guard;
 mod request_measure;
 mod round_retry;
+mod source_outline;
 mod step_warnings;
 mod tool_files;
 mod tool_hints;

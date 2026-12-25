@@ -475,10 +475,8 @@ fn entries(text: &str, lang: Lang) -> Vec<Entry> {
         return Vec::new();
     };
     let entry = |item: ocean_ast::Definition| {
-        let name = item.names.first()?;
-        let is_name = !name.contains(['{', '[', '"', '\'']) && !name.contains(char::is_whitespace);
-        (is_name && !item.is_local).then(|| Entry {
-            name: name.clone(),
+        Some(Entry {
+            name: item.plain_name()?.to_owned(),
             parents: item
                 .scope
                 .last()

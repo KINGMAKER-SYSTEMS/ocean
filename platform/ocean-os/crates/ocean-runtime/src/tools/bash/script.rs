@@ -26,6 +26,11 @@ impl Word {
             ..Self::default()
         }
     }
+
+    /// The word, if bash leaves it as it is.
+    pub(super) fn fixed(&self) -> Option<&str> {
+        self.pattern.is_none().then_some(&*self.text)
+    }
 }
 
 /// The commands of `script`, each with its words. Redirects are left out: only those

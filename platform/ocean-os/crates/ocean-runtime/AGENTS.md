@@ -102,6 +102,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   a part, the marker stays as it was. Do not wrap these tools in `SpillingTool`:
   it shows whole lines only, and their results are often one line of JSON.
   Tests: `--lib agent_loop::tests::a_cut_result`.
+- A cut print of one source file of more than 400 lines (`read`, or a `bash` call
+  that only runs `cat`, `head`, `tail`, `nl` or `sed`) ends with the file's outline,
+  as a text of its own, once per chat and file version. `SpillingTool` adds it,
+  because it sees what `BashTool` cut and cuts the rest itself; do not add a second
+  place. `src/source_outline.rs` holds the limits, `tools/bash/printed.rs` finds the
+  file, and the session's `ArtifactStore` remembers which outlines it gave. Tests:
+  `--test source_outlines`, `--lib source_outline` and `--lib tools::bash::printed`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
