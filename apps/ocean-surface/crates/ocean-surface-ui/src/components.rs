@@ -1797,7 +1797,10 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
     let view = daemon.permission_view;
     let last = daemon.last_answer;
     let (device, session_id, title) = (daemon.device, daemon.session_id, daemon.session_title);
-    let asks = move |_| device.is_on().then(|| title.get());
+    let asks = move |_| {
+        let title = device.is_on().then(|| title.get());
+        title.filter(|title| !title.is_empty())
+    };
     let daemon = StoredValue::new(daemon);
 
     // TASK-69: the "couldn't refresh" affordance. When the snapshot is

@@ -3090,6 +3090,10 @@ mod tests {
         // needs a reason; an entry without one is a hole, not an exemption.
         const NOT_PROXIED: &[(&str, &str)] = &[
             (
+                "/v1/devices/self",
+                "only the daemon's door for connected devices has it, and the app asks only there",
+            ),
+            (
                 "/v1/voice/stt",
                 "no-proxy route: with a proxy present the surface calls /api/stt",
             ),
