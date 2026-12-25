@@ -8,16 +8,15 @@
 //!
 //! # What it is
 //!
-//! A single [`SqliteRoomStore`] that mirrors the `RoomRegistry` API one method
-//! for one method — `create` / `get` / `list` / `update` / `close`,
-//! `add_participant` / `remove_participant` (with the same auto join/leave
-//! transcript markers the in-memory store writes), `append_message`,
-//! `transcript` / `transcript_page` (bounded `after_seq` tailing with a
-//! `LIMIT` + cursor, OCEAN-249), `transcript_tail_page` (the same bounded window
-//! read from the newest end, with a backward `before_seq` cursor), and
-//! `trigger_policy`. The [`RoomStore`] trait captures that shared shape so the
-//! in-memory registry and this SQLite store are interchangeable behind a
-//! `dyn RoomStore`.
+//! A [`RoomReader`] that has every read, and a [`RoomWriter`] that has every
+//! change and lends its reader. `SqliteRoomStore` is another name for the writer.
+//! They mirror the `RoomRegistry` API one method for one method — `create` /
+//! `get` / `list` / `update` / `close`, `add_participant` / `remove_participant`
+//! (with the same auto join/leave transcript markers the in-memory store writes),
+//! `append_message`, `transcript` / `transcript_page` (bounded `after_seq` tailing
+//! with a `LIMIT` + cursor, OCEAN-249), `transcript_tail_page` (the same bounded
+//! window read from the newest end, with a backward `before_seq` cursor), and
+//! `trigger_policy`.
 //!
 //! Operations are **synchronous** and the store is held behind its own
 //! `rusqlite::Connection`. This deliberately matches the daemon's room registry,
@@ -56,17 +55,18 @@
 //!
 //! # How the daemon uses this store
 //!
-//! The daemon holds one `SqliteRoomStore` behind the `Mutex` on its `AppState`
-//! (`ocean-daemon/src/persistent_rooms.rs`), opened once at startup with
-//! `SqliteRoomStore::open(config_dir.join("rooms.db"))`. `open` enforces
+//! The daemon holds one [`RoomWriter`] behind the lock of its `Rooms`
+//! (`ocean-daemon/src/rooms.rs`), opened once at startup with
+//! `RoomWriter::open(config_dir.join("rooms.db"))`. `open` enforces
 //! owner-only `0600` on the DB and sidecars BEFORE any DB work (Unix), then
-//! runs [`SqliteRoomStore::migrate`] idempotently, so it is safe on an
-//! existing DB. Methods are sync and `&mut self`: lock the `Mutex`, call, and
-//! drop the guard before any `.await`. `close` **soft-closes** (marks
-//! `closed_at`) rather than deleting, so transcripts survive an audit; use
-//! [`SqliteRoomStore::get_including_closed`] for audit views, and its two paging
-//! siblings — [`SqliteRoomStore::transcript_page_including_closed`] and
-//! [`SqliteRoomStore::transcript_tail_page_including_closed`] — whenever the audit
+//! runs [`RoomWriter::migrate`] idempotently, so it is safe on an
+//! existing DB. Methods are sync: `Rooms::read` lends the reader and
+//! `Rooms::write` the writer, never across an `.await`. `close`
+//! **soft-closes** (marks `closed_at`) rather than deleting, so transcripts
+//! survive an audit; use
+//! [`RoomReader::get_including_closed`] for audit views, and its two paging
+//! siblings — [`RoomReader::transcript_page_including_closed`] and
+//! [`RoomReader::transcript_tail_page_including_closed`] — whenever the audit
 //! read has to reach past [`MAX_TRANSCRIPT_LIMIT`], which the record itself never
 //! can. The daemon maps [`RoomStoreError`] onto HTTP responses in
 //! `persistent_rooms.rs::room_store_error_response`, so new error variants
@@ -85,7 +85,7 @@
 //! never serialized into projections, transcripts, logs, or error messages.
 //! See `crates/ocean-store/AGENTS.md` for the binding invariants.
 
-use std::{path::Path, time::Duration};
+use std::{ops::Deref, path::Path, time::Duration};
 
 use chrono::{DateTime, Utc};
 use ocean_core::{
@@ -95,7 +95,7 @@ use ocean_core::{
     RoomMessage, RoomMessageKind, RoomOutboxItem, RoomParticipant, RoomParticipantKind, RoomPrefs,
     RoomReadCursorProjection, RoomReadCursorUpdateRequest, RoomTriggerPolicy,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 mod agent_definitions;
 mod database_version;
@@ -168,21 +168,21 @@ pub struct RoomRecord {
     /// [`MAX_TRANSCRIPT_LIMIT`] — a record never hydrates an unbounded transcript
     /// (OCEAN-249). Check [`transcript_has_more`](Self::transcript_has_more) before
     /// treating this as the whole log; page the rest with
-    /// [`RoomStore::transcript_page`].
+    /// [`RoomReader::transcript_page`].
     pub transcript: Vec<RoomMessage>,
     /// Whether rows exist beyond [`transcript`](Self::transcript) — whether this
     /// record holds a PREFIX of the room's log rather than all of it.
     ///
     /// Copied from the same [`TranscriptPage`] the transcript came from, so it is
     /// that page's own `limit + 1` sentinel and cannot drift from what
-    /// [`RoomStore::transcript_page`] would answer for the same room. It costs no
+    /// [`RoomReader::transcript_page`] would answer for the same room. It costs no
     /// extra query; before it existed the answer was simply destroyed at this
     /// boundary and unrecoverable without a second read.
     ///
     /// `transcript.len() == MAX_TRANSCRIPT_LIMIT` is NOT a substitute: a room
     /// holding exactly the cap and one holding more are indistinguishable by
     /// length, the same trap
-    /// [`transcript_tail_page_including_closed`](SqliteRoomStore::transcript_tail_page_including_closed)
+    /// [`transcript_tail_page_including_closed`](RoomReader::transcript_tail_page_including_closed)
     /// documents. The resume cursor is deliberately absent instead — it is
     /// `transcript.last().map(|m| m.seq)`, precisely what [`TranscriptPage::next_seq`]
     /// carries, so a field for it would restate rows already on this struct and add
@@ -191,7 +191,7 @@ pub struct RoomRecord {
     ///
     /// A marker says rows are missing; only a query returns them. A reader that
     /// serves or pages a transcript therefore loads the room alone
-    /// ([`load_room`](SqliteRoomStore::load_room)) and asks the store for the page
+    /// ([`load_room`](RoomReader::load_room)) and asks the store for the page
     /// it needs.
     pub transcript_has_more: bool,
 }
@@ -365,7 +365,7 @@ pub fn clamp_list_limit(limit: Option<usize>) -> usize {
 /// a room with no access row), `FederationCorruption` (a fail-closed integrity
 /// stop — dedup/order violations, exhausted counters, promote-state
 /// Who is closing a room, for
-/// [`SqliteRoomStore::close_with_marker`](SqliteRoomStore::close_with_marker).
+/// [`RoomWriter::close_with_marker`](RoomWriter::close_with_marker).
 ///
 /// Two authorities, not one string with a flag: a member is roster-checked
 /// inside the closing transaction and the operator deliberately is not, and a
@@ -769,8 +769,8 @@ impl From<rusqlite::Error> for RoomStoreError {
 
 // ── S2-P1 retry-outbox error (inherent API, never widened on RoomStore) ────
 
-/// Errors specific to [`SqliteRoomStore::retry_failed_outbox`] (S2-P1) and
-/// [`SqliteRoomStore::discard_failed_outbox`].
+/// Errors specific to [`RoomWriter::retry_failed_outbox`] (S2-P1) and
+/// [`RoomWriter::discard_failed_outbox`].
 ///
 /// This is a separate type — not widened onto [`RoomStoreError`] — so the
 /// daemon's exhaustive match on `RoomStoreError` is never broken.
@@ -881,7 +881,7 @@ impl std::fmt::Display for ThreadParentRejection {
     }
 }
 
-/// Errors specific to [`SqliteRoomStore::append_message_threaded`] (G1).
+/// Errors specific to [`RoomWriter::append_message_threaded`] (G1).
 ///
 /// Like [`RetryOutboxError`] this is a separate type — deliberately NOT a new
 /// [`RoomStoreError`] variant — so the daemon's exhaustive `RoomStoreError`
@@ -1347,11 +1347,7 @@ fn canonical_caps(raw: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// The common room-store operations, shared by the in-memory `RoomRegistry`
-/// (OCEAN-65) and [`SqliteRoomStore`]. Capturing the shape as a trait lets the
-/// daemon hold a `Box<dyn RoomStore>` and swap backends. The in-memory registry
-/// in `ocean-agent` is a candidate to implement this in the daemon-wiring
-/// follow-up; this crate provides the SQLite implementation today.
+/// The basic changes to a room. The matching reads are on [`RoomReader`].
 pub trait RoomStore {
     /// Create a new persistent room. Fails if the key is empty or already taken.
     fn create(
@@ -1383,30 +1379,6 @@ pub trait RoomStore {
         let _ = workspace_root;
         self.create(key, name, trigger_policy, now)
     }
-
-    /// One room record (room + transcript) by key.
-    fn get(&self, key: &RoomKey) -> Result<Option<RoomRecord>>;
-
-    /// All open rooms, most-recently-updated first, ties broken by key.
-    ///
-    /// **Bounded (OCEAN-250).** This returns at most [`DEFAULT_LIST_LIMIT`]
-    /// rooms — it is no longer an unbounded list. Callers that need to page or
-    /// that want the cursor/`has_more` signal should use [`RoomStore::list_page`];
-    /// this method is kept as the convenience "first page with the default cap"
-    /// form.
-    fn list(&self) -> Result<Vec<Room>>;
-
-    /// One bounded page of the open-room list (OCEAN-250).
-    ///
-    /// Returns open rooms in `updated_at DESC, id ASC` order starting *after* the
-    /// opaque `after` boundary (or from the top when `None`), at most `limit` rooms.
-    /// `limit` is clamped by [`clamp_list_limit`]: `None` ⇒ [`DEFAULT_LIST_LIMIT`],
-    /// any value capped at [`MAX_LIST_LIMIT`]. The returned [`RoomPage`] carries
-    /// `next_cursor` (the opaque value to replay as the next `after`) and `has_more`.
-    /// Page to the end by repeating with `after = next_cursor` until `has_more` is
-    /// false. An `after` key that is not in the list (closed/never-existed) simply
-    /// yields rows that sort after it — paging is resilient to a stale cursor.
-    fn list_page(&self, after: Option<&str>, limit: Option<usize>) -> Result<RoomPage>;
 
     /// Update a room's mutable metadata (name, trigger policy, and/or workspace
     /// binding). `None` leaves a field unchanged; `Some(None)` clears the
@@ -1480,69 +1452,12 @@ pub trait RoomStore {
         body: &str,
         now: DateTime<Utc>,
     ) -> Result<RoomMessage>;
-
-    /// Read a room's transcript, optionally only entries with `seq > after_seq`.
-    ///
-    /// **Bounded (OCEAN-249).** This returns at most [`DEFAULT_TRANSCRIPT_LIMIT`]
-    /// rows — it is no longer an unbounded full-table read. Callers that need to
-    /// page or that want the cursor/`has_more` signal should use
-    /// [`RoomStore::transcript_page`]; this method is kept as the convenience
-    /// "first page with the default cap" form for the many call sites that only
-    /// ever read a recent tail.
-    fn transcript(&self, key: &RoomKey, after_seq: Option<u64>) -> Result<Vec<RoomMessage>>;
-
-    /// Read one bounded page of a room's transcript (OCEAN-249).
-    ///
-    /// Returns entries with `seq > after_seq` (or from the start when `None`) in
-    /// ascending `seq` order, at most `limit` rows. `limit` is clamped by
-    /// [`clamp_transcript_limit`]: `None` ⇒ [`DEFAULT_TRANSCRIPT_LIMIT`], and any
-    /// value is capped at [`MAX_TRANSCRIPT_LIMIT`]. The returned
-    /// [`TranscriptPage`] carries `next_seq` (the cursor to replay as the next
-    /// `after_seq`) and `has_more`. Page to the end by repeating with
-    /// `after_seq = next_seq` until `has_more` is false.
-    fn transcript_page(
-        &self,
-        key: &RoomKey,
-        after_seq: Option<u64>,
-        limit: Option<usize>,
-    ) -> Result<TranscriptPage>;
-
-    /// Read one bounded page of a room's transcript from the NEWEST end.
-    ///
-    /// [`RoomStore::transcript_page`] can only walk forward from the start, so a
-    /// caller that wants the tail of a 12,000-row room has to transfer the whole
-    /// log to reach it. This is the mirror-image read: entries with
-    /// `seq < before_seq` (or the newest rows in the room when `None`), still in
-    /// ascending `seq` order, at most `limit` of them — the LAST `limit` that
-    /// qualify, not the first. `limit` is clamped by [`clamp_transcript_limit`]
-    /// exactly as the forward read clamps it.
-    ///
-    /// The cursor in the returned [`TranscriptTailPage`] runs backward:
-    /// `prev_seq` is the FIRST (oldest) row returned, replayed as the next
-    /// `before_seq`, and `has_more` means older rows still exist. Page to the
-    /// start by repeating with `before_seq = prev_seq` until `has_more` is false.
-    /// The newest row of the page is a valid forward cursor for
-    /// `transcript_page`'s `after_seq`, which is how a client that opened at the
-    /// tail then follows the room live.
-    ///
-    /// `before_seq` is exclusive, so `Some(0)` — nothing precedes the first
-    /// message, whose seq is 0 — is a terminal empty page, and a `before_seq`
-    /// above every stored seq is the newest page rather than an error.
-    fn transcript_tail_page(
-        &self,
-        key: &RoomKey,
-        before_seq: Option<u64>,
-        limit: Option<usize>,
-    ) -> Result<TranscriptTailPage>;
-
-    /// The room's current trigger policy, if any.
-    fn trigger_policy(&self, key: &RoomKey) -> Result<Option<RoomTriggerPolicy>>;
 }
 
 /// Additive `messages` columns introduced by G1, as `(name, declaration)`.
 /// Fresh databases get them from `CREATE TABLE`; pre-G1 databases get them
 /// through introspection-driven `ALTER TABLE ADD COLUMN` in
-/// [`SqliteRoomStore::migrate`]. Both are nullable with an implicit NULL
+/// [`RoomWriter::migrate`]. Both are nullable with an implicit NULL
 /// default, so existing rows stay valid and read back as top-level and
 /// unattributed.
 const G1_MESSAGE_COLUMNS: [(&str, &str); 2] =
@@ -1552,7 +1467,7 @@ const G1_MESSAGE_COLUMNS: [(&str, &str); 2] =
 /// `room_attachments` row it describes, through the same two paths as
 /// [`G1_MESSAGE_COLUMNS`]: fresh databases from `CREATE TABLE`, pre-existing
 /// ones through introspection-driven `ALTER TABLE ADD COLUMN` in
-/// [`SqliteRoomStore::migrate`]. Nullable with an implicit NULL default, so
+/// [`RoomWriter::migrate`]. Nullable with an implicit NULL default, so
 /// every pre-existing row — and every non-marker row — reads back as linked
 /// to nothing.
 const ATTACHMENT_MESSAGE_COLUMNS: [(&str, &str); 1] = [("attachment_id", "TEXT")];
@@ -1560,7 +1475,7 @@ const ATTACHMENT_MESSAGE_COLUMNS: [(&str, &str); 1] = [("attachment_id", "TEXT")
 /// Everything an appended transcript row carries besides its room key and
 /// timestamp (G1 internal value object).
 ///
-/// Grouping these keeps [`SqliteRoomStore::insert_message_on`] — and every
+/// Grouping these keeps [`RoomWriter::insert_message_on`] — and every
 /// future insert path — inside Clippy's argument budget without an
 /// `#[allow(clippy::too_many_arguments)]`, and makes the thread/session pair
 /// travel together with the row it describes instead of as two trailing
@@ -1839,15 +1754,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// * `foreign_keys = ON` — the schema leans on `ON DELETE CASCADE` for
 ///   participant/transcript rows, and stock SQLite defaults this OFF, which
 ///   makes every `REFERENCES` clause inert. It was already on before this
-///   function existed, twice over: [`SqliteRoomStore::migrate`] sets it (that
+///   function existed, twice over: [`RoomWriter::migrate`] sets it (that
 ///   is the in-memory path's only route to it), and the bundled SQLite this
 ///   crate compiles in is built with `SQLITE_DEFAULT_FOREIGN_KEYS=1`, so a raw
 ///   `Connection::open` here reports `1`. Restated on this connection anyway,
 ///   so the production durability posture is readable in one place and does
 ///   not depend on a build flag of a vendored C library.
 ///
-/// Applied to file-backed [`SqliteRoomStore::open`] only.
-/// [`SqliteRoomStore::open_in_memory`] deliberately keeps its own settings: a
+/// Applied to file-backed [`RoomWriter::open`] only.
+/// [`RoomWriter::open_in_memory`] deliberately keeps its own settings: a
 /// `:memory:` database has no journal file to put in WAL and no second
 /// connection to contend with, so the only one of these that means anything
 /// there is `foreign_keys`, which `migrate` supplies.
@@ -1902,12 +1817,47 @@ fn synchronous_label(level: i64) -> String {
     }
 }
 
-/// SQLite-backed durable room store.
-pub struct SqliteRoomStore {
+/// Every read of the room database. Nothing that changes a room is here:
+///
+/// ```compile_fail,E0599
+/// use ocean_core::RoomKey;
+/// use ocean_store::{RoomReader, RoomStore};
+///
+/// fn close(rooms: &RoomReader, room: &RoomKey) {
+///     let _ = rooms.close(room);
+/// }
+/// ```
+///
+/// [`RoomWriter`] takes the same call:
+///
+/// ```
+/// use ocean_core::RoomKey;
+/// use ocean_store::{RoomStore, RoomWriter};
+///
+/// fn close(rooms: &mut RoomWriter, room: &RoomKey) {
+///     let _ = rooms.close(room);
+/// }
+/// ```
+pub struct RoomReader {
     conn: Connection,
 }
 
-impl SqliteRoomStore {
+/// Every change of the room database, and through [`Deref`] every read.
+pub struct RoomWriter {
+    reader: RoomReader,
+}
+
+pub type SqliteRoomStore = RoomWriter;
+
+impl Deref for RoomWriter {
+    type Target = RoomReader;
+
+    fn deref(&self) -> &RoomReader {
+        &self.reader
+    }
+}
+
+impl RoomWriter {
     /// Open (or create) a store at `path`, running migrations idempotently.
     ///
     /// The DB holds federation bearer tokens (P2-A), so on Unix every
@@ -1927,7 +1877,9 @@ impl SqliteRoomStore {
         enforce_owner_only_db_mode(path.as_ref())?;
         let conn = Connection::open(path.as_ref())?;
         apply_durability_pragmas(&conn)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            reader: RoomReader { conn },
+        };
         store.migrate()?;
         // Re-enforce after create: a freshly created DB file (and sidecars
         // SQLite spawned during migration) must leave open() owner-only.
@@ -1943,11 +1895,23 @@ impl SqliteRoomStore {
     /// something here, `foreign_keys`.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            reader: RoomReader { conn },
+        };
         store.migrate()?;
         Ok(store)
     }
 
+    /// Takes the write lock at once, so nothing changes between a check and the
+    /// change that it guards.
+    fn begin_write(&mut self) -> rusqlite::Result<Transaction<'_>> {
+        self.reader
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+    }
+}
+
+impl RoomReader {
     /// Read the durability settings back off the live connection.
     ///
     /// Every field is queried from SQLite, not remembered from what
@@ -1975,7 +1939,9 @@ impl SqliteRoomStore {
             foreign_keys: foreign_keys != 0,
         })
     }
+}
 
+impl RoomWriter {
     /// Create the schema if it does not already exist. Safe to call repeatedly —
     /// every statement is `IF NOT EXISTS`, so re-opening an existing DB is a
     /// no-op. Also enables foreign keys so transcript/participant rows are
@@ -2507,9 +2473,7 @@ impl SqliteRoomStore {
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
         // Serialize inspection and ALTER across concurrent store openers.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let columns = tx
             .prepare("PRAGMA table_info(room_profiles)")?
             .query_map([], |row| row.get::<_, String>(1))?
@@ -2668,9 +2632,7 @@ impl SqliteRoomStore {
 
         self.conn.pragma_update(None, "foreign_keys", false)?;
         let migration = (|| -> Result<()> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = self.begin_write()?;
             tx.execute_batch(
                 r#"
                 ALTER TABLE room_agent_decisions RENAME TO room_agent_decisions_integer_generation;
@@ -2760,9 +2722,11 @@ impl SqliteRoomStore {
         }
         Ok(())
     }
+}
 
+impl RoomReader {
     /// Column names currently present on the `messages` table, read straight
-    /// from SQLite's own schema introspection. Used by [`migrate`](Self::migrate)
+    /// from SQLite's own schema introspection. Used by [`migrate`](RoomWriter::migrate)
     /// to decide additive `ALTER TABLE ADD COLUMN` steps instead of inferring
     /// schema state from an error string.
     fn message_column_names(&self) -> Result<std::collections::HashSet<String>> {
@@ -2793,7 +2757,7 @@ impl SqliteRoomStore {
         self.load_record(key, true)
     }
 
-    /// Like [`RoomStore::transcript_page`] but also serves soft-closed rooms
+    /// Like [`RoomReader::transcript_page`] but also serves soft-closed rooms
     /// (audit view).
     ///
     /// The forward twin of
@@ -2828,7 +2792,7 @@ impl SqliteRoomStore {
         self.load_transcript_page(key, after_seq, effective_limit)
     }
 
-    /// Like [`RoomStore::transcript_tail_page`] but also serves soft-closed rooms
+    /// Like [`RoomReader::transcript_tail_page`] but also serves soft-closed rooms
     /// (audit view).
     ///
     /// The backward half of the pair the record-level audit view cannot supply.
@@ -2889,9 +2853,11 @@ impl SqliteRoomStore {
             .optional()?;
         Ok(exists.is_some())
     }
+}
 
-    /// [`room_exists`](Self::room_exists) asked inside a transaction, for the
-    /// same reason as [`room_is_open_on`](Self::room_is_open_on).
+impl RoomWriter {
+    /// [`room_exists`](RoomReader::room_exists) asked inside a transaction, for the
+    /// same reason as [`room_is_open_on`](RoomReader::room_is_open_on).
     fn room_exists_on(tx: &rusqlite::Transaction<'_>, key: &RoomKey) -> Result<bool> {
         let exists: Option<i64> = tx
             .query_row(
@@ -2902,7 +2868,9 @@ impl SqliteRoomStore {
             .optional()?;
         Ok(exists.is_some())
     }
+}
 
+impl RoomReader {
     /// Does any room (open or closed) exist for this key? (S2-P1)
     fn room_exists(&self, key: &RoomKey) -> Result<bool> {
         let exists: Option<i64> = self
@@ -2988,7 +2956,9 @@ impl SqliteRoomStore {
             transcript_has_more: page.has_more,
         }))
     }
+}
 
+impl RoomWriter {
     /// Create a room artifact and explain it in the transcript, atomically.
     ///
     /// The author must be on the roster — an artifact attributed to somebody who
@@ -3006,10 +2976,8 @@ impl SqliteRoomStore {
         author: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomArtifact, RoomMessage)> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         Self::require_roster_author_on(&tx, key, author)?;
@@ -3122,10 +3090,8 @@ impl SqliteRoomStore {
         author: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomArtifact, RoomMessage)> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         Self::require_roster_author_on(&tx, key, author)?;
@@ -3261,7 +3227,9 @@ impl SqliteRoomStore {
         Self::touch_on(tx, key, now)?;
         Ok(message)
     }
+}
 
+impl RoomReader {
     /// One artifact by id.
     pub fn artifact(&self, key: &RoomKey, artifact_id: &str) -> Result<Option<RoomArtifact>> {
         self.conn
@@ -3323,7 +3291,9 @@ impl SqliteRoomStore {
     const ATTACHMENT_ROW_COLUMNS: &'static str =
         "attachment_id, filename, content_type, byte_len, sha256, \
          uploaded_by, uploaded_at, on_behalf_of";
+}
 
+impl RoomWriter {
     /// Record an uploaded attachment and explain it in the transcript, atomically.
     ///
     /// The caller has ALREADY written the bytes and fsynced them (see
@@ -3414,10 +3384,8 @@ impl SqliteRoomStore {
                 "attachment '{attachment_id}' is {byte_len} bytes, which does not fit the column"
             ))
         })?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         if !Self::roster_has_on(&tx, key, uploader)? {
@@ -3538,10 +3506,8 @@ impl SqliteRoomStore {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         if !Self::roster_has_on(&tx, key, remover)? {
@@ -3571,10 +3537,10 @@ impl SqliteRoomStore {
                 &format!(
                     "SELECT {} FROM room_attachments
                       WHERE room_id = ?1 AND attachment_id = ?2",
-                    Self::ATTACHMENT_ROW_COLUMNS
+                    RoomReader::ATTACHMENT_ROW_COLUMNS
                 ),
                 params![key.as_str(), attachment_id],
-                Self::map_attachment,
+                RoomReader::map_attachment,
             )
             .optional()?;
         let Some(removed) = existing.transpose()? else {
@@ -3616,7 +3582,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok((removed, message))
     }
+}
 
+impl RoomReader {
     /// One attachment's metadata by id. No bytes: this crate indexes the blobs,
     /// it does not store them.
     pub fn attachment(&self, key: &RoomKey, attachment_id: &str) -> Result<Option<RoomAttachment>> {
@@ -3675,7 +3643,9 @@ impl SqliteRoomStore {
     pub fn room_exists_including_closed(&self, key: &RoomKey) -> Result<bool> {
         self.room_exists(key)
     }
+}
 
+impl RoomWriter {
     // ---- Room lifecycle: closing --------------------------------------------
 
     /// Close a room and say in its transcript who closed it, atomically.
@@ -3704,10 +3674,8 @@ impl SqliteRoomStore {
         closer: RoomCloser<'_>,
         now: DateTime<Utc>,
     ) -> Result<(RoomRecord, RoomMessage)> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         // A member has to be ON the roster to close the room, the same rule
@@ -3765,7 +3733,9 @@ impl SqliteRoomStore {
             .ok_or_else(|| RoomStoreError::UnknownRoom(key.clone()))?;
         Ok((record, message))
     }
+}
 
+impl RoomReader {
     // ---- Room maintenance: retention + orphan GC ----------------------------
 
     /// Every room key the store holds, soft-closed ones included.
@@ -3847,7 +3817,9 @@ impl SqliteRoomStore {
         }
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Cut one closed room's durable content, atomically.
     ///
     /// What goes: the transcript (`messages`), the attachment INDEX rows, both
@@ -3885,13 +3857,11 @@ impl SqliteRoomStore {
     /// never touches a live room, and that guard is inside the transaction so a
     /// racing reopen cannot slip past it.
     pub fn cut_closed_room(&mut self, key: &RoomKey) -> Result<RoomRetentionCut> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         if !Self::room_exists_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        if Self::room_is_open_on(&tx, key)? {
+        if RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::RoomNotClosed(key.clone()));
         }
         // Read the attachment rows before deleting them: the caller needs the
@@ -3950,7 +3920,9 @@ impl SqliteRoomStore {
             federated_index_rows_removed: federated_index_rows_removed as u64,
         })
     }
+}
 
+impl RoomReader {
     fn map_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<RoomAttachment>> {
         let byte_len: i64 = row.get(3)?;
         Ok((|| {
@@ -3970,7 +3942,9 @@ impl SqliteRoomStore {
             })
         })())
     }
+}
 
+impl RoomWriter {
     /// Drop an agent's ownership binding. The artifacts that agent already
     /// created keep their snapshotted `on_behalf_of` — history does not rewrite.
     pub fn remove_agent_owner(&mut self, key: &RoomKey, agent_id: &str) -> Result<bool> {
@@ -4149,9 +4123,7 @@ impl SqliteRoomStore {
                 reason: "bootstrap target is not an agent".into(),
             });
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let closed_at: Option<Option<String>> = tx
             .query_row(
                 "SELECT closed_at FROM rooms WHERE id = ?1",
@@ -4360,7 +4332,9 @@ impl SqliteRoomStore {
             audit_message,
         })
     }
+}
 
+impl RoomReader {
     /// Current durable owner role for a Local room, with live Human eligibility.
     pub fn local_room_owner(&self, key: &RoomKey) -> Result<Option<LocalRoomOwnerRole>> {
         self.conn
@@ -4385,7 +4359,9 @@ impl SqliteRoomStore {
             .optional()
             .map_err(RoomStoreError::from)
     }
+}
 
+impl RoomWriter {
     /// Add an Agent participant AND record the worker who owns it, atomically.
     ///
     /// This is the local half of "a worker persists alongside their agents".
@@ -4415,10 +4391,8 @@ impl SqliteRoomStore {
                 reason: "only an Agent participant can have an owner".into(),
             });
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
 
@@ -4547,10 +4521,8 @@ impl SqliteRoomStore {
                 reason: "only a Service participant can join through this path".into(),
             });
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
 
@@ -4669,7 +4641,9 @@ impl SqliteRoomStore {
         let record = self.load_record(key, false)?.expect("room exists");
         Ok((record, message))
     }
+}
 
+impl RoomReader {
     /// Every agent->owner binding in this room, as
     /// `(agent_id, owner_id, owner_present)`, ordered by roster position.
     ///
@@ -4835,7 +4809,7 @@ impl SqliteRoomStore {
     /// Read a bounded slice of the transcript ending at the newest end and report
     /// whether OLDER rows exist.
     ///
-    /// The mirror of [`SqliteRoomStore::load_transcript_page`]: same `LIMIT` and
+    /// The mirror of [`RoomReader::load_transcript_page`]: same `LIMIT` and
     /// same `limit + 1` sentinel trick, but `seq <=` with `ORDER BY seq DESC` so
     /// SQLite hands back the LAST qualifying rows instead of the first. The rows
     /// are reversed back to ascending before they leave, because every renderer
@@ -4889,7 +4863,9 @@ impl SqliteRoomStore {
             has_more,
         })
     }
+}
 
+impl RoomWriter {
     /// Assign the next per-room seq and insert a message in one go. Caller must
     /// ensure the room exists.
     ///
@@ -4971,7 +4947,7 @@ impl SqliteRoomStore {
     }
 }
 
-impl RoomStore for SqliteRoomStore {
+impl RoomStore for RoomWriter {
     fn create(
         &mut self,
         key: RoomKey,
@@ -4999,9 +4975,7 @@ impl RoomStore for SqliteRoomStore {
         // both pass the SELECT and race the INSERT — IMMEDIATE serializes the
         // writers, so the loser sees the winner's committed row and reports
         // AlreadyExists cleanly instead of a raw PK violation (OCEAN-201).
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         // Treat an existing row (open or closed) as a collision, matching the
         // in-memory store's "key already taken".
         let exists: Option<i64> = tx
@@ -5031,21 +5005,6 @@ impl RoomStore for SqliteRoomStore {
             .expect("just inserted the room"))
     }
 
-    fn get(&self, key: &RoomKey) -> Result<Option<RoomRecord>> {
-        self.load_record(key, false)
-    }
-
-    fn list(&self) -> Result<Vec<Room>> {
-        // Bounded by default (OCEAN-250): delegate to the paged read with the
-        // default cap and hand back just the rooms. A daemon with thousands of
-        // rows no longer serializes all of them on every poll.
-        Ok(self.list_page(None, None)?.rooms)
-    }
-
-    fn list_page(&self, after: Option<&str>, limit: Option<usize>) -> Result<RoomPage> {
-        self.list_page_by_archive(after, limit, None)
-    }
-
     fn update(
         &mut self,
         key: &RoomKey,
@@ -5060,10 +5019,8 @@ impl RoomStore for SqliteRoomStore {
         // name/policy/workspace/touch are separate UPDATEs to the same room row;
         // wrap them so a partial failure can't leave the row half-updated (e.g. new
         // name but stale policy) (OCEAN-201).
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         if let Some(name) = name {
@@ -5129,10 +5086,8 @@ impl RoomStore for SqliteRoomStore {
         // writer on the same DB file can't steal the seq between the
         // SELECT MAX(seq)+1 and the message INSERT (the torn-row bug, OCEAN-201).
         // Any `?` failure drops `tx` → rollback → no orphan participant row.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         Self::guard_retired_participant_on(&tx, key, &participant)?;
@@ -5214,10 +5169,8 @@ impl RoomStore for SqliteRoomStore {
         // allocation across connections; any `?` failure rolls the whole thing
         // back, so we never leave a removed-roster row without its ParticipantLeft
         // marker — or vice versa (OCEAN-201).
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         tx.execute(
@@ -5259,8 +5212,51 @@ impl RoomStore for SqliteRoomStore {
         self.append_message_threaded(key, author_id, author_kind, kind, body, now, None, None)
             .map_err(RoomStoreError::from)
     }
+}
 
-    fn transcript(&self, key: &RoomKey, after_seq: Option<u64>) -> Result<Vec<RoomMessage>> {
+impl RoomReader {
+    /// One room record (room + transcript) by key.
+    pub fn get(&self, key: &RoomKey) -> Result<Option<RoomRecord>> {
+        self.load_record(key, false)
+    }
+
+    /// All open rooms, most-recently-updated first, ties broken by key.
+    ///
+    /// **Bounded (OCEAN-250).** This returns at most [`DEFAULT_LIST_LIMIT`]
+    /// rooms — it is no longer an unbounded list. Callers that need to page or
+    /// that want the cursor/`has_more` signal should use [`RoomReader::list_page`];
+    /// this method is kept as the convenience "first page with the default cap"
+    /// form.
+    pub fn list(&self) -> Result<Vec<Room>> {
+        // Bounded by default (OCEAN-250): delegate to the paged read with the
+        // default cap and hand back just the rooms. A daemon with thousands of
+        // rows no longer serializes all of them on every poll.
+        Ok(self.list_page(None, None)?.rooms)
+    }
+
+    /// One bounded page of the open-room list (OCEAN-250).
+    ///
+    /// Returns open rooms in `updated_at DESC, id ASC` order starting *after* the
+    /// opaque `after` boundary (or from the top when `None`), at most `limit` rooms.
+    /// `limit` is clamped by [`clamp_list_limit`]: `None` ⇒ [`DEFAULT_LIST_LIMIT`],
+    /// any value capped at [`MAX_LIST_LIMIT`]. The returned [`RoomPage`] carries
+    /// `next_cursor` (the opaque value to replay as the next `after`) and `has_more`.
+    /// Page to the end by repeating with `after = next_cursor` until `has_more` is
+    /// false. An `after` key that is not in the list (closed/never-existed) simply
+    /// yields rows that sort after it — paging is resilient to a stale cursor.
+    pub fn list_page(&self, after: Option<&str>, limit: Option<usize>) -> Result<RoomPage> {
+        self.list_page_by_archive(after, limit, None)
+    }
+
+    /// Read a room's transcript, optionally only entries with `seq > after_seq`.
+    ///
+    /// **Bounded (OCEAN-249).** This returns at most [`DEFAULT_TRANSCRIPT_LIMIT`]
+    /// rows — it is no longer an unbounded full-table read. Callers that need to
+    /// page or that want the cursor/`has_more` signal should use
+    /// [`RoomReader::transcript_page`]; this method is kept as the convenience
+    /// "first page with the default cap" form for the many call sites that only
+    /// ever read a recent tail.
+    pub fn transcript(&self, key: &RoomKey, after_seq: Option<u64>) -> Result<Vec<RoomMessage>> {
         // Bounded by default (OCEAN-249): delegate to the paged read with the
         // default cap and hand back just the rows. Same open-room precondition as
         // before — a closed room is still `UnknownRoom` here (the audit fallback
@@ -5268,7 +5264,16 @@ impl RoomStore for SqliteRoomStore {
         Ok(self.transcript_page(key, after_seq, None)?.messages)
     }
 
-    fn transcript_page(
+    /// Read one bounded page of a room's transcript (OCEAN-249).
+    ///
+    /// Returns entries with `seq > after_seq` (or from the start when `None`) in
+    /// ascending `seq` order, at most `limit` rows. `limit` is clamped by
+    /// [`clamp_transcript_limit`]: `None` ⇒ [`DEFAULT_TRANSCRIPT_LIMIT`], and any
+    /// value is capped at [`MAX_TRANSCRIPT_LIMIT`]. The returned
+    /// [`TranscriptPage`] carries `next_seq` (the cursor to replay as the next
+    /// `after_seq`) and `has_more`. Page to the end by repeating with
+    /// `after_seq = next_seq` until `has_more` is false.
+    pub fn transcript_page(
         &self,
         key: &RoomKey,
         after_seq: Option<u64>,
@@ -5281,7 +5286,28 @@ impl RoomStore for SqliteRoomStore {
         self.load_transcript_page(key, after_seq, effective_limit)
     }
 
-    fn transcript_tail_page(
+    /// Read one bounded page of a room's transcript from the NEWEST end.
+    ///
+    /// [`RoomReader::transcript_page`] can only walk forward from the start, so a
+    /// caller that wants the tail of a 12,000-row room has to transfer the whole
+    /// log to reach it. This is the mirror-image read: entries with
+    /// `seq < before_seq` (or the newest rows in the room when `None`), still in
+    /// ascending `seq` order, at most `limit` of them — the LAST `limit` that
+    /// qualify, not the first. `limit` is clamped by [`clamp_transcript_limit`]
+    /// exactly as the forward read clamps it.
+    ///
+    /// The cursor in the returned [`TranscriptTailPage`] runs backward:
+    /// `prev_seq` is the FIRST (oldest) row returned, replayed as the next
+    /// `before_seq`, and `has_more` means older rows still exist. Page to the
+    /// start by repeating with `before_seq = prev_seq` until `has_more` is false.
+    /// The newest row of the page is a valid forward cursor for
+    /// `transcript_page`'s `after_seq`, which is how a client that opened at the
+    /// tail then follows the room live.
+    ///
+    /// `before_seq` is exclusive, so `Some(0)` — nothing precedes the first
+    /// message, whose seq is 0 — is a terminal empty page, and a `before_seq`
+    /// above every stored seq is the newest page rather than an error.
+    pub fn transcript_tail_page(
         &self,
         key: &RoomKey,
         before_seq: Option<u64>,
@@ -5296,7 +5322,8 @@ impl RoomStore for SqliteRoomStore {
         self.load_transcript_tail_page(key, before_seq, effective_limit)
     }
 
-    fn trigger_policy(&self, key: &RoomKey) -> Result<Option<RoomTriggerPolicy>> {
+    /// The room's current trigger policy, if any.
+    pub fn trigger_policy(&self, key: &RoomKey) -> Result<Option<RoomTriggerPolicy>> {
         let policy_json: Option<Option<String>> = self
             .conn
             .query_row(
@@ -5314,7 +5341,7 @@ impl RoomStore for SqliteRoomStore {
 
 // ── G1: real threads + session attribution (not on RoomStore trait) ───────
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Append a chat/system message with optional thread and session
     /// attribution (G1). `thread_parent_seq`, when `Some`, marks this as a
     /// reply to an existing message's `seq` in the same room — a real,
@@ -5365,10 +5392,8 @@ impl SqliteRoomStore {
         // still exactly as validated at insert time. On a PK collision or a
         // rejected parent the `?` rolls the whole thing back rather than leaving a
         // half-written row.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
         let draft = MessageDraft {
@@ -5399,7 +5424,9 @@ impl SqliteRoomStore {
         Self::touch_on(conn, key, now)?;
         Ok(message)
     }
+}
 
+impl RoomReader {
     fn authorized_room_agent_binding_on(
         conn: &rusqlite::Transaction<'_>,
         key: &RoomKey,
@@ -5439,7 +5466,9 @@ impl SqliteRoomStore {
         }
         Ok(binding)
     }
+}
 
+impl RoomWriter {
     /// Append a locally executed room-agent reply and a generation-attribution
     /// fact in the same transaction.
     ///
@@ -5471,12 +5500,14 @@ impl SqliteRoomStore {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let binding =
-            Self::authorized_room_agent_binding_on(&tx, key, agent_member_id, expected_generation)
-                .map_err(ThreadAppendError::Store)?;
+        let tx = self.begin_write()?;
+        let binding = RoomReader::authorized_room_agent_binding_on(
+            &tx,
+            key,
+            agent_member_id,
+            expected_generation,
+        )
+        .map_err(ThreadAppendError::Store)?;
         if let Some(parent_seq) = thread_parent_seq {
             Self::validate_thread_parent_on(&tx, key, parent_seq)?;
         } else if let Some(cap) = daily_cap {
@@ -5587,11 +5618,13 @@ impl SqliteRoomStore {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let binding =
-            Self::authorized_room_agent_binding_on(&tx, key, agent_member_id, expected_generation)?;
+        let tx = self.begin_write()?;
+        let binding = RoomReader::authorized_room_agent_binding_on(
+            &tx,
+            key,
+            agent_member_id,
+            expected_generation,
+        )?;
         let failure_body = format!(
             "auto-convene failed for {}: turn_failed",
             marker_prose(agent_member_id)
@@ -5641,7 +5674,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok((failure, audit))
     }
+}
 
+impl RoomReader {
     /// Read one bounded backwards transcript page under an exact active
     /// room-agent generation.
     ///
@@ -5651,7 +5686,7 @@ impl SqliteRoomStore {
     /// newest-first and a `limit + 1` sentinel computes `has_more` without an
     /// unbounded count.
     pub fn authorized_room_history_page(
-        &mut self,
+        &self,
         key: &RoomKey,
         agent_member_id: &str,
         expected_generation: u64,
@@ -5662,7 +5697,7 @@ impl SqliteRoomStore {
         let fetch_limit = limit.saturating_add(1);
         let sql_fetch_limit = i64::try_from(fetch_limit)
             .map_err(|_| RoomStoreError::Encode("history page limit out of range".into()))?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         Self::authorized_room_agent_binding_on(&tx, key, agent_member_id, expected_generation)?;
         let before = match before_seq {
             Some(0) => {
@@ -5712,7 +5747,9 @@ impl SqliteRoomStore {
             has_more,
         })
     }
+}
 
+impl RoomWriter {
     /// Enforce the G1 one-level thread policy for `parent_seq` in `key`.
     ///
     /// Runs on the caller's transaction (`&Connection`, which a
@@ -5761,7 +5798,9 @@ impl SqliteRoomStore {
         }
         Ok(())
     }
+}
 
+impl RoomReader {
     /// Count direct replies (`thread_parent_seq = root_seq`) to a message
     /// (G1). Used to materialize a root's reply count without loading the
     /// whole transcript, mirroring Buzz's root `reply_count` pattern.
@@ -5769,7 +5808,7 @@ impl SqliteRoomStore {
     /// A `root_seq` above the storable range cannot be any row's parent, so
     /// this reports `0` rather than wrapping the cast or erroring: the read is
     /// total and truthful. Writes still reject such a parent outright (see
-    /// [`Self::append_message_threaded`]).
+    /// [`RoomWriter::append_message_threaded`]).
     pub fn thread_reply_count(&self, key: &RoomKey, root_seq: u64) -> Result<u64> {
         let Ok(stored_root) = i64::try_from(root_seq) else {
             return Ok(0);
@@ -5785,7 +5824,7 @@ impl SqliteRoomStore {
 
     /// Read one bounded page of a thread, of an open room or a soft-closed one:
     /// the root message, then its replies, paged like
-    /// [`RoomStore::transcript_page`]. However long the room is, only the
+    /// [`RoomReader::transcript_page`]. However long the room is, only the
     /// thread's own rows are read.
     ///
     /// Same total-read contract as [`Self::thread_reply_count`]: a `root_seq`
@@ -5820,7 +5859,7 @@ impl SqliteRoomStore {
 }
 
 /// One room's outbox depth plus the identity of its oldest still-unconfirmed
-/// row, as read by [`SqliteRoomStore::room_metrics_projection`].
+/// row, as read by [`RoomReader::room_metrics_projection`].
 ///
 /// "Oldest" is the lowest `position`, which is allocation order — the outbox's
 /// own stable ordering, and the same order `pending_outbox` hands rows back in.
@@ -5842,7 +5881,7 @@ pub struct RoomOutboxDepth {
 /// (Ocean Rooms definition-of-done §4.1).
 ///
 /// This exists because the obvious enumeration is far too expensive to sit
-/// behind a scrape: `RoomStore::list` delegates to `list_page`, which loads a
+/// behind a scrape: `RoomReader::list` delegates to `list_page`, which loads a
 /// room and roster per room, and the record read behind `get` adds the oldest
 /// `MAX_TRANSCRIPT_LIMIT` transcript rows to each. Sampling a hundred rooms
 /// through `get` decodes up to a hundred thousand messages to count five access
@@ -5855,7 +5894,7 @@ pub struct RoomOutboxDepth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomMetricsProjection {
     /// One entry per open room. A room with no `room_access` row projects
-    /// `RoomAccessState::Local`, exactly as [`SqliteRoomStore::room_access`]
+    /// `RoomAccessState::Local`, exactly as [`RoomReader::room_access`]
     /// does for the same absence.
     pub access_states: Vec<(RoomKey, RoomAccessState)>,
     /// One entry per open room that currently has at least one outbox row.
@@ -5878,7 +5917,7 @@ pub struct RoomAttentionCounts {
 
 // ── S2-P1 federation: inherent APIs (not on RoomStore trait) ───────────────
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// Read the room's access projection (S2-P1).
     ///
     /// Uses any-room existence (including soft-closed). Returns an exact
@@ -5944,7 +5983,9 @@ impl SqliteRoomStore {
             outbox,
         })
     }
+}
 
+impl RoomWriter {
     /// Replace the room's access projection atomically (S2-P1).
     ///
     /// One `IMMEDIATE` transaction: verifies room exists, upserts state /
@@ -5955,16 +5996,14 @@ impl SqliteRoomStore {
     ///
     /// **Test seeding only (P2-A):** this destructively replaces outbox rows.
     /// Production roster/cursor/state refresh goes through
-    /// [`SqliteRoomStore::update_room_access_safe`], which never touches the
+    /// [`RoomWriter::update_room_access_safe`], which never touches the
     /// outbox.
     pub fn replace_room_access(
         &mut self,
         key: &RoomKey,
         proj: &RoomAccessProjection,
     ) -> Result<RoomAccessProjection> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         // Verify room existence inside the transaction.
         let room_exists: Option<i64> = tx
             .query_row(
@@ -6023,10 +6062,8 @@ impl SqliteRoomStore {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let next_seq: i64 = tx.query_row(
@@ -6116,8 +6153,7 @@ impl SqliteRoomStore {
         // One IMMEDIATE transaction from the start — all reads, checks, and
         // mutation happen inside it so no interleaving writer can change state.
         let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .begin_write()
             .map_err(|e| RetryOutboxError::Store(e.into()))?;
         // 1. Room must exist.
         let room_exists: Option<i64> = tx
@@ -6193,7 +6229,9 @@ impl SqliteRoomStore {
         // Return full ordered projection.
         Ok(self.room_access(key)?)
     }
+}
 
+impl RoomReader {
     // ── outbox helpers ────────────────────────────────────────────────────
 
     /// Load outbox rows ordered by `position` for a room.
@@ -6250,7 +6288,9 @@ impl SqliteRoomStore {
         }
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Insert a single outbox item on the given connection with an explicit
     /// `position`. Caller is responsible for the transaction.
     fn insert_outbox_item_on(
@@ -6305,7 +6345,7 @@ impl SqliteRoomStore {
 //     browser storage, or SSE. [`RoomCredential`] has a redacting `Debug` and
 //     deliberately no `Serialize` impl; `FederationCorruption` messages carry
 //     opaque ids/sequences only.
-//   * [`SqliteRoomStore::open`] enforces owner-only `0600` on the DB and its
+//   * [`RoomWriter::open`] enforces owner-only `0600` on the DB and its
 //     SQLite sidecars on every create/reopen (Unix; tests pin the mode).
 //
 // All u64 counters/cursors/sequences are stored as strict canonical decimal
@@ -6416,7 +6456,7 @@ pub struct IngestedCommit {
     pub claimed_trigger_targets: Vec<String>,
 }
 
-/// Outcome of [`SqliteRoomStore::ingest_confirmed_event`].
+/// Outcome of [`RoomWriter::ingest_confirmed_event`].
 #[derive(Debug)]
 pub enum IngestOutcome {
     /// The row committed: exactly one federated transcript message plus the
@@ -6428,7 +6468,7 @@ pub enum IngestOutcome {
     Duplicate,
 }
 
-/// Outcome of [`SqliteRoomStore::set_room_read_cursor_mirror`]'s
+/// Outcome of [`RoomWriter::set_room_read_cursor_mirror`]'s
 /// compare-and-swap (M5): distinguishes a write that was actually applied
 /// from one that was rejected because a fresher write already landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6462,14 +6502,12 @@ impl RoomReadCursorMirrorCas {
     }
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Read the stable daemon instance id, minting it on first use (P2-A).
     /// One row guarded by `CHECK (singleton = 1)`; the id is a random v4 UUID
     /// minted inside the same `IMMEDIATE` transaction that proves absence.
     pub fn federation_instance_id(&mut self) -> Result<String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let id = Self::federation_instance_id_on(&tx)?;
         tx.commit()?;
         Ok(id)
@@ -6523,9 +6561,7 @@ impl SqliteRoomStore {
         member_id: Option<&str>,
         default_display_name: &str,
     ) -> Result<OwnerIdentity> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let existing: Option<OwnerIdentity> = tx
             .query_row(
                 "SELECT participant_id, display_name FROM daemon_owner WHERE singleton = 1",
@@ -6600,9 +6636,7 @@ impl SqliteRoomStore {
         if !self.room_exists(&run.room_id)? {
             return Err(RoomStoreError::UnknownRoom(run.room_id.clone()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT body FROM room_agent_runs WHERE run_id = ?1",
@@ -6634,7 +6668,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok((merged, true))
     }
+}
 
+impl RoomReader {
     /// One agent run by id, if it exists.
     pub fn room_agent_run(&self, run_id: &str) -> Result<Option<RoomAgentRun>> {
         let body: Option<String> = self
@@ -6680,7 +6716,9 @@ impl SqliteRoomStore {
             .filter(|run| run.state.is_parked() && run.thread_root_seq == thread_root_seq)
             .collect())
     }
+}
 
+impl RoomWriter {
     /// Rewrite one run inside an immediate transaction when `update` accepts
     /// the current row (returns `true` after changing it). The row is read and
     /// written under the same write lock, so concurrent callers compare and
@@ -6690,9 +6728,7 @@ impl SqliteRoomStore {
         run_id: &str,
         update: impl FnOnce(&mut RoomAgentRun) -> bool,
     ) -> Result<Option<RoomAgentRun>> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let body: Option<String> = tx
             .query_row(
                 "SELECT body FROM room_agent_runs WHERE run_id = ?1",
@@ -6798,7 +6834,9 @@ impl SqliteRoomStore {
         };
         self.settle_room_agent_run_answer(run_id, answer_seq, resumed, now)
     }
+}
 
+impl RoomReader {
     /// One agent's per-room settings; default (empty) when never set.
     pub fn room_agent_settings(&self, key: &RoomKey, agent_id: &str) -> Result<RoomAgentSettings> {
         if !self.room_exists(key)? {
@@ -6818,7 +6856,9 @@ impl SqliteRoomStore {
             None => Ok(RoomAgentSettings::default()),
         }
     }
+}
 
+impl RoomWriter {
     /// Replace one agent's per-room settings. Empty settings delete the row.
     /// Removing the schedule also clears its durable scheduler position, so a
     /// schedule saved again later starts from a full cadence rather than
@@ -6835,9 +6875,7 @@ impl SqliteRoomStore {
         let previous = self.room_agent_settings(key, agent_id)?;
         let body = serde_json::to_string(settings)
             .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         if *settings == RoomAgentSettings::default() {
             tx.execute(
                 "DELETE FROM room_agent_settings WHERE room_id = ?1 AND agent_id = ?2",
@@ -6873,7 +6911,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok(())
     }
+}
 
+impl RoomReader {
     /// Every open-room binding that carries a schedule, with its durable
     /// scheduler position (issue #501). Local open rooms only: a closed room
     /// never wakes, and a federated room's agent turns belong to its owner
@@ -6938,7 +6978,9 @@ impl SqliteRoomStore {
         }
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Plan or advance one scheduled agent's durable position (issue #501).
     ///
     /// One IMMEDIATE transaction so a wake and its bookkeeping commit
@@ -6955,9 +6997,7 @@ impl SqliteRoomStore {
     ) -> Result<Option<RoomAgentScheduleState>> {
         let room = &agent.room_id;
         let agent_member_id = &agent.agent_member_id;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         if !Self::room_exists_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -7047,7 +7087,9 @@ impl SqliteRoomStore {
         )?;
         Ok(removed)
     }
+}
 
+impl RoomReader {
     /// List open rooms, filtering owner-local archive preferences before pagination.
     pub fn list_page_by_archive(
         &self,
@@ -7169,7 +7211,9 @@ impl SqliteRoomStore {
             None => Ok(RoomPrefs::default()),
         }
     }
+}
 
+impl RoomWriter {
     /// Replace the room's owner preferences. Default prefs delete the row.
     pub fn put_room_prefs(&mut self, key: &RoomKey, prefs: &RoomPrefs) -> Result<()> {
         if !self.room_is_open(key)? {
@@ -7191,7 +7235,9 @@ impl SqliteRoomStore {
         )?;
         Ok(())
     }
+}
 
+impl RoomReader {
     /// Chat messages in an open room whose body contains `query` (ASCII
     /// case-insensitive substring; `%`, `_`, and `\` match literally), newest
     /// first, at most `limit` (team-platform P6). Join/leave/system rows never
@@ -7282,7 +7328,9 @@ impl SqliteRoomStore {
         }
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Restart recovery: every non-terminal run belonged to a turn that died
     /// with the previous daemon. Mark each `Failed` so no card spins forever.
     /// A parked run whose answer claim was still outstanding settles from
@@ -7365,9 +7413,7 @@ impl SqliteRoomStore {
             return Ok(None);
         };
         let owner = self.owner_identity_as(member_id, default_display_name)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "UPDATE daemon_owner SET display_name = ?1 WHERE singleton = 1",
             params![display_name],
@@ -7397,10 +7443,8 @@ impl SqliteRoomStore {
         if local_human_member_id.is_empty() {
             return Err(RoomStoreError::Encode("empty local human member id".into()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         tx.execute(
@@ -7414,7 +7458,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok(())
     }
+}
 
+impl RoomReader {
     /// Read the room's federation credential for daemon network use (P2-A).
     /// `None` when the room has no credential row. Never log, project, or
     /// serialize the returned bearer.
@@ -7436,7 +7482,9 @@ impl SqliteRoomStore {
             }),
         )
     }
+}
 
+impl RoomWriter {
     /// Revoke (delete) the room's federation credential (P2-A). Returns
     /// `true` when a credential existed. The derived caller projection becomes
     /// absent; persisting `Revoked` in access state remains the supervisor's
@@ -7448,7 +7496,9 @@ impl SqliteRoomStore {
         )?;
         Ok(n > 0)
     }
+}
 
+impl RoomReader {
     /// List every credentialed room for startup recovery (P2-A). The result
     /// carries private bearers — daemon-internal use only; never serialize.
     pub fn list_credentialed_rooms(&self) -> Result<Vec<RoomCredential>> {
@@ -7546,7 +7596,9 @@ impl SqliteRoomStore {
             outbox,
         })
     }
+}
 
+impl RoomWriter {
     /// Atomic get-or-insert of one pre-room redemption triple, keyed by
     /// `invite_code` (v1.2 amendment §1). One IMMEDIATE transaction:
     ///
@@ -7570,9 +7622,7 @@ impl SqliteRoomStore {
                 "empty invite code, redemption id, or bearer token".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let existing: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT redemption_id, bearer_token, created_at
@@ -7642,9 +7692,7 @@ impl SqliteRoomStore {
                     .into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_open: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -7694,7 +7742,7 @@ impl SqliteRoomStore {
                        FROM room_agent_bindings
                       WHERE room_id = ?1 AND agent_member_id = ?2",
                     params![key.as_str(), input.agent_member_id],
-                    |row| Self::binding_from_row(key, row),
+                    |row| RoomReader::binding_from_row(key, row),
                 )
                 .optional()?
                 .transpose()?
@@ -7821,7 +7869,7 @@ impl SqliteRoomStore {
                    FROM room_agent_bindings
                   WHERE room_id = ?1 AND agent_member_id = ?2",
                 params![key.as_str(), input.agent_member_id],
-                |row| Self::binding_from_row(key, row),
+                |row| RoomReader::binding_from_row(key, row),
             )
             .optional()?
             .transpose()?
@@ -7858,7 +7906,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok((binding, true, Some(audit)))
     }
+}
 
+impl RoomReader {
     /// One binding, or `None`. Callers must treat `None` as refusal.
     pub fn room_agent_binding(
         &self,
@@ -7918,7 +7968,9 @@ impl SqliteRoomStore {
             .optional()
             .map_err(RoomStoreError::from)
     }
+}
 
+impl RoomWriter {
     /// Atomically mark an active binding stale when the package digest changed.
     ///
     /// The pinned digest remains the digest the operator approved. The newly
@@ -7936,10 +7988,8 @@ impl SqliteRoomStore {
         admission_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomAgentBinding, bool, Option<RoomMessage>)> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let current = tx
@@ -7953,7 +8003,7 @@ impl SqliteRoomStore {
                    FROM room_agent_bindings
                   WHERE room_id = ?1 AND agent_member_id = ?2",
                 params![key.as_str(), agent_member_id],
-                |row| Self::binding_from_row(key, row),
+                |row| RoomReader::binding_from_row(key, row),
             )
             .optional()?
             .transpose()?
@@ -8012,7 +8062,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok((updated, true, Some(audit)))
     }
+}
 
+impl RoomReader {
     /// Final generation check for a previously planned admission.
     pub fn room_agent_generation_is_active(
         &self,
@@ -8036,7 +8088,9 @@ impl SqliteRoomStore {
             |row| row.get(0),
         )?)
     }
+}
 
+impl RoomWriter {
     /// Append one content-minimal admission allow/refusal fact durably.
     ///
     /// Digest-drift callers use [`Self::mark_room_agent_stale`] instead because
@@ -8058,9 +8112,7 @@ impl SqliteRoomStore {
                 "admission audit identity, digest, outcome, and reason are required".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_open: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -8138,9 +8190,7 @@ impl SqliteRoomStore {
         // IMMEDIATE here, a resume could read `suspended`, lose a race to a
         // concurrent stale/revoke, then overwrite that terminal decision with
         // an unconditional `active` update.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_open: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -8188,7 +8238,7 @@ impl SqliteRoomStore {
                        FROM room_agent_bindings
                       WHERE room_id = ?1 AND agent_member_id = ?2",
                     params![key.as_str(), agent_member_id],
-                    |row| Self::binding_from_row(key, row),
+                    |row| RoomReader::binding_from_row(key, row),
                 )
                 .optional()?
                 .transpose()?
@@ -8212,7 +8262,7 @@ impl SqliteRoomStore {
                    FROM room_agent_bindings
                   WHERE room_id = ?1 AND agent_member_id = ?2",
                 params![key.as_str(), agent_member_id],
-                |row| Self::binding_from_row(key, row),
+                |row| RoomReader::binding_from_row(key, row),
             )
             .optional()?
             .transpose()?
@@ -8287,7 +8337,7 @@ impl SqliteRoomStore {
                    FROM room_agent_bindings
                   WHERE room_id = ?1 AND agent_member_id = ?2",
                 params![key.as_str(), agent_member_id],
-                |row| Self::binding_from_row(key, row),
+                |row| RoomReader::binding_from_row(key, row),
             )
             .optional()?
             .transpose()?
@@ -8360,7 +8410,9 @@ impl SqliteRoomStore {
         Self::touch_on(conn, key, now)?;
         Ok(message)
     }
+}
 
+impl RoomReader {
     fn binding_from_row(
         key: &RoomKey,
         r: &rusqlite::Row<'_>,
@@ -8444,7 +8496,9 @@ impl SqliteRoomStore {
             })
             .collect()
     }
+}
 
+impl RoomWriter {
     /// Promote one pending redemption to a room credential (v1.2 amendment
     /// §2). Exact inputs: `(redemption_id, room, bearer, local_human_member_id)`.
     /// One IMMEDIATE transaction, all-or-nothing:
@@ -8468,9 +8522,7 @@ impl SqliteRoomStore {
                 "empty redemption id, bearer token, or local human member id".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -8555,7 +8607,9 @@ impl SqliteRoomStore {
         )?;
         Ok(n > 0)
     }
+}
 
+impl RoomReader {
     pub fn room_read_cursor(
         &self,
         key: &RoomKey,
@@ -8718,7 +8772,7 @@ impl SqliteRoomStore {
     /// deduplicated and ascending. Reads use the store's one connection.
     ///
     /// A closed or absent room is [`RoomStoreError::UnknownRoom`], matching
-    /// [`RoomStore::transcript_page`].
+    /// [`RoomReader::transcript_page`].
     pub fn room_conversational_tail(
         &self,
         key: &RoomKey,
@@ -8894,16 +8948,16 @@ impl SqliteRoomStore {
             mentions_unknown: unknown > 0,
         })
     }
+}
 
+impl RoomWriter {
     pub fn update_room_read_cursor(
         &mut self,
         key: &RoomKey,
         principal_id: &str,
         requested: RoomReadCursorUpdateRequest,
     ) -> Result<RoomReadCursorProjection> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -8950,7 +9004,7 @@ impl SqliteRoomStore {
         })
     }
 
-    /// Compare-and-swap [`SqliteRoomStore::set_room_read_cursor_mirror`] on
+    /// Compare-and-swap [`RoomWriter::set_room_read_cursor_mirror`] on
     /// the mirror value the caller observed immediately before issuing the
     /// (racy, out-of-order-capable) upstream request whose response this
     /// call is now applying (M5).
@@ -8966,7 +9020,7 @@ impl SqliteRoomStore {
     /// requests against each other).
     ///
     /// Callers MUST snapshot `expected_prior_mirror` from
-    /// [`SqliteRoomStore::room_read_cursor`] right before sending the
+    /// [`RoomReader::room_read_cursor`] right before sending the
     /// upstream request (the same point at which they already snapshot the
     /// room generation). The write — including an authoritative clear to
     /// `None` — is applied only if the on-disk mirror still equals that
@@ -8982,10 +9036,8 @@ impl SqliteRoomStore {
         expected_prior_mirror: Option<u64>,
         mirrored_upstream_read_seq: Option<u64>,
     ) -> Result<RoomReadCursorMirrorCas> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let current_mirror = tx
@@ -9057,10 +9109,8 @@ impl SqliteRoomStore {
         members: Option<&[FederatedRoomMemberProjection]>,
         cursor: Option<u64>,
     ) -> Result<RoomAccessProjection> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let row = tx
@@ -9140,9 +9190,7 @@ impl SqliteRoomStore {
                 "empty member id or agent name".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -9190,7 +9238,9 @@ impl SqliteRoomStore {
         )?;
         Ok(n > 0)
     }
+}
 
+impl RoomReader {
     /// Resolve one opaque member to its local folder-agent name (P2-A).
     /// `None` when unbound. Never returns the registration key.
     pub fn resolve_room_agent(&self, key: &RoomKey, member_id: &str) -> Result<Option<String>> {
@@ -9228,7 +9278,9 @@ impl SqliteRoomStore {
             .optional()?;
         Ok(member)
     }
+}
 
+impl RoomWriter {
     /// Allocate the next producer sequence and insert one Pending outbox row
     /// in a single `IMMEDIATE` transaction (P2-A). No transcript row is
     /// written and no trigger fires — federation intents live in the outbox
@@ -9319,9 +9371,7 @@ impl SqliteRoomStore {
                 "empty author member id or client event id".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let room_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -9376,11 +9426,13 @@ impl SqliteRoomStore {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let binding =
-            Self::authorized_room_agent_binding_on(&tx, key, agent_member_id, expected_generation)?;
+        let tx = self.begin_write()?;
+        let binding = RoomReader::authorized_room_agent_binding_on(
+            &tx,
+            key,
+            agent_member_id,
+            expected_generation,
+        )?;
         let outbox = Self::allocate_outbox_pending_on(
             &tx,
             key,
@@ -9422,7 +9474,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok(AuthorizedRoomAgentOutboxCommit { outbox, audit })
     }
+}
 
+impl RoomReader {
     /// List the room's Pending outbox rows in stable producer order (P2-A) —
     /// durable `position` order, which is allocation order.
     pub fn pending_outbox(&self, key: &RoomKey) -> Result<Vec<RoomOutboxItem>> {
@@ -9430,7 +9484,9 @@ impl SqliteRoomStore {
         out.retain(|i| i.state == OutboxItemState::Pending);
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Mark one Pending outbox row Failed (P2-A). Only the state column
     /// changes; the producer tuple and content are preserved exactly.
     /// Returns `true` when a Pending row transitioned; `false` when the row
@@ -9504,9 +9560,7 @@ impl SqliteRoomStore {
         event: &ConfirmedEvent,
         now: DateTime<Utc>,
     ) -> Result<IngestOutcome> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         // OPEN, not merely present. Every other writer in this crate opens with
         // `room_is_open` — `add_participant`, `add_attachment`, `append_message`,
         // the authority mutations — and this one guarded on mere existence.
@@ -9525,7 +9579,7 @@ impl SqliteRoomStore {
         // not only there: a supervisor that is slow, restarted, or racing the
         // close is precisely the case the invariant must survive, and the store
         // is the only place that can decide it atomically with the write.
-        if !Self::room_is_open_on(&tx, key)? {
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let unique_mentions: std::collections::HashSet<_> =
@@ -9757,7 +9811,7 @@ impl SqliteRoomStore {
             )?;
             can_claim = turns < MAX_CONSECUTIVE_AGENT_TURNS
                 && !event.trigger_targets.is_empty()
-                && Self::room_agent_mention_convening_on(&tx, key)?;
+                && RoomReader::room_agent_mention_convening_on(&tx, key)?;
         }
         let mut claimed = Vec::new();
         for target in event.trigger_targets.iter().filter(|_| can_claim) {
@@ -10966,12 +11020,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(stale_error, RoomStoreError::UnknownRoom(_)));
         assert!(!s.remove_agent_owner(&key, "agent-1").unwrap());
-        let tx = s
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+        let tx = s.begin_write().unwrap();
         assert!(matches!(
-            SqliteRoomStore::authorized_room_agent_binding_on(&tx, &key, "agent-1", 1),
+            RoomReader::authorized_room_agent_binding_on(&tx, &key, "agent-1", 1),
             Err(RoomStoreError::UnknownRoom(_))
         ));
         tx.commit().unwrap();
@@ -11228,10 +11279,7 @@ mod tests {
         // Hold an uncommitted digest-check transition. An implementation that
         // reads status before acquiring its write transaction can observe the
         // old Suspended row, wait here, and then overwrite Stale with Active.
-        let stale_tx = first
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+        let stale_tx = first.begin_write().unwrap();
         stale_tx
             .execute(
                 "UPDATE room_agent_bindings
@@ -15215,7 +15263,7 @@ mod tests {
     /// The production open path carries its durability settings, read back off
     /// the connection SQLite is actually using.
     ///
-    /// Asserted through BOTH the raw pragmas and [`SqliteRoomStore::durability`]
+    /// Asserted through BOTH the raw pragmas and [`RoomReader::durability`]
     /// so the operator-facing reporter cannot drift from the thing it reports:
     /// a `durability()` that returned a remembered constant would pass its own
     /// half and fail the raw half.
@@ -15361,10 +15409,7 @@ mod tests {
         let (locked_tx, locked_rx) = mpsc::channel();
         let holder = thread::spawn(move || {
             let mut holder = SqliteRoomStore::open(&holder_path).unwrap();
-            let tx = holder
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
+            let tx = holder.begin_write().unwrap();
             tx.execute(
                 "UPDATE rooms SET name = 'held' WHERE id = ?1",
                 params![holder_key.as_str()],
@@ -15595,10 +15640,7 @@ mod tests {
         // transaction (exactly what the fixed method does), pausing mid-op to let
         // s1 attempt the OCEAN-200 seq steal.
         {
-            let tx = s2
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
+            let tx = s2.begin_write().unwrap();
 
             // 1. s2 inserts the participant — now INSIDE the uncommitted tx, not
             //    auto-committed. (The torn-row leak point under the old code.)

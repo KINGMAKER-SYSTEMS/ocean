@@ -27,6 +27,11 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ### Schema (private; consumers use APIs, never SQL)
 
+- `RoomReader` has every read of `rooms.db` and `RoomWriter` every change; the
+  writer lends its reader through `Deref`, and `SqliteRoomStore` is another name
+  for it. A method of `RoomReader` takes `&self`, writes nothing and never mints
+  what is missing. A change that looks at the rows first starts with
+  `begin_write`, which takes the write lock before that look.
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
   credential, access history or pending redemption, and never replaces an origin.
