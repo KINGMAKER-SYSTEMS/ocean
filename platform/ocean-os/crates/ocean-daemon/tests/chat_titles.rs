@@ -1,7 +1,6 @@
 //! The real daemon gives a chat a real title, and every list of chats follows.
 #![cfg(unix)]
 
-#[allow(dead_code)]
 mod fixture_daemon;
 
 use std::{path::Path, sync::Arc, sync::Mutex, time::Duration};

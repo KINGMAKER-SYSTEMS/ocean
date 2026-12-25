@@ -1,7 +1,6 @@
 //! The real daemon among twenty chats: it names the two that say nothing.
 #![cfg(unix)]
 
-#[allow(dead_code)]
 mod fixture_daemon;
 
 use std::{path::Path, time::Duration};
@@ -136,13 +135,20 @@ async fn the_silent_the_asking_and_the_interrupted_chats_are_found_by_title() {
     assert_eq!(turn["tool"], Value::Null, "it is not at work yet");
     drop(daemon);
 
-    // Ocean goes on with a chat that it interrupted, or says that it did not.
+    // Ocean goes on with a chat that it interrupted, or says that it did not. A
+    // chat that it is about to go on with is on neither list for a moment.
     let daemon = start(&root, configure).await;
-    let answer = daemon.get("/v1/running").await.unwrap();
-    let interrupted = answer["needs_you"].as_array().unwrap().iter();
-    let interrupted = interrupted
-        .filter(|entry| entry["kind"] == "failed")
-        .count();
-    let running = answer["running"].as_array().unwrap().len();
-    assert_eq!(interrupted + running, 21, "{answer}");
+    let all_there = async {
+        loop {
+            let answer = daemon.get("/v1/running").await.unwrap();
+            let needs_you = answer["needs_you"].as_array().unwrap().iter();
+            let interrupted = needs_you.filter(|entry| entry["kind"] == "failed");
+            if interrupted.count() + answer["running"].as_array().unwrap().len() == 21 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let all_there = tokio::time::timeout(Duration::from_secs(10), all_there).await;
+    all_there.expect("a chat got lost");
 }
