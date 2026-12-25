@@ -189,14 +189,15 @@ fn beside(file: &Path, text: &str) -> io::Result<Option<tempfile::NamedTempFile>
         Err(error) if old.is_some() && takes_no_new_file(&error) => return Ok(None),
         new => new?,
     };
+    // Also when it is not used: a full disk has to show before `file` is emptied.
+    new.write_all(text.as_bytes())?;
+    new.as_file().sync_all()?;
     if let Some(old) = old {
-        if !replaceable(&old, &new.as_file().metadata()?) {
+        if !replaceable(&old, &new.as_file().metadata()?) || !takes_labels(file, new.as_file())? {
             return Ok(None);
         }
         new.as_file().set_permissions(old.permissions())?;
     }
-    new.write_all(text.as_bytes())?;
-    new.as_file().sync_all()?;
     Ok(Some(new))
 }
 
@@ -220,6 +221,48 @@ fn replaceable(old: &fs::Metadata, new: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn replaceable(_old: &fs::Metadata, _new: &fs::Metadata) -> bool {
     true
+}
+
+/// Whether `new` has the access list, the tags and other labels of the file at `old`.
+#[cfg(target_os = "macos")]
+fn takes_labels(old: &Path, new: &fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let old = fs::File::open(old)?;
+    let labels = libc::COPYFILE_ACL | libc::COPYFILE_XATTR;
+    // SAFETY: both files stay open during the call, which needs no state.
+    let result = unsafe {
+        libc::fcopyfile(
+            old.as_raw_fd(),
+            new.as_raw_fd(),
+            std::ptr::null_mut(),
+            labels,
+        )
+    };
+    Ok(result == 0)
+}
+
+/// Whether `new` has the access list and other labels of the file at `old`. Only the
+/// system itself puts any on a new file.
+#[cfg(target_os = "linux")]
+fn takes_labels(old: &Path, new: &fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let names = |file: &fs::File| {
+        let mut names = vec![0u8; 64 * 1024];
+        // SAFETY: the buffer is as long as the call is told.
+        let length =
+            unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+        // A file system without labels refuses the question.
+        names.truncate(usize::try_from(length).unwrap_or(0));
+        let mut names: Vec<_> = names.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect();
+        names.sort();
+        names
+    };
+    Ok(names(&fs::File::open(old)?) == names(new))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn takes_labels(_old: &Path, _new: &fs::File) -> io::Result<bool> {
+    Ok(true)
 }
 
 fn in_place(file: &Path, text: &str) -> io::Result<Stamp> {

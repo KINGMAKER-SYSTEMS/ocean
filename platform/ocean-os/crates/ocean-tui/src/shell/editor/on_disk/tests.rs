@@ -171,7 +171,10 @@ fn a_large_file_is_compared_in_a_bounded_time() {
 
 #[cfg(unix)]
 mod unix {
-    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::os::unix::{
+        ffi::OsStrExt as _,
+        fs::{symlink, PermissionsExt as _},
+    };
 
     use super::*;
 
@@ -248,6 +251,69 @@ mod unix {
         tab.keep_mine();
         assert_eq!(on_disk(&other), "Xone");
         assert!(!tab.dirty && !tab.follow_disk(&hl));
+    }
+
+    /// Set a label, and say whether this file system has any.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn label(path: &Path, value: &[u8]) -> bool {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (name, bytes, length) = (c"user.ocean-test", value.as_ptr().cast(), value.len());
+        // SAFETY: the names end with a zero, and the value is as long as is said.
+        let result = unsafe {
+            #[cfg(target_os = "macos")]
+            let result = libc::setxattr(path.as_ptr(), name.as_ptr(), bytes, length, 0, 0);
+            #[cfg(target_os = "linux")]
+            let result = libc::setxattr(path.as_ptr(), name.as_ptr(), bytes, length, 0);
+            result
+        };
+        result == 0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn label_of(path: &Path) -> Vec<u8> {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut value = vec![0u8; 64];
+        let (name, bytes, length) = (c"user.ocean-test", value.as_mut_ptr().cast(), value.len());
+        // SAFETY: the names end with a zero, and the buffer is as long as is said.
+        let length = unsafe {
+            #[cfg(target_os = "macos")]
+            let length = libc::getxattr(path.as_ptr(), name.as_ptr(), bytes, length, 0, 0);
+            #[cfg(target_os = "linux")]
+            let length = libc::getxattr(path.as_ptr(), name.as_ptr(), bytes, length);
+            length
+        };
+        value.truncate(usize::try_from(length).unwrap_or(0));
+        value
+    }
+
+    /// Its tags and who else may use it are no part of its text.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_save_keeps_the_labels_of_a_file() {
+        let (_folder, path, mut tab, hl) = tab("one\n");
+        if !label(&path, b"kept") {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let access = || {
+            let mut list = std::process::Command::new("/bin/ls");
+            let shown = list.arg("-le").arg(&path).output().unwrap().stdout;
+            String::from_utf8(shown).unwrap().contains("allow write")
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let mut chmod = std::process::Command::new("/bin/chmod");
+            let everybody = ["+a", "everyone allow write"];
+            assert!(chmod.args(everybody).arg(&path).status().unwrap().success());
+            assert!(access());
+        }
+        tab.insert_char('X', &hl);
+        tab.save();
+        assert_eq!(tab.problem, None);
+        assert_eq!(on_disk(&path), "Xone\n");
+        assert_eq!(label_of(&path), b"kept");
+        #[cfg(target_os = "macos")]
+        assert!(access());
     }
 
     #[test]
