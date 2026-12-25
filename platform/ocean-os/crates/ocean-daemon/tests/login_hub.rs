@@ -47,7 +47,10 @@ async fn a_daemon_borrows_a_login_with_a_key_that_opens_the_hub_alone() {
 
     let hub_home = tempfile::tempdir().unwrap();
     let hub_root = fixture_root(&hub_home);
-    let logins = json!({ "glm": { "api_key": "login-of-the-hub" } });
+    let logins = json!({
+        "glm": { "api_key": "login-of-the-hub" },
+        "glm#2": { "api_key": "second-login" },
+    });
     std::fs::write(hub_root.join("auth.json"), logins.to_string()).unwrap();
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let second = free.local_addr().unwrap();
@@ -59,6 +62,9 @@ async fn a_daemon_borrows_a_login_with_a_key_that_opens_the_hub_alone() {
         let bind = format!("{first}, {second}, 192.0.2.1:4780");
         command
             .env("OCEAN_BIND", bind)
+            // For its own turns. One turn of a borrower is many requests, and they
+            // stay on one login.
+            .env("OCEAN_ACCOUNT_SPREAD", "1")
             .env("OCEAN_GLM_BASE_URL", &upstream);
     })
     .await;
@@ -83,8 +89,9 @@ async fn a_daemon_borrows_a_login_with_a_key_that_opens_the_hub_alone() {
         turn["stdout"].as_str().unwrap().contains("borrowed"),
         "{turn}"
     );
+    assert_eq!(borrower.prompt(&root).await["ok"], true);
     let logins = asked.lock().unwrap().split_off(0);
-    assert!(!logins.is_empty());
+    assert!(logins.len() >= 2, "{logins:?}");
     assert!(
         logins
             .iter()

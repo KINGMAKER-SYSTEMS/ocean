@@ -96,8 +96,7 @@ fn unix_secs() -> i64 {
 }
 
 impl AccountPoolProvider {
-    /// `None` for a single login that has nothing to renew, such as an API key: it
-    /// keeps the unwrapped route.
+    /// The logins for one turn, or `None` as from [`Self::new`].
     pub(crate) fn for_turn(
         env: ProviderEnv,
         provider: &ProviderId,
@@ -107,26 +106,38 @@ impl AccountPoolProvider {
         events: Option<WeakUnboundedSender<AgentEvent>>,
         session_id: Option<String>,
     ) -> Option<Self> {
+        let mut pool = Self::new(env, provider, accounts, health)?;
+        (pool.events, pool.session_id) = (events, session_id);
+        if std::env::var("OCEAN_ACCOUNT_SPREAD").as_deref() == Ok("1") {
+            return Some(pool.start_at_next(&ROTATION, model));
+        }
+        Some(pool)
+    }
+
+    /// The logins in priority order. `None` for a single login that has nothing to
+    /// renew, such as an API key: it keeps the unwrapped route.
+    pub(crate) fn new(
+        env: ProviderEnv,
+        provider: &ProviderId,
+        accounts: Vec<ProviderAccount>,
+        health: HealthStore,
+    ) -> Option<Self> {
         if accounts.is_empty() || (accounts.len() < 2 && !oauth_refresh::renews(provider)) {
             return None;
         }
         let accounts = accounts.into_iter();
         let accounts = accounts.map(|account| PoolAccount::new(provider, account));
-        let pool = Self {
+        Some(Self {
             env,
             provider: provider.clone(),
             accounts: Mutex::new(accounts.collect()),
             health,
-            events,
-            session_id,
+            events: None,
+            session_id: None,
             announced_skip: AtomicBool::new(false),
             start_index: 0,
             now: unix_secs,
-        };
-        if std::env::var("OCEAN_ACCOUNT_SPREAD").as_deref() == Ok("1") {
-            return Some(pool.start_at_next(&ROTATION, model));
-        }
-        Some(pool)
+        })
     }
 
     /// Start this turn at the next login that can answer with `model`.

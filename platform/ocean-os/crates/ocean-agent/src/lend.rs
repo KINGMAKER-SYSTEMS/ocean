@@ -33,8 +33,9 @@ pub async fn lend(
     // An answer to another machine does not show that a turn can run here.
     options.readiness_observer = Some(readiness_observer(config_dir, provider.clone(), false));
     let health = HealthStore::in_config_dir(config_dir);
-    let pool =
-        AccountPoolProvider::for_turn(env, &provider, &model.id, accounts, health, None, None);
+    // Each round of a borrowed turn is a request of its own. In priority order they all
+    // find the prompt cache of one login.
+    let pool = AccountPoolProvider::new(env, &provider, accounts, health);
     Some(match pool {
         Some(pool) => pool.stream(model, context, &options).await,
         None => ocean_protocol::stream_simple(model, context, &options).await,
