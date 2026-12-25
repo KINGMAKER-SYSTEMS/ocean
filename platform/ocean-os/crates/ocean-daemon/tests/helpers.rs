@@ -489,5 +489,5 @@ async fn both_own_agents_work_in_a_new_home_without_any_setup() {
         assert!(send.contains(agent), "{send}");
     }
     println!("session_send: {} bytes in every request", send.len());
-    assert!(send.len() < 3_000, "{send}");
+    assert!(send.len() < 2_500, "{send}");
 }
