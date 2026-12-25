@@ -25493,6 +25493,11 @@ esac
     // and the council aborts — only a catalog model with an env credential
     // reaches the provider wire.
 
+    /// The council reads its clock in milliseconds, and asks a reviewer again only
+    /// when that reviewer's stance has aged. No model answers within the same
+    /// millisecond, but a loopback endpoint can, and the council then ends undecided.
+    const COUNCIL_ANSWER_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
     /// A loopback OpenAI-compatible endpoint serving one scripted council. The
     /// `system` prompt identifies the round (the same constants
     /// `ocean_longhouse` sends), and the per-model answers stage a converging
@@ -25514,6 +25519,7 @@ esac
                       axum::Json(body): axum::Json<serde_json::Value>| {
                     let captured = captured.clone();
                     async move {
+                        tokio::time::sleep(COUNCIL_ANSWER_DELAY).await;
                         captured.lock().unwrap().push(
                             headers
                                 .get(axum::http::header::AUTHORIZATION)
