@@ -39,13 +39,14 @@ pub struct Task<'t> {
     /// Whether each file has the `[path#HASH]` tag of `read` that a hashline edit
     /// needs.
     pub tagged: bool,
-    /// The tests and the related files are left out when they are not found by then.
+    /// The tests and the related files are left out when they are not found by then,
+    /// also when that time is over already.
     pub until: Instant,
 }
 
-/// The code that a task names. In the text, a line of the repository begins with its
-/// number or a dash, so that none can pass for words of Ocean. The sets say which
-/// files each part shows, as paths from the top of the repository.
+/// The code that a task names. In the text, every line begins with a number, a dash or
+/// a word of Ocean, so that no code and no path can pass for one of its notes. The sets
+/// say which files each part shows, as paths from the top of the repository.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Pack {
     pub text: String,
@@ -139,6 +140,14 @@ impl Named {
 impl Index {
     /// The code in `files` that `task` names. `None` when there is none.
     pub fn pack(&self, files: &Files, task: &Task) -> Result<Option<Pack>> {
+        let pack = self.look_up(files, task);
+        // Damage to the definitions does not show before.
+        pack.inspect_err(|error| {
+            self.remove_damaged(error);
+        })
+    }
+
+    fn look_up(&self, files: &Files, task: &Task) -> Result<Option<Pack>> {
         let start = Instant::now();
         let named = self.named_by(files, task.text)?;
         let mut pack = Pack::default();
@@ -301,8 +310,8 @@ impl Index {
                 continue;
             };
             let mut part = match tagged {
-                true => format_header(&shown, &compute_file_hash(source)),
-                false => format!("[{shown}]"),
+                true => format!("File {}", format_header(&shown, &compute_file_hash(source))),
+                false => format!("File {shown}:"),
             };
             let end = last.min(first + MAX_FUNCTION_LINES - 1);
             let lines = source.lines().enumerate();

@@ -103,7 +103,7 @@ async fn a_chat_begins_with_the_code_that_its_task_names() {
     };
     let text = content[0].as_text().unwrap();
     let tag = ocean_hashline::compute_file_hash(GATE);
-    let start = format!("[TUI] {START}\n[gate.rs#{tag}]\n{PACK}");
+    let start = format!("[TUI] {START}\nFile [gate.rs#{tag}]\n{PACK}");
     assert!(text.starts_with(&start), "{text}");
     assert!(text.ends_with("]\nGuidance.\n\nLet may_pass say why."));
 

@@ -4,7 +4,7 @@
 //! out of date: another content has another id. What a worktree changed on disk is
 //! read for each [`Files`] and stays in memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use ocean_ast::Lang;
 use ocean_core::private_files::is_private_path;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use crate::git::{git, texts};
@@ -200,10 +200,16 @@ impl Index {
 
     /// The files of the worktree as they are now, with their definitions indexed.
     pub fn worktree(&mut self) -> Result<Files> {
-        let listed = self.git(&["ls-files", "-s", "-z"])?;
-        let changed = self.git(&["ls-files", "-m", "-z"])?;
-        let mut files = Files::new(None, records(&listed));
-        for path in texts(&changed) {
+        let root = &self.root;
+        let (listed, changed) = std::thread::scope(|scope| {
+            let listed = scope.spawn(|| git(root, &["ls-files", "-s", "-z"], String::new()));
+            // `ls-files -m` finds the same, but looks at one file after the other.
+            let question = ["diff-files", "--name-only", "--ignore-submodules=all", "-z"];
+            let changed = git(root, &question, String::new());
+            (listed.join().expect("listing does not panic"), changed)
+        });
+        let mut files = Files::new(None, records(&listed?));
+        for path in texts(&changed?) {
             if !files.contains(path) {
                 continue;
             }
@@ -250,14 +256,23 @@ impl Index {
     /// Indexes what is new in `files`. A damaged index is built again once.
     fn learn(&mut self, files: Files) -> Result<Files> {
         if let Err(error) = self.add_new(&files) {
-            if !error.downcast_ref().is_some_and(is_damaged) {
+            if !self.remove_damaged(&error) {
                 return Err(error);
             }
-            remove(&self.file);
             self.db = open(&self.file)?;
             self.add_new(&files)?;
         }
         Ok(files)
+    }
+
+    /// Removes the index if `error` says that it is damaged, and returns whether it
+    /// did. The next one to open it builds it again.
+    pub(crate) fn remove_damaged(&self, error: &anyhow::Error) -> bool {
+        let is_damaged = error.downcast_ref().is_some_and(is_damaged);
+        if is_damaged {
+            remove(&self.file);
+        }
+        is_damaged
     }
 
     fn add_new(&mut self, files: &Files) -> Result<()> {
@@ -294,28 +309,36 @@ impl Index {
     /// The contents in `files` that are not in the index. The others are marked as
     /// used.
     fn missing<'f>(&mut self, files: &'f Files, today: i64) -> Result<Vec<(&'f str, Lang)>> {
+        let mut known = HashSet::new();
         let mut unused = Vec::new();
-        let mut new = Vec::new();
         {
-            let question = "SELECT id, used FROM blobs WHERE hash = ? AND language = ?";
-            let mut known = self.db.prepare_cached(question)?;
-            let holders = files.holders.iter();
-            let blobs =
-                holders.flat_map(|(hash, held)| held.iter().map(move |held| (hash, held.0)));
-            for (hash, lang) in blobs {
-                let row = known.query_row(params![hash, lang.name()], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                });
-                match row.optional()? {
-                    Some((_, used)) if used >= today => {}
-                    Some((id, _)) => unused.push(id),
-                    None => new.push((hash.as_str(), lang)),
+            // A question for each content would take longer than a turn waits.
+            let question = "SELECT id, hash, language, used FROM blobs";
+            let mut statement = self.db.prepare_cached(question)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let holders = files.holders.get_key_value(row.get_ref(1)?.as_str()?);
+                let Some((hash, held)) = holders else {
+                    continue;
+                };
+                let language = row.get_ref(2)?.as_str()?;
+                let Some((lang, _)) = held.iter().find(|(lang, _)| lang.name() == language) else {
+                    continue;
+                };
+                known.insert((hash.as_str(), *lang));
+                if row.get::<_, i64>(3)? < today {
+                    unused.push(row.get(0)?);
                 }
             }
         }
         if !unused.is_empty() {
             self.mark_used(&unused, today)?;
         }
+        let holders = files.holders.iter();
+        let mut new: Vec<_> = holders
+            .flat_map(|(hash, held)| held.iter().map(move |(lang, _)| (hash.as_str(), *lang)))
+            .filter(|content| !known.contains(content))
+            .collect();
         new.sort_by_key(|(hash, _)| *hash);
         Ok(new)
     }

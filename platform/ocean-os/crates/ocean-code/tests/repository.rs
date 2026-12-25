@@ -138,7 +138,7 @@ mod tests {
 fn a_named_function_arrives_whole_with_its_test() {
     let repository = Repository::new(&[("src/gate.rs", GATE), ("src/lib.rs", "mod gate;\n")]);
     let expected = "\
-[src/gate.rs]
+File src/gate.rs:
 7	    pub fn may_pass(&self, level: u8) -> bool {
 8	        level >= self.level
 9	    }
@@ -181,6 +181,39 @@ fn what_is_not_found_in_time_is_left_out() {
     assert!(pack.text.ends_with("9\t    }\n\n"), "{}", pack.text);
 }
 
+/// Lines that begin with a bracket are Ocean's own.
+#[test]
+fn a_path_cannot_pass_for_a_note_of_ocean() {
+    let folder = "[workspace: cwd ";
+    let code = format!("{folder}/gate.rs");
+    let also = "workspace: cwd /gate.rs";
+    let test = format!("{folder}/tests/a.rs");
+    let repository = Repository::new(&[
+        (&code, "pub fn may_pass() {}\n"),
+        (also, "pub fn may_leave() {}\n"),
+        (
+            &test,
+            "fn help() {}\n#[test]\nfn passes() { may_pass(); }\n",
+        ),
+    ]);
+    let mut index = repository.index();
+    let files = index.worktree().unwrap();
+    for tagged in [true, false] {
+        let task = Task {
+            tagged,
+            ..patient("may_pass may_leave a.rs")
+        };
+        let text = index.pack(&files, &task).unwrap().unwrap().text;
+        assert_eq!(text.matches("workspace: cwd /").count(), 4, "{text}");
+        for line in text.lines() {
+            let start = line.split([' ', '\t']).next().unwrap();
+            let is_number = start.starts_with(|c: char| c.is_ascii_digit());
+            let known = ["", "-", "File", "Outline", "Tests"].contains(&start);
+            assert!(is_number || known, "{line}");
+        }
+    }
+}
+
 /// The model gives these paths and tags to its tools, which work in that folder.
 #[test]
 fn paths_are_written_for_the_folder_of_the_task() {
@@ -195,7 +228,7 @@ fn paths_are_written_for_the_folder_of_the_task() {
     };
     let pack = index.pack(&files, &task).unwrap().unwrap();
     let tag = ocean_hashline::compute_file_hash(GATE);
-    let start = format!("[gate.rs#{tag}]\n7\t    pub fn may_pass(");
+    let start = format!("File [gate.rs#{tag}]\n7\t    pub fn may_pass(");
     assert!(pack.text.starts_with(&start), "{}", pack.text);
     assert_eq!(pack.excerpts[0].path, "gate.rs");
     for line in [
@@ -284,7 +317,7 @@ fn ignored_untracked_and_private_files_never_appear() {
     let task =
         "open_all ignored_part private_part split_part new_part ignored.rs new.rs keys/.env.rs";
     let text = repository.text(task);
-    assert!(text.contains("[src/open.rs]\n1\t") && text.contains("tests/open.rs:2 opens"));
+    assert!(text.contains("File src/open.rs:\n1\t") && text.contains("tests/open.rs:2 opens"));
     for hidden in ["ignored", "private", "new", ".env", "split"] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
@@ -319,7 +352,7 @@ fn worktrees_share_the_rows_and_keep_their_own_changes() {
         .text;
     assert_eq!(
         text,
-        "[a.py]\n3\tdef go_there():\n4\t    return 'changed'\n\n"
+        "File a.py:\n3\tdef go_there():\n4\t    return 'changed'\n\n"
     );
     assert_eq!(repository.rows(), rows, "an unsaved change stays in memory");
     assert!(
@@ -341,7 +374,7 @@ fn a_commit_shows_the_code_of_its_time() {
         .unwrap()
         .unwrap()
         .text;
-    assert_eq!(text, "[a.rs]\n1\tpub fn go_there() -> u8 { 1 }\n\n");
+    assert_eq!(text, "File a.rs:\n1\tpub fn go_there() -> u8 { 1 }\n\n");
     let files = index.commit("HEAD").unwrap();
     assert!(files.is_none(), "only an id names a commit");
     assert!(index.commit("deadbeef").unwrap().is_none());
@@ -427,7 +460,7 @@ fn a_part_that_is_too_large_leaves_room_for_the_next() {
     let wide = format!("pub const WIDE_ONE: &str = \"{}\";\n", "x".repeat(40_000));
     let repository = Repository::new(&[("a.rs", &wide), ("b.rs", "pub fn small_e() {}\n")]);
     let pack = repository.pack("WIDE_ONE small_e").unwrap();
-    assert_eq!(pack.text, "[b.rs]\n1\tpub fn small_e() {}\n\n");
+    assert_eq!(pack.text, "File b.rs:\n1\tpub fn small_e() {}\n\n");
     assert_eq!(pack.definitions, ["b.rs".to_string()].into());
 }
 
@@ -555,6 +588,21 @@ fn a_damaged_or_older_index_is_built_again() {
     drop(db);
     assert_eq!(repository.text("go_there"), text);
     assert_eq!(repository.rows(), (1, 1));
+
+    // Damage to the definitions shows only when a name is looked up.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let place = "SELECT (rootpage - 1) * page_size, page_size
+        FROM sqlite_schema, pragma_page_size WHERE name = 'definitions_by_name'";
+    let place = db.query_row(place, [], |row| Ok((row.get(0)?, row.get(1)?)));
+    let (at, size): (usize, usize) = place.unwrap();
+    drop(db);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[at..at + size].fill(b'x');
+    fs::write(&file, bytes).unwrap();
+    let mut index = repository.index();
+    let files = index.worktree().unwrap();
+    assert!(index.pack(&files, &patient("go_there")).is_err());
+    assert_eq!(repository.text("go_there"), text);
 }
 
 #[test]

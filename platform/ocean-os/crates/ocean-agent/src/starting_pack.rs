@@ -135,9 +135,6 @@ impl Work {
         let mut index = Index::open(&self.folder, &self.cwd)?;
         // Indexes what is new to its end, however long that takes.
         let files = index.worktree()?;
-        if Instant::now() >= self.until {
-            return Ok(None);
-        }
         index.pack(
             &files,
             &Task {
@@ -146,5 +143,35 @@ impl Work {
                 until: self.until,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Listing a large worktree takes most of the time, and the code is there at once
+    /// after that.
+    #[test]
+    fn a_late_list_of_the_files_costs_only_the_searches() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("gate.rs"), "pub fn may_pass() {}\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "gate.rs"]] {
+            let mut git = std::process::Command::new("git");
+            let status = git.args(args).current_dir(&project).status();
+            assert!(status.unwrap().success());
+        }
+        let work = Work {
+            folder: home.path().join("indexes"),
+            cwd: project,
+            asked: "Let may_pass say why.".into(),
+            tagged: false,
+            until: Instant::now(),
+        };
+        let pack = work.pack().unwrap().expect("the code");
+        assert_eq!(pack.text, "File gate.rs:\n1\tpub fn may_pass() {}\n\n");
+        assert!(pack.is_cut_short);
     }
 }
