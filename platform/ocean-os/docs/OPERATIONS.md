@@ -467,32 +467,40 @@ starting_pack = "trial"  # or "on" for every chat, or "off"
 
 - Only files that Git tracks are looked at, and none that can hold a credential. A
   task that names nothing known gets no code. Nor does an agent without `read`, a
-  turn of a room, a chat on the Grok, Cursor or Antigravity CLI, or a model with a
-  window under 64,000 tokens.
+  turn of a room, a chat on the Grok, Cursor or Antigravity CLI, a model with a
+  window under 64,000 tokens, or a chat in which a [`PreToolUse` hook](HOOKS.md#events)
+  runs for `Read`: such a hook decides about each file, and it cannot see this code.
 - A message waits 0.3 seconds at most. The first chat in a repository has no code,
-  because Ocean then learns behind it what the repository defines. In a very large
-  one the tests and the related files can be missing.
+  because Ocean then learns behind it what the repository defines. In a large one
+  the tests and the related files can be missing. The functions come after about 0.1
+  seconds in a repository with 50,000 source files, so a chat on a busy computer or in
+  a much larger repository can get no code at all.
 - The code goes to the model and is saved with the chat. No client shows it, and it
-  is no part of a title or a search. The daemon log has a line `starting pack` or
-  `the first message has the code` for each chat that could get some.
+  is no part of a title or a search. Only an Ocean from before this setting shows it
+  as a part of the message. The daemon log has a line `the first message has the code`
+  or `no starting pack` for each chat that could get some.
 - What Ocean has learned is in `code/` in its state folder, one file for each
   repository, for you only. It holds names, lines and signatures, no function bodies.
   Delete it when you like. What nobody uses for 30 days goes by itself.
 
 `trial` gives code to half of the factory's jobs: those whose chat id ends with 0, 2,
 4, 6, 8, a, c or e. The [usage rows](#what-requests-use) then compare the halves. Wait
-for about 200 jobs in each, and put the start of the trial in place of the date:
+for about 200 jobs in each, and put the start of the trial in place of the date.
+`may_have_code` is the half, not the code: a job of it that names nothing known, or
+whose code was not found in time, had none. How many had some is the number of lines
+`the first message has the code` in the daemon log since then. If those are few, the
+halves differ less than the code does.
 
 ```bash
 sqlite3 -readonly -header ~/.config/ocean-rs/usage.db "
-  SELECT has_code, count(*) AS jobs, avg(rounds) AS rounds, avg(usd) AS usd FROM (
-    SELECT substr(session, -1) IN ('0','2','4','6','8','a','c','e') AS has_code,
+  SELECT may_have_code, count(*) AS jobs, avg(rounds) AS rounds, avg(usd) AS usd FROM (
+    SELECT substr(session, -1) IN ('0','2','4','6','8','a','c','e') AS may_have_code,
       count(*) AS rounds, sum(nano_usd) / 1e9 AS usd
     FROM requests
     WHERE client = 'factory' AND purpose = 'turn' AND failure IS NULL
       AND at_ms >= unixepoch('2027-01-01') * 1000
     GROUP BY session)
-  GROUP BY has_code"
+  GROUP BY may_have_code"
 ```
 
 ## People first
