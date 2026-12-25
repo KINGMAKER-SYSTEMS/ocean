@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ocean_spawn::walls::Wall;
@@ -54,9 +55,11 @@ pub struct Deed {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallRecord {
+    /// When recording first worked, and when it last did.
     pub since: Option<DateTime<Utc>>,
-    /// When it was last known to be complete.
     pub until: Option<DateTime<Utc>>,
+    /// How long it worked in all. Less than from `since` to `until` if there are gaps.
+    pub seconds: u64,
     /// Why nothing is recorded at the moment.
     pub problem: Option<String>,
     #[serde(with = "rows")]
@@ -77,6 +80,15 @@ impl WallRecord {
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
         durable::replace(file, serde_json::to_vec(self)?)
+    }
+
+    /// Recording works now, and did for `seconds` in all.
+    pub fn works(&mut self, seconds: u64) {
+        let now = Utc::now();
+        self.since.get_or_insert(now - Duration::from_secs(seconds));
+        self.until = Some(now);
+        self.seconds = seconds;
+        self.problem = None;
     }
 
     /// Count what a line of `log stream --style ndjson` tells about the walls with this

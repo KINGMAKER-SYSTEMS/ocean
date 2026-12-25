@@ -308,7 +308,7 @@ fn doctor_shows_what_the_walls_counted() {
     let folder = ocean_store::places::walls(&places.state, &places.config).unwrap();
     fs::create_dir_all(&folder).unwrap();
     // `new` is from a later Ocean.
-    let record = r#"{"since": "2026-12-25T00:00:00Z", "new": 1, "deeds":
+    let record = r#"{"since": "2026-12-25T00:00:00Z", "until": "2026-12-25T01:00:00Z", "new": 1, "deeds":
         [{"what": "write", "program": "cargo", "whom": "~/.cargo/bin", "times": 3}]}"#;
     fs::write(folder.join("record.json"), record).unwrap();
     let text = shown(&["doctor", "walls"]);

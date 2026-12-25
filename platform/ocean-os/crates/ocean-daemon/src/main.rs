@@ -1606,9 +1606,7 @@ async fn serve() -> anyhow::Result<()> {
     let copies = state.runtime.settings().config.copies.as_ref();
     let second_disk = copies.map(|copies| copies.second_disk.clone());
     tokio::spawn(copies::run(second_disk, state.shutdown.clone()));
-    if let Some(walls) = walls {
-        tokio::spawn(walls.run(state.shutdown.clone()));
-    }
+    let recording = walls.map(walls::Recorder::start);
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -1912,6 +1910,9 @@ async fn serve() -> anyhow::Result<()> {
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     usage.finish().await;
+    if let Some(recording) = recording {
+        recording.finish().await;
+    }
     // Last, because the connections to tool servers go on until now.
     ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;

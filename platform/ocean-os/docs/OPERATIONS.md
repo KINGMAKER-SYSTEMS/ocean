@@ -759,10 +759,16 @@ fail with `cannot execute binary file`.
 A wall limits what a command and everything it starts can do. The operating system
 holds it, so it counts for every program and not only for the five of the delete guard.
 Behind a wall, a program can write only to its project and that project's repository, to
-the folders for temporary files, and to the caches of build tools. It cannot read the
-private folders and files that the file preview hides either, nor ask the keychain, stop
-other programs, connect to a program that runs commands for others, or have macOS start
-one. What Git runs, its hooks and its settings, cannot be written.
+the folders for temporary files, and to the caches of build tools. It cannot ask the
+keychain, stop other programs, connect to a program that runs commands for others, or have
+macOS start one. What Git runs, its hooks and its settings, cannot be written.
+
+Nor can it read the folders that hold logins, such as `~/.ssh`, even one in the project.
+On macOS a private file elsewhere in your home folder, such as `.env` or `*.pem`, is
+closed too, by the same names as in the file preview. On Linux only files such as `.netrc`
+and `.npmrc` directly in the home folder are. **Private files of the project itself stay
+readable**, and so do those in temporary folders and in the caches: a wall neither stops
+nor counts it when a command reads the project's own `.env`.
 
 So far a wall only records. Nothing is blocked, and it is off until you ask for it in
 `ocean.toml` and restart the daemon:
@@ -779,10 +785,17 @@ where the numbers survive a restart. See them with:
 
 ```bash
 ocean doctor walls
+# A wall would have blocked this. Walls were recorded for 6 days in all, first 7 days ago and last just now.
+#
 #      312  write    cargo             ~/.cargo/bin
 #        8  read     node              ~/projects/other
 #        2  start    bash              /usr/bin/sandbox-exec
 ```
+
+The first line says how long the daemon really recorded. If that is much less than the
+time since the first look, it was stopped or could not read the log for the rest, and
+nobody knows what a wall would have blocked then. A daemon that is killed loses up to half
+a minute.
 
 The numbers say what would stop working if the wall blocked:
 

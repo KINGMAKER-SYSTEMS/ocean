@@ -422,8 +422,12 @@ async fn a_wall_that_records_changes_no_command_and_counts_what_it_did() {
     // `log stream` needs a moment, and the daemon saves twice a minute.
     for number in 1..60 {
         turn(number).await;
-        let record = record().unwrap();
+        sleep(Duration::from_secs(2)).await;
+        let Some(record) = record() else {
+            continue;
+        };
         assert_eq!(record["problem"], Value::Null);
+        assert!(record["until"].is_string(), "{record}");
         let deeds = record["deeds"].as_array().unwrap();
         let has = |what: &str, whom: &str| {
             deeds
@@ -435,7 +439,6 @@ async fn a_wall_that_records_changes_no_command_and_counts_what_it_did() {
             assert!(!has("write", "~/.local/state"), "{record}");
             return;
         }
-        sleep(Duration::from_secs(2)).await;
     }
     panic!("nothing was counted: {:?}", record());
 }

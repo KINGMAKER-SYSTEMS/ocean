@@ -572,9 +572,11 @@ target.
 - `walls.rs` makes the recording wall of the factory's commands when `[walls]` asks for
   it, and counts what it saw from the one `log stream` of this daemon into
   `walls/<config folder>/record.json` in the state folder. The guard's folder and what
-  its programs write stay open (`delete_guard::needs`). Verify with
-  `cargo test --locked -p ocean-daemon --test jobs a_wall`; its macOS half needs a
-  machine of GitHub.
+  its programs write stay open (`delete_guard::needs`). It stops only after the drain,
+  because turns still run commands then. Time counts as recorded once the stream has
+  lived for a while, and never while it fails. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon walls::` and `--test jobs a_wall`;
+  the macOS half of that one needs a machine of GitHub.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.

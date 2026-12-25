@@ -4,12 +4,11 @@
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use ocean_agent::walls::WallRecord;
 use ocean_agent::{Settings, Walls};
 use ocean_store::places::{self, Places};
 
-use crate::ago;
+use crate::{ago, span};
 
 pub(super) fn show(json: bool) -> Result<ExitCode> {
     let places = super::places()?;
@@ -35,16 +34,26 @@ fn text(record: &WallRecord, is_on: bool) -> String {
     } else if let Some(problem) = &record.problem {
         text += &format!("Nothing is recorded: {problem}.\n");
     }
-    let Some(since) = record.since else {
-        if is_on {
-            text += "Nothing is recorded yet. Restart the daemon, which reads ocean.toml then.\n";
+    let (Some(since), Some(until)) = (record.since, record.until) else {
+        if text.is_empty() {
+            text += "Nothing is recorded yet. Restart the daemon, which reads ocean.toml then, \
+                     and look again after a minute.\n";
         }
         return text;
     };
+    let time = format!(
+        "Walls were recorded for {} in all, first {} and last {}.\n",
+        span(record.seconds as i64 / 60),
+        ago(since),
+        ago(until)
+    );
     if record.deeds.is_empty() {
-        return text + "Nothing would have been blocked. " + &began(since);
+        if record.problem.is_none() {
+            text += "Nothing would have been blocked. ";
+        }
+        return text + &time;
     }
-    text = text + "A wall would have blocked this. " + &began(since) + "\n";
+    text = text + "A wall would have blocked this. " + &time + "\n";
     let mut deeds: Vec<_> = record.deeds.iter().collect();
     deeds.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
     for (deed, times) in deeds {
@@ -60,13 +69,9 @@ fn text(record: &WallRecord, is_on: bool) -> String {
     text
 }
 
-fn began(since: DateTime<Utc>) -> String {
-    format!("The first look was {}.\n", ago(since))
-}
-
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use chrono::{TimeDelta, Utc};
     use ocean_agent::walls::Deed;
 
     use super::*;
@@ -79,7 +84,9 @@ mod tests {
             whom: whom.into(),
         };
         let mut record = WallRecord {
-            since: Some(Utc::now() - TimeDelta::days(3)),
+            since: Some(Utc::now() - TimeDelta::days(7)),
+            until: Some(Utc::now()),
+            seconds: 3 * 3600,
             deeds: [
                 (deed("read", "node", "~"), 2),
                 (deed("write", "cargo", "~/.cargo/bin"), 1200),
@@ -91,9 +98,10 @@ mod tests {
         };
         let shown = text(&record, true);
         let (first, table) = shown.split_once("\n\n").unwrap();
-        assert!(
-            first.starts_with("A wall would have blocked this"),
-            "{first}"
+        assert_eq!(
+            first,
+            "A wall would have blocked this. \
+             Walls were recorded for 3 hours in all, first 7 days ago and last just now."
         );
         assert_eq!(
             table,
@@ -112,10 +120,22 @@ mod tests {
         let empty = WallRecord::default();
         assert!(text(&empty, true).contains("Restart the daemon"));
         assert!(!text(&empty, false).contains("Restart the daemon"));
-        let quiet = WallRecord {
+        let never = WallRecord {
+            problem: Some("no log".into()),
+            ..empty.clone()
+        };
+        assert_eq!(text(&never, true), "Nothing is recorded: no log.\n");
+        let mut quiet = WallRecord {
             since: Some(Utc::now()),
+            until: Some(Utc::now()),
             ..empty
         };
-        assert!(text(&quiet, true).starts_with("Nothing would have been blocked"));
+        assert!(text(&quiet, true).starts_with("Nothing would have been blocked. Walls were"));
+        quiet.problem = never.problem;
+        let shown = text(&quiet, true);
+        assert!(
+            shown.starts_with("Nothing is recorded: no log.\nWalls were"),
+            "{shown}"
+        );
     }
 }
