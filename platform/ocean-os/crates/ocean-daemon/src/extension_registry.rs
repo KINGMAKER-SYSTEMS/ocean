@@ -2853,6 +2853,8 @@ pub(crate) mod mutation {
 
 #[cfg(test)]
 mod tests {
+    mod acceptance;
+
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;

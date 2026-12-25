@@ -61,15 +61,21 @@ impl Fixture {
         dir.to_str().unwrap().to_string()
     }
 
-    /// The same package, but its service runs. It is restarted when a busy
-    /// machine makes its first start fail.
+    /// The same package, but its service runs.
     pub(super) fn running_package(&self, name: &str, id: &str) -> String {
+        self.package_with(name, id, "[]", SERVICE)
+    }
+
+    /// A package whose service is `script` and hears of `events`. It is restarted
+    /// when a busy machine makes its first start fail.
+    pub(super) fn package_with(&self, name: &str, id: &str, events: &str, script: &str) -> String {
         let path = self.package(name, id, "1.0.0");
         let dir = Path::new(&path);
-        fs::write(dir.join("services/lifecycle"), SERVICE).unwrap();
+        fs::write(dir.join("services/lifecycle"), script).unwrap();
         let manifest = dir.join("ocean-extension.toml");
-        let text = fs::read_to_string(&manifest).unwrap() + "restart = \"on-failure\"\n";
-        fs::write(manifest, text).unwrap();
+        let text = fs::read_to_string(&manifest).unwrap();
+        let text = text.replace("events = []", &format!("events = {events}"));
+        fs::write(manifest, text + "restart = \"on-failure\"\n").unwrap();
         path
     }
 

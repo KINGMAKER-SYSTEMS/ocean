@@ -820,6 +820,9 @@ ocean extension update example.noop --path ./noop-2
 ocean extension remove example.noop
 ```
 
+[`examples/extensions/turn-counter`](examples/extensions/turn-counter/README.md) is a
+small package to try this with.
+
 `trust` also takes `--grant-env NAME`, `--grant-secret REF` and
 `--bind-secret SERVICE:TARGET=REF`. `ocean extension inspect` shows what a package
 asks for.

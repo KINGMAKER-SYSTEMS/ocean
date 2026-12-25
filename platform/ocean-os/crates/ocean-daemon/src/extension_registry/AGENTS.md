@@ -15,6 +15,13 @@ digest and descriptor authority.
   status and fixed text. `mutation/apply.rs` owns the work: request bodies, the
   writer call, the supervisor's part and the answer. `mutation/tests.rs` drives
   both through the daemon's router.
+- `mutation/tests/acceptance.rs` runs ordinary turns beside a service that keeps
+  every frame it gets (`tests/fixtures/extension-registry/recording-service.sh`).
+  `crate::scripted_model` makes the tool calls of those turns. With the modules
+  `acceptance` of the reader, the writer and `../extension_service.rs` it covers what
+  the acceptance matrix asks for and no other test shows. The
+  [evidence](../../../../docs/specs/2026-12-25-ocean-extension-stage-a-evidence.md)
+  names the test for each rule: change it with the test.
 - `startup_tests.rs` covers `recover_at_startup` in the parent reader and
   `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder,
   the canary package and the service script that tests outside `transaction.rs`
@@ -29,7 +36,7 @@ digest and descriptor authority.
 
 - The accepted Stage A manifest sections 5, 6, 10.1, 12, 13.1, 14–18, 19.4 and
   21 govern this module, with the operator rulings of 2026-12-15 that they carry.
-  The writer's source input is the bounded earlier A3a `7804b39f`; A4 and A5
+  The writer's source input is the bounded earlier A3a `7804b39f`; A4
   behavior is excluded.
 - Only a terminal on the daemon's own machine may change extensions. `authorize`
   checks a loopback peer, at least one `Host` and only loopback ones, that no
@@ -107,6 +114,11 @@ digest and descriptor authority.
   root, so other config folders never gain the acquisition lock file. Only a
   real directory counts as such a root; a file or link by that name stays. A busy or
   failed recovery is logged by code and left to the next change or start.
+- A test here runs in the required check beside every other one. Let it wait for
+  what has to happen, with a limit only against hanging, and never measure how long
+  something took. Rules about time are tested with a paused clock or, like the waits
+  after a failure, as a function of given moments. A package whose service has to run
+  is written with `Fixture::package_with`, which restarts it.
 - A test that installs a package holds `TEST_GATE_LOCK`, and takes it before the
   environment lock when it needs both.
 
@@ -128,9 +140,12 @@ digest and descriptor authority.
 - `cargo test -p ocean-daemon extension_registry:: --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon extension_registry::mutation:: --locked` covers the
   change routes with a real supervisor and real child processes.
+- `cargo test -p ocean-daemon --bin ocean-daemon acceptance --locked` runs the four
+  modules of that name.
 - `cargo test -p ocean-daemon --test extension_startup --locked` starts the real
-  daemon with a malformed journal and without any extension, and has the commands of
-  `ocean-cli` install, trust, enable, disable, update and remove a package.
+  daemon with a malformed journal and without any extension, takes the example in
+  `docs/examples/extensions/turn-counter/` from its install to its removal with the
+  commands of `ocean-cli`, and looks for a bound secret in every file and log.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
   existing actual-source Windows reader check remain parent-owned checks.
 

@@ -1716,6 +1716,58 @@ mod tests {
         assert_eq!(adapter.diagnostic_count(DiagnosticCode::InvalidEvent), 2);
     }
 
+    /// `OversizedEvent` only guards: the largest facts that Ocean admits are far below
+    /// the limit of a frame.
+    #[test]
+    fn the_largest_event_is_far_below_the_frame_limit() {
+        use ocean_agent_sdk::extension_lifecycle::{
+            MAX_DAEMON_VERSION_BYTES, MAX_FRAME_BYTES, MAX_TOOL_NAME_BYTES,
+        };
+
+        let adapter = LifecycleAdapter::new(id(1));
+        let scope = LifecycleScope {
+            project_id: Some(id(2)),
+            session_id: Some(id(3)),
+            turn_id: Some(id(4)),
+            request_id: Some(id(5)),
+            tool_call_id: Some(id(6)),
+            permission_id: Some(id(7)),
+        };
+        let version = format!("1.0.0-{}", "a".repeat(MAX_DAEMON_VERSION_BYTES - 6));
+        // JSON writes such a byte as six.
+        let tool_name = tool(&"\u{1}".repeat(MAX_TOOL_NAME_BYTES));
+        for (kind, metadata) in [
+            (
+                LifecycleEventKind::DaemonStarted,
+                LifecycleMetadata::DaemonStarted(DaemonStartedMetadata {
+                    daemon_version: DaemonVersion::new(version).unwrap(),
+                }),
+            ),
+            (
+                LifecycleEventKind::ToolFinished,
+                LifecycleMetadata::ToolFinished(ToolFinishedMetadata {
+                    tool_name,
+                    outcome: ToolOutcome::Cancelled,
+                    duration_ms: u64::MAX,
+                    output_bytes: u64::MAX,
+                }),
+            ),
+            (
+                LifecycleEventKind::TurnFinished,
+                LifecycleMetadata::TurnFinished(TurnFinishedMetadata {
+                    outcome: TurnOutcome::Abandoned,
+                    duration_ms: u64::MAX,
+                    input_tokens: Some(u64::MAX),
+                    output_tokens: Some(u64::MAX),
+                    cache_read_tokens: Some(u64::MAX),
+                }),
+            ),
+        ] {
+            let event = adapter.prepare_one(kind, scope.clone(), metadata, stamp(900, 0));
+            assert!(event.unwrap().encoded_bytes * 16 < MAX_FRAME_BYTES);
+        }
+    }
+
     #[test]
     fn compatibility_permission_denial_never_fabricates_execution() {
         let mut adapter = LifecycleAdapter::new(id(1));

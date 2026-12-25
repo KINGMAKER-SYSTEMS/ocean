@@ -1101,8 +1101,10 @@ those tests. A later slice may not be smuggled into an earlier review boundary.
 implementation is present in public source, but its slice remains unaccepted;
 A3a is the next acceptance gate. Of A3b, startup recovery, the list and status
 reads, revision-serialized reconciliation, and the routes and CLI commands of
-all six local changes are present. A3b–A5 remain unaccepted and require their own
-public implementation, review, checks, and operator acceptance.
+all six local changes are present. The local part of the A5 gate runs in the
+required checks, and [its evidence](2026-12-25-ocean-extension-stage-a-evidence.md)
+names the test for each rule of §19 and each step of §20. A3b–A5 remain unaccepted
+and require their own public implementation, review, checks, and operator acceptance.
 
 ## 19. Acceptance matrix and precise test gates
 

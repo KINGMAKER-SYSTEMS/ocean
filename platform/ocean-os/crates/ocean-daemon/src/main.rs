@@ -233,6 +233,8 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+#[cfg(test)]
+mod scripted_model;
 mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
@@ -18154,6 +18156,18 @@ mod tests {
 
     #[tokio::test]
     async fn permission_policy_publishes_waiting_then_exactly_one_resolution_without_payloads() {
+        use AgentPermissionDecision::{Allow, AllowSession, Deny};
+        let reason = "must-not-serialize".to_owned();
+        for (decision, outcome) in [
+            (Allow, "allowed"),
+            (AllowSession, "allowed"),
+            (Deny { reason }, "denied"),
+        ] {
+            permission_is_told_as(decision, outcome).await;
+        }
+    }
+
+    async fn permission_is_told_as(decision: AgentPermissionDecision, outcome: &str) {
         use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind;
         use std::time::Duration;
 
@@ -18188,13 +18202,10 @@ mod tests {
             .get_mut(&permission_id)
             .and_then(|waiter| waiter.sender.take())
             .expect("waiter sender");
-        sender
-            .send(AgentPermissionDecision::Allow)
-            .expect("decision");
-        assert!(matches!(
-            check.await.expect("check task"),
-            AgentPermissionDecision::Allow
-        ));
+        sender.send(decision).expect("decision");
+        let checked = check.await.expect("check task");
+        let refused = matches!(checked, AgentPermissionDecision::Deny { .. });
+        assert_eq!(refused, outcome == "denied");
 
         let retained = dispatcher.attach().retained;
         assert_eq!(
@@ -18209,10 +18220,9 @@ mod tests {
             .map(ocean_agent_sdk::extension_lifecycle::encode_frame)
             .collect::<Result<Vec<_>, _>>()
             .expect("encode");
-        assert!(!wire
-            .concat()
-            .windows("must-not-serialize".len())
-            .any(|window| { window == "must-not-serialize".as_bytes() }));
+        let wire = String::from_utf8(wire.concat()).unwrap();
+        assert!(!wire.contains("must-not-serialize"), "{wire}");
+        assert!(wire.contains(&format!("\"{outcome}\"")), "{wire}");
     }
 
     #[tokio::test]

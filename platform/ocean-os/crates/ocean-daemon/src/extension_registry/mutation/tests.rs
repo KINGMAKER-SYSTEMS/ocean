@@ -1,6 +1,8 @@
 //! The change routes through the daemon's own router, with the real writer and,
 //! where a test needs one, a real supervisor that runs the fixture service.
 
+mod acceptance;
+
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -91,6 +93,8 @@ impl Daemon {
 
     fn over(fixture: Arc<Fixture>, gate: Arc<MutexGuard<'static, ()>>) -> Self {
         let mut state = permission_test_state();
+        // Another test can take the model out of the environment at any moment.
+        fs::write(fixture.config.path().join("last_model"), "fake-ok").unwrap();
         let runtime = AgentRuntime::with_config_dir(fixture.config.path().to_path_buf());
         state.runtime = Arc::new(runtime.unwrap());
         Self {
@@ -217,15 +221,21 @@ impl Daemon {
     /// Installs, trusts and enables a package whose service runs, at the next
     /// three revisions.
     async fn activate(&self, id: &str) -> Service {
-        let revision = self.fixture.revision();
         let path = self.fixture.running_package(id, id);
-        let installed = self.send(install(&path, revision)).await;
+        let revision = self.accept(id, &path).await;
+        let enabled = self.send(enable(id, revision)).await;
+        assert_committed(enabled, 200, revision + 1, DONE);
+        self.service(id).await
+    }
+
+    /// Installs and trusts the package in this folder. Returns the revision.
+    async fn accept(&self, id: &str, path: &str) -> u64 {
+        let revision = self.fixture.revision();
+        let installed = self.send(install(path, revision)).await;
         let installed = assert_committed(installed, 200, revision + 1, DONE);
         let trusted = self.trust(id, &installed["digest"], granted(), revision + 1);
         assert_committed(trusted.await, 200, revision + 2, DONE);
-        let enabled = self.send(enable(id, revision + 2)).await;
-        assert_committed(enabled, 200, revision + 3, DONE);
-        self.service(id).await
+        revision + 2
     }
 
     /// The service of `id`, once it is healthy.
@@ -257,9 +267,13 @@ struct Service {
 
 impl Service {
     fn alive(&self) -> bool {
-        // SAFETY: signal 0 delivers nothing.
-        unsafe { libc::kill(self.pid, 0) == 0 }
+        alive(self.pid)
     }
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 delivers nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 async fn eventually(what: &str, done: impl Fn() -> bool) {

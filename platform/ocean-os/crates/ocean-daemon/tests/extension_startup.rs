@@ -6,8 +6,7 @@
 mod fixture_daemon;
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitCode, Output},
     time::Duration,
 };
@@ -82,32 +81,48 @@ fn extension(root: &Path, daemon: &Daemon, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// [`extension`], which has to succeed, and the daemon's answer.
 fn extension_json(root: &Path, daemon: &Daemon, args: &[&str]) -> Value {
-    let output = extension(root, daemon, args);
-    assert!(output.status.success(), "{args:?}: {output:?}");
+    answer(extension(root, daemon, args))
+}
+
+/// What the daemon answered to a command, which has to succeed.
+fn answer(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     // The test harness writes around it.
     let json = &stdout[stdout.find('{').unwrap()..=stdout.rfind('}').unwrap()];
     serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {stdout}"))
 }
 
-/// Trusts the installed `digest` as the preview shows it.
-fn trust(root: &Path, daemon: &Daemon, digest: &str) {
-    let mut trust = vec!["trust", "example.noop", "--digest", digest];
-    trust.extend(["--ack-native-process", "lifecycle"]);
+const ID: &str = "example.turn-counter";
+const EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../docs/examples/extensions/turn-counter"
+);
+
+/// Installs `folder` and returns the digest of what is installed now.
+fn install(root: &Path, daemon: &Daemon, folder: &Path) -> String {
+    let folder = folder.to_str().unwrap();
+    let installed = extension_json(root, daemon, &["install", "--path", folder]);
+    installed["mutation"]["digest"].as_str().unwrap().to_owned()
+}
+
+/// Trusts the installed `digest`, with these `grants`, as the preview shows it.
+fn trust(root: &Path, daemon: &Daemon, digest: &str, grants: &[&str]) {
+    let mut trust = vec!["trust", ID, "--digest", digest];
+    trust.extend(["--ack-native-process", "counter"]);
+    trust.extend(grants);
     let preview = extension_json(root, daemon, &trust);
     let confirmation = preview["preview"]["confirmation"].as_str().unwrap();
     trust.extend(["--confirm-grant-diff", confirmation]);
     extension_json(root, daemon, &trust);
 }
 
-/// Enables the package and returns the process of its healthy service.
-async fn enable(root: &Path, daemon: &Daemon) -> libc::pid_t {
-    extension_json(root, daemon, &["enable", "example.noop"]);
+/// The process of the package's service, once that is healthy.
+async fn healthy(daemon: &Daemon) -> libc::pid_t {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let status = daemon.get("/v1/extensions/example.noop/status").await;
+            let status = daemon.get(&format!("/v1/extensions/{ID}/status")).await;
             let service = status.unwrap()["services"][0].take();
             if service["state"] == "healthy" {
                 break service["pid"].as_i64().unwrap() as libc::pid_t;
@@ -119,27 +134,27 @@ async fn enable(root: &Path, daemon: &Daemon) -> libc::pid_t {
     .expect("the service never became healthy")
 }
 
-fn write_package(folder: &Path, version: &str) {
+/// A copy of the example whose files `edit` may change. Every edit has to change
+/// something.
+fn copy_example(folder: &Path, edit: impl Fn(&str, String) -> String) {
     std::fs::create_dir(folder).unwrap();
-    let manifest = format!(
-        r#"schema_version = 1
-id = "example.noop"
-name = "Noop"
-version = "{version}"
-min_ocean_version = "0.1.0"
+    let mut edited = false;
+    for name in ["ocean-extension.toml", "counter"] {
+        let copy = folder.join(name);
+        // This keeps the mode, and with it that the service can be run.
+        std::fs::copy(Path::new(EXAMPLE).join(name), &copy).unwrap();
+        let text = std::fs::read_to_string(&copy).unwrap();
+        let new = edit(name, text.clone());
+        edited |= new != text;
+        std::fs::write(&copy, new).unwrap();
+    }
+    assert!(edited, "the example no longer has what this edits");
+}
 
-[[services]]
-id = "lifecycle"
-entry = "service"
-events = []
-restart = "on-failure"
-"#
-    );
-    std::fs::write(folder.join("ocean-extension.toml"), manifest).unwrap();
-    let service = folder.join("service");
-    let script = include_str!("fixtures/extension-registry/lifecycle-service.sh");
-    std::fs::write(&service, script).unwrap();
-    std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o755)).unwrap();
+/// Puts `folder` in the place of the installed version.
+fn update(root: &Path, daemon: &Daemon, folder: &Path) -> Output {
+    let folder = folder.to_str().unwrap();
+    extension(root, daemon, &["update", ID, "--path", folder])
 }
 
 fn runs(pid: libc::pid_t) -> bool {
@@ -147,50 +162,199 @@ fn runs(pid: libc::pid_t) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// The daemon made the key and sees who calls. That is all a terminal on its
-/// machine needs, and the extension ends with the daemon.
+fn data(root: &Path) -> PathBuf {
+    root.join("config/extensions/state").join(ID).join("data")
+}
+
+/// Waits until the example has counted `turns` turns, and no more.
+async fn counted(root: &Path, turns: u32) {
+    let file = data(root).join("turns");
+    let count = || -> u32 {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        text.split(' ').next().unwrap().parse().unwrap_or(0)
+    };
+    let reached = tokio::time::timeout(Duration::from_secs(60), async {
+        while count() < turns {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    reached.await.expect("a turn was not counted");
+    assert_eq!(count(), turns);
+}
+
+/// The whole life of the example that people are told to copy, with the commands
+/// of its README and the key that the daemon made.
 #[tokio::test]
-async fn a_local_terminal_changes_extensions_with_the_commands_of_ocean() {
+async fn the_example_counts_turns_from_its_install_to_its_removal() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
-    write_package(&root.join("first"), "1.0.0");
-    write_package(&root.join("second"), "2.0.0");
-    std::fs::create_dir(root.join("broken")).unwrap();
-    let folder = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let example = Path::new(EXAMPLE);
+    let next = root.join("next");
+    copy_example(&next, |_, text| text.replace("\"1.0.0\"", "\"2.0.0\""));
+    let broken = root.join("broken");
+    std::fs::create_dir(&broken).unwrap();
     let mut daemon = start(&root, |_| ()).await;
 
-    let install = ["install", "--path", &folder("first")];
-    let installed = extension_json(&root, &daemon, &install);
-    let first = installed["mutation"]["digest"].as_str().unwrap();
-    trust(&root, &daemon, first);
-    let pid = enable(&root, &daemon).await;
-    assert!(runs(pid));
+    let first = install(&root, &daemon, example);
+    trust(&root, &daemon, &first, &[]);
+    assert!(!data(&root).exists(), "it ran before it was switched on");
+    daemon.turn(&root).await;
+    extension_json(&root, &daemon, &["enable", ID]);
+    let crashed = healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 1).await;
 
-    // An update that fails leaves the old version, which can run on.
-    extension_json(&root, &daemon, &["disable", "example.noop"]);
+    // After a crash it starts again by itself and counts no turn twice.
+    // SAFETY: this is the running service of this test.
+    assert_eq!(unsafe { libc::kill(crashed, libc::SIGKILL) }, 0);
+    let gone = tokio::time::timeout(Duration::from_secs(60), async {
+        while runs(crashed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    gone.await.expect("Ocean never noticed");
+    let pid = healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 2).await;
+
+    // Off, it misses a turn. An update that fails leaves it as it was, so it can be
+    // switched on again and goes on from its count.
+    extension_json(&root, &daemon, &["disable", ID]);
     assert!(!runs(pid), "disable answered before the service was gone");
-    let update = ["update", "example.noop", "--path", &folder("broken")];
-    let failed = extension(&root, &daemon, &update);
+    daemon.turn(&root).await;
+    let failed = update(&root, &daemon, &broken);
     assert!(!failed.status.success(), "{failed:?}");
     let said = String::from_utf8_lossy(&failed.stderr);
     assert!(
         said.contains("The previous version is still installed"),
         "{said}"
     );
-    enable(&root, &daemon).await;
-    extension_json(&root, &daemon, &["disable", "example.noop"]);
+    extension_json(&root, &daemon, &["enable", ID]);
+    healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 3).await;
 
-    let update = ["update", "example.noop", "--path", &folder("second")];
-    let updated = extension_json(&root, &daemon, &update);
-    assert_ne!(updated["mutation"]["digest"], first);
-    extension_json(&root, &daemon, &["remove", "example.noop"]);
-    let list = extension_json(&root, &daemon, &["list"]);
-    assert_eq!(list["extensions"], serde_json::json!([]), "{list}");
+    // The next version finds the count, once it is trusted and switched on.
+    extension_json(&root, &daemon, &["disable", ID]);
+    let updated = answer(update(&root, &daemon, &next));
+    let second = updated["mutation"]["digest"].as_str().unwrap();
+    assert_ne!(second, first);
+    trust(&root, &daemon, second, &[]);
+    extension_json(&root, &daemon, &["enable", ID]);
+    let pid = healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 4).await;
 
-    extension_json(&root, &daemon, &install);
-    trust(&root, &daemon, first);
-    let pid = enable(&root, &daemon).await;
+    // It ends with the daemon and starts with the next one.
     let ended = daemon.stop().await;
     assert!(ended.success(), "{ended}");
     assert!(!runs(pid), "the service outlived the daemon");
+    let daemon = start(&root, |_| ()).await;
+    healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 5).await;
+
+    // A removal keeps the count for the next install, but not the trust.
+    extension_json(&root, &daemon, &["disable", ID]);
+    extension_json(&root, &daemon, &["remove", ID]);
+    assert_eq!(install(&root, &daemon, example), first);
+    let untrusted = extension(&root, &daemon, &["enable", ID]);
+    assert!(!untrusted.status.success(), "{untrusted:?}");
+    trust(&root, &daemon, &first, &[]);
+    extension_json(&root, &daemon, &["enable", ID]);
+    healthy(&daemon).await;
+    daemon.turn(&root).await;
+    counted(&root, 6).await;
+
+    extension_json(&root, &daemon, &["disable", ID]);
+    extension_json(&root, &daemon, &["remove", ID, "--purge-state"]);
+    assert!(!data(&root).exists());
+    let list = extension_json(&root, &daemon, &["list"]);
+    assert_eq!(list["extensions"], serde_json::json!([]), "{list}");
+    daemon.turn(&root).await;
+}
+
+/// Every file below `folder` that has `text` in it, apart from the copies of Ocean's
+/// own program that its delete guard keeps.
+fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() && entry.file_name() != "delete-guard" {
+            found.extend(files_with(&entry.path(), text));
+        } else if kind.is_file() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            if String::from_utf8_lossy(&bytes).contains(text) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// The registry names the variable that holds the secret. Its value goes to the
+/// service alone, also when the service prints it and the daemon logs all it can.
+#[tokio::test]
+async fn a_secret_reaches_its_service_and_no_file_or_log_of_the_daemon() {
+    const SOURCE: &str = "OCEAN_TEST_EXTENSION_SECRET";
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture_root(&fixture);
+    let secret = format!("secret-{}", uuid::Uuid::new_v4());
+    let outside = tempfile::tempdir().unwrap();
+    let expected = outside.path().join("expected");
+    std::fs::write(&expected, &secret).unwrap();
+    let package = root.join("package");
+    copy_example(&package, |name, text| match name {
+        "counter" => text.replacen(
+            "set -eu\n",
+            &format!(
+                r#"set -eu
+[ "$TOKEN" = "$(cat '{}')" ]
+[ -z "${{{SOURCE}+set}}" ]
+echo "the token is $TOKEN" >&2
+touch "$HOME/has-the-token"
+"#,
+                expected.display()
+            ),
+            1,
+        ),
+        _ => {
+            text + &format!(
+                "[services.capabilities]\nenv = [\"TOKEN\"]\nsecrets = [\"env:{SOURCE}\"]\n"
+            )
+        }
+    });
+    let mut daemon = start(&root, |command| {
+        command.env(SOURCE, &secret).env("RUST_LOG", "trace");
+    })
+    .await;
+
+    let digest = install(&root, &daemon, &package);
+    let reference = format!("env:{SOURCE}");
+    let binding = format!("counter:TOKEN={reference}");
+    let mut grants = vec!["--grant-env", "TOKEN", "--grant-secret", &reference];
+    grants.extend(["--bind-secret", &binding]);
+    trust(&root, &daemon, &digest, &grants);
+    extension_json(&root, &daemon, &["enable", ID]);
+    healthy(&daemon).await;
+    assert!(data(&root).join("has-the-token").exists());
+    daemon.turn(&root).await;
+    counted(&root, 1).await;
+    for args in [
+        &["list"][..],
+        &["inspect", ID],
+        &["doctor", ID],
+        &["status", ID],
+    ] {
+        let answer = extension_json(&root, &daemon, args);
+        assert!(!answer.to_string().contains(&secret), "{answer}");
+    }
+    assert!(daemon.stop().await.success());
+
+    let named = files_with(&root, SOURCE);
+    assert!(named.contains(&root.join("config/extensions/service-grants.json")));
+    let log = std::fs::read_to_string(root.join("daemon.log")).unwrap();
+    assert!(log.contains("TRACE"), "the daemon did not log all it can");
+    assert_eq!(files_with(&root, &secret), Vec::<PathBuf>::new());
 }

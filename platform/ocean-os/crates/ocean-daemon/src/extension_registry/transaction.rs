@@ -3169,6 +3169,8 @@ fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod acceptance;
+
     use super::*;
     use serde_json::{json, Value};
     use std::path::Path;
