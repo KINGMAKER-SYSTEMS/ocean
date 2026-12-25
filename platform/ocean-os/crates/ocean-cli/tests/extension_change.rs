@@ -363,6 +363,11 @@ fn an_update_says_which_version_is_installed_and_what_comes_next() {
             503,
             &failed("registry_outcome_unknown", Value::Null, json!(7)),
         ),
+        // Somebody else changed the registry since the list, at revision 7.
+        json(
+            409,
+            &failed("state_revision_conflict", json!(false), json!(8)),
+        ),
         json(200, &saved("complete", "not_required")),
     ] {
         let said = update("example.a", unproven);

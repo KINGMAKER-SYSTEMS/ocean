@@ -39,7 +39,7 @@ looks at one step closely.
 | 6 lag, replay and reset | `mutation::acceptance::a_service_that_stops_reading_holds_up_no_turn`, `service::acceptance::what_does_not_fit_the_queue_is_told_as_one_lag`, `service::acceptance::every_reason_for_a_reset_has_its_own_rule` |
 | 7 off and on again, a wider scope | `mutation::acceptance::a_service_hears_of_the_turns_that_run_while_it_is_on`, `mutation::acceptance::a_project_that_joins_brings_none_of_its_past` |
 | 8 crashes, waits, circuit | `mutation::acceptance::a_service_that_crashed_goes_on_from_its_place_until_ocean_gives_up_on_it`, `service::acceptance::old_failures_and_a_long_healthy_time_are_forgiven` |
-| 9 the next start of the daemon | `mutation::acceptance::a_service_hears_of_the_turns_that_run_while_it_is_on` |
+| 9 the next start of the daemon | `mutation::acceptance::a_service_hears_of_the_turns_that_run_while_it_is_on`, `startup::an_extension_can_be_removed_after_its_daemon_was_killed` |
 | 10 off in one project, then everywhere | `mutation::a_disable_in_one_project_leaves_the_extension_on_in_the_other` |
 | 13 one exact Git commit | open, see below |
 | 14 turns after the removal | `mutation::acceptance::a_service_hears_of_the_turns_that_run_while_it_is_on` |
@@ -72,7 +72,7 @@ Rows with several rules name the test of each part.
 | **19.4** the reader | the tests of `reader`, with `reader::acceptance` for grants out of order or without authority, files over their limit and hard links |
 | revisions and the lock | `writer::acceptance::a_change_for_another_revision_writes_nothing`, `writer::a3a_expected_revision_and_exclusive_lock_serialize_writers`, `writer::a3a_readers_never_observe_a_mixed_generation_during_commits` |
 | four copies at once hold up nobody | `writer::a3a_acquisition_runs_outside_the_state_lock_with_four_permits`, `mutation::a_held_install_leaves_reads_and_the_other_permits_free` |
-| a crash at each of the eleven steps | `writer::a3a_crash_at_every_journal_step_rolls_back_before_commit_and_forward_after` |
+| a crash at each of the eleven steps | `writer::a3a_crash_at_every_journal_step_rolls_back_before_commit_and_forward_after`, `writer::a3a_pending_cleanup_is_retired_when_the_id_is_installed_again` |
 | install, trust and enable are three things | `writer::a3a_install_trust_enable_are_distinct_and_execute_no_package_code`, `writer::a3a_enable_rejects_untrusted_incompatible_declared_and_unbound_packages` |
 | previews | `writer::a3a_grant_diff_is_stable_and_confirmation_binds_revision_and_notice`, `writer::acceptance::a_preview_does_not_depend_on_the_order_of_its_grants` |
 | network and folder declarations | `writer::acceptance::a_package_that_wants_folders_is_refused_like_one_that_wants_the_network` |
@@ -85,12 +85,11 @@ Made on 2026-12-25 for this document. No result of an earlier repository is coun
 
 - **Linux** (hosted, x86-64), after the merge of `main` on that day: all tests of
   `ocean-daemon`, `ocean-tui`, `ocean-cli` and `ocean-extension` passed, 1,903 of them
-  in the daemon's own suite. The whole daemon suite passed three times in all:
-  before that merge, after it, and after the last change to the code.
+  in the daemon's own suite. After the corrections of a review, all tests of
+  `ocean-daemon` and `ocean-cli` passed again.
 - **macOS** (Apple Silicon): the 275 daemon tests about extensions and permissions and
   the tests of `extension_startup` passed, on a computer that was busy with other
-  builds. The acceptance tests, the example and the secret passed again after the
-  last change to the code.
+  builds. All tests about extensions passed again after those corrections.
 - **Broken on purpose.** Each of these changes to the code made the named test fail:
 
 | Change | Test that failed |
@@ -109,6 +108,8 @@ Made on 2026-12-25 for this document. No result of an earlier repository is coun
 | the environment of a service is logged | `a_secret_reaches_its_service_and_no_file_or_log_of_the_daemon` |
 | `daemon_stopping` is never told | `daemon_main_awaits_the_extension_host_before_serving` |
 | the example forgets its place | `the_example_counts_turns_from_its_install_to_its_removal` |
+| a leftover temp folder counts as a running service | `an_extension_can_be_removed_after_its_daemon_was_killed` |
+| a pending cleanup is recovered before the change that was cut off | `a3a_pending_cleanup_is_retired_when_the_id_is_installed_again` |
 
 ## Open
 

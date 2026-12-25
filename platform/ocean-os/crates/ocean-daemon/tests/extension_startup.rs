@@ -274,6 +274,31 @@ async fn the_example_counts_turns_from_its_install_to_its_removal() {
     daemon.turn(&root).await;
 }
 
+/// A daemon that is killed leaves the temp folder of the running service behind. That
+/// must not keep anybody from removing the extension later.
+#[tokio::test]
+async fn an_extension_can_be_removed_after_its_daemon_was_killed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture_root(&fixture);
+    let daemon = start(&root, |_| ()).await;
+    let digest = install(&root, &daemon, Path::new(EXAMPLE));
+    trust(&root, &daemon, &digest, &[]);
+    extension_json(&root, &daemon, &["enable", ID]);
+    healthy(&daemon).await;
+    // This kills it.
+    drop(daemon);
+
+    let daemon = start(&root, |_| ()).await;
+    healthy(&daemon).await;
+    extension_json(&root, &daemon, &["disable", ID]);
+    let state = root.join("config/extensions/state").join(ID);
+    let left = std::fs::read_dir(state.join("tmp/counter")).unwrap();
+    assert_eq!(left.count(), 1, "the killed daemon left its folder");
+    let removed = extension_json(&root, &daemon, &["remove", ID, "--purge-state"]);
+    assert_eq!(removed["mutation"]["reap"], "not_required", "{removed}");
+    assert!(!state.exists());
+}
+
 /// Every file below `folder` that has `text` in it, apart from the copies of Ocean's
 /// own program that its delete guard keeps.
 fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {

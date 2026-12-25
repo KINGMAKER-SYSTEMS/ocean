@@ -2849,6 +2849,8 @@ pub(crate) mod mutation {
     pub(crate) async fn trust() {}
     pub(crate) async fn enable() {}
     pub(crate) async fn disable() {}
+    pub(crate) async fn update() {}
+    pub(crate) async fn remove() {}
 }
 
 #[cfg(test)]

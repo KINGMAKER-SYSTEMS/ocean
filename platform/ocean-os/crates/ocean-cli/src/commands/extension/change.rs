@@ -333,7 +333,11 @@ fn report(
         let installed = rows.any(|row| {
             row["extension"]["id"] == id.as_str() && row["extension"]["installed"] == true
         });
-        if installed && facts.committed == Some(false) {
+        // At another revision somebody else changed the registry since the list.
+        let unchanged = facts
+            .state_revision
+            .is_none_or(|revision| listed["state_revision"] == revision);
+        if installed && unchanged && facts.committed == Some(false) {
             eprintln!(
                 "The previous version is still installed, as it was. If it is disabled, \
                  `ocean extension enable {id}` runs it again."

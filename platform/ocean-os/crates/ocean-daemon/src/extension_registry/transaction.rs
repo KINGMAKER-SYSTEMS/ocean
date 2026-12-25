@@ -218,7 +218,7 @@ pub(crate) trait ServiceActivity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ActivitySnapshot {
-    /// No process or temp root that the package owns remains.
+    /// No process or temp root that this daemon started for the package remains.
     pub(crate) stopped: bool,
     /// A pass is running that may still start services from the registry it read
     /// before this writer took the lock.
@@ -1134,11 +1134,11 @@ impl RegistryWriter {
         )
     }
 
-    /// §12.4 remove. Requires every scope disabled, the package stopped, and
-    /// no leftover connection temp root. Revokes install, trust,
-    /// acknowledgement, bindings, and enablement; post-commit it deletes every
-    /// unreferenced payload for the id, `cache/`, `tmp/`, and with
-    /// `purge_state` also `data/`.
+    /// §12.4 remove. Requires every scope disabled and the package stopped.
+    /// Revokes install, trust, acknowledgement, bindings, and enablement;
+    /// post-commit it deletes every unreferenced payload for the id, `cache/`,
+    /// `tmp/` with whatever a killed daemon left there, and with `purge_state`
+    /// also `data/`.
     pub(crate) fn remove(
         &self,
         id: &str,
@@ -1152,7 +1152,7 @@ impl RegistryWriter {
             id,
             expected_state_revision,
             None,
-            move |root, current| {
+            move |_, current| {
                 let has_state = current.installs.iter().any(|entry| entry.id == target)
                     || current.grants.iter().any(|entry| entry.id == target)
                     || current
@@ -1164,9 +1164,6 @@ impl RegistryWriter {
                     return Err(Fail::Reject("extension_not_found"));
                 }
                 require_disabled_and_stopped(current, &target, activity)?;
-                if connection_temp_remains(root, &target)? {
-                    return Err(Fail::Reject("extension_active"));
-                }
                 let mut next = current.clone();
                 next.installs.retain(|entry| entry.id != target);
                 next.grants.retain(|entry| entry.id != target);
@@ -1986,37 +1983,6 @@ fn validate_and_render(root: &File, next: &StateSnapshot) -> Step<Vec<(&'static 
         (STATE_FILES[2], trust),
         (STATE_FILES[3], enabled),
     ])
-}
-
-fn connection_temp_remains(root: &File, id: &str) -> Step<bool> {
-    let id = CString::new(id).map_err(|_| Fail::Reject("invalid_extension_id"))?;
-    let Some(state) = open_optional_dir(root, c"state")? else {
-        return Ok(false);
-    };
-    let Some(package) = open_optional_dir(&state, &id)? else {
-        return Ok(false);
-    };
-    let Some(tmp) = open_optional_dir(&package, c"tmp")? else {
-        return Ok(false);
-    };
-    for service in raw_names(&tmp).map_err(unavailable)? {
-        match open_dir_nofollow(&tmp, &service) {
-            Ok(service) => {
-                if !raw_names(&service).map_err(unavailable)?.is_empty() {
-                    return Ok(true);
-                }
-            }
-            // A non-directory row is not a live connection root; remove's
-            // descriptor-relative cleanup unlinks it without following it.
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOTDIR) | Some(libc::ELOOP) | Some(libc::ENOENT)
-                ) => {}
-            Err(error) => return Err(unavailable(error)),
-        }
-    }
-    Ok(false)
 }
 
 // -------------------------------------------------------------------------
@@ -2841,7 +2807,15 @@ fn recover_locked(root: &File) -> Result<LockedRecovery, Failure> {
                 TransactionEntry::Foreign => {}
             }
         }
-        journals.sort_by_key(|journal| (journal.new_state_revision, journal.operation_id));
+        // The one change that was cut off goes first: until it is resolved, the
+        // four files can be of two generations, and a pending cleanup needs one.
+        journals.sort_by_key(|journal| {
+            (
+                journal.phase == JournalPhase::Committed,
+                journal.new_state_revision,
+                journal.operation_id,
+            )
+        });
         for journal in journals {
             if journal_commit_proof(root, &journal)? {
                 let result = roll_forward(root, &journal, &|_| Ok(()))
@@ -4294,7 +4268,6 @@ mod tests {
 
         // A later remove(purge_state=false) keeps data even though the first
         // remove had asked for a purge.
-        fs::remove_dir_all(package.join("tmp/lifecycle/live-connection")).unwrap();
         h.writer.remove(ID, 6, false, &Stopped).unwrap();
         h.writer.recover().unwrap();
         assert!(package.join("data/new-generation").is_file());
@@ -4305,38 +4278,49 @@ mod tests {
     #[test]
     fn a3a_pending_cleanup_is_retired_when_the_id_is_installed_again() {
         let _gate_guard = TEST_GATE_LOCK.blocking_lock();
-        // The gate alone: an install that crashed after its renames but
-        // before retiring superseded cleanups still protects the new state.
+        // An install that crashed after its first rename but before retiring
+        // superseded cleanups still protects the new state.
         if running_as_root() {
             return;
         }
-        let h = Harness::new();
-        let v1 = h.noop("v1", "1.0.0");
-        h.install(0, &v1);
-        h.seed_state_roots();
-        let package = h.root().join("state").join(ID);
-        set_mode(&package.join("cache"), 0o500);
-        assert!(
+        for point in [
+            CrashPoint::AfterStateRename(0),
+            CrashPoint::AfterMarker,
+            CrashPoint::AfterStateRename(1),
+            CrashPoint::AfterStateRename(2),
+            CrashPoint::AfterStateRename(3),
+            CrashPoint::AfterDirectoryFsync,
+        ] {
+            let h = Harness::new();
+            let v1 = h.noop("v1", "1.0.0");
+            h.install(0, &v1);
+            h.seed_state_roots();
+            let package = h.root().join("state").join(ID);
+            set_mode(&package.join("cache"), 0o500);
+            assert!(
+                h.writer
+                    .remove(ID, 1, false, &Stopped)
+                    .unwrap()
+                    .retention_cleanup_pending
+            );
+
+            h.writer.crash_at(Some(point));
+            assert_eq!(code(h.writer.install(2, h.acquire(&v1))), "simulated_crash");
+            h.writer.crash_at(None);
+            assert_eq!(h.entries("transactions").len(), 2);
+            fs::create_dir_all(package.join("tmp/lifecycle/live-connection")).unwrap();
+            set_mode(&package.join("cache"), 0o700);
+
+            // The install is finished first and retires the older cleanup, which
+            // therefore never touches the new generation.
             h.writer
-                .remove(ID, 1, false, &Stopped)
-                .unwrap()
-                .retention_cleanup_pending
-        );
-
-        h.writer.crash_at(Some(CrashPoint::AfterDirectoryFsync));
-        assert_eq!(code(h.writer.install(2, h.acquire(&v1))), "simulated_crash");
-        h.writer.crash_at(None);
-        assert_eq!(h.entries("transactions").len(), 2);
-        fs::create_dir_all(package.join("tmp/lifecycle/live-connection")).unwrap();
-        set_mode(&package.join("cache"), 0o700);
-
-        // The older remove journal is recovered first: the id is installed
-        // again, so it retires without touching the new generation.
-        h.writer.recover().unwrap();
-        assert_eq!(h.revision(), 3);
-        assert!(package.join("tmp/lifecycle/live-connection").is_dir());
-        assert!(package.join("cache").is_dir());
-        h.assert_no_transaction_residue();
+                .recover()
+                .unwrap_or_else(|error| panic!("{point:?}: {error:?}"));
+            assert_eq!(h.revision(), 3);
+            assert!(package.join("tmp/lifecycle/live-connection").is_dir());
+            assert!(package.join("cache").is_dir());
+            h.assert_no_transaction_residue();
+        }
     }
 
     #[test]
@@ -4923,23 +4907,21 @@ mod tests {
         let refused = h.writer.remove(ID, 4, true, &Reconciling).unwrap_err();
         assert_eq!(refused.code, "reconciliation_in_progress");
         assert_eq!(refused.committed, Some(false));
-
-        // A leftover connection temp root means reap is not proven.
-        h.seed_state_roots();
-        fs::create_dir_all(
-            h.root()
-                .join("state")
-                .join(ID)
-                .join("tmp/lifecycle")
-                .join(Uuid::new_v4().to_string()),
-        )
-        .unwrap();
-        assert_eq!(
-            code(h.writer.remove(ID, 4, false, &Stopped)),
-            "extension_active"
-        );
         assert_eq!(h.revision(), 4);
         assert!(h.entries("quarantine").is_empty());
+
+        // The temp root of a killed daemon says nothing about a process.
+        h.seed_state_roots();
+        let package = h.root().join("state").join(ID);
+        let left = package
+            .join("tmp/lifecycle")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("file"), "left").unwrap();
+        let removed = h.writer.remove(ID, 4, false, &Stopped).unwrap();
+        assert!(!removed.retention_cleanup_pending);
+        assert!(!package.join("tmp").exists());
+        assert!(package.join("data/kept").is_file());
     }
 
     #[test]

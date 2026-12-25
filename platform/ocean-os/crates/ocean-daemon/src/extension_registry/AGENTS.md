@@ -84,6 +84,8 @@ digest and descriptor authority.
   All publication/recovery holds the existing 250 ms exclusive file lock and
   uses descriptor-relative, no-follow custody. The first state rename commits;
   recovery then rolls forward verified bytes, never guesses an old revision.
+  Recovery resolves the change that was cut off before any pending cleanup, which
+  needs four files of one generation.
 - A marker is published only with a complete journaled generation or one atomic
   absent-root publication. Strict journals bind operation, checked next revision,
   exact lowercase hashes and staged names. Missing/corrupt evidence remains a
@@ -100,7 +102,9 @@ digest and descriptor authority.
   service grants. Update/remove require fully disabled state, a stopped package
   and no running supervisor pass. Ask for the last two once, as one
   `ServiceActivity` snapshot under the exclusive lock; two readings could miss a
-  pass that starts the package in between. Implement every section 12.4 retention
+  pass that starts the package in between. The supervisor alone decides whether the
+  package runs: a temp folder left by a killed daemon proves no process, and the
+  removal deletes it. Implement every section 12.4 retention
   transition; delayed removal cleanup never deletes a subsequent install's state.
 - Confirmation binds id, digest, current revision, canonical added/removed grants
   and the exact native authority notice. References only, never secret values.
