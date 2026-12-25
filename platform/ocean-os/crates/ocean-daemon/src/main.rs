@@ -3144,7 +3144,7 @@ async fn prompt(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return (
@@ -3331,7 +3331,7 @@ async fn create_request(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return Json(RequestCreateResponse {
@@ -9185,10 +9185,7 @@ async fn agent_sessions_create(
     // Resolve the working directory with the same precedence the turn path uses:
     // a non-empty workspace_root wins; else the project's workspace_root; else an
     // explicit error — never the daemon's own launch dir.
-    let cwd = match state
-        .runtime
-        .resolve_cwd_for_turn(project_id, &workspace_root)
-    {
+    let cwd = match cwd_for_turn(&state.runtime, project_id, &workspace_root).await {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: cwd resolution failed");
@@ -9205,7 +9202,14 @@ async fn agent_sessions_create(
         }
     };
 
-    let lifecycle_project_id = match resolved_lifecycle_project_id(&state, project_id, &cwd) {
+    let (admission, folder) = (state.clone(), cwd.clone());
+    let owner = tokio::task::spawn_blocking(move || {
+        resolved_lifecycle_project_id(&admission, project_id, &folder)
+    });
+    let owner = owner
+        .await
+        .unwrap_or_else(|_| Err("project resolution failed".into()));
+    let lifecycle_project_id = match owner {
         Ok(project_id) => project_id,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: project/workspace mismatch");
@@ -10129,8 +10133,10 @@ async fn validate_voice_planner_context(
     runtime: &AgentRuntime,
     context: &voice_realtime::VoicePlannerContext,
 ) -> Result<ValidatedPlannerContext, String> {
-    let project = runtime
-        .find_project(context.project_id)
+    let (projects, id) = (runtime.clone(), context.project_id);
+    let found = tokio::task::spawn_blocking(move || projects.find_project(id)).await;
+    let project = found
+        .unwrap_or_else(|error| Err(error.into()))
         .map_err(|e| format!("project lookup failed: {e}"))?
         .ok_or_else(|| "unknown project_id".to_string())?;
     if context.workspace_root.trim().is_empty() {
@@ -10943,6 +10949,19 @@ async fn voice_tts_inner(
 // Conversion helpers — bridge between core SessionId/Uuid and SDK wrappers
 // ---------------------------------------------------------------------------
 
+/// [`AgentRuntime::resolve_cwd_for_turn`], which can wait for a disk.
+async fn cwd_for_turn(
+    runtime: &AgentRuntime,
+    project: Option<Uuid>,
+    named: &str,
+) -> anyhow::Result<String> {
+    let (runtime, named) = (runtime.clone(), named.to_owned());
+    let resolve = move || runtime.resolve_cwd_for_turn(project, &named);
+    let resolved = tokio::task::spawn_blocking(resolve).await;
+    resolved.unwrap_or_else(|error| Err(error.into()))
+}
+
+/// Waits for the disk, so not for an async thread.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,

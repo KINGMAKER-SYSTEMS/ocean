@@ -1329,7 +1329,8 @@ had when a newer Ocean first opened the file, as long as the projects are regist
 
 To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
 projects. One that says nothing for 3 seconds, because its disk does not answer, is left
-out until it does: only the first turns wait for it, and you can remove its project. A
+out until it does. Only the first to ask wait for it, projects on other disks lose
+nothing, and you can remove the one there. A
 turn in such a folder has no saved notes. It is told none, its agent can neither look for
 notes nor save or change any, and the lessons of a job are lost. If you register or remove
 a project meanwhile, its chats may not keep the notes that they could use.

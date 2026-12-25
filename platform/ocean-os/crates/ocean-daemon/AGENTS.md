@@ -1577,7 +1577,9 @@ target.
   profile/resource writes,
   retirement/summary/maintenance/workspace bridge, client onboarding/UI, extension
 - `local_only.rs` holds the one sentence that the owner gets when a chat begins or stops
-  to stay on their own computers, as the event `ocean.local_only`. The rule is in
+  to stay on their own computers, as the event `ocean.local_only`, and the refusal of a
+  voice conversation about such a chat (`no_voice`, 409): its model is told the chat. Both
+  realtime routes ask for it before they look for a login. The rule is in
   `ocean-agent`. The daemon passes on the mark of the agent, of
   the room (`local_only` in its prefs) and of the chat that sent a message
   (`SavedRequest::local_only`). Verify with `cargo test --locked -p ocean-daemon --test
