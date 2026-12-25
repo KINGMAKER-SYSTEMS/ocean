@@ -649,7 +649,8 @@ chat misses one, take it from `replaced-<time>`.
 Turns that programs sent with a `message_id` go back to their state in the copy as
 well. One that ran at that moment and was sent with `on_restart: "resume"` runs once
 more. One that was sent later is unknown, so a program that sends it again starts it
-anew.
+anew. Messages that Ocean had queued at that moment start once more too, even if
+they ran after the copy was made, unless their deadline has passed.
 
 Then start the daemon again:
 

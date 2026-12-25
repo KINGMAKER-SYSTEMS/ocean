@@ -699,6 +699,8 @@ transcripts by session id.
   admission/context/footprint, so acknowledged triggers are never dropped. Every leased turn retains the
   lane through persistence and terminal/invalidation publication. Plain runtime
   wrappers remain compatibility callers that acquire the same lane.
+  Once a lane is free its lease wakes `AgentRuntime::session_freed`, whose one
+  listener is the daemon's dispatcher of queued messages.
 - `SessionSyncSnapshot` is projected directly from persisted messages without
   constructing `SessionDetail`: user/assistant visible Text only, fixed image
   placeholder with no metadata, at most 512 rows and 1 MiB text, with explicit
