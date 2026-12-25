@@ -449,6 +449,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   no wait, and `x-should-retry: false` ends the loop as `retry::NEVER`. Verify
   with `cargo test --locked -p ocean-protocol --lib retry` and
   `cargo test --locked -p ocean-protocol --test sse_errors`.
+- `login_line.rs` is the line at a login that was rate limited a moment ago. Each
+  attempt of the request loop waits there: one request at a time, people's
+  (`Asker::for_person`) first, for at most 60 seconds. `stream_simple` names the
+  login, so a request without a key stands in no line. The last refusal of a program
+  counts for the programs behind it and never for a person. Its tests run on paused
+  time; keep them so. Verify with `cargo test --locked -p ocean-protocol --lib login_line`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
   optional `StreamOptions::retry_observer` before each wait; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface

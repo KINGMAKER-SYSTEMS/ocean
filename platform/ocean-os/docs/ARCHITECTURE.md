@@ -52,6 +52,7 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | Model aliases, credentials, routing, readiness | `ocean-providers` | Separate from provider wire encoding |
 | Durable local rooms/rosters/transcripts | `ocean-store` | SQLite-backed daemon state |
 | What each request to a model used and cost | `ocean-daemon`, saved by `ocean-store` | Measured where every request leaves, `ocean_protocol::stream_simple`; `usage.db`, see [What requests use](OPERATIONS.md#what-requests-use) |
+| Who goes first when turn slots, a limited login or the processor are short | `ocean-daemon` decides whether a person waits; `ocean-protocol` and `ocean-spawn` act on it | In memory; see [People first](OPERATIONS.md#people-first) |
 | Agent/operator memory rows | `ocean-memory` | Shared Bedrock knowledge remains external |
 | Quorum, councils, titles, escrow, recall/revocation | `ocean-longhouse` | Daemon still owns execution and permissions |
 | Product rendering and interaction | clients | TUI or sibling `ocean-surface`; no runtime authority |

@@ -20,7 +20,7 @@ pub use login_hub::{
 
 #[cfg(unix)]
 pub use operator_key::validate_operator_key_file;
-pub use operator_key::{is_loopback_url, read_operator_key, OPERATOR_KEY_FILE};
+pub use operator_key::{is_loopback_url, operator_key_for, read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use codex_token::codex_claim;

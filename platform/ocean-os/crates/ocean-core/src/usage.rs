@@ -49,6 +49,9 @@ pub struct Asker {
     /// The model round of the turn, from 1.
     pub round: Option<u32>,
     pub client: Option<String>,
+    /// A person waits for the answer, and the daemon has proof of it: `client` alone
+    /// is only what the sender calls itself. It is not saved.
+    pub for_person: bool,
 }
 
 impl Asker {
@@ -59,6 +62,7 @@ impl Asker {
             turn: None,
             round: None,
             client: None,
+            for_person: false,
         }
     }
 

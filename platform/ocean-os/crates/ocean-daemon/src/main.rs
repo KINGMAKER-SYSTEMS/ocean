@@ -197,6 +197,8 @@ mod ocean_buddy;
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
+/// Whom a turn is for, when there is not enough for everybody.
+mod people;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
@@ -323,6 +325,7 @@ use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
+use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
@@ -5988,6 +5991,7 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
 async fn compact_session(
     State(state): State<AppState>,
     Path(session_id): Path<SessionId>,
+    Proven(for_person): Proven,
 ) -> (StatusCode, Json<CompactResponse>) {
     let fail = |stderr: String| CompactResponse {
         ok: false,
@@ -6001,7 +6005,7 @@ async fn compact_session(
 
     // Gate: same concurrency limiter as prompt/requests. Reject-at-capacity,
     // permit held for the whole handler so every exit path releases it.
-    let _turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let _turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -6055,7 +6059,8 @@ async fn compact_session(
         .emit_session_fence(AgentSessionId(session_id));
     emit_session_changed(&state.agent_events, AgentSessionId(session_id));
 
-    match state.runtime.compact_session_with_lease(&lease).await {
+    let runtime = &state.runtime;
+    match runtime.compact_session_with_lease(&lease, for_person).await {
         Ok(mut response) => {
             if response.ok {
                 response.fence = Some(fence);
@@ -7283,11 +7288,13 @@ async fn submit_agent_turn(
     let session_messages::TurnSubmission {
         request: req,
         device,
+        proven,
         ..
     } = submission;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
-    let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
+    let for_person = proven.is_person(req.client_type.as_deref());
+    let turn_permit = match state.turn_limiter.try_acquire_for(for_person) {
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!(
@@ -7326,7 +7333,7 @@ fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
-    _turn_permit: TurnPermit,
+    turn_permit: TurnPermit,
     // Of a turn that Ocean starts itself: it goes on with one that a restart cut
     // off, or starts a queued message.
     held_lease: Option<ocean_agent::SessionOperationLease>,
@@ -8357,6 +8364,7 @@ pub(crate) async fn agent_turn_admission(
     // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
     .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
+    .with_person(turn_permit.for_person())
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the
@@ -8437,7 +8445,7 @@ pub(crate) async fn agent_turn_admission(
         // Hold the turn permit for the full turn duration; released when this
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
-        let _permit = _turn_permit;
+        let _permit = turn_permit;
         let _ends_with_device = ends_with_device;
         // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
         // The RAII guard decrements metrics.in_flight on drop — including on a
@@ -21471,7 +21479,8 @@ esac
         let state = permission_test_state();
         let ghost = SessionId::new_v4();
 
-        let (status, Json(body)) = compact_session(State(state.clone()), Path(ghost)).await;
+        let (status, Json(body)) =
+            compact_session(State(state.clone()), Path(ghost), Proven::default()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.ok, "unknown session must report ok:false");
         assert_eq!(body.session_id, ghost);
@@ -21493,7 +21502,8 @@ esac
             cwd: tmp.path().to_string_lossy().into_owned(),
         });
 
-        let (status, Json(compact)) = compact_session(State(state.clone()), Path(session_id)).await;
+        let (status, Json(compact)) =
+            compact_session(State(state.clone()), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(compact.ok);
         assert_eq!(compact.sync.as_ref().unwrap().session_id, session_id);
@@ -21874,7 +21884,8 @@ esac
             .try_session_operation(session_id)
             .expect("hold session lane");
 
-        let (status, Json(body)) = compact_session(State(state), Path(session_id)).await;
+        let (status, Json(body)) =
+            compact_session(State(state), Path(session_id), Proven::default()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!body.ok);
         assert!(body.stderr.contains("active operation"));
@@ -21896,8 +21907,12 @@ esac
             .expect("one permit");
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
-        let (status, Json(body)) =
-            compact_session(State(state.clone()), Path(SessionId::new_v4())).await;
+        let (status, Json(body)) = compact_session(
+            State(state.clone()),
+            Path(SessionId::new_v4()),
+            Proven::default(),
+        )
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap compact must report ok:false");
         assert!(body.stderr.contains("capacity"));

@@ -2913,7 +2913,7 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let lease = self.session_operation(id).await;
-        self.compact_session_with_lease(&lease).await
+        self.compact_session_with_lease(&lease, false).await
     }
 
     /// Non-blocking compact admission. `Err(SessionOperationBusy)` means some
@@ -2923,12 +2923,14 @@ impl AgentRuntime {
         id: SessionId,
     ) -> Result<anyhow::Result<ocean_core::CompactResponse>, SessionOperationBusy> {
         let lease = self.try_session_operation(id)?;
-        Ok(self.compact_session_with_lease(&lease).await)
+        Ok(self.compact_session_with_lease(&lease, false).await)
     }
 
+    /// `for_person` as in [`PromptControl::with_person`].
     pub async fn compact_session_with_lease(
         &self,
         lease: &SessionOperationLease,
+        for_person: bool,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
@@ -3082,7 +3084,10 @@ impl AgentRuntime {
             ));
         }
 
-        let asker = meter::about_chat(Purpose::Summary, id, session.client_type.as_deref());
+        let asker = Asker {
+            for_person,
+            ..meter::about_chat(Purpose::Summary, id, session.client_type.as_deref())
+        };
         let mut options = self.request_options(&snapshot, asker);
         options.max_tokens = Some(summary_max_tokens);
         // Keeps provider prompt-cache routing stable for the session.
@@ -3773,6 +3778,7 @@ impl AgentRuntime {
             code_intelligence,
             command_output_minimization,
             structural_edits,
+            for_person,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -4085,6 +4091,7 @@ impl AgentRuntime {
             snapshot,
             Asker {
                 turn: req.request_id.map(|id| id.to_string()),
+                for_person,
                 ..meter::about_chat(Purpose::Turn, session_id, req.client_type.as_deref())
             },
         );
@@ -4147,8 +4154,11 @@ impl AgentRuntime {
         // drop, allowing ghost tools to keep running after the session lock and
         // persistence owner disappear.
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
-            async move { run_agent_with_history(&cfg_cloned, history, Some(tx)).await }
-                .instrument(tracing::Span::current()),
+            async move {
+                let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                ocean_spawn::giving_way(!for_person, turn).await
+            }
+            .instrument(tracing::Span::current()),
         ));
 
         // Whether the round under way has shown anything: assistant text, thinking, a
@@ -4736,6 +4746,8 @@ pub struct PromptControl {
     pub command_output_minimization: bool,
     /// Daemon opt-in for clients that show exact structural edit previews.
     structural_edits: bool,
+    /// See [`PromptControl::with_person`].
+    for_person: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -5089,6 +5101,7 @@ impl PromptControl {
             code_intelligence: true,
             command_output_minimization: false,
             structural_edits: false,
+            for_person: false,
             display_title: None,
             agent_instructions: None,
             extra_tools: Vec::new(),
@@ -5138,6 +5151,14 @@ impl PromptControl {
     /// the surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_code_intelligence(mut self, on: bool) -> Self {
         self.code_intelligence = on;
+        self
+    }
+
+    /// Whether a person waits for this turn, of which the daemon needs proof. Its
+    /// requests then go first at a login that was just rate limited. The commands of
+    /// every other turn give way to other programs.
+    pub fn with_person(mut self, for_person: bool) -> Self {
+        self.for_person = for_person;
         self
     }
 

@@ -158,7 +158,9 @@ fn tell_continued(
 /// Run the turn of an unfinished row once more, if the row is still owed that.
 async fn resume_message(state: &AppState, id: AgentTurnId) {
     let messages = &state.session_messages;
-    let Ok(permit) = state.turn_limiter.clone().acquire_owned().await else {
+    let owed = messages.owed(id, &state.runtime).await;
+    let from_device = owed.is_some_and(|saved| saved.device.is_some());
+    let Ok(permit) = state.turn_limiter.acquire_for(from_device).await else {
         return;
     };
     // Asked before the lease as well: a newer turn that holds it ends the row
@@ -218,7 +220,8 @@ async fn continue_one(
     owed: PendingContinuation,
 ) -> ContinuationOutcome {
     // Queue like any turn: wait for capacity instead of failing at the cap.
-    let permit = match state.turn_limiter.clone().acquire_owned().await {
+    let from_device = owed.device.is_some();
+    let permit = match state.turn_limiter.acquire_for(from_device).await {
         Ok(permit) => permit,
         Err(_) => {
             clear_refused(state, session_id, owed.request_id, None).await;

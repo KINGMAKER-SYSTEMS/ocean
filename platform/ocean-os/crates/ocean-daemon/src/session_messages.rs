@@ -77,6 +77,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
     pending_permissions_snapshot,
+    people::Proven,
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
@@ -132,6 +133,7 @@ pub(crate) struct TurnSubmission {
     pub(crate) request: AgentTurnRequest,
     /// The connected device that sent it; none on this computer's own port.
     pub(crate) device: Option<DeviceCaller>,
+    pub(crate) proven: Proven,
     body_hash: String,
 }
 
@@ -144,6 +146,7 @@ impl TurnSubmission {
         Self {
             request,
             device: None,
+            proven: Proven::default(),
             body_hash,
         }
     }
@@ -157,15 +160,16 @@ impl From<AgentTurnRequest> for TurnSubmission {
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
+impl FromRequest<AppState> for TurnSubmission {
     type Rejection = JsonRejection;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
         // Keep the chunks as the ordinary extractor reads them, so its checks,
         // their order and its size limit all stay its own.
         let chunks = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let seen = Arc::clone(&chunks);
         let (mut parts, body) = request.into_parts();
+        let proven = Proven::of(&parts, state);
         let device = parts.extensions.remove::<DeviceCaller>();
         let body = Body::from_stream(body.into_data_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
@@ -179,6 +183,7 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
             submission.request.client_type = Some(DEVICE_CLIENT.to_string());
         }
         submission.device = device;
+        submission.proven = proven;
         Ok(submission)
     }
 }
@@ -1486,14 +1491,13 @@ mod tests {
         cors::BrowserOrigins,
         drain_request_tasks_then_cancel, health,
         host_guard::AllowedHosts,
-        message_dispatcher::DISPATCH_RESERVED_SLOTS,
         register_running_request,
         tests::{
             canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
             process_env_guard_async, write_agent_fixture, TestEnvRestore,
         },
         turn_continuation::{take_up, CONTINUATION_MARKER, TURN_CONTINUED_EXTENSION},
-        turn_limiter::TurnLimiter,
+        turn_limiter::{self, TurnLimiter},
         ORPHANED_TURN_ERROR,
     };
     use axum::{response::IntoResponse, routing::post, Router};
@@ -1944,7 +1948,7 @@ mod tests {
             SessionMessageState::Done
         );
         let limiter = fixture.state.turn_limiter.clone();
-        let slot = limiter.acquire_owned().await.unwrap();
+        let slot = limiter.acquire_for(true).await.unwrap();
 
         let (status, repeat) = fixture.post(&fixture.body(id)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2062,7 +2066,8 @@ mod tests {
         let app = Router::new()
             .route("/plain", post(plain))
             .route("/submission", post(submission))
-            .layer(axum::extract::DefaultBodyLimit::max(200));
+            .layer(axum::extract::DefaultBodyLimit::max(200))
+            .with_state(Fixture::new().await.state);
         let good = json!({"prompt": "a", "cwd": "/", "message_id": Uuid::nil()}).to_string();
         let large = json!({"prompt": "a".repeat(300), "cwd": "/"}).to_string();
         let json_type = Some("application/json");
@@ -3579,8 +3584,8 @@ mod tests {
             ("A message is kept", format!("{ROW_DAYS} days")),
             ("Queued messages for one session", MAX_QUEUED.to_string()),
             (
-                "Turn slots kept free for people",
-                DISPATCH_RESERVED_SLOTS.to_string(),
+                "Turn slots that only people get, of 24",
+                turn_limiter::FOR_PEOPLE.to_string(),
             ),
         ];
         assert_eq!(documented, limits);

@@ -126,6 +126,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   a terminal of three sizes.
 - Requests that need the owner's key go through `DaemonClient::owner`
   (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
+  Turns and `/compact` go through `post_for_person` there, which adds the key as
+  proof of a person where it can and works without one.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed

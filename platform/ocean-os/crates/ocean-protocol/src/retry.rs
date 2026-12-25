@@ -6,6 +6,9 @@
 //! once and travels with the error, so the caller can use the time better: with
 //! another login or provider, or by waiting when finished work is at stake.
 //!
+//! At a login that was rate limited a moment ago, each attempt first waits for its
+//! turn in `login_line.rs`, for at most [`MAX_STATED_WAIT`] in all.
+//!
 //! # Operator overrides (OCEAN-259)
 //!
 //! The retry policy is configurable via environment variables, resolved **once**
@@ -32,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 use crate::failure::{self, FailureClass};
+use crate::login_line::{Place, Refusal};
 use crate::meter;
 
 /// Default maximum number of attempts (initial try + retries). Matches the
@@ -321,6 +325,13 @@ fn stated_wait(headers: &HeaderMap) -> Option<Duration> {
         })
 }
 
+async fn cancelled(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(cancel) => cancel.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Send a request until it succeeds, fails for good or runs out of attempts.
 /// The optional [`RetryObserver`] is notified before each wait.
 pub async fn with_retry_observed<T, F, Fut>(
@@ -335,30 +346,67 @@ where
 {
     let mut attempt: u32 = 0;
     let mut stated = Duration::ZERO;
+    let place = Place::new();
     loop {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(Error::Cancelled);
         }
         attempt += 1;
+        if let Some(place) = &place {
+            // Whoever has waited for its own refusal was told already.
+            let on_wait = |left: Duration| {
+                if let Some(observer) = observer.filter(|_| attempt == 1) {
+                    observer.notify(RetryNotice {
+                        attempt,
+                        max_attempts: cfg.max_attempts,
+                        delay_ms: left.as_millis() as u64,
+                        reason: RetryReason::RateLimited,
+                    });
+                }
+            };
+            tokio::select! {
+                turn = place.wait(on_wait) => {
+                    turn.map_err(|refusal| refusal.after(attempt - 1))?;
+                }
+                () = cancelled(cancel) => return Err(Error::Cancelled),
+            }
+        }
         meter::sending();
         let (error, retry_after) = match f(attempt).await {
-            Attempt::Ok(v) => return Ok(v),
+            Attempt::Ok(v) => {
+                if let Some(place) = &place {
+                    place.accepted();
+                }
+                return Ok(v);
+            }
             Attempt::Fatal(e) => return Err(e),
             Attempt::Retry { error, retry_after } => (error, retry_after),
         };
         stated = stated.saturating_add(retry_after.unwrap_or_default());
-        if attempt >= cfg.max_attempts || stated > MAX_STATED_WAIT {
+        let delay = retry_after.unwrap_or_else(|| {
+            cfg.base_delay
+                .saturating_mul(1u32 << attempt.min(6))
+                .min(cfg.max_delay)
+        });
+        let too_long = stated > MAX_STATED_WAIT;
+        let given_up = attempt >= cfg.max_attempts || too_long;
+        if let Some(place) = &place {
+            if error.failure().class == FailureClass::RateLimited {
+                // A single attempt says too little about the others.
+                let last = given_up && (attempt > 1 || too_long);
+                let last = last.then(|| Refusal::new(&error, retry_after)).flatten();
+                place.limited(delay, last);
+            } else {
+                place.step_aside();
+            }
+        }
+        if given_up {
             return Err(Error::RetryExhausted {
                 attempts: attempt,
                 retry_after,
                 source: Box::new(error),
             });
         }
-        let delay = retry_after.unwrap_or_else(|| {
-            cfg.base_delay
-                .saturating_mul(1u32 << attempt.min(6))
-                .min(cfg.max_delay)
-        });
         let reason = RetryReason::classify(&error);
         tracing::warn!(
             ?delay,
@@ -380,11 +428,8 @@ where
             });
         }
         tokio::select! {
-            _ = sleep(delay) => {},
-            _ = async {
-                if let Some(c) = cancel { c.cancelled().await; }
-                else { futures::future::pending::<()>().await; }
-            } => return Err(Error::Cancelled),
+            () = sleep(delay) => {}
+            () = cancelled(cancel) => return Err(Error::Cancelled),
         }
     }
 }

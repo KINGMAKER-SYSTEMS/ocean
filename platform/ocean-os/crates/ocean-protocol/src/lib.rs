@@ -11,6 +11,7 @@ pub mod failure;
 pub mod http;
 mod limits;
 pub mod local_context;
+mod login_line;
 mod meter;
 mod model_list;
 pub mod oauth;
@@ -92,6 +93,7 @@ pub async fn stream_simple(
             other => Err(Error::UnsupportedProvider(other.into())),
         }
     };
+    let request = login_line::stand_in(model, options, request);
     let result = meter::measure(model, options, request).await;
     readiness::observe(model, options, result).await
 }

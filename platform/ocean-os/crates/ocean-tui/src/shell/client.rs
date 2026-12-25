@@ -55,6 +55,9 @@ pub(super) struct DaemonHealth {
     pub web_app: Option<bool>,
 }
 
+/// The deadman of a turn that Ocean has not acknowledged.
+const TURN_LIMIT: Duration = Duration::from_secs(1800);
+
 /// Submission certainty matters because a turn may contain side-effecting
 /// tools. Only `DefinitelyUnsent` is safe to retry/restore automatically;
 /// `OutcomeUnknown` means the daemon may already be executing the prompt.
@@ -107,7 +110,7 @@ impl DaemonClient {
         // any request that may have reached the daemon.
         let turn_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(1800))
+            .timeout(TURN_LIMIT)
             .pool_max_idle_per_host(0)
             .build()?;
         let direct = reqwest::Client::builder()
@@ -115,8 +118,9 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()?;
-        let config =
-            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
+        // A test must not find the key of whoever runs it.
+        let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test));
+        let config = config.unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
@@ -176,7 +180,8 @@ impl DaemonClient {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
-            let response = match self.turn_http.post(&url).json(req).send().await {
+            let request = self.post_for_person(&url).await.json(req);
+            let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() && attempt < total => {
                     on_retry(attempt, total);
@@ -798,12 +803,10 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<CompactResponse, CompactFailure> {
+        let url = format!("{}/v1/sessions/{}/compact", self.base, session_id.0);
         let response = self
-            .http
-            .post(format!(
-                "{}/v1/sessions/{}/compact",
-                self.base, session_id.0
-            ))
+            .post_for_person(&url)
+            .await
             .send()
             .await
             .map_err(|error| CompactFailure {

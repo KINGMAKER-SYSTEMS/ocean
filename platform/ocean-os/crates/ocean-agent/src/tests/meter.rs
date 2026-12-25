@@ -46,7 +46,8 @@ async fn every_request_names_its_turn_its_purpose_and_the_login_that_was_asked()
     request.client_type = Some("ocean-tui".into());
     let turn = RequestId::new_v4();
     request.request_id = Some(turn);
-    let response = runtime.prompt(request, PromptControl::yolo(true)).await;
+    let control = PromptControl::yolo(true).with_person(true);
+    let response = runtime.prompt(request, control).await;
     assert!(response.ok, "{}", response.stderr);
     let session = response.session_id.unwrap().to_string();
 
@@ -69,6 +70,7 @@ async fn every_request_names_its_turn_its_purpose_and_the_login_that_was_asked()
         assert_eq!(row.asker.session.as_deref(), Some(&*session));
         assert_eq!(row.asker.turn.as_deref(), Some(&*turn.to_string()));
         assert_eq!(row.asker.client.as_deref(), Some("ocean-tui"));
+        assert!(row.asker.for_person);
         // Not `openai`, which is billed by token.
         assert_eq!(row.login.provider, "openai-codex");
         assert_eq!(row.login.pays, Some(Pays::Plan));
@@ -99,4 +101,5 @@ async fn every_request_names_its_turn_its_purpose_and_the_login_that_was_asked()
     assert_eq!(advice.login.label.as_deref(), Some("work"));
     assert_eq!(summary.asker.purpose, Purpose::Summary);
     assert_eq!(summary.asker.session, Some(chat.to_string()));
+    assert!(!summary.asker.for_person);
 }

@@ -422,7 +422,7 @@ target.
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
   slot in hand, unattended, and only on a model that is there. It never starts a
   message while its session has an open row, a lease or an owed continuation, and
-  leaves `DISPATCH_RESERVED_SLOTS` free. A tool list saved with the message travels
+  takes only a program's slot. A tool list saved with the message travels
   in `MessageClaim`, never in a request, and is the strict list of every turn of it.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
@@ -527,6 +527,15 @@ target.
   `grok` what is left of their plans: only when a client asks for the limits, at most
   every five minutes, for 15 seconds at most, and without passing on what they print.
   A test uses a stand-in, never the real program.
+- `people.rs` decides whether a person waits for a turn: the client's row says
+  `person`, and the request is `Proven` by a connected device or the owner's key.
+  Never decide it by the name alone, or by a `decision_token`, which every program
+  sends. `turn_limiter.rs` gives such a turn one of the slots that programs leave,
+  the `TurnPermit` remembers for whom it is, and `agent_turn_admission` passes that
+  on with `PromptControl::with_person`. A new route that takes a slot uses
+  `try_acquire_owned`, a program's, unless it has that proof. Verify with
+  `cargo test --locked -p ocean-daemon --test people_first` and
+  `--bin ocean-daemon turn_limiter`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

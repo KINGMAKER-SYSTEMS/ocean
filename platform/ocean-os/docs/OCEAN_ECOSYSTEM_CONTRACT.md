@@ -145,6 +145,16 @@ of `1` or more; an older daemon knows only `factory-console`.
 - `agentsworld-thread`: a background chat. Nobody can answer a question there.
 - `agentsworld-wake`: a report or a reminder. It is a wake.
 
+### Turns of people
+
+`POST /v1/agent/turns` and `POST /v1/sessions/{id}/compact` take an optional header
+`X-Ocean-Operator` with the owner's key. A client that a person uses sends it, but
+only to an Ocean on the same computer. With it and the name of a person's client the
+turn gets a slot that programs have to leave, and goes first at a login that was rate
+limited. A missing or wrong key refuses nothing: the turn then counts as a program's.
+A connected device needs no key. Programs must not send it; see
+[People first](OPERATIONS.md#people-first).
+
 ### Sending a turn again after a lost reply
 
 This section and the two after it describe how a program gives work to a session
