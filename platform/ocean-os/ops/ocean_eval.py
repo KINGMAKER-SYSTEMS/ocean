@@ -25,6 +25,7 @@ import time
 
 # `-I` leaves the script's own folder out.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score
 import stand_in
 
 
@@ -1341,6 +1342,26 @@ def computer_use(args):
     return 0
 
 
+def take_score(args):
+    result = score.measure(__file__, args.daemon)
+    save_json(args.file.resolve(), result)
+    print(score.in_words(result))
+    for name, case in result["cases"].items():
+        if case["status"] != "passed":
+            print(f"- {name} {case['status']}: {case['error']}")
+    return 0
+
+
+def compare_scores(args):
+    old, new = score.read_score(args.old), score.read_score(args.new)
+    worse = score.compare(old, new, score.read_accepted())
+    print(f"Before {score.in_words(old)}\nNow {score.in_words(new)}")
+    for line in worse:
+        print(f"- {line}")
+    print("Worse." if worse else "Not worse.")
+    return int(bool(worse))
+
+
 def timeout_value(value):
     seconds = int(value)
     if not 1 <= seconds <= 3600:
@@ -1384,10 +1405,20 @@ def main(argv):
     cu.add_argument("--timeout", type=timeout_value, default=120, metavar="SECONDS")
     cu.add_argument("--only", nargs="+", metavar="ID")
     cu.add_argument("--out", type=Path)
+    take = modes.add_parser("score", help="play the old faults against a daemon and write what came out")
+    take.add_argument("file", type=Path)
+    take.add_argument("--daemon", type=Path, required=True)
+    two = modes.add_parser("compare", help="fail when a score is worse than an older one")
+    two.add_argument("old", type=Path)
+    two.add_argument("new", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.mode == "computer-use":
             return computer_use(args)
+        if args.mode == "score":
+            return take_score(args)
+        if args.mode == "compare":
+            return compare_scores(args)
         run = args.directory.resolve()
         if args.mode == "run":
             initialize(args, run)

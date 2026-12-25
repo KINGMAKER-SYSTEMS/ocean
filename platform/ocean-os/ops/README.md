@@ -229,9 +229,30 @@ Before you add one, take its fix out, build the daemon and see the case fail, at
 that is about the fault. A step that waits for something that never comes ends only with the
 time limit, so let the next step be one that the fault breaks at once.
 
+### Score of a build, and two scores compared
+
+```sh
+python3 ops/ocean_eval.py score new.json --daemon target/debug/ocean-daemon
+python3 ops/ocean_eval.py compare old.json new.json
+```
+
+`score` plays the same cases, four at a time, and writes for each one how it ended, how many
+requests it took and how many bytes they had, with the sums, the daemon's revision and its
+SHA-256. A failed case is part of the score, so the command returns 0. It takes about half a
+minute and never more than 100 seconds; a case that is not through by then is `unfinished`.
+The job `Daemon` ends with it: the result is in the summary of the run, and the file is its
+artifact `score` (`gh run download <run> -n score`). Neither can fail the job.
+
+`compare` returns 1 when a case that passed in the old score does not pass in the new one or
+is gone, or when a case takes over 10% more requests or bytes. It never judges time. Compare
+scores of the same kind of build, because its features decide which tools a request holds. A
+change for the worse that is wanted gets a line in
+[`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
+
 ```sh
 python3 -B -m unittest discover -s ops -p test_stand_in.py
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
+python3 -B -m unittest discover -s ops -p test_score.py
 OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```

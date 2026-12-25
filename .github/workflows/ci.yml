@@ -112,6 +112,19 @@ jobs:
         run: python3 ../../.github/run-script-tests.py daemon
       - name: Test
         run: cargo test --locked --no-fail-fast -p ocean-daemon
+      # Only reports, so nothing here may fail the job or hold it up for long.
+      - name: Score on the old faults
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: python3 ops/ocean_eval.py score "$RUNNER_TEMP/score.json" --daemon target/debug/ocean-daemon | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the score
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: score
+          path: ${{ runner.temp }}/score.json
 
   packages:
     name: Packages
