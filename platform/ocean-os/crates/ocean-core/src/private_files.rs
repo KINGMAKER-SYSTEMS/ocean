@@ -1,7 +1,40 @@
-//! Which files hold credentials, by their names.
+//! Which files and folders hold credentials, by their names.
 
 use std::ffi::OsStr;
 use std::path::Path;
+
+/// Folders under home whose whole contents are private.
+pub const PRIVATE_FOLDERS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/anthropic",
+    ".codex",
+    ".claude",
+    ".kube",
+    ".docker",
+    ".local/state/ocean",
+    "Library/Keychains",
+];
+
+/// The names of private files, without the variants of `.env`.
+pub const PRIVATE_NAMES: &[&str] = &[
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    "auth.json",
+    "mcp-logins.json",
+];
+
+/// How the names of private files can end.
+pub const PRIVATE_ENDINGS: &[&str] = &[".pem", ".key", ".p12", ".pfx"];
+
+/// Every other `.env.<name>` is private.
+pub const PUBLIC_ENV_FILES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
 /// `name` for a comparison that ignores case.
 pub fn fold_case(name: &OsStr) -> String {
@@ -18,17 +51,12 @@ pub fn is_private_path(path: &Path) -> bool {
         return false;
     };
     let name = fold_case(name);
-    match name.as_str() {
-        ".env.example" | ".env.sample" | ".env.template" => false,
-        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json"
-        | "mcp-logins.json" => true,
-        _ => {
-            name.starts_with(".env.")
-                || [".pem", ".key", ".p12", ".pfx"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-        }
+    if PUBLIC_ENV_FILES.contains(&name.as_str()) {
+        return false;
     }
+    PRIVATE_NAMES.contains(&name.as_str())
+        || name.starts_with(".env.")
+        || PRIVATE_ENDINGS.iter().any(|ending| name.ends_with(ending))
 }
 
 #[cfg(test)]

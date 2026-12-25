@@ -4234,6 +4234,7 @@ name = "ocean-spawn"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ocean-core",
  "tempfile",
  "tokio",
 ]
