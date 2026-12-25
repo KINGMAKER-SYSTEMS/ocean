@@ -15,7 +15,7 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
-use crate::jobs::{folder::STAGES, Job, JobHost};
+use crate::jobs::{folder::STAGES, Job, JobHost, LONGEST};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
@@ -568,18 +568,19 @@ impl BashTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         // Removed when this returns. A job has its own.
-        let mut temporary_stages = None;
-        let (command, job, execution_timeout_ms) = match self.invocation(args)? {
+        let temporary_stages;
+        let mut stages = None;
+        let (mut command, job, execution_timeout_ms) = match self.invocation(args)? {
             Invocation::Command(cmd) => {
                 let job = self.new_job(id, cmd).await?;
-                let stages = match &job {
+                stages = match &job {
                     Some(job) => Some(job.folder().path().join(STAGES)),
                     None => {
                         temporary_stages = stages_file(cmd);
                         temporary_stages.as_deref().map(Into::into)
                     }
                 };
-                let command = stages.and_then(|stages| pipeline_shell(cmd, &stages));
+                let command = stages.as_deref().and_then(|file| pipeline_shell(cmd, file));
                 let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
                 (guarded(command, launch), job, timeout_ms)
             }
@@ -613,26 +614,46 @@ impl BashTool {
                 (command, job, remaining_ms)
             }
         };
-        if let (Some(host), Some(job)) = (&self.jobs, job) {
+        let mut not_started = None;
+        if let (Some(host), Some(mut job)) = (&self.jobs, job) {
+            if let Some(cwd) = &self.cwd {
+                command.current_dir(cwd);
+            }
+            if let Some(launch) = launch {
+                launch.follow(job.folder());
+            }
             let own_limit = timeout_ms != DEFAULT_TIMEOUT_MS;
             let terms = job::Terms {
                 limit: own_limit.then(|| Duration::from_millis(execution_timeout_ms)),
                 reported_limit_ms: timeout_ms,
                 background: args.get("background").and_then(Value::as_bool) == Some(true),
             };
-            return self
-                .run_job(host.as_ref(), job, command, terms, progress)
-                .await;
+            let limit = terms.limit.unwrap_or(LONGEST);
+            match job.start(command.into_std(), limit).await? {
+                None => {
+                    let folder = job.folder().clone();
+                    let result = self.run_job(host.as_ref(), job, terms, progress).await;
+                    if let Some(launch) = launch {
+                        launch.started(folder.group());
+                    }
+                    return result;
+                }
+                Some(same) => command = same.into(),
+            }
+            not_started = Some(job);
         }
-        self.run_captured(
+        let result = self.run_captured(
             command,
             launch,
-            temporary_stages.as_deref(),
+            stages.as_deref(),
             execution_timeout_ms,
             timeout_ms,
             progress,
-        )
-        .await
+        );
+        let result = result.await;
+        // Not before: the folder of a job has the `stages`.
+        drop(not_started);
+        result
     }
 }
 

@@ -6003,11 +6003,11 @@ mod tests {
         assert_eq!(pushed, vec![Content::Text { text: footer }]);
     }
 
-    /// The always-kept core set is exactly the six lowercase names; a case
+    /// The always-kept core set is exactly these lowercase names; a case
     /// variant, other real tools, and the empty string all fall outside it.
     #[test]
-    fn essential_tool_covers_exactly_the_six_core_names() {
-        for name in ["read", "bash", "edit", "write", "glob", "grep"] {
+    fn essential_tool_covers_exactly_the_core_names() {
+        for name in ["read", "bash", "edit", "write", "glob", "grep", "jobs"] {
             assert!(essential_tool(name), "{name} is essential");
         }
         for name in ["Read", "web_fetch", "todo", "hashline_edit", ""] {

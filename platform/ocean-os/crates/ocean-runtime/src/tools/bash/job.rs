@@ -1,12 +1,11 @@
 //! A bash call whose command is a job, so that it can go on after the call.
 
 use serde_json::json;
-use tokio::process::Command;
 use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 
 use super::{BashTool, Capture, BACKGROUND, DEFAULT_TIMEOUT_MS, MAX_CAPTURE_BYTES};
 use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
-use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream, LONGEST};
+use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream};
 use crate::progress::ToolProgress;
 use crate::types::{AgentToolResult, GoesOn};
 
@@ -59,21 +58,14 @@ impl Live<'_> {
 }
 
 impl BashTool {
+    /// Wait for a job that has started, until it ends or goes on without its call.
     pub(super) async fn run_job(
         &self,
         host: &dyn JobHost,
-        mut job: Box<dyn Job>,
-        mut command: Command,
+        job: Box<dyn Job>,
         terms: Terms,
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
-        let limit = terms.limit.unwrap_or(LONGEST);
-        job.start(command.into_std(), limit)
-            .await
-            .map_err(|error| format!("spawn: {error}"))?;
         if terms.background {
             return go_on(job, Why::Asked).await;
         }

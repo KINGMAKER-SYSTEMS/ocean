@@ -44,12 +44,12 @@ impl AgentTool for JobsTool {
     fn writes_files(&self) -> bool {
         false
     }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
         let text = match args["action"].as_str() {
             Some("list") => self.0.list().await,
             Some("stop") => {
                 let job = args["job"].as_i64().ok_or("missing 'job'")?;
-                self.0.stop(job).await
+                self.0.stop(id, job).await
             }
             _ => Err("'action' must be 'list' or 'stop'".into()),
         };

@@ -1347,7 +1347,9 @@ start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what st
 job.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
-`/stop` kills all of them when no turn runs.
+`/stop` kills all of them when no turn runs. Zed and the Surface clients cannot show or
+stop them yet: their Stop ends only the running turn, and the command goes on for up to
+six hours. Ask the agent there, or use the terminal or these routes:
 
 ```bash
 curl -sS 'http://127.0.0.1:4780/v1/jobs?session_id=<session-id>'
@@ -1471,12 +1473,15 @@ A device ends 90 days after it joined, or after 30 days without use.
 - Everything it has open is cut.
 - The chat turns it started are stopped, also one that Ocean continued after a
   restart. One that a restart cut off does not go on.
+- The [commands that those turns have in the background](#commands-in-the-background)
+  are killed.
 - Its "always allow" ends, so the next call of that tool asks again.
 
 Removing it does not take back an approval that was used, text that it added to a
 turn somebody else started, or its messages in rooms: agents that already answer
-those go on. So do helpers that one of its turns started, and programs that a turn
-left running in the background.
+those go on. So do helpers that one of its turns started, and a program that a turn
+left running and that is no part of a job: a server that puts itself in the background,
+or anything from an agent that does not list the tool `jobs`.
 
 What a turn started in the browser goes on too: a running download, the folder
 chosen for downloads, and a network capture. In the shared browser a capture keeps

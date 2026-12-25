@@ -30,11 +30,20 @@ fn the_runner() {
     run_if_job(std::env::args_os().skip_while(|word| word != ROLE));
 }
 
+pub(crate) fn this_program() -> Runner {
+    let arguments = ["--exact", "jobs::tests::the_runner", "--nocapture", "--"];
+    Runner {
+        program: std::env::current_exe().unwrap(),
+        arguments: arguments.map(Into::into).to_vec(),
+    }
+}
+
 /// A daemon with one chat, whose folder is `dir`.
 struct Fixture {
     state: AppState,
     chat: SessionId,
     dir: tempfile::TempDir,
+    runner: Runner,
     _env: TestEnvRestore,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -51,6 +60,7 @@ impl Fixture {
             state,
             chat,
             dir,
+            runner: this_program(),
             _env: env,
             _guard: guard,
         };
@@ -60,13 +70,9 @@ impl Fixture {
 
     /// Open the messages and jobs as a daemon does when it starts.
     async fn open(&mut self) {
-        let arguments = ["--exact", "jobs::tests::the_runner", "--nocapture", "--"];
         let place = Place {
             root: self.dir.path().join("jobs"),
-            runner: Runner {
-                program: std::env::current_exe().unwrap(),
-                arguments: arguments.map(Into::into).to_vec(),
-            },
+            runner: self.runner.clone(),
         };
         let path = self.dir.path().join("messages.db");
         let shutdown = self.state.shutdown.clone();
@@ -89,7 +95,7 @@ impl Fixture {
         let turn = RequestId::new_v4();
         let host = self
             .jobs()
-            .of_turn(true, chat, turn, message, Arc::default());
+            .of_turn(true, chat, turn, message, None, Arc::default());
         host.unwrap()
     }
 
@@ -161,15 +167,16 @@ impl Fixture {
 /// Whatever a test does, no command outlives it.
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for entry in std::fs::read_dir(self.dir.path().join("jobs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let folder = Folder::at(entry.path());
-            let _ = folder.stop();
-            let _ = folder.wait();
-        }
+        stop_all(&self.dir.path().join("jobs"));
+    }
+}
+
+/// Stop the commands below `root`, and wait for their ends.
+pub(crate) fn stop_all(root: &Path) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let folder = Folder::at(entry.path());
+        let _ = folder.stop();
+        let _ = folder.wait();
     }
 }
 
@@ -284,7 +291,7 @@ async fn a_chat_knows_that_a_job_runs_once_its_session_file_says_so() {
     assert!(!note.contains("job 1:"), "{note}");
 }
 
-/// A turn from a connected device hears of the jobs of its chat and starts none.
+/// A client without jobs, such as the phone app, hears of those of its chat.
 #[tokio::test]
 async fn a_turn_without_jobs_of_its_own_gets_the_results_of_others() {
     let fixture = Fixture::new().await;
@@ -293,7 +300,7 @@ async fn a_turn_without_jobs_of_its_own_gets_the_results_of_others() {
     fixture.ended(number).await;
     let id = RequestId::new_v4();
     let jobs = fixture.jobs();
-    let guest = jobs.of_turn(false, fixture.chat, id, None, Arc::default());
+    let guest = jobs.of_turn(false, fixture.chat, id, None, None, Arc::default());
     let guest = guest.unwrap();
     assert!(!guest.runs_commands() && turn.runs_commands());
     assert!(guest.news().await.is_some());
@@ -450,19 +457,24 @@ async fn an_agent_sees_and_stops_only_the_jobs_of_its_chat() {
     assert!(listed.starts_with(&expected), "{listed}");
     assert!(listed.contains("has been running for "), "{listed}");
     assert_eq!(other.list().await.unwrap(), "this chat has no jobs");
-    let refused = other.stop(number).await.unwrap_err();
+    let refused = other.stop("stop", number).await.unwrap_err();
     assert_eq!(refused, format!("this chat has no job {number}"));
     assert!(is_alive(&pid));
 
-    let result = turn.stop(number).await.unwrap();
+    let result = turn.stop("stop", number).await.unwrap();
     assert!(
         result.contains("was stopped") && result.contains("\nready\n"),
         "{result}"
     );
     assert!(!is_alive(&pid));
-    // The agent has just read it.
+    // The turn has it now, and so has the chat once its session file does.
+    assert!(turn.news().await.is_none());
+    let next = fixture.turn(fixture.chat, None).news().await;
+    assert!(next.is_some(), "a killed daemon would lose the result");
+    let saved = tool_result("stop", &AgentToolResult::text(result.clone()));
+    turn.saved(&[saved]).await;
     assert_eq!(fixture.told().await, None);
-    let again = turn.stop(number).await.unwrap();
+    let again = turn.stop("stop", number).await.unwrap();
     assert_eq!(again, result);
     assert!(turn.list().await.unwrap().contains(": stopped, "));
 }
@@ -601,6 +613,57 @@ async fn a_command_runs_without_a_job_when_none_can_be_saved() {
     assert_eq!(text(&result), "done\n\n[exit 0]");
     assert_eq!(fixture.job(1).await, None);
     std::fs::remove_file(fixture.dir.path().join("jobs")).unwrap();
+}
+
+/// The program of a daemon can be moved away while it runs.
+#[tokio::test]
+async fn a_command_runs_without_a_job_when_there_is_no_runner() {
+    let mut fixture = Fixture::new().await;
+    fixture.runner.program = "/no/such/program".into();
+    fixture.restart().await;
+    let turn = fixture.turn(fixture.chat, None);
+    let args = json!({"command": "echo done"});
+    let result = fixture.bash(&turn).execute("call", args).await.unwrap();
+    assert_eq!(text(&result), "done\n\n[exit 0]");
+    wait_for("the clean-up", async || {
+        (fixture.folders() == 0 && fixture.job(1).await.is_none()).then_some(())
+    })
+    .await;
+}
+
+/// The end of a job is saved again and again until that works, and nobody else waits
+/// for it.
+#[tokio::test]
+async fn a_job_whose_end_cannot_be_saved_holds_nobody_up() {
+    let fixture = Fixture::new().await;
+    let database = rusqlite::Connection::open(fixture.dir.path().join("messages.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON jobs WHEN NEW.state <> 'running'
+             BEGIN SELECT RAISE(FAIL, 'the disk is full'); END",
+        )
+        .unwrap();
+    let turn = fixture.turn(fixture.chat, None);
+    let number = fixture.start(&turn, "true").await;
+    let folder = fixture.jobs().place.as_ref().unwrap();
+    let folder = folder.folder(number, fixture.job(number).await.unwrap().id);
+    wait_for("the end", async || folder.exit().map(drop)).await;
+    let others = async {
+        // Longer than the first pauses together.
+        for _ in 0..5 {
+            assert_eq!(fixture.job(number).await.unwrap().state, JobState::Running);
+            let args = json!({"command": "echo done"});
+            let result = fixture.bash(&turn).execute("call", args).await.unwrap();
+            assert_eq!(text(&result), "done\n\n[exit 0]");
+            sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let others = timeout(Duration::from_secs(20), others).await;
+    // Whatever came of it, the end must be saved for the thread to stop.
+    database.execute_batch("DROP TRIGGER full").unwrap();
+    others.expect("the others waited");
+    assert_eq!(fixture.ended(number).await.state, JobState::Ended);
+    assert!(fixture.told().await.unwrap().contains("ended: exit 0"));
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@ pub(super) const DDL: &str = "
         turn        TEXT NOT NULL,
         call        TEXT NOT NULL,
         message     TEXT,
+        device      TEXT,
         command     TEXT NOT NULL,
         folder      TEXT NOT NULL,
         state       TEXT NOT NULL,
@@ -74,6 +75,8 @@ pub struct Job {
     pub call: String,
     /// The message that the turn worked on.
     pub message: Option<RequestId>,
+    /// The connected device that the turn came from.
+    pub device: Option<String>,
     pub command: String,
     /// Where the command runs.
     pub folder: String,
@@ -117,6 +120,7 @@ fn read(row: &Row<'_>) -> Result<Job> {
         turn: id("turn")?,
         call: row.get("call")?,
         message: message.map(|id| parse_id(&id)).transpose()?,
+        device: row.get("device")?,
         command: row.get("command")?,
         folder: row.get("folder")?,
         state: JobState::parse(&row.get::<_, String>("state")?)?,
@@ -176,14 +180,16 @@ impl SessionMessageStore {
             return Ok(None);
         }
         tx.execute(
-            "INSERT INTO jobs (id, session, turn, call, message, command, folder, state, started_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO jobs
+             (id, session, turn, call, message, device, command, folder, state, started_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 job.id.to_string(),
                 session,
                 job.turn.to_string(),
                 job.call,
                 job.message.map(|id| id.to_string()),
+                job.device,
                 job.command,
                 job.folder,
                 job.state.as_str(),
@@ -232,7 +238,9 @@ impl SessionMessageStore {
         Ok(stop)
     }
 
-    /// Save how a job in the background ended, and that its chat is owed the result.
+    /// Save how a job in the background ended, and that its chat is owed the result. The
+    /// row can have ended already: an older Ocean on this file takes it for a turn that
+    /// was interrupted.
     pub fn finish_job(&self, id: RequestId, end: &JobEnd) -> Result<()> {
         let id = id.to_string();
         let tx = self.write()?;
@@ -244,7 +252,7 @@ impl SessionMessageStore {
         tx.execute(
             "UPDATE session_messages
              SET state = ?2, reason = ?3, result = ?4, finished_ms = ?5, reply = 'owed'
-             WHERE id = ?1 AND finished_ms IS NULL",
+             WHERE id = ?1 AND kind = 'job' AND reply IS NULL",
             params![
                 id,
                 end.message_state.as_str(),
@@ -323,6 +331,7 @@ mod tests {
             turn: RequestId::from_u128(7),
             call: format!("call-{id}"),
             message: message.map(RequestId::from_u128),
+            device: None,
             command: "make".into(),
             folder: "/project".into(),
             state: JobState::Running,
@@ -401,6 +410,22 @@ mod tests {
             create(&store, 2, None).number > job.number,
             "a number is given out once"
         );
+    }
+
+    /// An update was taken back while a job ran, and came again.
+    #[test]
+    fn a_job_that_an_older_ocean_took_for_a_turn_is_owed_all_the_same() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let job = create(&store, 1, None);
+        store.detach_job(job.id).unwrap();
+        let cut_off = SessionMessageState::Interrupted;
+        store.finish(job.id, cut_off, None, None, 1_500).unwrap();
+        assert_eq!(store.job_news(CHAT).unwrap().ended, []);
+        store.finish_job(job.id, &end(JobState::Ended)).unwrap();
+        let news = store.job_news(CHAT).unwrap();
+        assert_eq!(ended(&news), [1]);
+        assert_eq!(news.ended[0].state, SessionMessageState::Done);
+        assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
     }
 
     #[test]

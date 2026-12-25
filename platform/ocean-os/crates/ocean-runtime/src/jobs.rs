@@ -27,8 +27,8 @@ pub const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
 /// The jobs of one turn.
 #[async_trait]
 pub trait JobHost: Send + Sync {
-    /// Whether the commands of this turn may outlive their calls. If not, the turn
-    /// only hears of the jobs that its chat has.
+    /// Whether the commands of this turn are jobs. If not, the turn only hears of those
+    /// that its chat has.
     fn runs_commands(&self) -> bool {
         true
     }
@@ -49,8 +49,8 @@ pub trait JobHost: Send + Sync {
     /// The jobs of this chat, for the model.
     async fn list(&self) -> Result<String, String>;
 
-    /// Stop a job of this chat, and tell how it ended.
-    async fn stop(&self, number: i64) -> Result<String, String>;
+    /// Stop a job of this chat for the tool call `call`, and tell how it ended.
+    async fn stop(&self, call: &str, number: i64) -> Result<String, String>;
 
     /// What this chat has not been told about its jobs yet. What was handed out
     /// once does not come again in this turn.
@@ -68,7 +68,10 @@ pub trait Job: Send + Sync {
 
     fn folder(&self) -> &Folder;
 
-    async fn start(&mut self, command: Command, limit: Duration) -> Result<(), String>;
+    /// Gives the command back when its runner cannot be started. The command then runs
+    /// as it would without jobs. The error is for the model.
+    async fn start(&mut self, command: Command, limit: Duration)
+        -> Result<Option<Command>, String>;
 
     /// Fires when the runner has ended.
     fn ended(&self) -> CancellationToken;

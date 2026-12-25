@@ -211,8 +211,8 @@ whole output is. If the model did not ask for the job, the other commands of the
 step do not start, because they may need this one to be done.
 
 The result is `owed` to the chat when the command ends. The chat gets it as a runtime
-note between two steps of its turn, or at the start of its next turn, whoever starts
-that. **Nothing wakes a chat for it yet**: that comes with the wakes for helpers, and
+note between two steps of its turn, or at the start of the next turn that a person
+sends from any client, also one without jobs. **Nothing wakes a chat for it yet**: that comes with the wakes for helpers, and
 until then no text for a model may promise it.
 
 A small program of Ocean's, the runner, starts the command and watches it. The daemon
@@ -226,16 +226,23 @@ on. A runner that was killed leaves its job `lost`.
 | A person stops a chat where no turn runs (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
 | A message is cancelled or runs out of time | Jobs that its turns started are killed |
 | `/jobs stop`, the tool `jobs`, `POST /v1/jobs/{n}/stop` | That job is killed |
+| A connected device is removed or its time is over | Jobs that its turns started are killed, at the next start if Ocean was not running |
 | The daemon stops, also when it is forced to | Jobs go on, and so does the command that a call waits for |
 
-Jobs exist for `tui`, `acp-zed`, `agentsworld-chat` and the three Surface clients. A turn
-from a connected device gets the results of its chat's jobs, but its own commands end
-with their calls, so that nothing of them is left when the device is removed. A named agent has them only if it lists
-the tool `jobs`. Everywhere else a command ends with its call, as before: a worker has
-one turn, and nobody would read what comes after it.
+Jobs exist for `tui`, `acp-zed`, `agentsworld-chat` and the three Surface clients, and
+for turns from connected devices, which run as `surface-web`. Other clients where a
+person writes hear of the jobs of their chat and can stop them, but start none. A named
+agent has jobs, and hears of them, only if it lists the tool `jobs`. Everywhere else a command ends with its
+call, as before: a worker has one turn, and nobody would read what comes after it.
 
-A chat has at most 64 jobs in the background. One without a time limit is killed after
-six hours. Its output is kept for seven days: the first 64 MiB of each stream and the
+**Only the terminal shows jobs so far.** Zed and the Surface clients have no list of
+them, and their Stop ends only the running turn, while a command goes on for up to six
+hours. A person there asks the agent to stop it, or uses `/jobs` in the terminal or
+`POST /v1/jobs/{n}/stop` on the computer.
+
+A chat has at most 64 jobs in the background. A `timeout_ms` is the limit of the command
+itself. A job without one, and what a command leaves behind when it has ended, such as a
+server, is killed after six hours. Its output is kept for seven days: the first 64 MiB of each stream and the
 end. One note to a chat holds at most 32 KiB of results, and the longest ones lose
 their middle.
 

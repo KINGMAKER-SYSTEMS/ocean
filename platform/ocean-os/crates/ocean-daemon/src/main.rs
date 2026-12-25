@@ -1630,6 +1630,7 @@ async fn serve() -> anyhow::Result<()> {
     // continuation queues on the turn limiter.
     tokio::spawn(turn_continuation::take_up(state.clone(), owed_turns));
     tokio::spawn(message_dispatcher::run(state.clone()));
+    tokio::spawn(jobs::end_with_devices(state.clone()));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -7437,11 +7438,8 @@ pub(crate) async fn agent_turn_admission(
     // W0 / M2c — resolve the effective per-surface harness behaviors applied to
     // the turn. Memory is registered globally; stream rules and rich context
     // remain unwired and therefore are not claimed by this effective bundle.
-    let harness_profile = clients::client(runs_as).harness;
-    let may_have_jobs = clients::client(runs_as).jobs;
-    // What a connected device started ends with its turn, so that it is gone when the
-    // device is.
-    let from_device = device.is_some();
+    let client = clients::client(runs_as);
+    let harness_profile = client.harness;
     let harness_caps = harness_profile::effective_capabilities(harness_profile);
     tracing::debug!(
         client_type = client_type.as_deref().unwrap_or("<none>"),
@@ -7644,7 +7642,7 @@ pub(crate) async fn agent_turn_admission(
         agent.clone(),
         require_named_agent,
         exact_route,
-        device_id,
+        device_id.clone(),
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -8329,7 +8327,7 @@ pub(crate) async fn agent_turn_admission(
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
     // A named agent has only the tools that it lists, and `jobs` is one of them.
     let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
-    let with_jobs = may_have_jobs
+    let with_jobs = client.person
         && [&agent_tool_allowlist, &saved_tools]
             .into_iter()
             .flatten()
@@ -8375,10 +8373,11 @@ pub(crate) async fn agent_turn_admission(
         let message = message.as_ref().map(|message| message.message_id().0);
         let jobs = &state.session_messages.jobs;
         jobs.of_turn(
-            !from_device,
+            client.jobs,
             core_sid(session_id),
             request_id,
             message,
+            device_id,
             steering.inbox(),
         )
     });

@@ -333,6 +333,32 @@ async fn a_message_is_read_while_a_command_runs_and_stop_comes_in_two_steps() {
     .await;
 }
 
+/// Its own commands end with their calls, but it goes on with the chat.
+#[tokio::test]
+async fn a_client_without_jobs_hears_of_those_of_its_chat() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    let command = "until [ -e go ]; do sleep 0.1; done; echo $((40 + 2))-printed";
+    let commands = json!([{"command": command, "background": true}]);
+    let (chat, _) = start_turn(&daemon, &fixture.root, None, commands).await;
+    wait_until_completed(&daemon, &chat).await;
+    std::fs::write(fixture.root.join("go"), "").unwrap();
+    wait_for("the end of the job", async || {
+        (jobs_in(&daemon, &chat, "ended").await == 1).then_some(())
+    })
+    .await;
+    let turn = json!({
+        "prompt": "is it done?",
+        "cwd": fixture.root,
+        "client_type": "surface-mobile",
+        "session_id": chat,
+    });
+    send(&daemon, "/v1/agent/turns", turn).await;
+    wait_until_completed(&daemon, &chat).await;
+    let asked = fixture.asked();
+    assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
+}
+
 /// A worker has one turn, and nobody would read what comes after it.
 #[tokio::test]
 async fn the_command_of_a_program_ends_with_its_turn() {

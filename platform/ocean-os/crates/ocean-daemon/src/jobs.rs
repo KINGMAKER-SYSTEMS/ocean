@@ -12,6 +12,7 @@
 //!   such notes when it starts and between two rounds. Nothing wakes an idle chat.
 //! - One thread per job waits for the end of its runner, also when an earlier daemon
 //!   started that. A runner that is gone without a word is `lost`.
+//! - What a connected device has in the background ends when the device is removed.
 //! - Whoever drops the call of a job stops the job. Only a shutdown is no wish to stop
 //!   it: the job goes on, and the chat is told.
 
@@ -57,7 +58,7 @@ use super::{
 };
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
 
 type StoreResult<T> = Result<T, RoomStoreError>;
 
@@ -162,13 +163,15 @@ impl Jobs {
     }
 
     /// The jobs of a turn that is about to run, for its commands too if it
-    /// `runs_commands` as jobs. `None` where there are none.
+    /// `runs_commands` as jobs. `None` where there are none. `device` is the connected
+    /// device that sent the turn.
     pub(crate) fn of_turn(
         self: &Arc<Self>,
         runs_commands: bool,
         session: SessionId,
         turn: RequestId,
         message: Option<RequestId>,
+        device: Option<String>,
         inbox: Arc<SteeringInbox>,
     ) -> Option<Arc<dyn JobHost>> {
         self.place.as_ref()?;
@@ -178,6 +181,7 @@ impl Jobs {
             session,
             turn,
             message,
+            device,
             inbox,
             told: Arc::default(),
         }))
@@ -331,7 +335,10 @@ impl Jobs {
         let job = &running.job;
         let end = job_end(job, &running.folder);
         let mut delay = FIRST_RETRY;
-        while let Err(error) = lock(&self.store).finish_job(job.id, &end) {
+        loop {
+            // Everybody else needs the store while this one waits.
+            let saved = lock(&self.store).finish_job(job.id, &end);
+            let Err(error) = saved else { break };
             tracing::warn!(job = job.number, %error, "could not save the end of a job; retrying");
             thread::sleep(delay);
             delay = (delay * 2).min(LAST_RETRY);
@@ -387,6 +394,17 @@ impl Jobs {
         running.is_some()
     }
 
+    /// Stop the jobs of the devices that are gone.
+    fn stop_without(&self, is_connected: impl Fn(&str) -> bool) {
+        let running: Vec<_> = lock(&self.running).values().cloned().collect();
+        for running in running {
+            let device = running.job.device.as_deref();
+            if device.is_some_and(|device| !is_connected(device)) {
+                stop_command(&running);
+            }
+        }
+    }
+
     /// Stop a job and wait a moment for its end.
     async fn stop_and_wait(&self, id: RequestId) {
         let running = lock(&self.running).get(&id).cloned();
@@ -432,6 +450,20 @@ impl Jobs {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "could not clean up old jobs"),
             Err(error) => tracing::warn!(%error, "the clean-up of old jobs failed"),
+        }
+    }
+}
+
+/// End what connected devices have in the background once they are gone. Removing one
+/// ends its turn, and this ends what that left; the first look is for what happened
+/// while no daemon ran.
+pub(crate) async fn end_with_devices(state: AppState) {
+    loop {
+        let jobs = &state.session_messages.jobs;
+        jobs.stop_without(|device| state.devices.is_connected(device));
+        tokio::select! {
+            () = state.shutdown.cancelled() => return,
+            () = state.devices.removed_or_later() => {}
         }
     }
 }
@@ -504,15 +536,22 @@ impl runtime_jobs::Job for SavedJob {
         &self.running.folder
     }
 
-    async fn start(&mut self, command: Command, limit: Duration) -> Result<(), String> {
+    async fn start(
+        &mut self,
+        command: Command,
+        limit: Duration,
+    ) -> Result<Option<Command>, String> {
         let (jobs, running) = (Arc::clone(&self.jobs), Arc::clone(&self.running));
         self.starting = true;
         // It hangs in a folder on a disk that does not answer.
-        let started = spawn_blocking(move || jobs.start(&running, &command, limit)).await;
+        let started = spawn_blocking(move || {
+            let error = jobs.start(&running, &command, limit).err()?;
+            tracing::warn!(%error, "no runner for a job; its command runs without one");
+            Some(command)
+        });
+        let started = started.await;
         self.starting = false;
-        started
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
+        started.map_err(|error| error.to_string())
     }
 
     fn ended(&self) -> CancellationToken {
@@ -592,6 +631,7 @@ struct TurnJobs {
     turn: RequestId,
     /// The message that the turn works on.
     message: Option<RequestId>,
+    device: Option<String>,
     inbox: Arc<SteeringInbox>,
     told: Arc<Mutex<Told>>,
 }
@@ -603,8 +643,10 @@ struct Told {
     returned: Vec<Arc<Running>>,
     /// Commands whose calls returned and said that they go on.
     gone_on: Vec<Arc<Running>>,
+    /// Calls of the tool `jobs` that returned the result of a job.
+    stopped: Vec<(String, RequestId)>,
     notes: Vec<Note>,
-    /// The jobs whose results were in a note so far, and those of which one said that
+    /// The jobs whose results the turn has so far, and those of which a note said that
     /// they run.
     results: HashSet<RequestId>,
     known: HashSet<RequestId>,
@@ -661,6 +703,7 @@ impl JobHost for TurnJobs {
             turn: self.turn,
             call: call.into(),
             message: self.message,
+            device: self.device.clone(),
             command: text::start(command, COMMAND_BYTES).into(),
             folder: cwd.to_string_lossy().into_owned(),
             state: JobState::Running,
@@ -730,23 +773,18 @@ impl JobHost for TurnJobs {
         })
     }
 
-    async fn stop(&self, number: i64) -> Result<String, String> {
-        let job = self.own_job(number).await?;
-        self.jobs.stop_and_wait(job.id).await;
-        let id = job.id;
-        let result = self.jobs.with_store(move |store| {
-            let message = store.get(id)?;
-            let result = message.and_then(|message| message.result);
-            if result.is_some() {
-                store.told_about_jobs(&[id], &[])?;
-            }
-            Ok(result)
-        });
-        let result = result.await.map_err(unreadable)?;
-        match result {
-            Some(result) => Ok(result_text(&result)),
-            None => Err(format!("job {number} has been told to stop and still runs")),
-        }
+    async fn stop(&self, call: &str, number: i64) -> Result<String, String> {
+        let id = self.own_job(number).await?.id;
+        self.jobs.stop_and_wait(id).await;
+        let message = self.jobs.with_store(move |store| store.get(id)).await;
+        let result = message.map_err(unreadable)?.and_then(|row| row.result);
+        let Some(result) = result else {
+            return Err(format!("job {number} has been told to stop and still runs"));
+        };
+        let mut told = lock(&self.told);
+        told.results.insert(id);
+        told.stopped.push((call.into(), id));
+        Ok(result_text(&result))
     }
 
     async fn news(&self) -> Option<Message> {
@@ -782,6 +820,8 @@ impl JobHost for TurnJobs {
                     let its = |running: &mut Arc<Running>| running.job.call == result.tool_call_id;
                     returned.extend(told.returned.extract_if(.., its));
                     known.extend(told.gone_on.extract_if(.., its).map(|gone| gone.job.id));
+                    let its = |stopped: &mut (String, _)| stopped.0 == result.tool_call_id;
+                    results.extend(told.stopped.extract_if(.., its).map(|(_, job)| job));
                 } else if let Some(text) = user_text(row) {
                     for note in told.notes.extract_if(.., |note| note.text == text) {
                         results.extend(note.results);

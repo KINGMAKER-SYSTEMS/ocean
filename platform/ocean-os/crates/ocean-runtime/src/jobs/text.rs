@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::{End, Folder, How, Stream};
 use crate::tools::bash::{SHOWN_BYTES, SHOWN_HEAD_BYTES, SHOWN_TAIL_BYTES};
+use crate::tools::delete_guard::refused_to;
 
 /// How much of a command names it.
 const NAME_CHARS: usize = 200;
@@ -116,6 +117,11 @@ pub fn result(
     let (took, log) = (duration(took), log(folder));
     let mut printed = printed(folder);
     if !printed.is_empty() && !printed.ends_with('\n') {
+        printed.push('\n');
+    }
+    // After the output, because a note to the chat keeps the end of a long result.
+    for refusal in refused_to(folder) {
+        printed.push_str(&refusal);
         printed.push('\n');
     }
     format!("Job {number}, {name}, {ending} (after {took}).\n{printed}[{log}]")

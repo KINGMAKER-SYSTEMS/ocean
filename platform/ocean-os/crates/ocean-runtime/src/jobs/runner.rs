@@ -8,7 +8,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -16,11 +16,13 @@ use futures::FutureExt;
 use ocean_spawn::{command, Group, Purpose};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 
 use super::folder::{End, Folder, How, ShellExit, Stream, Writer, STAGES};
+use super::LONGEST;
 use crate::tools::bash::{hidden_failure, BACKGROUND_AFTER, KILL_LIMIT};
 
 /// The first argument of a runner. Its folder, the time limit in milliseconds, the
@@ -73,8 +75,14 @@ async fn run(
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
+    // From before the start, or an early end would be missed.
+    let children = signal(SignalKind::child())?;
     match Group::start(&mut command) {
-        Ok((child, group)) => watch(folder, child, group, limit, &mut end).await,
+        Ok((child, group)) => {
+            // Without it a refusal of the delete guard may not be found later.
+            let _ = child.id().map(|group| folder.say_group(group));
+            watch(folder, child, group, children, limit, &mut end).await;
+        }
         Err(error) => end.how = How::NotStarted(error.to_string()),
     }
     end.ended_ms = chrono::Utc::now().timestamp_millis();
@@ -82,10 +90,14 @@ async fn run(
 }
 
 /// Wait until nothing of the command is left, and write into `end` how that came.
+///
+/// This never reaps the shell: its id is that of the session, which has to stay the
+/// command's for as long as anything can be killed by it.
 async fn watch(
     folder: &Folder,
     mut child: Child,
     mut group: Group,
+    mut children: Signal,
     limit: Duration,
     end: &mut End,
 ) {
@@ -117,9 +129,14 @@ async fn watch(
                 end.how = How::TimedOut;
                 break;
             }
-            status = child.wait(), if end.shell.is_none() => {
-                end.shell = Some(shell_exit(folder, status));
+            _ = children.recv(), if end.shell.is_none() => {
+                let Some(code) = group.leader_exit() else { continue };
+                let note = hidden_failure(&folder.path().join(STAGES)).unwrap_or_default();
+                end.shell = Some(ShellExit { code, note });
                 tell_at = Some(Instant::now() + BACKGROUND_AFTER);
+                // The limit was for the command. What it leaves behind, such as a
+                // server, has as long as any other job.
+                limit.as_mut().reset(Instant::now() + LONGEST);
             }
             () = sleep(pause), if end.shell.is_some() => {
                 pause = (pause * 2).min(LAST_LOOK);
@@ -140,8 +157,7 @@ async fn watch(
         }
         How::Ended | How::NotStarted(_) => {}
     }
-    // Reaped or not, this process ends now, and must not kill anything by an id that
-    // may belong to somebody else.
+    // What is in another session goes on, and this process ends now.
     group.disarm();
     end.printed = writers.map(|writer| lock(&writer).printed);
 }
@@ -172,11 +188,4 @@ async fn save(stream: Option<impl AsyncRead + Unpin>, writer: Arc<Mutex<Writer>>
 
 fn lock(writer: &Mutex<Writer>) -> MutexGuard<'_, Writer> {
     writer.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn shell_exit(folder: &Folder, status: io::Result<ExitStatus>) -> ShellExit {
-    ShellExit {
-        code: status.ok().and_then(|status| status.code()).unwrap_or(-1),
-        note: hidden_failure(&folder.path().join(STAGES)).unwrap_or_default(),
-    }
 }

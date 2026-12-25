@@ -298,7 +298,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     session of its own (`ocean_spawn::start_apart`). It starts the command with
     `Group::start`, so a stop reaches what `Group::kill` reaches, and it needs nothing
     from the daemon after its start. Nobody else signals the command or the runner:
-    stop a job through the pipe in its folder, never by a process id.
+    stop a job through the pipe in its folder, never by a process id. The runner does
+    not reap the shell, because its id is that of the session it kills by.
+  - The limit of a call is for its command. What the shell leaves behind has `LONGEST`.
+  - Without a row, a folder or a runner the command runs without a job: `create` and
+    `start` say so, and only their errors are for the model.
   - `folder.rs` is the only place that knows the files of a job. The daemon locks
     `alive` before the runner starts and hands the open file on, so there is no moment
     in which a running job looks dead. A free lock without `exit` means lost.
@@ -344,14 +348,18 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     `rsync --server` for a local destination, without naming the sources; it
     counts as checked only below a command checked for the same destination.
   - `delete_guard/host.rs` owns the guard folder, the environment of each call,
-    the record and the self-test. When the guard does not work, bash refuses
+    and the self-test. When the guard does not work, bash refuses
     every command. Each new way to start a shell must apply `Launch`. Commands
     get the folder's fixed path, `delete-guard/bin`, because build tools save
     it; only a second daemon with the same state folder uses its own. The
     generated shell file should change scripts as little as possible: it keeps
     existing functions, passes a failure on to the caller's ERR trap, stays out
     of `bash -x` traces, and leaves `find` and `rsync` to the search path.
-  - A refusal is a tool error, not `AgentEvent::PermissionDenied`, which the
+  - `delete_guard/record.rs` finds the refusals of a command in the record, by its call
+    or, when it cleaned its environment, by its process group. A job keeps both in its
+    folder (`guard`, `group`), so that any daemon can add them to its result.
+  - A refusal is a tool error, unless the command goes on as a job: `goes_on` must
+    reach the loop. It is not `AgentEvent::PermissionDenied`, which the
     daemon would turn into a second tool call for clients.
   - Tests that run a delete live in `crates/ocean-daemon/tests/delete_guard.rs`
     with a new temporary `HOME`. Ask `decide` about `/`, the parents of a home
@@ -490,7 +498,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `search_tools` or `call_tool`, and the turn has a budget of at least three
   rounds. `tool_discovery` decides for the turn (`Discovery`).
   The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
-  `edit`, `write`, `glob` and `grep`, and nothing is ever added: the list and the
+  `edit`, `write`, `glob`, `grep` and `jobs` (`essential_tool`), and nothing is ever added: the list and the
   system prompt come before the conversation in what a provider caches.
   - A search ranks deferred tools by name, description, and top-level argument
     keys, from the run's schema snapshot, and returns up to eight matches with

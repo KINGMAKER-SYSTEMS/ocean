@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,13 +15,14 @@ use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, Context,
     Message, Model, Provider, StopReason, StreamOptions, Usage,
 };
-use ocean_runtime::jobs::{runner, Folder, Job, JobHost, Runner, Stream};
+use ocean_runtime::jobs::{runner, Runner, Stream};
 use ocean_runtime::tools::bash::BashTool;
-use ocean_runtime::{
-    AgentConfig, AgentEvent, AgentTool, AgentToolResult, SteeringInbox, SteeringMessage,
-};
+use ocean_runtime::{AgentConfig, AgentEvent, AgentTool, AgentToolResult, SteeringMessage};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
+
+mod memory_jobs;
+
+use memory_jobs::Host;
 
 /// This program in the role of a runner. It passes when it is only a test.
 #[test]
@@ -37,124 +38,21 @@ fn this_program() -> Runner {
     }
 }
 
-struct Host {
-    temp: tempfile::TempDir,
-    next: AtomicI64,
-    inbox: Arc<SteeringInbox>,
-    news: Mutex<Option<Message>>,
-    detached: Arc<Mutex<Vec<(i64, CancellationToken)>>>,
+/// A host whose commands this program watches.
+fn new_host() -> Arc<Host> {
+    Host::new(this_program())
 }
 
-impl Host {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            temp: tempfile::tempdir().unwrap(),
-            next: AtomicI64::new(1),
-            inbox: Arc::default(),
-            news: Mutex::default(),
-            detached: Arc::default(),
-        })
-    }
-
-    fn folder(&self, number: i64) -> Folder {
-        Folder::at(self.temp.path().join(number.to_string()))
-    }
-
-    fn send(&self, text: &str) {
-        let (id, text) = ("1".into(), text.into());
-        self.inbox.push(SteeringMessage { id, text }).unwrap();
-    }
-
-    /// Stop a job that went on, and wait for its end.
-    async fn end(&self, number: i64) {
-        let ended = self.ended(number);
-        self.folder(number).stop().unwrap();
-        in_time("the end of a job", ended.cancelled()).await;
-    }
-
-    fn ended(&self, number: i64) -> CancellationToken {
-        let detached = self.detached.lock().unwrap();
-        let mut detached = detached.iter();
-        detached.find(|job| job.0 == number).unwrap().1.clone()
-    }
+fn send(host: &Host, text: &str) {
+    let (id, text) = ("1".into(), text.into());
+    host.inbox.push(SteeringMessage { id, text }).unwrap();
 }
 
-/// Whatever a test does, no command outlives it.
-impl Drop for Host {
-    fn drop(&mut self) {
-        for number in 1..self.next.load(Ordering::SeqCst) {
-            let folder = self.folder(number);
-            if folder.path().exists() {
-                let _ = folder.stop();
-                let _ = folder.wait();
-            }
-        }
-    }
-}
-
-struct MemoryJob {
-    number: i64,
-    folder: Folder,
-    ended: CancellationToken,
-    detached: Arc<Mutex<Vec<(i64, CancellationToken)>>>,
-}
-
-#[async_trait]
-impl JobHost for Host {
-    async fn create(&self, _: &str, _: &str, _: &Path) -> Result<Option<Box<dyn Job>>, String> {
-        let number = self.next.fetch_add(1, Ordering::SeqCst);
-        let folder = self.folder(number);
-        folder.create().unwrap();
-        Ok(Some(Box::new(MemoryJob {
-            number,
-            folder,
-            ended: CancellationToken::new(),
-            detached: self.detached.clone(),
-        })))
-    }
-    async fn message_arrived(&self) {
-        self.inbox.message_arrived().await;
-    }
-    async fn list(&self) -> Result<String, String> {
-        Ok("none".into())
-    }
-    async fn stop(&self, _: i64) -> Result<String, String> {
-        Err("none".into())
-    }
-    async fn news(&self) -> Option<Message> {
-        self.news.lock().unwrap().take()
-    }
-    async fn saved(&self, _: &[Message]) {}
-}
-
-#[async_trait]
-impl Job for MemoryJob {
-    fn number(&self) -> i64 {
-        self.number
-    }
-    fn folder(&self) -> &Folder {
-        &self.folder
-    }
-    async fn start(&mut self, command: Command, limit: Duration) -> Result<(), String> {
-        let child = self.folder.start(&this_program(), &command, limit);
-        let mut child = child.map_err(|error| error.to_string())?;
-        let (folder, ended) = (self.folder.clone(), self.ended.clone());
-        std::thread::spawn(move || {
-            folder.wait().unwrap();
-            child.wait().unwrap();
-            ended.cancel();
-        });
-        Ok(())
-    }
-    fn ended(&self) -> CancellationToken {
-        self.ended.clone()
-    }
-    fn returned(self: Box<Self>) {}
-    async fn goes_on(self: Box<Self>) -> Result<(), String> {
-        let job = (self.number, self.ended.clone());
-        self.detached.lock().unwrap().push(job);
-        Ok(())
-    }
+/// Stop a job that went on, and wait for its end.
+async fn end(host: &Host, number: i64) {
+    let ended = host.ended(number);
+    host.folder(number).stop().unwrap();
+    in_time("the end of a job", ended.cancelled()).await;
 }
 
 async fn in_time<T>(what: &str, work: impl Future<Output = T>) -> T {
@@ -178,12 +76,17 @@ async fn wait_for_file(path: &Path) -> String {
     .await
 }
 
-/// Whether a process still runs. Signal 0 is only a question.
-fn is_alive(pid: &str) -> bool {
+/// What `ps` says about a process: nothing for one that is gone, and `Z` for one that
+/// has ended and still has its id.
+fn state_of(pid: &str) -> String {
     let mut state = Command::new("ps");
     state.args(["-o", "stat=", "-p", pid.trim()]);
-    let state = state.output().unwrap().stdout;
-    !state.is_empty() && !state.starts_with(b"Z")
+    String::from_utf8(state.output().unwrap().stdout).unwrap()
+}
+
+fn is_alive(pid: &str) -> bool {
+    let state = state_of(pid);
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 async fn wait_until_gone(pid: &str) {
@@ -199,7 +102,7 @@ async fn wait_until_gone(pid: &str) {
 async fn a_command_that_ends_in_its_call_gives_the_same_result_as_without_a_job() {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path().canonicalize().unwrap();
-    let host = Host::new();
+    let host = new_host();
     let plain = BashTool::for_cwd(folder.clone()).with_argv_mode();
     let with_jobs = BashTool::for_cwd(folder)
         .with_argv_mode()
@@ -232,9 +135,9 @@ async fn a_command_that_ends_in_its_call_gives_the_same_result_as_without_a_job(
 
 #[tokio::test]
 async fn a_message_lets_a_command_go_on_and_a_short_one_end() {
-    let host = Host::new();
+    let host = new_host();
     let bash = BashTool::new().with_jobs(host.clone());
-    host.send("stop that, look here");
+    send(&host, "stop that, look here");
     // On a busy computer the first start can take longer than the message waits.
     let short = async {
         loop {
@@ -269,13 +172,13 @@ async fn a_message_lets_a_command_go_on_and_a_short_one_end() {
     assert!(goes_on.cut_off && !goes_on.ended.is_cancelled());
     assert_eq!(result.details["job"], number);
     assert_eq!(wait_for_file(&log).await, "first\n");
-    host.end(number).await;
+    end(&host, number).await;
 }
 
 /// The clock of the call is a test clock, which the command does not know of.
 #[tokio::test(start_paused = true)]
 async fn a_command_without_a_limit_of_its_own_goes_on_after_two_minutes() {
-    let host = Host::new();
+    let host = new_host();
     let bash = BashTool::new().with_jobs(host.clone());
     let begin = tokio::time::Instant::now();
     for (number, limit) in [(1, None), (2, Some(120_000))] {
@@ -293,7 +196,7 @@ async fn a_command_without_a_limit_of_its_own_goes_on_after_two_minutes() {
 
 #[tokio::test]
 async fn a_job_runs_from_the_start_when_it_is_asked_to_and_keeps_its_limit() {
-    let host = Host::new();
+    let host = new_host();
     let bash = BashTool::new().with_jobs(host.clone());
     let args = json!({"command": "sleep 0.5; echo done", "background": true});
     let result = bash.execute("call", args).await.unwrap();
@@ -315,15 +218,19 @@ async fn a_job_runs_from_the_start_when_it_is_asked_to_and_keeps_its_limit() {
 
 #[tokio::test]
 async fn what_a_shell_leaves_behind_goes_on_and_can_be_stopped() {
-    let host = Host::new();
+    let host = new_host();
     let bash = BashTool::new().with_jobs(host.clone());
     let pid = host.temp.path().join("pid");
     // Its output is closed, so only its session tells that it is there.
+    let shell = host.temp.path().join("shell");
     let command = format!(
-        "sleep 60 >/dev/null 2>&1 & echo $! > '{}'; echo ready; exit 4",
-        pid.display()
+        "sleep 60 >/dev/null 2>&1 & echo $! > '{}'; echo $$ > '{}'; echo ready; exit 4",
+        pid.display(),
+        shell.display()
     );
-    let result = bash.execute("call", json!({ "command": command })).await;
+    // The limit is for the command, and this server is what it leaves behind.
+    let args = json!({"command": command, "timeout_ms": 4_000});
+    let result = bash.execute("call", args).await;
     let result = result.unwrap();
     let expected = "ready\n\n[exit 4; a background process is still running as job 1; ";
     assert!(text(&result).starts_with(expected), "{}", text(&result));
@@ -333,15 +240,19 @@ async fn what_a_shell_leaves_behind_goes_on_and_can_be_stopped() {
         "the command itself is done"
     );
     let pid = wait_for_file(&pid).await;
+    tokio::time::sleep(Duration::from_millis(4_200)).await;
     assert!(is_alive(&pid));
-    host.end(1).await;
+    // Not reaped, so the system gives the id of the session to nobody else.
+    let shell = wait_for_file(&shell).await;
+    assert!(state_of(&shell).starts_with('Z'), "{}", state_of(&shell));
+    end(&host, 1).await;
     wait_until_gone(&pid).await;
 }
 
 /// Only the runner knows the command, so nothing can be left when it is asked to end.
 #[tokio::test]
 async fn a_stop_reaches_everything_that_the_command_started() {
-    let host = Host::new();
+    let host = new_host();
     let bash = BashTool::new().with_jobs(host.clone());
     let pid = host.temp.path().join("pid");
     let command = format!(
@@ -351,13 +262,13 @@ async fn a_stop_reaches_everything_that_the_command_started() {
     let args = json!({"command": command, "background": true});
     bash.execute("call", args).await.unwrap();
     let pid = wait_for_file(&pid).await;
-    host.end(1).await;
+    end(&host, 1).await;
     assert!(!is_alive(&pid));
 }
 
 #[tokio::test]
 async fn only_a_tool_with_jobs_offers_them() {
-    let host = Host::new();
+    let host = new_host();
     for argv_mode in [false, true] {
         let bash = || match argv_mode {
             true => BashTool::new().with_argv_mode(),
@@ -428,7 +339,7 @@ fn shown(message: &Message) -> String {
 /// The next command of the same step may need the one before it to be done.
 #[tokio::test]
 async fn a_message_is_read_while_the_command_goes_on_and_the_rest_of_the_step_waits() {
-    let host = Host::new();
+    let host = new_host();
     let touched = host.temp.path().join("touched");
     let touch = format!("touch '{}'", touched.display());
     let script = Arc::new(Script {
@@ -462,7 +373,7 @@ async fn a_message_is_read_while_the_command_goes_on_and_the_rest_of_the_step_wa
             AgentEvent::ToolOutput { chunk, .. } if sent.is_none() => {
                 assert_eq!(chunk, "begun\n");
                 *host.news.lock().unwrap() = Some(Message::runtime_note("job 7 is done"));
-                host.send("what are you doing?");
+                send(&host, "what are you doing?");
                 sent = Some(Instant::now());
             }
             AgentEvent::SteeringDelivered { .. } => read = Some(Instant::now()),
@@ -488,13 +399,31 @@ async fn a_message_is_read_while_the_command_goes_on_and_the_rest_of_the_step_wa
     assert!(next.starts_with("not started: "), "{next}");
     assert_eq!(note, "[Ocean runtime: job 7 is done]");
     assert_eq!(message, "what are you doing?");
-    host.end(1).await;
+    end(&host, 1).await;
+}
+
+/// The file of this program can be gone after an update.
+#[tokio::test]
+async fn a_command_runs_without_a_job_when_there_is_no_runner() {
+    let host = Host::new(Runner {
+        program: "/no/such/program".into(),
+        arguments: Vec::new(),
+    });
+    let folder = host.temp.path().canonicalize().unwrap();
+    let bash = BashTool::for_cwd(folder.clone()).with_jobs(host.clone());
+    let command = "pwd; false | cat";
+    let result = bash.execute("call", json!({ "command": command })).await;
+    let plain = BashTool::for_cwd(folder);
+    let expected = plain.execute("call", json!({ "command": command })).await;
+    let (result, expected) = (result.unwrap(), expected.unwrap());
+    assert!(result.goes_on.is_none());
+    assert_eq!(text(&result), text(&expected));
 }
 
 /// A program named by a path that is not there has no shell to say so.
 #[tokio::test]
 async fn a_command_that_cannot_start_says_why() {
-    let host = Host::new();
+    let host = new_host();
     let folder = host.temp.path().join("gone");
     std::fs::create_dir(&folder).unwrap();
     let bash = BashTool::for_cwd(PathBuf::from(&folder)).with_jobs(host.clone());

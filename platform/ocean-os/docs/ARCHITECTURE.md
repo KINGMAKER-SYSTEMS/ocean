@@ -126,9 +126,9 @@ were not actually offered in that round, so a model cannot search and execute a
 newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
-dynamic declarations. With nine or more tools they get six essential ones,
-`search_tools` and `call_tool`: a search result in the conversation holds the
-definitions, and `call_tool` runs them, so the cached start of a request stays the
+dynamic declarations. With nine or more tools they get the essential
+ones (`read`, `bash`, `edit`, `write`, `glob`, `grep` and `jobs`), `search_tools` and
+`call_tool`: a search result in the conversation holds the definitions, and `call_tool` runs them, so the cached start of a request stays the
 same. The two OpenAI routes, and models with a context window under 64K tokens,
 list what a search found in the next round instead.
 
@@ -140,10 +140,12 @@ must never imply a silent allow.
 Each Unix shell command runs in a Unix session of its own, without a controlling
 terminal. Halt/timeout/drop kills the ordinary descendant tree before the direct
 child is reaped. Deliberately re-sessioned descendants and non-Unix tree
-termination are outside that contract. A background process that outlives its
-shell goes on when the call has returned. If it keeps the output open, the call
-returns one second after the shell has ended, and the daemon goes on reading that
-output into a log.
+termination are outside that contract. In a chat with a person each command is a
+[job](SESSION_MESSAGES.md#jobs): a small program of Ocean's own runs it and keeps what it
+prints, so the command can go on when its call, its turn or the daemon ends. Without
+jobs, as for a worker, a background process that outlives its shell goes on when the
+call has returned. If it keeps the output open, the call returns one second after the
+shell has ended, and the daemon goes on reading that output into a log.
 
 ## Events and retention
 

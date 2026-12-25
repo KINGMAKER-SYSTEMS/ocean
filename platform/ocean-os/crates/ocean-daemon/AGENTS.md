@@ -420,7 +420,8 @@ target.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
   gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
-  connected device stops only the message that its running turn works on. Results go after 7 days and
+  connected device stops only the message that its running turn works on, and the jobs
+  that its turns started. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
   routes.
   `docs/SESSION_MESSAGES.md` has the design of the whole system and marks what is built; a test here
@@ -494,12 +495,17 @@ target.
   - A row in `jobs` exists before the command starts. Without one the command runs
     without a job; it is never refused because a disk is full.
   - A result of a call goes away only after `JobHost::saved` has seen it in the session
-    file, and an owed one becomes `seen` only there. `Jobs::adopt` settles what a killed
+    file, and an owed one becomes `seen` only there, also one that the tool `jobs`
+    returned. `Jobs::adopt` settles what a killed
     daemon left, before intake, and asks the session file whether a call has its result.
   - Dropping the call kills the command, except while the daemon shuts down.
-  - Which clients have jobs is the field `jobs` in `ocean_core::clients`. A turn that a
-    connected device sent hears of the jobs of its chat and starts none
-    (`JobHost::runs_commands`), so that nothing of it is left when the device is removed.
+  - Never hold the lock of the store while a thread waits or sleeps: every message and
+    every command needs it.
+  - Which clients have jobs is the field `jobs` in `ocean_core::clients`. Another client
+    of a person hears of the jobs of its chat and starts none (`JobHost::runs_commands`).
+    A turn from a connected device gets the tools of `surface-web`, unchanged: they are
+    the first part of what a provider caches. `end_with_devices` kills its jobs when the
+    device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls

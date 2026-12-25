@@ -5,6 +5,8 @@
 //! - `out` and `err` hold the first 64 MiB of each stream. `out-<from>` is a later
 //!   piece of 1 MiB that begins at that byte; the last two are kept.
 //! - `shell` tells how the shell ended when something that it started goes on.
+//! - `group` is the process group in which the command started, and `guard` says where
+//!   the delete guard writes down what it refuses to the command.
 //! - `exit` tells how the job ended. A runner that is gone without it was killed.
 
 // Without Unix sessions no folder can be created, so nobody uses the rest.
@@ -27,6 +29,8 @@ const ALIVE: &str = "alive";
 const STOP: &str = "stop";
 const SHELL: &str = "shell";
 const EXIT: &str = "exit";
+const GROUP: &str = "group";
+const GUARD: &str = "guard";
 /// Where the shell of a pipeline leaves the exit codes of its stages.
 pub(crate) const STAGES: &str = "stages";
 
@@ -213,6 +217,14 @@ impl Folder {
         self.said(SHELL)
     }
 
+    pub(crate) fn group(&self) -> Option<u32> {
+        self.said(GROUP)
+    }
+
+    pub(crate) fn guard<T: DeserializeOwned>(&self) -> Option<T> {
+        self.said(GUARD)
+    }
+
     fn said<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         serde_json::from_slice(&fs::read(self.0.join(name)).ok()?).ok()
     }
@@ -223,6 +235,16 @@ impl Folder {
         let unfinished = self.0.join("unfinished");
         private_file(&unfinished)?.write_all(&serde_json::to_vec(what)?)?;
         fs::rename(unfinished, self.0.join(name))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn say_group(&self, group: u32) -> io::Result<()> {
+        self.say(GROUP, &group)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn say_guard(&self, guard: &impl Serialize) -> io::Result<()> {
+        self.say(GUARD, guard)
     }
 
     #[cfg(unix)]

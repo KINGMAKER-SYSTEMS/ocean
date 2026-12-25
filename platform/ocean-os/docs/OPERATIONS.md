@@ -446,8 +446,10 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it. The same is true for a background
-process once its call has returned.
+record, `/health` and the daemon log show it. When a command goes on in the background
+as a [job](SESSION_MESSAGES.md#jobs), the call starts with what was refused so far but
+is no error, and the result of the job lists every refusal. For a background process
+without a job, only those four show a refusal that comes after its call.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -938,10 +940,11 @@ curl -fsS http://127.0.0.1:4780/health
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
 
-A process that an agent left in the background survives a restart. But if it
-prints to the log that Ocean keeps for it, and not to a file of its own, nobody
-reads its output any more: it gets an error when it prints, which ends most
-programs.
+A command that goes on in the background as a [job](SESSION_MESSAGES.md#jobs) survives a
+restart, with all that it prints. So does another process that an agent left in the
+background, such as one of a factory turn. But if that one prints to the log that Ocean
+keeps for it, and not to a file of its own, nobody reads its output any more: it gets
+an error when it prints, which ends most programs.
 
 Inspect service state and logs:
 

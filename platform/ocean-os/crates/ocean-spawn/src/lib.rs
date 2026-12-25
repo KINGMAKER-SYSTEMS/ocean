@@ -20,7 +20,9 @@ const FILTER_LIMIT: Duration = Duration::from_millis(500);
 /// The `si_code` of a process that has ended: `CLD_EXITED`, `CLD_KILLED` and
 /// `CLD_DUMPED`, which `libc` does not define for macOS.
 #[cfg(unix)]
-const ENDED: std::ops::RangeInclusive<i32> = 1..=3;
+const ENDED: std::ops::RangeInclusive<i32> = EXITED..=3;
+#[cfg(unix)]
+const EXITED: i32 = 1;
 
 /// Programs that end by themselves when their input does, and may only then
 /// print.
@@ -173,19 +175,29 @@ impl Group {
     /// Whether the leader has ended. This does not reap it, so its id stays its
     /// own. Never true without Unix sessions.
     pub fn leader_has_ended(&self) -> bool {
+        self.leader_exit().is_some()
+    }
+
+    /// The exit code of a leader that has ended, or -1 if a signal ended it. This
+    /// does not reap it either.
+    pub fn leader_exit(&self) -> Option<i32> {
         #[cfg(unix)]
         if let Some(leader) = self.leader {
             let question = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
             // SAFETY: zeros are a valid `siginfo_t`, and the system writes to
             // nothing else. It leaves them while the leader is running, but macOS
-            // also answers for one that is only paused.
+            // also answers for one that is only paused. One that has ended has a
+            // status.
             return unsafe {
                 let mut answer: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question) == 0
-                    && ENDED.contains(&answer.si_code)
+                let asked = libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question);
+                (asked == 0 && ENDED.contains(&answer.si_code)).then(|| match answer.si_code {
+                    EXITED => answer.si_status(),
+                    _ => -1,
+                })
             };
         }
-        false
+        None
     }
 
     /// The shell command that stops what is still running, if that is in the

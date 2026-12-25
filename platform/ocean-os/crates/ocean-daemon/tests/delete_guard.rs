@@ -9,6 +9,8 @@
 #![cfg(unix)]
 
 mod loopback;
+#[path = "../../ocean-runtime/tests/memory_jobs/mod.rs"]
+mod memory_jobs;
 
 use axum::{
     response::{IntoResponse, Response},
@@ -16,6 +18,8 @@ use axum::{
     Json, Router,
 };
 use futures::StreamExt;
+use memory_jobs::Host;
+use ocean_runtime::jobs::{text, Runner};
 use ocean_runtime::tools::bash::BashTool;
 use ocean_runtime::tools::delete_guard::{DeleteGuard, GuardConfig, GuardState};
 use ocean_runtime::types::AgentTool;
@@ -37,6 +41,8 @@ use std::{
 const DAEMON: &str = env!("CARGO_BIN_EXE_ocean-daemon");
 /// Set in the process that runs a test's commands.
 const SAMPLE_ROOT: &str = "DELETE_GUARD_SAMPLE_ROOT";
+/// Set there as well when the commands are jobs.
+const WITH_JOBS: &str = "DELETE_GUARD_WITH_JOBS";
 
 const SAMPLE_FILES: [&str; 28] = [
     ".config/gh/hosts.yml",
@@ -77,6 +83,8 @@ struct Bed {
     /// The folder the turn runs in.
     working: PathBuf,
     guard: Arc<DeleteGuard>,
+    /// Set when the commands are jobs.
+    jobs: Option<Arc<Host>>,
 }
 
 fn account_home() -> PathBuf {
@@ -162,6 +170,23 @@ where
     F: FnOnce(Bed) -> Done,
     Done: Future<Output = ()>,
 {
+    run_in_sample_home(name, &[false], body);
+}
+
+/// The same, and once more per bash with commands that are jobs.
+fn in_sample_home_also_with_jobs<F, Done>(name: &str, body: F)
+where
+    F: FnOnce(Bed) -> Done,
+    Done: Future<Output = ()>,
+{
+    run_in_sample_home(name, &[false, true], body);
+}
+
+fn run_in_sample_home<F, Done>(name: &str, with_jobs: &[bool], body: F)
+where
+    F: FnOnce(Bed) -> Done,
+    Done: Future<Output = ()>,
+{
     if let Some(root) = std::env::var_os(SAMPLE_ROOT) {
         let bed = Bed::new(PathBuf::from(root));
         tokio::runtime::Builder::new_multi_thread()
@@ -177,11 +202,18 @@ where
             });
         return;
     }
-    for bash in bashes() {
+    let bashes = bashes();
+    let runs = bashes
+        .iter()
+        .flat_map(|bash| with_jobs.iter().map(move |with_jobs| (bash, *with_jobs)));
+    for (bash, with_jobs) in runs {
         let (_temp, root) = sample_root();
-        symlink(&bash, root.join("bin/bash")).unwrap();
+        symlink(bash, root.join("bin/bash")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         clean_env(&mut command, &root);
+        if with_jobs {
+            command.env(WITH_JOBS, "1");
+        }
         let output = command
             .args([name, "--exact", "--nocapture"])
             .env(SAMPLE_ROOT, &root)
@@ -196,10 +228,18 @@ where
         );
         assert!(
             output.status.success() && text.contains("1 passed"),
-            "with {}:\n{text}",
+            "with {}, jobs {with_jobs}:\n{text}",
             bash.display()
         );
     }
+}
+
+/// Jobs that the real daemon program runs.
+fn new_host() -> Arc<Host> {
+    Host::new(Runner {
+        program: DAEMON.into(),
+        arguments: Vec::new(),
+    })
 }
 
 impl Bed {
@@ -214,6 +254,7 @@ impl Bed {
                 enabled: false,
                 ..config
             }),
+            jobs: std::env::var_os(WITH_JOBS).map(|_| new_host()),
             home,
             root,
         }
@@ -289,9 +330,13 @@ impl Bed {
     }
 
     fn tool(&self) -> BashTool {
-        BashTool::for_cwd(self.working.clone())
+        let tool = BashTool::for_cwd(self.working.clone())
             .with_session("session-1".to_owned())
-            .with_guard(self.guard.clone())
+            .with_guard(self.guard.clone());
+        match &self.jobs {
+            Some(host) => tool.with_jobs(host.clone()),
+            None => tool,
+        }
     }
 
     /// Run a command. `Ok` is the text of a normal result.
@@ -394,7 +439,7 @@ async fn run_tool(tool: &BashTool, args: Value) -> Result<String, String> {
 
 #[test]
 fn protected_folders_survive_rm() {
-    in_sample_home("protected_folders_survive_rm", |bed| async move {
+    in_sample_home_also_with_jobs("protected_folders_survive_rm", |bed| async move {
         for command in [
             "rm -rf ~/.config",
             "rm -rf ~/.config/",
@@ -468,7 +513,7 @@ fn a_working_folder_that_is_the_home_folder_changes_nothing() {
 
 #[test]
 fn protected_folders_survive_mv_find_and_rsync() {
-    in_sample_home(
+    in_sample_home_also_with_jobs(
         "protected_folders_survive_mv_find_and_rsync",
         |bed| async move {
             std::fs::write(bed.working.join("empty"), "").unwrap();
@@ -521,7 +566,7 @@ fn protected_folders_survive_mv_find_and_rsync() {
 
 #[test]
 fn deletes_through_other_programs_are_refused() {
-    in_sample_home(
+    in_sample_home_also_with_jobs(
         "deletes_through_other_programs_are_refused",
         |bed| async move {
             for (name, text) in [
@@ -850,7 +895,7 @@ fn argv_mode_is_guarded() {
 
 #[test]
 fn a_refusal_turns_the_result_into_an_error() {
-    in_sample_home(
+    in_sample_home_also_with_jobs(
         "a_refusal_turns_the_result_into_an_error",
         |bed| async move {
             let error = bed
@@ -974,6 +1019,54 @@ fn a_background_process_is_guarded_after_its_call() {
             assert!(log.contains("ocean: refused: this rm would "), "{log}");
             assert_eq!(bed.snapshot(), before);
             assert_eq!(bed.guard.status().refusals_since_start, 1);
+        },
+    );
+}
+
+/// What is refused before the call returns is in its result, and the rest in that of
+/// the job. A clean environment does not say which call the command belongs to.
+#[test]
+fn a_job_tells_what_was_refused_to_its_command() {
+    in_sample_home(
+        "a_job_tells_what_was_refused_to_its_command",
+        |mut bed| async move {
+            let before = bed.snapshot();
+            let host = new_host();
+            bed.jobs = Some(host.clone());
+            let refused = "ocean: refused: this rm would delete ";
+            let clean = |name| {
+                let folder = format!("~/.config/{name}");
+                format!("env -i PATH=\"$PATH\" HOME=\"$HOME\" rm -rf {folder} 2>/dev/null")
+            };
+            let wait = "for i in $(seq 600); do [ -e \"$TMPDIR/go\" ] && break; sleep 0.1; done";
+            // Its shell ends, so the call returns with what was refused until then.
+            let command = format!("{}; ({wait}; {}) &", clean("gh"), clean("app"));
+            let args = json!({ "command": command });
+            let result = bed.tool().execute("tool-call-1", args).await.unwrap();
+            assert!(
+                result.goes_on.is_some(),
+                "the loop must know that it goes on"
+            );
+            let shown = result.content[0].as_text().unwrap();
+            assert!(shown.starts_with(refused), "{shown}");
+            assert!(shown.contains("[exit "), "{shown}");
+            assert_eq!(shown.matches(refused).count(), 1, "{shown}");
+
+            std::fs::write(bed.root.join("tmp/go"), "").unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(60), async {
+                host.ended(1).cancelled().await;
+            });
+            end.await.expect("the job did not end");
+            // The next daemon may be the one that reads this.
+            let folder = host.folder(1);
+            let end = folder.exit();
+            let text = text::result(1, &command, &folder, end.as_ref(), Duration::ZERO);
+            for name in ["gh", "app"] {
+                let line = format!("\n{refused}{}/.config/{name}, ", bed.home.display());
+                assert_eq!(text.matches(&line).count(), 1, "{text}");
+            }
+            assert_eq!(bed.snapshot(), before);
+            assert_eq!(bed.guard.status().refusals_since_start, 2);
         },
     );
 }
