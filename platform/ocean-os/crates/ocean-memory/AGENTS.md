@@ -68,8 +68,9 @@ partitions, and schema compatibility.
   a `Doubt`. Only files that a note of a project names with their folder are looked for:
   the chats of a Room or of the operator work in different folders. This crate never looks
   for one: the disk may not answer, and whoever waits for it must not hold the store. So
-  `find_notes` returns the files, the caller looks for them without the store, and
-  `take_notes` gets those that are gone. `keep_lessons` takes the files the same way.
+  `find_notes` returns `Candidates`, the caller lets `Candidates::gone` ask for their files
+  without the store, and `take_notes` gets those that are gone. `keep_lessons` takes the
+  files the same way.
 - The owner's list has all notes but those of the Rooms, and `forget_listed` finds a
   note in that list only. Its search also takes a part of a word, because somebody is
   still typing, and it is no use of a note: it does not touch `memory_uses`.
