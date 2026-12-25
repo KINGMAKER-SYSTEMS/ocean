@@ -58,7 +58,9 @@ use uuid::Uuid;
 // Re-exported from the event-bus module so the rest of main.rs can reference
 // EventBus / AgentEventBus / SSE_KEEPALIVE_INTERVAL by name.
 use crate::always_allowed::AlwaysAllowed;
-use crate::bus::{AgentEventBus, AgentEventEnvelope, EventBus, SSE_KEEPALIVE_INTERVAL};
+use crate::bus::{
+    AgentEventBus, AgentEventEnvelope, EventBus, ToolOutputBus, SSE_KEEPALIVE_INTERVAL,
+};
 use crate::devices::{DeviceCaller, DEVICE_CLIENT};
 
 // Test-only: the inline daemon tests build buses by hand and assert on the
@@ -400,6 +402,7 @@ struct AppState {
     /// and shutdown waits for them.
     extension_changes: TaskTracker,
     agent_events: AgentEventBus,
+    tool_output: ToolOutputBus,
     requests: RequestRegistry,
     permissions: PermissionRegistry,
     /// Per-session terminal steer outcomes for `GET /v1/sessions/{id}`
@@ -1464,6 +1467,7 @@ async fn main() -> anyhow::Result<()> {
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
         extension_changes: TaskTracker::new(),
         agent_events: agent_event_bus.clone(),
+        tool_output: ToolOutputBus::new(),
         requests: Arc::new(RwLock::new(HashMap::new())),
         permissions: Arc::new(RwLock::new(HashMap::new())),
         steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
@@ -1916,7 +1920,7 @@ async fn supervised_drain(
 /// End the process while turns still run. Nothing drops them, so their commands
 /// are killed here.
 fn force_exit() -> ! {
-    ocean_runtime::tools::bash::kill_running_commands();
+    ocean_spawn::kill_running_commands();
     std::process::exit(SHUTDOWN_FORCE_EXIT_CODE)
 }
 
@@ -7685,6 +7689,7 @@ pub(crate) async fn agent_turn_admission(
     // onto the AgentEventBus in real time so SSE clients render as it streams.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     let bridge_bus = state.agent_events.clone();
+    let bridge_tool_output = state.tool_output.clone();
     let bridge_lifecycle = Arc::clone(&state.extension_lifecycle);
     let bridge_project_id = lifecycle_project_id;
     let bridge_turn_id = turn_id;
@@ -7826,6 +7831,8 @@ pub(crate) async fn agent_turn_admission(
                 } => {
                     let call_id = ToolCallId(Uuid::new_v4());
                     tool_call_ids.insert(tool_call_id.clone(), call_id.clone());
+                    let started_at_ms =
+                        u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default();
                     if let (true, Ok(lifecycle_tool_name)) = (
                         lifecycle_observed,
                         ocean_agent_sdk::extension_lifecycle::ToolName::new(tool_name.clone()),
@@ -7842,21 +7849,38 @@ pub(crate) async fn agent_turn_admission(
                             runtime_tool_call_id: tool_call_id,
                             host_tool_call_id: call_id.0,
                             tool_name: lifecycle_tool_name,
-                            started_at_ms: u64::try_from(Utc::now().timestamp_millis())
-                                .unwrap_or_default(),
+                            started_at_ms,
                             stamp: lifecycle_stamp(),
                             arguments: args.clone(),
                         });
                     }
-                    bridge_bus.emit(AgentTurnEvent::ToolCallStarted {
+                    let started = AgentTurnEvent::ToolCallStarted {
                         session_id: bridge_session_id,
                         turn_id: bridge_turn_id,
                         call: ToolCall {
-                            id: call_id,
+                            id: call_id.clone(),
                             name: tool_name,
                             args_json: args,
                         },
-                    });
+                        started_at_ms: Some(started_at_ms),
+                    };
+                    bridge_tool_output.start_call(
+                        bridge_session_id,
+                        bridge_turn_id,
+                        call_id,
+                        started.clone(),
+                    );
+                    bridge_bus.emit(started);
+                }
+                AgentEvent::ToolOutput {
+                    tool_call_id,
+                    offset,
+                    chunk,
+                    ..
+                } => {
+                    if let Some(call_id) = tool_call_ids.get(&tool_call_id) {
+                        bridge_tool_output.emit(call_id, offset, chunk);
+                    }
                 }
                 AgentEvent::ToolExecutionEnd {
                     tool_call_id,
@@ -7894,6 +7918,7 @@ pub(crate) async fn agent_turn_admission(
                         });
                     }
                     let call_id = call_id.unwrap_or_else(|| ToolCallId(Uuid::new_v4()));
+                    bridge_tool_output.finish_call(&call_id);
                     bridge_bus.emit(AgentTurnEvent::ToolCallFinished {
                         session_id: bridge_session_id,
                         turn_id: bridge_turn_id,
@@ -7935,6 +7960,7 @@ pub(crate) async fn agent_turn_admission(
                             name: tool_name.clone(),
                             args_json: serde_json::Value::Null,
                         },
+                        started_at_ms: None,
                     });
                     bridge_bus.emit(AgentTurnEvent::ToolCallFinished {
                         session_id: bridge_session_id,
@@ -8106,6 +8132,7 @@ pub(crate) async fn agent_turn_admission(
                 | AgentEvent::UserMessage { .. } => {}
             }
         }
+        bridge_tool_output.finish_turn(bridge_turn_id);
     });
 
     let structural_edits = harness_profile::structural_edits(
@@ -8658,6 +8685,11 @@ struct AgentEventsQuery {
     /// unscoped subscribers, so the firehose is never replayed to them.
     #[serde(default)]
     replay: Option<String>,
+    /// `?live_output=1` (with `?session_id=`) asks for what running tool calls
+    /// print. A client that does not know the rules for these pieces must not get
+    /// them: it could keep them instead of the result.
+    #[serde(default)]
+    live_output: Option<String>,
 }
 
 /// `GET /v1/agent/events` — the full-fidelity agent-turn SSE stream.
@@ -8675,6 +8707,10 @@ struct AgentEventsQuery {
 /// dual-rail client renders them exactly like live events (the legacy
 /// `/v1/events` mirror of agent output is provenance-marked `origin: "agent"`
 /// so the agent rail stays the single writer of shared render surfaces).
+///
+/// Live output: `?live_output=1` + `?session_id=` adds what running tool calls
+/// print, see [`ToolOutputBus`]. Such a reader first gets, after any replay, the
+/// `tool_call_started` of every running call again and the newest output of each.
 async fn agent_events(
     State(state): State<AppState>,
     Query(q): Query<AgentEventsQuery>,
@@ -8752,6 +8788,17 @@ async fn agent_events(
     }
     replay_events.extend(frames.into_iter().map(|frame| Ok(frame.into_sse_event())));
 
+    // What running tool calls print. These frames have no id, because they are not
+    // replayed.
+    let without_id = |event: AgentTurnEvent| {
+        let data = serde_json::to_string(&event).unwrap_or_default();
+        let name = agent_event_type_name(&event);
+        Ok(Event::default().event(name).data(data))
+    };
+    let live_output = query_flag_truthy(q.live_output.as_deref());
+    let (running, tool_output) = state.tool_output.subscribe(want.filter(|_| live_output));
+    replay_events.extend(running.into_iter().map(without_id));
+
     // OCEAN-372: clone the daemon-wide SSE-lag occurrence counter into the live
     // closure so every `Lagged` event bumps it. NOTE: this rail does NOT feed the
     // dropped-events SUM (`sse_events_dropped`). `skipped` here is the number of
@@ -8784,7 +8831,7 @@ async fn agent_events(
         }
         Err(BroadcastStreamRecvError::Lagged(skipped)) => {
             // A slow `/v1/agent/events` consumer overflowed the ring and lost
-            // `skipped` GLOBAL broadcast envelopes (thinking deltas, tool chunks).
+            // `skipped` GLOBAL broadcast envelopes (thinking deltas).
             // Log at warn so the drop is visible in the daemon log, not just
             // pushed to the client (OCEAN-87), and bump the daemon-wide lag
             // OCCURRENCE counter (OCEAN-372). We do NOT add `skipped` to
@@ -8817,6 +8864,12 @@ async fn agent_events(
             Some(Ok(Event::default().event("error").data(data)))
         }
     });
+
+    // A piece goes only when no event waits.
+    let live =
+        futures::stream::select_with_strategy(live, tool_output.map(without_id), |_: &mut ()| {
+            futures::stream::PollNext::Left
+        });
 
     // Replay first (in emission order), then the live broadcast. Terminate the
     // whole stream when the daemon shuts down so this connection can't pin
@@ -11810,6 +11863,7 @@ mod tests {
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
+            | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolExecutionEnd { .. }
             | AgentEvent::PermissionDenied { .. }
             | AgentEvent::Render { .. }
@@ -18289,6 +18343,7 @@ mod tests {
             extension_supervisor: None,
             extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
+            tool_output: ToolOutputBus::new(),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
@@ -22693,6 +22748,7 @@ esac
             extension_supervisor: None,
             extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
+            tool_output: ToolOutputBus::new(),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
@@ -24047,6 +24103,7 @@ esac
             extension_supervisor: None,
             extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(1024),
+            tool_output: ToolOutputBus::new(),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
@@ -26325,6 +26382,7 @@ esac
             extension_supervisor: None,
             extension_changes: TaskTracker::new(),
             agent_events: AgentEventBus::new(64),
+            tool_output: ToolOutputBus::new(),
             requests: Arc::new(RwLock::new(HashMap::new())),
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),

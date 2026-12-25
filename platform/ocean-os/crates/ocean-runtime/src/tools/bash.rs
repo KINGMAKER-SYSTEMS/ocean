@@ -1,6 +1,5 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::future::Future;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,16 +7,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
+use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
 use crate::output_meta::OutputMeta;
+use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
-use crate::types::{AgentTool, AgentToolResult};
+use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 /// Retention bound for unbound commands and the separately capped login-PATH
 /// probes. Artifact-enabled executions instead use the durable entry quota.
@@ -33,10 +34,7 @@ const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
 /// How the error of a command that reached its time limit starts.
 pub(crate) const TIMED_OUT: &str = "command timed out after";
 
-/// How long a timed-out command may take to pass on its output: first the pipe
-/// filters get this long to print, then what they printed to be read.
-#[cfg(unix)]
-const FILTER_LIMIT: Duration = Duration::from_millis(500);
+/// How long the last output of a stopped command may take to be read.
 const KILL_LIMIT: Duration = Duration::from_millis(200);
 
 /// How long the output of a command may stay open after the command itself has
@@ -46,21 +44,8 @@ const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
 /// The log of a background process starts over when it is longer than this.
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The `si_code` of a process that has ended: `CLD_EXITED`, `CLD_KILLED` and
-/// `CLD_DUMPED`, which `libc` does not define for macOS.
-#[cfg(unix)]
-const ENDED: std::ops::RangeInclusive<i32> = 1..=3;
-
 /// How the note on a background process starts, after the exit code.
 pub(crate) const BACKGROUND: &str = "; a background process";
-
-/// Programs that end by themselves when their input does, and may only then
-/// print.
-#[cfg(unix)]
-const PIPE_FILTERS: &[&str] = &[
-    "tail", "head", "grep", "egrep", "rg", "sed", "awk", "sort", "uniq", "cut", "tr", "wc", "cat",
-    "tee",
-];
 
 pub struct BashTool {
     cwd: Option<PathBuf>,
@@ -250,411 +235,6 @@ pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
     }
 }
 
-/// Unix shell commands run in their own Unix session. Dropping an in-flight
-/// BashTool future (the runtime's Halt boundary) must terminate descendants as
-/// well as the direct `bash` child; Tokio's `kill_on_drop` only targets that one
-/// PID. Non-Unix platforms retain direct-child `kill_on_drop` behavior.
-struct ProcessTreeGuard {
-    /// The direct child, whose id is also that of the session and of its first
-    /// process group. `None` once it has ended and what is left may go on.
-    #[cfg(unix)]
-    leader: Option<i32>,
-}
-
-/// The commands that turns wait for at this moment.
-#[cfg(unix)]
-struct Running {
-    leaders: Vec<i32>,
-    /// How many are being started and have no leader here yet.
-    starting: usize,
-    /// Whether [`kill_running_commands`] was called.
-    ending: bool,
-}
-
-/// Never hold this while a command starts: that hangs in a folder on a disk that
-/// does not answer, and every other command would hang with it.
-#[cfg(unix)]
-static RUNNING: Mutex<Running> = Mutex::new(Running {
-    leaders: Vec::new(),
-    starting: 0,
-    ending: false,
-});
-
-/// How long [`kill_running_commands`] waits for commands that are being started.
-/// One that takes longer runs nothing any more; see [`lead_session`].
-#[cfg(unix)]
-const START_LIMIT: Duration = Duration::from_secs(1);
-
-/// Kill every command that a turn waits for. This is for a daemon that is about
-/// to end without dropping its turns: the next one takes them for interrupted,
-/// and a command must not go on beside a second try. What a command has left in
-/// the background goes on.
-///
-/// The process has to end right after this. No command starts any more, and the
-/// call of a killed one never returns, or its turn would do the next thing.
-pub fn kill_running_commands() {
-    #[cfg(unix)]
-    {
-        lock(&RUNNING).ending = true;
-        let begin = std::time::Instant::now();
-        loop {
-            let (leaders, starting) = {
-                let mut running = lock(&RUNNING);
-                (std::mem::take(&mut running.leaders), running.starting)
-            };
-            kill_commands(leaders);
-            if starting == 0 || begin.elapsed() > START_LIMIT {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-/// Never returns once [`kill_running_commands`] was called.
-async fn stay_if_the_process_ends() {
-    #[cfg(unix)]
-    if lock(&RUNNING).ending {
-        std::future::pending::<()>().await;
-    }
-}
-
-impl ProcessTreeGuard {
-    /// Start `command` in a session of its own. Dropping the child kills it, and
-    /// dropping the guard kills all of the command.
-    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
-        command.kill_on_drop(true);
-        #[cfg(not(unix))]
-        return Ok((command.spawn()?, Self {}));
-        #[cfg(unix)]
-        {
-            lead_session(command);
-            {
-                let mut running = lock(&RUNNING);
-                if running.ending {
-                    return Err(std::io::Error::other("the daemon is ending"));
-                }
-                running.starting += 1;
-            }
-            let child = command.spawn();
-            let mut running = lock(&RUNNING);
-            running.starting -= 1;
-            let child = child?;
-            let leader = child.id().and_then(|pid| i32::try_from(pid).ok());
-            running.leaders.extend(leader);
-            Ok((child, Self { leader }))
-        }
-    }
-
-    fn disarm(&mut self) {
-        #[cfg(unix)]
-        if let Some(leader) = self.leader.take() {
-            lock(&RUNNING).leaders.retain(|other| *other != leader);
-        }
-    }
-
-    /// Whether the leader has ended. This does not reap it, so its id stays its
-    /// own. Never true without Unix sessions.
-    fn leader_has_ended(&self) -> bool {
-        #[cfg(unix)]
-        if let Some(leader) = self.leader {
-            let question = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            // SAFETY: zeros are a valid `siginfo_t`, and the system writes to
-            // nothing else. It leaves them while the leader is running, but macOS
-            // also answers for one that is only paused.
-            return unsafe {
-                let mut answer: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question) == 0
-                    && ENDED.contains(&answer.si_code)
-            };
-        }
-        false
-    }
-
-    /// Wait until the command has had its time: `limit`, or `BACKGROUND_AFTER`
-    /// from the end of its leader. Returns whether the leader has ended.
-    async fn out_of_time(&self, limit: Duration) -> bool {
-        let end = async {
-            while !self.leader_has_ended() {
-                sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let ended = timeout(limit, end).await.is_ok() || self.leader_has_ended();
-        if ended {
-            sleep(BACKGROUND_AFTER).await;
-        }
-        ended
-    }
-
-    /// The shell command that stops what is still running, if that is in the
-    /// session of the command.
-    fn stop_command(&self) -> Option<String> {
-        #[cfg(unix)]
-        if let Some(leader) = self.leader {
-            // SAFETY: this call only takes a number.
-            let group = |member: Process| unsafe { libc::getpgid(member.pid) };
-            let groups = members(leader).into_iter().map(group);
-            // The answer for a process that has just ended is -1.
-            let groups: std::collections::BTreeSet<i32> = groups.filter(|id| *id > 1).collect();
-            let groups: String = groups.iter().map(|id| format!(" -{id}")).collect();
-            return (!groups.is_empty()).then(|| format!("kill --{groups}"));
-        }
-        None
-    }
-
-    /// Kill a command that ran out of time, but let its pipe filters print:
-    /// `cmd | tail` does so only once `cmd` has ended. Returns when `output` is
-    /// complete or its time is up, with every process of the command killed. The
-    /// leader must not be reaped yet, so that its id is still this command's.
-    async fn stop(&self, output: impl Future<Output = ()>) {
-        #[cfg(not(unix))]
-        drop(output);
-        #[cfg(unix)]
-        let _ = timeout(FILTER_LIMIT, async {
-            let filters = async {
-                let mut pause = Duration::from_millis(10);
-                let mut spared = Vec::new();
-                while self
-                    .leader
-                    .is_some_and(|leader| kill_once(leader, Some(&mut spared)))
-                {
-                    sleep(pause).await;
-                    pause *= 2;
-                }
-            };
-            tokio::select! {
-                biased;
-                () = output => {}
-                () = filters => {}
-            }
-        })
-        .await;
-        self.kill();
-    }
-
-    /// Kill every process of the command, as [`kill_commands`] does.
-    fn kill(&self) {
-        #[cfg(unix)]
-        kill_commands(self.leader.into_iter().collect());
-    }
-}
-
-/// Kill every process of the commands with these leaders. This blocks the thread
-/// until they are gone: mostly a few milliseconds, and at most about 0.1 seconds.
-#[cfg(unix)]
-fn kill_commands(mut leaders: Vec<i32>) {
-    for pause in [0, 1, 2, 4, 8, 16, 32, 64] {
-        std::thread::sleep(Duration::from_millis(pause));
-        leaders.retain(|leader| kill_once(*leader, None));
-        if leaders.is_empty() {
-            break;
-        }
-    }
-}
-
-/// Kill the processes that the command of `leader` has at this moment. Returns
-/// whether there were any. If so, look again: a process can start another one
-/// until it has really ended.
-///
-/// With a list of `spared` processes, pipe filters are added to it and live. A
-/// filter stays one: when its input has ended, GNU awk opens another.
-///
-/// This must be SIGKILL, and a parent comes before its children: a shell that
-/// outlives its child, or that handles a signal, goes on with the next command.
-/// So does `awk` with `system`, so a filter that has a child is no filter.
-#[cfg(unix)]
-fn kill_once(leader: i32, spared: Option<&mut Vec<i32>>) -> bool {
-    let members = members(leader);
-    let spared = spared.map(|spared| {
-        let filters = members.iter().filter(|member| member.filter);
-        spared.extend(filters.map(|member| member.pid));
-        spared.as_slice()
-    });
-    let spared = spared.unwrap_or_default();
-    let has_child = |pid| members.iter().any(|member| member.parent == pid);
-    let mut targets: Vec<i32> = members
-        .iter()
-        .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
-        .map(|member| member.pid)
-        .collect();
-    if targets.len() == members.len() {
-        // The whole group also has what was started since `members` looked, and
-        // is all there is where the system does not list processes.
-        targets.push(-leader);
-    }
-    for target in targets {
-        // SAFETY: this call only takes numbers. An id does not belong to another
-        // process yet, because the system gives them out in turn.
-        unsafe {
-            libc::kill(target, libc::SIGKILL);
-        }
-    }
-    !members.is_empty()
-}
-
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        self.kill();
-        self.disarm();
-    }
-}
-
-/// Start `command` in a session of its own. A process keeps its session when it
-/// makes a process group, as `timeout` does, and when its parent has ended. One
-/// that leaves it does so on purpose, as a server does that puts itself in the
-/// background. The session has no terminal, also when the daemon has one, so a
-/// password prompt fails instead of waiting for the time limit.
-#[cfg(unix)]
-fn lead_session(command: &mut Command) {
-    let daemon = std::process::id();
-    // SAFETY: both calls are allowed between fork and exec.
-    unsafe {
-        command.pre_exec(move || {
-            // The process is in its folder now. That can take as long as a disk
-            // does not answer, and nobody waits for the command of a daemon that
-            // has ended.
-            if libc::getppid() != daemon as i32 {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            match libc::setsid() {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
-            }
-        });
-    }
-}
-
-/// A process that has not ended.
-#[cfg(unix)]
-struct Process {
-    pid: i32,
-    parent: i32,
-    /// Whether this is a pipe filter. A program that reads something else than a
-    /// pipe is none: at the start of a pipeline, `tail -f` or `grep -r` would not
-    /// end by itself. One that has closed its input may still have to print.
-    filter: bool,
-}
-
-/// The processes in the session of `leader` that the daemon may kill, parents
-/// before their children.
-#[cfg(unix)]
-fn members(leader: i32) -> Vec<Process> {
-    let in_reach = |pid: &i32| {
-        // SAFETY: these calls only take numbers, and signal 0 is only a question.
-        unsafe { libc::getsid(*pid) == leader && libc::kill(*pid, 0) == 0 }
-    };
-    let members = all_processes().into_iter().filter(in_reach);
-    parents_first(members.filter_map(about).collect())
-}
-
-#[cfg(unix)]
-fn parents_first(mut rest: Vec<Process>) -> Vec<Process> {
-    let pids: Vec<i32> = rest.iter().map(|process| process.pid).collect();
-    let mut sorted: Vec<Process> = rest
-        .extract_if(.., |process| !pids.contains(&process.parent))
-        .collect();
-    let mut next = 0;
-    while let Some(parent) = sorted.get(next).map(|process| process.pid) {
-        sorted.extend(rest.extract_if(.., |process| process.parent == parent));
-        next += 1;
-    }
-    sorted
-}
-
-/// Whether a program has a filter's name. A `g` in front is the name that
-/// Homebrew gives to the GNU version.
-#[cfg(unix)]
-fn is_filter_name(name: &str) -> bool {
-    [Some(name), name.strip_prefix('g')]
-        .into_iter()
-        .flatten()
-        .any(|name| PIPE_FILTERS.contains(&name))
-}
-
-/// The ids of all processes on this computer. Asks the system itself, because
-/// `ps` can be missing and is slow on a busy computer.
-#[cfg(target_os = "linux")]
-fn all_processes() -> Vec<i32> {
-    let folders = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    folders
-        .filter_map(|folder| folder.file_name().to_str()?.parse().ok())
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn all_processes() -> Vec<i32> {
-    // SAFETY: without a buffer, this only counts.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    // Twice as many, because more can start before the next call.
-    let mut pids = vec![0_i32; 2 * usize::try_from(count).unwrap_or(0)];
-    let size = std::mem::size_of_val(pids.as_slice()) as i32;
-    // SAFETY: the system writes at most `size` bytes to `pids`.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    pids.truncate(count.try_into().unwrap_or(0));
-    pids
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn all_processes() -> Vec<i32> {
-    Vec::new()
-}
-
-/// What the system says about a process, or nothing if it has ended.
-#[cfg(target_os = "linux")]
-fn about(pid: i32) -> Option<Process> {
-    // `pid (name) state parent ...`, where the name can hold anything.
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let stat = String::from_utf8_lossy(&stat);
-    let (start, rest) = stat.rsplit_once(") ")?;
-    let name = start.split_once('(')?.1;
-    let mut rest = rest.split(' ');
-    let (state, parent) = (rest.next()?, rest.next()?.parse().ok()?);
-    let reads_other = || {
-        std::fs::read_link(format!("/proc/{pid}/fd/0"))
-            .is_ok_and(|input| !input.to_string_lossy().starts_with("pipe:"))
-    };
-    (!matches!(state, "Z" | "X")).then(|| Process {
-        pid,
-        parent,
-        filter: is_filter_name(name) && !reads_other(),
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn about(pid: i32) -> Option<Process> {
-    /// # Safety
-    /// `T` must be what `proc_pidinfo` writes for `kind`.
-    unsafe fn info<T>(pid: i32, kind: i32) -> Option<T> {
-        let mut info = std::mem::MaybeUninit::<T>::uninit();
-        let size = std::mem::size_of::<T>() as i32;
-        let written = libc::proc_pidinfo(pid, kind, 0, info.as_mut_ptr().cast(), size);
-        (written == size).then(|| info.assume_init())
-    }
-
-    // The system refuses the long form for a set-user-id program such as `top`.
-    // SAFETY: this is the type for this kind.
-    let process: libc::proc_bsdshortinfo = unsafe { info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
-    let name = process.pbsi_comm.iter().take_while(|byte| **byte != 0);
-    let name: String = name.map(|byte| char::from(*byte as u8)).collect();
-    let reads_other = || {
-        // SAFETY: this is the type for the first entry of this list.
-        let first: Option<libc::proc_fdinfo> = unsafe { info(pid, libc::PROC_PIDLISTFDS) };
-        first.is_some_and(|file| {
-            file.proc_fd == 0 && file.proc_fdtype != libc::PROX_FDTYPE_PIPE as u32
-        })
-    };
-    Some(Process {
-        pid,
-        parent: process.pbsi_ppid as i32,
-        filter: is_filter_name(&name) && !reads_other(),
-    })
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn about(_pid: i32) -> Option<Process> {
-    None
-}
-
 impl Default for BashTool {
     fn default() -> Self {
         Self::new()
@@ -746,19 +326,24 @@ impl Capture {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
+    capture.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn read_capped(stream: impl AsyncRead + Unpin, cap: usize) -> Capture {
     let capture = Mutex::default();
-    drain(stream, cap, &capture).await;
+    drain(stream, cap, &capture, ToolProgress::default()).await;
     capture.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Read `stream` to its end. What it gave so far is in `capture` even when this
-/// future is dropped first.
-async fn drain(mut stream: impl AsyncRead + Unpin, cap: usize, capture: &Mutex<Capture>) {
+/// Read `stream` to its end, and report it to `progress`. What it gave so far is
+/// in `capture` even when this future is dropped first.
+async fn drain(
+    mut stream: impl AsyncRead + Unpin,
+    cap: usize,
+    capture: &Mutex<Capture>,
+    mut progress: ToolProgress,
+) {
     let mut buf = [0u8; 8192];
     loop {
         let read = stream.read(&mut buf).await;
@@ -773,9 +358,25 @@ async fn drain(mut stream: impl AsyncRead + Unpin, cap: usize, capture: &Mutex<C
                 capture.total = capture.total.saturating_add(n);
                 let take = n.min(cap - capture.bytes.len());
                 capture.bytes.extend_from_slice(&buf[..take]);
+                progress.output(&buf[..n]);
             }
         }
     }
+}
+
+/// Wait until a command has had its time: `limit`, or `BACKGROUND_AFTER` from the
+/// end of its leader. Returns whether the leader has ended.
+async fn out_of_time(group: &Group, limit: Duration) -> bool {
+    let end = async {
+        while !group.leader_has_ended() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let ended = timeout(limit, end).await.is_ok() || group.leader_has_ended();
+    if ended {
+        sleep(BACKGROUND_AFTER).await;
+    }
+    ended
 }
 
 /// Go on reading what a background process prints, because it would stop at a
@@ -878,14 +479,29 @@ impl AgentTool for BashTool {
         })
     }
     async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
-        let result = self.run_guarded(id, &args).await;
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+    async fn execute_reporting(
+        &self,
+        id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        let result = self.run_guarded(id, &args, progress).await;
         stay_if_the_process_ends().await;
-        result
+        result.map(ToolExecutionResult::plain)
     }
 }
 
 impl BashTool {
-    async fn run_guarded(&self, id: &str, args: &Value) -> Result<AgentToolResult, String> {
+    async fn run_guarded(
+        &self,
+        id: &str,
+        args: &Value,
+        progress: ToolProgress,
+    ) -> Result<AgentToolResult, String> {
         let launch = match self.guard() {
             Some(guard) => {
                 guard
@@ -894,14 +510,19 @@ impl BashTool {
             }
             None => None,
         };
-        let result = self.run(launch.as_ref(), args).await;
+        let result = self.run(launch.as_ref(), args, progress).await;
         match launch {
             Some(launch) => launch.finish(result),
             None => result,
         }
     }
 
-    async fn run(&self, launch: Option<&Launch>, args: &Value) -> Result<AgentToolResult, String> {
+    async fn run(
+        &self,
+        launch: Option<&Launch>,
+        args: &Value,
+        progress: ToolProgress,
+    ) -> Result<AgentToolResult, String> {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
@@ -915,7 +536,7 @@ impl BashTool {
         let (command, stages, execution_timeout_ms) = match invocation {
             Invocation::Command(cmd) => {
                 let (command, stages) = pipeline_shell(cmd).unzip();
-                let command = command.unwrap_or_else(|| shell_command(cmd));
+                let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
                 (guarded(command, launch), stages, timeout_ms)
             }
             Invocation::Argv(tokens) => {
@@ -938,7 +559,7 @@ impl BashTool {
                 if remaining_ms == 0 {
                     return Err(format!("{TIMED_OUT} {timeout_ms}ms"));
                 }
-                let mut command = guarded(Command::new(program), launch);
+                let mut command = guarded(command(program, Purpose::Program).into(), launch);
                 command.args(&tokens[1..]);
                 // The executable was selected from the login shell's
                 // post-profile PATH. Preserve that environment for
@@ -956,13 +577,14 @@ impl BashTool {
             stages.as_deref(),
             execution_timeout_ms,
             timeout_ms,
+            progress,
         )
         .await
     }
 }
 
-pub(super) fn shell_command(cmd: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new("bash");
+pub(super) fn shell_command(cmd: impl AsRef<OsStr>, purpose: Purpose) -> Command {
+    let mut command = Command::from(command("bash", purpose));
     command.arg("-lc").arg(cmd);
     command
 }
@@ -989,7 +611,8 @@ fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
     let action =
         format!(r#"{{ builtin echo "${{PIPESTATUS[@]}}" >|{path}; }} >/dev/null 2>&1 || :"#);
     let action = shell_words::quote(&action);
-    let mut command = shell_command(format!(r#"eval "$OCEAN_EXIT_TRAP"; {cmd}"#));
+    let script = format!(r#"eval "$OCEAN_EXIT_TRAP"; {cmd}"#);
+    let mut command = shell_command(script, Purpose::Shell);
     let is_old = r#"[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 52 ]"#;
     let has_trap = r#"[ "$(trap -p EXIT)" ]"#;
     command.env(
@@ -1058,7 +681,7 @@ async fn resolve_login_path_probe(
     let script = format!(
         "login_cwd=$({dispatch} pwd -P) || exit 1; resolved=$({dispatch} type -P -- {program}) || exit 1; case \"$resolved\" in /*) absolute=\"$resolved\" ;; *) absolute=\"$login_cwd/$resolved\" ;; esac; {dispatch} printf '\\000%s\\000%s\\000%s\\000' \"$absolute\" \"$PATH\" \"$login_cwd\""
     );
-    let mut command = guarded(shell_command(script), launch);
+    let mut command = guarded(shell_command(script, Purpose::Probe), launch);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -1066,7 +689,7 @@ async fn resolve_login_path_probe(
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
 
-    let Ok((mut child, mut process_tree)) = ProcessTreeGuard::start(&mut command) else {
+    let Ok((mut child, mut process_tree)) = Group::start(&mut command) else {
         return Ok(None);
     };
     let Some(stdout) = child.stdout.take() else {
@@ -1167,9 +790,9 @@ async fn resolve_login_path_probe(
 
 impl BashTool {
     /// Shared capture path for both modes: cwd, closed stdin, piped streams,
-    /// timeout, Unix session, `kill_on_drop`, exact byte capture, bounded
-    /// stream previews, and background processes. `stages` is the file of
-    /// `pipeline_shell`.
+    /// timeout, `kill_on_drop`, exact byte capture, live output, bounded stream
+    /// previews, and background processes. `command` comes from
+    /// [`ocean_spawn::command`], and `stages` is the file of `pipeline_shell`.
     pub(super) async fn run_captured(
         &self,
         mut command: Command,
@@ -1177,6 +800,7 @@ impl BashTool {
         stages: Option<&std::path::Path>,
         timeout_ms: u64,
         reported_timeout_ms: u64,
+        progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
@@ -1191,7 +815,7 @@ impl BashTool {
         // cancel) — kept running as an orphan forever: `sleep 600` outliving the
         // turn, a hung server surviving the session.
         let (mut child, mut process_tree) =
-            ProcessTreeGuard::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
+            Group::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
         if let Some(launch) = launch {
             launch.started(child.id());
         }
@@ -1209,8 +833,8 @@ impl BashTool {
         let hidden = || stages.and_then(hidden_failure).unwrap_or_default();
         let mut output = Box::pin(maybe_done(async {
             tokio::join!(
-                drain(&mut stdout_pipe, capture_cap, &stdout),
-                drain(&mut stderr_pipe, capture_cap, &stderr)
+                drain(&mut stdout_pipe, capture_cap, &stdout, progress.clone()),
+                drain(&mut stderr_pipe, capture_cap, &stderr, progress.clone())
             );
         }));
         let in_background = tokio::select! {
@@ -1235,7 +859,7 @@ impl BashTool {
             }
             // Otherwise Tokio holds back even a timer once a task has done much in
             // one go, and output without a pause could always do that.
-            ended = unconstrained(process_tree.out_of_time(Duration::from_millis(timeout_ms))) => ended,
+            ended = unconstrained(out_of_time(&process_tree, Duration::from_millis(timeout_ms))) => ended,
         };
 
         if in_background {
@@ -1490,10 +1114,10 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_ended_in_time_has_not_timed_out() {
         let limit = BACKGROUND_AFTER.as_millis() as u64 - 100;
-        let mut command = Command::new("sh");
+        let mut command = Command::from(command("sh", Purpose::Shell));
         command.args(["-c", "sleep 60 & echo now"]);
         let result = BashTool::new()
-            .run_captured(command, None, None, limit, limit)
+            .run_captured(command, None, None, limit, limit, ToolProgress::default())
             .await
             .unwrap();
         let text = result.content[0].as_text().unwrap();
@@ -1511,11 +1135,11 @@ mod tests {
     async fn a_process_that_has_ended_is_not_in_the_background() {
         let dir = tempfile::tempdir().unwrap();
         let ended = dir.path().join("ended");
-        let mut command = Command::new("sh");
+        let mut command = Command::from(command("sh", Purpose::Shell));
         command.args(["-c", "(sleep 0.5; echo late; : > ended) & echo now"]);
         command.current_dir(dir.path());
         let tool = BashTool::new();
-        let call = tool.run_captured(command, None, None, 60_000, 60_000);
+        let call = tool.run_captured(command, None, None, 60_000, 60_000, ToolProgress::default());
         let busy = async {
             sleep(Duration::from_millis(300)).await;
             while !ended.exists() {
@@ -1528,79 +1152,19 @@ mod tests {
         assert_eq!(result.content[0].as_text(), Some("now\nlate\n\n[exit 0]"));
     }
 
-    /// As in a folder on a disk that does not answer. The test runs again as a
-    /// process of its own, which ends as a daemon does that must not wait.
-    #[cfg(unix)]
-    #[test]
-    fn a_start_that_hangs_holds_up_no_other_command_and_not_the_end() {
-        const RAN: &str = "OCEAN_BASH_HANGING_START";
-        let Some(ran) = std::env::var_os(RAN) else {
-            let folder = tempfile::tempdir().unwrap();
-            let ran = folder.path().join("ran");
-            let ended = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture", "--test-threads=1"])
-                .arg("tools::bash::tests::a_start_that_hangs_holds_up_no_other_command_and_not_the_end")
-                .env(RAN, &ran)
-                // The hanging command has this output open too, so this also waits
-                // for the end of that.
-                .output()
-                .unwrap();
-            assert_eq!(ended.status.code(), Some(75), "{ended:?}");
-            assert!(!ran.exists(), "it ran after its daemon had ended");
-            return;
-        };
-
-        let daemon = std::process::id() as i32;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            tokio::spawn(async move {
-                let mut command = Command::new("touch");
-                command.arg(ran);
-                // SAFETY: these calls are allowed between fork and exec.
-                unsafe {
-                    command.pre_exec(move || {
-                        // It hangs for as long as there is a daemon.
-                        while libc::getppid() == daemon {
-                            libc::poll(std::ptr::null_mut(), 0, 5);
-                        }
-                        Ok(())
-                    });
-                }
-                let _ = ProcessTreeGuard::start(&mut command);
-            });
-            while lock(&RUNNING).starting == 0 {
-                sleep(Duration::from_millis(5)).await;
-            }
-            let others = (0..8).map(|_| async {
-                let command = json!({ "command": "echo hi" });
-                BashTool::new().execute("", command).await.unwrap()
-            });
-            let others = timeout(Duration::from_secs(60), futures::future::join_all(others));
-            assert_eq!(others.await.unwrap().len(), 8);
-        });
-        let begin = std::time::Instant::now();
-        kill_running_commands();
-        assert!(begin.elapsed() < Duration::from_secs(10));
-        std::process::exit(75);
-    }
-
     /// The thread is busy here from the first look at the shell until its limit.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_end_of_a_shell_is_noticed_at_its_limit() {
         let mut command = Command::new("cat");
-        let (mut child, mut tree) = ProcessTreeGuard::start(command.stdin(Stdio::piped())).unwrap();
+        let (mut child, mut tree) = Group::start(command.stdin(Stdio::piped())).unwrap();
         let busy = async {
             drop(child.stdin.take());
             while !tree.leader_has_ended() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        let (ended, ()) = tokio::join!(tree.out_of_time(Duration::from_millis(1)), busy);
+        let (ended, ()) = tokio::join!(out_of_time(&tree, Duration::from_millis(1)), busy);
         tree.disarm();
         assert!(ended);
         assert!(child.wait().await.unwrap().success());
@@ -1615,7 +1179,14 @@ mod tests {
         let (mut command, stages) = pipeline_shell("false | true").unwrap();
         command.env("HOME", home.path());
         let result = BashTool::new()
-            .run_captured(command, None, Some(&stages), 60_000, 60_000)
+            .run_captured(
+                command,
+                None,
+                Some(&stages),
+                60_000,
+                60_000,
+                ToolProgress::default(),
+            )
             .await
             .unwrap();
         assert_eq!(result.content[0].as_text(), Some("bye\n\n[exit 0]"));
@@ -1633,40 +1204,6 @@ mod tests {
         append(log.as_file(), b"end");
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert_eq!(text, "[earlier output was removed]\nz\nend");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_parent_comes_before_its_children() {
-        let list = [
-            // Started before its parent got a higher id.
-            (99, 104),
-            (104, 100),
-            (100, 30),
-            // Its parent has ended.
-            (103, 1),
-            (106, 105),
-            (105, 100),
-        ];
-        let list = list.map(|(pid, parent)| Process {
-            pid,
-            parent,
-            filter: false,
-        });
-        let sorted = parents_first(list.into());
-        let sorted: Vec<i32> = sorted.iter().map(|process| process.pid).collect();
-        assert_eq!(sorted, [100, 103, 104, 105, 99, 106]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_filter_is_known_by_its_name() {
-        for name in ["tail", "gsed", "grep", "gawk"] {
-            assert!(is_filter_name(name), "{name}");
-        }
-        for name in ["bash", "g", "", "tailscale", "ggrep2"] {
-            assert!(!is_filter_name(name), "{name}");
-        }
     }
 
     #[test]

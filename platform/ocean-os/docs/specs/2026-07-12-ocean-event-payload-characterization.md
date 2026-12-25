@@ -52,7 +52,7 @@ The daemon request registry is **not** an additional leak: source verification f
 | `SurfacePatch` | canvas id and patch vector | no generic cap | bridged; room projection may persist applied state, exact SSE event is volatile |
 | `SlackCanvas` | typed operation | no generic cap | bridged with pending/fulfilled result; exact SSE chronology is volatile |
 
-Adjacent SDK-only events also matter: `ToolCallChunk.chunk` has no observed runtime producer/cap, and `Extension.payload` is arbitrary JSON emitted directly onto the daemon bus.
+Since 2026-12-24 the runtime also sends `ToolOutput`, at most 8 KiB four times a second for each call; it becomes `ToolCallChunk` on a bus of its own and is never replayed. An adjacent SDK-only event also matters: `Extension.payload` is arbitrary JSON emitted directly onto the daemon bus.
 
 ## Upstream tool-output bounds
 

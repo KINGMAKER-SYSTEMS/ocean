@@ -16,6 +16,7 @@ pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
 mod pictures;
+pub mod progress;
 mod repeat_guard;
 mod request_measure;
 mod round_retry;
@@ -40,6 +41,7 @@ pub use fake_tool_provider::{
 };
 pub use output_meta::{Direction, OutputMeta, Range, Recovery, Truncation};
 pub use pictures::within_picture_side;
+pub use progress::ToolProgress;
 pub use request_measure::{MessageSizes, RequestMeasure, BYTES_PER_TOKEN};
 pub use tool_files::ToolFile;
 pub use tool_hints::closest_names;
