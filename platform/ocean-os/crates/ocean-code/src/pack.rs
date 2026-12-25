@@ -1,14 +1,17 @@
 //! The code that a task names, small enough to stand in front of it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ocean_ast::{fit_outline, OutlineLine};
+use ocean_hashline::{compute_file_hash, format_header};
 
-use crate::git::grep;
-use crate::index::{texts, Entry, Files, Index};
+use crate::git::{changed_together, grep};
+use crate::index::{Entry, Files, Index};
 use crate::task::{names, places, words, Name};
 
 /// Three bytes of code are about one token.
@@ -25,16 +28,28 @@ const MAX_FUNCTION_LINES: usize = 120;
 const MAX_OUTLINE_LINES: usize = 100;
 const MAX_TESTS: usize = 10;
 
-/// How many commits say what usually changes together. One that changes more files
-/// than [`MAX_COMMIT_FILES`] says nothing.
-const COMMITS: &str = "2000";
+/// A commit that changes more files says nothing about what belongs together.
 const MAX_COMMIT_FILES: usize = 30;
 const MAX_RELATED: usize = 5;
 
-/// The code that a task names. The sets say which files each part shows.
+/// What a pack is made for.
+#[derive(Debug, Clone, Copy)]
+pub struct Task<'t> {
+    pub text: &'t str,
+    /// Whether each file has the `[path#HASH]` tag of `read` that a hashline edit
+    /// needs.
+    pub tagged: bool,
+    /// The tests and the related files are left out when they are not found by then.
+    pub until: Instant,
+}
+
+/// The code that a task names. In the text, a line of the repository begins with its
+/// number or a dash, so that none can pass for words of Ocean. The sets say which
+/// files each part shows, as paths from the top of the repository.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Pack {
     pub text: String,
+    pub excerpts: Vec<Excerpt>,
     /// Definitions that the task names, by name or by line.
     pub definitions: BTreeSet<String>,
     /// The outlines of files that the task names.
@@ -43,6 +58,30 @@ pub struct Pack {
     pub tests: BTreeSet<String>,
     /// Files that usually change together with what the task names.
     pub related: BTreeSet<String>,
+    /// Whether the search for the tests or the related files did not end in time.
+    pub is_cut_short: bool,
+    pub times: Times,
+}
+
+/// Lines that a pack shows of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Excerpt {
+    /// The path as the pack writes it.
+    pub path: String,
+    /// The whole text of the file.
+    pub source: String,
+    pub lines: RangeInclusive<usize>,
+}
+
+/// How long each part of a pack took. The last two are searched for at once.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// Finding what the task names.
+    pub names: Duration,
+    /// Reading the definitions and the outlines.
+    pub code: Duration,
+    pub tests: Duration,
+    pub related: Duration,
 }
 
 impl Pack {
@@ -65,8 +104,8 @@ impl Pack {
     }
 
     /// Adds a list under `title` and returns whether it did.
-    fn add_list(&mut self, title: &str, lines: impl Iterator<Item = String>) -> bool {
-        let lines: String = lines.map(|line| line + "\n").collect();
+    fn add_list(&mut self, title: &str, lines: impl Iterator<Item: Display>) -> bool {
+        let lines: String = lines.map(|line| format!("{line}\n")).collect();
         !lines.is_empty() && self.add(&format!("{title}\n{lines}\n"))
     }
 }
@@ -99,26 +138,59 @@ impl Named {
 
 impl Index {
     /// The code in `files` that `task` names. `None` when there is none.
-    pub fn pack(&self, files: &Files, task: &str) -> Result<Option<Pack>> {
-        let named = self.named_by(files, task)?;
+    pub fn pack(&self, files: &Files, task: &Task) -> Result<Option<Pack>> {
+        let start = Instant::now();
+        let named = self.named_by(files, task.text)?;
         let mut pack = Pack::default();
-        self.add_definitions(files, &named, &mut pack)?;
+        pack.times.names = start.elapsed();
+        self.add_definitions(files, &named, task.tagged, &mut pack)?;
         for path in &named.files {
             let lines = outline(self.defined_in(files, path)?);
-            if pack.add_list(&format!("Outline of {path}:"), lines.into_iter()) {
+            let title = format!("Outline of {}:", self.shown_path(path));
+            if pack.add_list(&title, lines.into_iter()) {
                 pack.outlines.insert(path.clone());
             }
         }
         if pack.text.is_empty() {
             return Ok(None);
         }
+        pack.times.code = start.elapsed() - pack.times.names;
         if !pack.is_full() {
-            self.add_tests(files, &named, &mut pack)?;
-        }
-        if !pack.is_full() {
-            self.add_related(files, &named, &mut pack)?;
+            self.add_surroundings(files, &named, task.until, &mut pack)?;
         }
         Ok(Some(pack))
+    }
+
+    /// The tests and the files that belong to what the task names.
+    fn add_surroundings(
+        &self,
+        files: &Files,
+        named: &Named,
+        until: Instant,
+        pack: &mut Pack,
+    ) -> Result<()> {
+        let words = named.definitions.iter().map(|(_, entry)| &*entry.name);
+        let words: BTreeSet<&str> = words.filter(|name| name.len() >= 3).collect();
+        let words = Vec::from_iter(words);
+        let paths = named.definitions.iter().map(|(path, _)| path);
+        let paths: BTreeSet<&str> = paths.chain(&named.files).map(String::as_str).collect();
+        let paths = Vec::from_iter(paths);
+        let (root, commit) = (&self.root, files.commit.as_deref());
+        let (hits, commits) = std::thread::scope(|scope| {
+            let commits = scope.spawn(|| timed(|| changed_together(root, commit, &paths, until)));
+            let hits = timed(|| match words.is_empty() {
+                true => Ok(Some(Vec::new())),
+                false => grep(root, commit, &words, until),
+            });
+            (hits, commits.join().expect("the search does not panic"))
+        });
+        (pack.times.tests, pack.times.related) = (hits.1, commits.1);
+        // One that fails, such as for a word that is everywhere, must not cost the rest.
+        let (hits, commits) = (hits.0.unwrap_or_default(), commits.0.unwrap_or_default());
+        pack.is_cut_short = hits.is_none() || commits.is_none();
+        self.add_tests(files, hits.unwrap_or_default(), pack)?;
+        self.add_related(files, &paths, &commits.unwrap_or_default(), pack);
+        Ok(())
     }
 
     fn named_by(&self, files: &Files, task: &str) -> Result<Named> {
@@ -206,44 +278,56 @@ impl Index {
         Ok(found)
     }
 
-    fn add_definitions(&self, files: &Files, named: &Named, pack: &mut Pack) -> Result<()> {
+    fn add_definitions(
+        &self,
+        files: &Files,
+        named: &Named,
+        tagged: bool,
+        pack: &mut Pack,
+    ) -> Result<()> {
         let paths = named.definitions.iter().map(|(path, _)| path.as_str());
         let texts = self.texts(files, &paths.collect())?;
         for (path, entry) in &named.definitions {
-            let part = match (&entry.signature, texts.get(path)) {
-                (Some(_), Some(text)) => format!(
-                    "{path}:{}-{}\n{}\n",
-                    entry.lines.start(),
-                    entry.lines.end(),
-                    excerpt(text, &entry.lines)
-                ),
+            let shown = self.shown_path(path);
+            let (first, last) = (*entry.lines.start(), *entry.lines.end());
+            let (Some(_), Some(source)) = (&entry.signature, texts.get(path)) else {
                 // In a file with errors, whose lines may be wrong.
-                _ => {
-                    let line = entry.lines.start();
-                    format!("{path}:{line} {} {}\n\n", entry.kind, entry.name)
+                if pack.add(&format!(
+                    "- {shown}:{first} {} {}\n\n",
+                    entry.kind, entry.name
+                )) {
+                    pack.definitions.insert(path.clone());
                 }
+                continue;
             };
-            if pack.add(&part) {
+            let mut part = match tagged {
+                true => format_header(&shown, &compute_file_hash(source)),
+                false => format!("[{shown}]"),
+            };
+            let end = last.min(first + MAX_FUNCTION_LINES - 1);
+            let lines = source.lines().enumerate();
+            for (at, line) in lines.skip(first - 1).take(end + 1 - first) {
+                part += &format!("\n{}\t{line}", at + 1);
+            }
+            if end < last {
+                part += &format!("\n… {} more lines", last - end);
+            }
+            if pack.add(&(part + "\n\n")) {
                 pack.definitions.insert(path.clone());
+                pack.excerpts.push(Excerpt {
+                    path: shown,
+                    source: source.clone(),
+                    lines: first..=end,
+                });
             }
         }
         Ok(())
     }
 
-    /// Tests that mention the definitions, those in the same files first.
-    fn add_tests(&self, files: &Files, named: &Named, pack: &mut Pack) -> Result<()> {
-        let mentioned: BTreeSet<&str> = named
-            .definitions
-            .iter()
-            .map(|(_, entry)| entry.name.as_str())
-            .filter(|name| name.len() >= 3)
-            .collect();
-        if mentioned.is_empty() {
-            return Ok(());
-        }
-        let mentioned = Vec::from_iter(mentioned);
+    /// Tests that hold one of `found`, those in the files of the definitions first.
+    fn add_tests(&self, files: &Files, found: Vec<(String, usize)>, pack: &mut Pack) -> Result<()> {
         let mut hits: BTreeMap<(bool, String), Vec<usize>> = BTreeMap::new();
-        for (path, line) in grep(&self.root, files.commit.as_deref(), &mentioned)? {
+        for (path, line) in found {
             if files.contains(&path) {
                 let elsewhere = !pack.definitions.contains(&path);
                 hits.entry((elsewhere, path)).or_default().push(line);
@@ -252,17 +336,18 @@ impl Index {
         let mut tests: Vec<(String, String)> = Vec::new();
         for ((_, path), lines) in hits {
             let entries = self.defined_in(files, &path)?;
+            let shown = self.shown_path(&path);
             let mut found: Vec<String> = entries
                 .iter()
                 .filter(|entry| {
                     entry.is_test && lines.iter().any(|line| entry.lines.contains(line))
                 })
-                .map(|entry| format!("{path}:{} {}", entry.lines.start(), entry.name))
+                .map(|entry| format!("- {shown}:{} {}", entry.lines.start(), entry.name))
                 .collect();
             // Tests that are calls, such as `it("...")`, have no name here.
             if found.is_empty() && !entries.iter().any(|entry| entry.is_test) && is_test_file(&path)
             {
-                found.push(path.clone());
+                found.push(format!("- {shown}"));
             }
             tests.extend(found.into_iter().map(|line| (path.clone(), line)));
             if tests.len() >= MAX_TESTS {
@@ -270,43 +355,19 @@ impl Index {
                 break;
             }
         }
-        let lines = tests.iter().map(|(_, line)| line.clone());
+        let lines = tests.iter().map(|(_, line)| line);
         if pack.add_list("Tests that mention them:", lines) {
             pack.tests = tests.into_iter().map(|(path, _)| path).collect();
         }
         Ok(())
     }
 
-    /// The files that changed most often in one commit with what the task names.
-    fn add_related(&self, files: &Files, named: &Named, pack: &mut Pack) -> Result<()> {
-        let paths = named.definitions.iter().map(|(path, _)| path);
-        let named: HashSet<&str> = paths.chain(&named.files).map(String::as_str).collect();
-        let commit = files.commit.as_deref().unwrap_or("HEAD");
-        let question = [
-            "log",
-            "-n",
-            COMMITS,
-            "--no-merges",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--format=%x01",
-            commit,
-            "--",
-        ];
-        // A repository without a commit has no history.
-        let log = self.git(&question).unwrap_or_default();
+    /// The files that changed most often in one of `commits` with `named`.
+    fn add_related(&self, files: &Files, named: &[&str], commits: &[Vec<String>], pack: &mut Pack) {
         let mut together: BTreeMap<&str, usize> = BTreeMap::new();
-        for commit in log.split(|byte| *byte == 1) {
-            let changed: Vec<&str> = texts(commit)
-                .map(|path| path.trim_start_matches('\n'))
-                .filter(|path| !path.is_empty())
-                .collect();
-            if changed.len() <= MAX_COMMIT_FILES && changed.iter().any(|path| named.contains(path))
-            {
-                for path in changed {
-                    *together.entry(path).or_default() += 1;
-                }
+        for changed in commits.iter().filter(|c| c.len() <= MAX_COMMIT_FILES) {
+            for path in changed {
+                *together.entry(path).or_default() += 1;
             }
         }
         together.retain(|path, count| *count > 1 && files.contains(path) && !named.contains(path));
@@ -314,23 +375,19 @@ impl Index {
         together.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         together.truncate(MAX_RELATED);
         let related = together.iter().map(|(path, _)| path.to_string());
-        if pack.add_list("Files that usually change with them:", related.clone()) {
+        let lines = related
+            .clone()
+            .map(|path| format!("- {}", self.shown_path(&path)));
+        if pack.add_list("Files that usually change with them:", lines) {
             pack.related = related.collect();
         }
-        Ok(())
     }
 }
 
-/// The lines `lines` of `text`, at most [`MAX_FUNCTION_LINES`].
-fn excerpt(text: &str, lines: &RangeInclusive<usize>) -> String {
-    let count = lines.end() + 1 - lines.start();
-    let shown = text.lines().skip(lines.start() - 1);
-    let shown = shown.take(count.min(MAX_FUNCTION_LINES));
-    let mut shown: String = shown.map(|line| format!("{line}\n")).collect();
-    if count > MAX_FUNCTION_LINES {
-        shown += &format!("… {} more lines\n", count - MAX_FUNCTION_LINES);
-    }
-    shown
+/// What `work` gives, and how long it took.
+fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+    let start = Instant::now();
+    (work(), start.elapsed())
 }
 
 /// One line for each definition but the tests.

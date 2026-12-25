@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -15,7 +16,7 @@ use ocean_core::private_files::is_private_path;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
-use crate::git::git;
+use crate::git::{git, texts};
 
 /// Raise this when a column changes or `ocean_ast::definitions` finds something
 /// else. An index of another version is built again.
@@ -54,6 +55,10 @@ const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 const KEPT_DAYS: i64 = 30;
 /// How long to wait while another process saves.
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
+
+/// Held while this process parses what is new. Many chats can start at once in the
+/// worktrees of one repository, and one of them does the work for all.
+static LEARNING: Mutex<()> = Mutex::new(());
 
 /// One definition, as the pack needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +167,8 @@ pub struct Index {
     db: Connection,
     /// The top folder of the worktree.
     pub(crate) root: PathBuf,
+    /// The folder below it that the index was opened for, such as `web/src/`.
+    below: String,
 }
 
 impl Index {
@@ -173,12 +180,11 @@ impl Index {
             "--path-format=absolute",
             "--git-common-dir",
             "--show-toplevel",
+            "--show-prefix",
         ];
         let answer = String::from_utf8(git(repository, &question, String::new())?)?;
-        let (shared, root) = answer
-            .trim_end()
-            .split_once('\n')
-            .context("no Git worktree")?;
+        let mut answers = answer.lines();
+        let (shared, root) = answers.next().zip(answers.next()).context("no worktree")?;
         let shared = Path::new(shared).canonicalize()?;
         let hash = Sha256::digest(shared.as_os_str().as_encoded_bytes());
         std::fs::create_dir_all(folder)?;
@@ -188,6 +194,7 @@ impl Index {
             db: open(&file)?,
             file,
             root: Path::new(root).canonicalize()?,
+            below: answers.next().unwrap_or_default().to_string(),
         })
     }
 
@@ -227,7 +234,16 @@ impl Index {
         self.learn(files.arrange()).map(Some)
     }
 
-    pub(crate) fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
+    /// `path` as somebody names it who works in the folder that the index was
+    /// opened for.
+    pub(crate) fn shown_path(&self, path: &str) -> String {
+        match path.strip_prefix(&self.below) {
+            Some(rest) => rest.to_string(),
+            None => "../".repeat(self.below.matches('/').count()) + path,
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
         git(&self.root, args, String::new())
     }
 
@@ -246,6 +262,38 @@ impl Index {
 
     fn add_new(&mut self, files: &Files) -> Result<()> {
         let today = today();
+        if self.missing(files, today)?.is_empty() {
+            return Ok(());
+        }
+        let _one = LEARNING.lock().unwrap_or_else(PoisonError::into_inner);
+        // The one before may have added them.
+        let new = self.missing(files, today)?;
+        let sizes = self.sizes(&new)?;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for ((hash, lang), size) in new.into_iter().zip(sizes) {
+            match size {
+                // A partial clone may lack it.
+                None => continue,
+                Some(size) if size > MAX_FILE_BYTES => {
+                    self.save(&[(hash, lang, Vec::new())], today)?;
+                }
+                Some(size) => {
+                    batch.push((hash, lang));
+                    bytes += size;
+                }
+            }
+            if bytes > BATCH_BYTES {
+                self.index(&std::mem::take(&mut batch), today)?;
+                bytes = 0;
+            }
+        }
+        self.index(&batch, today)
+    }
+
+    /// The contents in `files` that are not in the index. The others are marked as
+    /// used.
+    fn missing<'f>(&mut self, files: &'f Files, today: i64) -> Result<Vec<(&'f str, Lang)>> {
         let mut unused = Vec::new();
         let mut new = Vec::new();
         {
@@ -269,27 +317,7 @@ impl Index {
             self.mark_used(&unused, today)?;
         }
         new.sort_by_key(|(hash, _)| *hash);
-        let sizes = self.sizes(&new)?;
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        for ((hash, lang), size) in new.into_iter().zip(sizes) {
-            match size {
-                // A partial clone may lack it.
-                None => continue,
-                Some(size) if size > MAX_FILE_BYTES => {
-                    self.save(&[(hash, lang, Vec::new())], today)?;
-                }
-                Some(size) => {
-                    batch.push((hash, lang));
-                    bytes += size;
-                }
-            }
-            if bytes > BATCH_BYTES {
-                self.index(&std::mem::take(&mut batch), today)?;
-                bytes = 0;
-            }
-        }
-        self.index(&batch, today)
+        Ok(new)
     }
 
     fn mark_used(&mut self, ids: &[i64], today: i64) -> Result<()> {
@@ -512,16 +540,6 @@ fn records(output: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
         about
             .starts_with("100")
             .then(|| (path.to_string(), hash.to_string()))
-    })
-}
-
-/// Texts that each end with NUL, without those that are not UTF-8.
-pub(crate) fn texts(output: &[u8]) -> impl Iterator<Item = &str> {
-    let parts = output.split(|byte| *byte == 0);
-    parts.filter_map(|part| {
-        std::str::from_utf8(part)
-            .ok()
-            .filter(|text| !text.is_empty())
     })
 }
 

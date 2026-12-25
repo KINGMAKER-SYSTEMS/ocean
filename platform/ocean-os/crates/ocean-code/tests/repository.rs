@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use ocean_code::{Index, Pack};
+use ocean_code::{Index, Pack, Task};
 use tempfile::TempDir;
 
 struct Repository {
@@ -50,7 +50,7 @@ impl Repository {
     fn pack(&self, task: &str) -> Option<Pack> {
         let mut index = self.index();
         let files = index.worktree().unwrap();
-        index.pack(&files, task).unwrap()
+        index.pack(&files, &patient(task)).unwrap()
     }
 
     fn text(&self, task: &str) -> String {
@@ -73,6 +73,15 @@ impl Repository {
             db.query_row(&question, [], |row| row.get(0)).unwrap()
         };
         (count("blobs"), count("definitions"))
+    }
+}
+
+/// A task that can wait for all parts of its pack.
+fn patient(text: &str) -> Task<'_> {
+    Task {
+        text,
+        tagged: false,
+        until: Instant::now() + Duration::from_secs(60),
     }
 }
 
@@ -129,13 +138,13 @@ mod tests {
 fn a_named_function_arrives_whole_with_its_test() {
     let repository = Repository::new(&[("src/gate.rs", GATE), ("src/lib.rs", "mod gate;\n")]);
     let expected = "\
-src/gate.rs:7-9
-    pub fn may_pass(&self, level: u8) -> bool {
-        level >= self.level
-    }
+[src/gate.rs]
+7	    pub fn may_pass(&self, level: u8) -> bool {
+8	        level >= self.level
+9	    }
 
 Tests that mention them:
-src/gate.rs:17 a_high_level_passes
+- src/gate.rs:17 a_high_level_passes
 
 ";
     for task in [
@@ -148,7 +157,55 @@ src/gate.rs:17 a_high_level_passes
         assert_eq!(pack.text, expected, "{task}");
         assert_eq!(pack.definitions, ["src/gate.rs".to_string()].into());
         assert_eq!(pack.tests, pack.definitions);
+        assert!(!pack.is_cut_short);
+        let [excerpt] = &pack.excerpts[..] else {
+            panic!("{:?}", pack.excerpts)
+        };
+        assert_eq!((&*excerpt.path, &*excerpt.source), ("src/gate.rs", GATE));
+        assert_eq!(excerpt.lines, 7..=9);
     }
+}
+
+/// A search in a large repository must not hold up the pack.
+#[test]
+fn what_is_not_found_in_time_is_left_out() {
+    let repository = Repository::new(&[("src/gate.rs", GATE)]);
+    let mut index = repository.index();
+    let files = index.worktree().unwrap();
+    let late = Task {
+        until: Instant::now(),
+        ..patient("may_pass")
+    };
+    let pack = index.pack(&files, &late).unwrap().unwrap();
+    assert!(pack.is_cut_short && pack.tests.is_empty());
+    assert!(pack.text.ends_with("9\t    }\n\n"), "{}", pack.text);
+}
+
+/// The model gives these paths and tags to its tools, which work in that folder.
+#[test]
+fn paths_are_written_for_the_folder_of_the_task() {
+    let helps = "fn set_up() {}\n#[test]\nfn helps() { may_pass(); }\n";
+    let repository = Repository::new(&[("web/src/gate.rs", GATE), ("tests/a.rs", helps)]);
+    let below = repository.root.join("web/src");
+    let mut index = Index::open(&repository.indexes(), &below).unwrap();
+    let files = index.worktree().unwrap();
+    let task = Task {
+        tagged: true,
+        ..patient("may_pass, tests/a.rs")
+    };
+    let pack = index.pack(&files, &task).unwrap().unwrap();
+    let tag = ocean_hashline::compute_file_hash(GATE);
+    let start = format!("[gate.rs#{tag}]\n7\t    pub fn may_pass(");
+    assert!(pack.text.starts_with(&start), "{}", pack.text);
+    assert_eq!(pack.excerpts[0].path, "gate.rs");
+    for line in [
+        "Outline of ../../tests/a.rs:",
+        "- gate.rs:17 a_high",
+        "- ../../tests/a.rs:3 helps",
+    ] {
+        assert!(pack.text.contains(&format!("\n{line}")), "{}", pack.text);
+    }
+    assert_eq!(pack.definitions, ["web/src/gate.rs".to_string()].into());
 }
 
 #[test]
@@ -227,7 +284,7 @@ fn ignored_untracked_and_private_files_never_appear() {
     let task =
         "open_all ignored_part private_part split_part new_part ignored.rs new.rs keys/.env.rs";
     let text = repository.text(task);
-    assert!(text.contains("src/open.rs:1-1") && text.contains("tests/open.rs:2 opens"));
+    assert!(text.contains("[src/open.rs]\n1\t") && text.contains("tests/open.rs:2 opens"));
     for hidden in ["ignored", "private", "new", ".env", "split"] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
@@ -255,8 +312,15 @@ fn worktrees_share_the_rows_and_keep_their_own_changes() {
         "\n\ndef go_there():\n    return 'changed'\n",
     );
     let files = index.worktree().unwrap();
-    let text = index.pack(&files, "go_there").unwrap().unwrap().text;
-    assert_eq!(text, "a.py:3-4\ndef go_there():\n    return 'changed'\n\n");
+    let text = index
+        .pack(&files, &patient("go_there"))
+        .unwrap()
+        .unwrap()
+        .text;
+    assert_eq!(
+        text,
+        "[a.py]\n3\tdef go_there():\n4\t    return 'changed'\n\n"
+    );
     assert_eq!(repository.rows(), rows, "an unsaved change stays in memory");
     assert!(
         repository.text("go_there").contains("pass"),
@@ -272,14 +336,22 @@ fn a_commit_shows_the_code_of_its_time() {
     repository.commit(&[("a.rs", "pub fn go_there() -> u8 { 2 }\n"), ("b.rs", test)]);
     let mut index = repository.index();
     let files = index.commit(&first).unwrap().unwrap();
-    let text = index.pack(&files, "go_there").unwrap().unwrap().text;
-    assert_eq!(text, "a.rs:1-1\npub fn go_there() -> u8 { 1 }\n\n");
+    let text = index
+        .pack(&files, &patient("go_there"))
+        .unwrap()
+        .unwrap()
+        .text;
+    assert_eq!(text, "[a.rs]\n1\tpub fn go_there() -> u8 { 1 }\n\n");
     let files = index.commit("HEAD").unwrap();
     assert!(files.is_none(), "only an id names a commit");
     assert!(index.commit("deadbeef").unwrap().is_none());
     let head = repository.git(&["rev-parse", "HEAD"]);
     let files = index.commit(&head).unwrap().unwrap();
-    let text = index.pack(&files, "go_there").unwrap().unwrap().text;
+    let text = index
+        .pack(&files, &patient("go_there"))
+        .unwrap()
+        .unwrap()
+        .text;
     assert!(
         text.contains("{ 2 }") && text.contains("b.rs:2 goes"),
         "{text}"
@@ -355,7 +427,7 @@ fn a_part_that_is_too_large_leaves_room_for_the_next() {
     let wide = format!("pub const WIDE_ONE: &str = \"{}\";\n", "x".repeat(40_000));
     let repository = Repository::new(&[("a.rs", &wide), ("b.rs", "pub fn small_e() {}\n")]);
     let pack = repository.pack("WIDE_ONE small_e").unwrap();
-    assert_eq!(pack.text, "b.rs:1-1\npub fn small_e() {}\n\n");
+    assert_eq!(pack.text, "[b.rs]\n1\tpub fn small_e() {}\n\n");
     assert_eq!(pack.definitions, ["b.rs".to_string()].into());
 }
 
@@ -363,7 +435,7 @@ fn a_part_that_is_too_large_leaves_room_for_the_next() {
 fn a_file_with_errors_gives_its_names_only() {
     let broken = "pub fn go_there() {\n    1\n}\n\npub fn broken( {\n";
     let repository = Repository::new(&[("a.rs", broken)]);
-    assert_eq!(repository.text("go_there"), "a.rs:1 fn go_there\n\n");
+    assert_eq!(repository.text("go_there"), "- a.rs:1 fn go_there\n\n");
     assert!(repository
         .text("a.rs")
         .starts_with("Outline of a.rs:\n1 fn go_there\n"));
@@ -422,11 +494,23 @@ fn files_that_change_together_are_named() {
     let pack = repository.pack("go_there").unwrap();
     assert!(
         pack.text
-            .ends_with("Files that usually change with them:\nb.md\n\n"),
+            .ends_with("Files that usually change with them:\n- b.md\n\n"),
         "{}",
         pack.text
     );
     assert_eq!(pack.related, ["b.md".to_string()].into());
+}
+
+/// `app/[id]/page.ts` is a path and not a pattern.
+#[test]
+fn a_path_with_brackets_has_a_history_of_its_own() {
+    let page = |n| format!("export function showPage() {{ return {n}; }}\n");
+    let repository = Repository::new(&[("app/[id]/page.ts", &page(0)), ("a.md", "0")]);
+    for n in 1..3 {
+        repository.commit(&[("app/[id]/page.ts", &page(n)), ("a.md", &page(n))]);
+    }
+    let related = repository.pack("showPage").unwrap().related;
+    assert_eq!(related, ["a.md".to_string()].into());
 }
 
 #[test]
@@ -438,7 +522,7 @@ fn a_test_file_without_named_tests_is_named_itself() {
     ]);
     let text = repository.text("goThere");
     assert!(
-        text.ends_with("Tests that mention them:\nsrc/a.test.ts\n\n"),
+        text.ends_with("Tests that mention them:\n- src/a.test.ts\n\n"),
         "{text}"
     );
 }
