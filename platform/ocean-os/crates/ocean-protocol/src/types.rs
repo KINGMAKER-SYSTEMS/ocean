@@ -299,6 +299,9 @@ pub struct StreamOptions {
     /// Request-specific retry policy. Daemon callers use this for provider/model
     /// overrides; standalone callers retain the process-wide environment policy.
     pub retry_config: Option<crate::retry::RetryConfig>,
+    /// Go at once also at a login that was just rate limited, because the caller has
+    /// another way if it refuses.
+    pub skips_line: bool,
 }
 
 impl StreamOptions {

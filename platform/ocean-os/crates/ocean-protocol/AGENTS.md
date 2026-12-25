@@ -397,7 +397,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   what `message_start` said. Every Anthropic usage count tolerates `null`; a
   `message_delta` frame that fails to parse loses the turn's `stop_reason`. A
   Responses round reports usage on `response.completed` and on a length-capped
-  `response.incomplete` alike. Gemini output includes thinking tokens, so
+  `response.incomplete` alike. Gemini output includes thinking tokens, and
+  Antigravity's, which counts them beside its output, gets them added, so
   `Usage.reasoning` is a subset of `output` on every provider.
 - `Usage.total_tokens` is the provider-authoritative token footprint; never
   reconstruct it by adding cache breakdowns. Anthropic `input` excludes its
@@ -449,12 +450,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   no wait, and `x-should-retry: false` ends the loop as `retry::NEVER`. Verify
   with `cargo test --locked -p ocean-protocol --lib retry` and
   `cargo test --locked -p ocean-protocol --test sse_errors`.
-- `login_line.rs` is the line at a login that was rate limited a moment ago. Each
-  attempt of the request loop waits there: one request at a time, people's
-  (`Asker::for_person`) first, for at most 60 seconds. `stream_simple` names the
-  login, so a request without a key stands in no line. The last refusal of a program
-  counts for the programs behind it and never for a person. Its tests run on paused
-  time; keep them so. Verify with `cargo test --locked -p ocean-protocol --lib login_line`.
+- `login_line.rs` is the line at a login and model that was rate limited a moment ago.
+  Each attempt of the request loop waits there, people's (`Asker::for_person`) first,
+  for at most 60 seconds. One request goes when the limit ends, each one that gets
+  through lets two more go, and the line ends as soon as everybody in it may go. A line
+  that could outlive its limit would slow a busy login down for good. `stream_simple`
+  names the login, so a request without a key stands in no line, nor does one with
+  `StreamOptions::skips_line`, whose caller has another way to go. The last refusal of
+  a request counts for the programs behind it and never for a person. Its tests run on
+  paused time; keep them so. Verify with `cargo test --locked -p ocean-protocol --lib login_line`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
   optional `StreamOptions::retry_observer` before each wait; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface

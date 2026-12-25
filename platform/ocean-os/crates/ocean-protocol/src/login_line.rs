@@ -1,15 +1,19 @@
 //! Who is next at a login that was rate limited a moment ago.
 //!
 //! Twenty requests that wait for one limit used to go out together when it ended,
-//! and most of them ran into the next one. Now the login has a line: one request goes
-//! at a time, the oldest first, and everybody whom a person waits for goes before the
-//! others. The next one goes once the last has its answer. The line is gone when a
-//! request got through and nobody is behind it, so a login without a limit has none.
+//! and most of them ran into the next one. Now they stand in a line, the oldest first,
+//! and everybody whom a person waits for before the others. One request goes when the
+//! limit ends. Each one that gets through lets two more go in its place, so a limit
+//! that is over is soon forgotten, and a new refusal begins again with one. The line
+//! is gone as soon as everybody in it may go, so a login without a limit has none.
+//!
+//! Providers count many limits for each model, so each model of a login has a line of
+//! its own. A limit that they share is found out once for each of them.
 //!
 //! The request loop in `retry.rs` is the only user. When a request has used up its
-//! attempts at the limit, those behind it are refused with it: each of them would
-//! only find out the same, one after the other. A program's request says nothing for
-//! a person's, which always asks for itself.
+//! attempts at the limit, the programs behind it are refused with it: each of them
+//! would only find out the same, one after the other. A person's request always asks
+//! for itself.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -24,8 +28,8 @@ use tokio::time::{sleep_until, Instant};
 use crate::retry::MAX_STATED_WAIT;
 use crate::{Error, Model, StreamOptions};
 
-/// How long one request holds up the others while its answer is on the way. A login
-/// that is still limited says so faster than that.
+/// How long a request holds up the others while its answer is on the way. A login that
+/// is still limited says so faster than that.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// How long a limit is remembered when nobody asked after it.
 const MEMORY: Duration = Duration::from_secs(60);
@@ -73,19 +77,32 @@ impl Refusal {
 struct Line {
     /// When the limit ends, as far as anybody knows.
     opens_at: Instant,
-    /// Whose answer the others wait for, and since when.
-    asking: Option<(Ticket, Instant)>,
+    /// How many answers may be on their way at once.
+    at_once: usize,
+    /// Who was sent since the last refusal and has no answer yet, and since when.
+    asking: BTreeMap<Ticket, Instant>,
     /// With the refusal that a request ahead has got for them.
     waiting: BTreeMap<Ticket, Option<Refusal>>,
 }
 
 impl Line {
     fn is_over(&self, now: Instant) -> bool {
-        self.waiting.is_empty() && self.asking.is_none() && now >= self.opens_at + MEMORY
+        self.waiting.is_empty() && self.asking.is_empty() && now >= self.opens_at + MEMORY
+    }
+
+    /// When the next one may go, unless an answer comes before that.
+    fn free_at(&self, now: Instant) -> Instant {
+        let answers = self.asking.values().map(|since| *since + ANSWER_LIMIT);
+        let awaited: Vec<Instant> = answers.filter(|until| *until > now).collect();
+        let place = match awaited.len() < self.at_once {
+            true => now,
+            false => awaited.into_iter().min().unwrap_or(now),
+        };
+        place.max(self.opens_at)
     }
 }
 
-/// By login. Hashed, so that no key stays here.
+/// By login and model. Hashed, so that no key stays here.
 static LINES: Mutex<BTreeMap<u64, Line>> = Mutex::new(BTreeMap::new());
 /// Something in a line changed.
 static MOVED: Notify = Notify::const_new();
@@ -95,35 +112,36 @@ fn lines() -> MutexGuard<'static, BTreeMap<u64, Line>> {
 }
 
 tokio::task_local! {
-    /// The login of the request that is sent in this task, and whether it is a
+    /// The line of the request that is sent in this task, and whether it is a
     /// program's.
     static SENDER: (u64, bool);
 }
 
-/// Send `request` as whoever `options` name. Without a login it stands in no line.
+/// Send `request` as whoever `options` name. It stands in no line without a login or
+/// when `options` say so.
 pub(crate) async fn stand_in<T>(
     model: &Model,
     options: &StreamOptions,
     request: impl Future<Output = T>,
 ) -> T {
-    let Some(key) = &options.api_key else {
+    let Some(key) = options.api_key.as_ref().filter(|_| !options.skips_line) else {
         return request.await;
     };
     let meter = options.meter.as_ref();
     let for_program = !meter.is_some_and(|meter| meter.asker.for_person);
-    let sender = (login_of(model, key), for_program);
+    let sender = (line_of(model, key), for_program);
     SENDER.scope(sender, request).await
 }
 
-fn login_of(model: &Model, key: &str) -> u64 {
-    let mut login = DefaultHasher::new();
-    (&model.provider, key).hash(&mut login);
-    login.finish()
+fn line_of(model: &Model, key: &str) -> u64 {
+    let mut line = DefaultHasher::new();
+    (&model.provider, key, &model.id).hash(&mut line);
+    line.finish()
 }
 
 /// The place of one request, for all of its attempts. Dropping it gives it up.
 pub(crate) struct Place {
-    login: u64,
+    line: u64,
     ticket: Ticket,
     /// When it has stood here long enough and goes in any case, as it would
     /// without a line.
@@ -134,9 +152,9 @@ impl Place {
     /// `None` when the request goes to no login.
     pub(crate) fn new() -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let (login, for_program) = SENDER.try_with(|sender| *sender).ok()?;
+        let (line, for_program) = SENDER.try_with(|sender| *sender).ok()?;
         Some(Self {
-            login,
+            line,
             ticket: Ticket {
                 for_program,
                 number: NEXT.fetch_add(1, Relaxed),
@@ -155,25 +173,20 @@ impl Place {
             let now = Instant::now();
             let (look_again, limited_for) = {
                 let mut lines = lines();
-                let Some(line) = lines.get_mut(&self.login) else {
+                let Some(line) = lines.get_mut(&self.line) else {
                     return Ok(());
                 };
                 if let Some(refusal) = line.waiting.remove(&self.ticket).flatten() {
                     return Err(refusal);
                 }
-                if now >= self.patience {
-                    MOVED.notify_waiters();
-                    return Ok(());
-                }
-                let answer = line.asking.map(|(_, since)| since + ANSWER_LIMIT);
-                let free_at = answer.unwrap_or(now).max(line.opens_at);
+                let free_at = line.free_at(now);
                 let is_next = line
                     .waiting
                     .keys()
                     .next()
                     .is_none_or(|next| self.ticket < *next);
-                if is_next && free_at <= now {
-                    line.asking = Some((self.ticket, now));
+                if (is_next && free_at <= now) || now >= self.patience {
+                    line.asking.insert(self.ticket, now);
                     // The next one has a time to wait for now.
                     MOVED.notify_waiters();
                     return Ok(());
@@ -195,40 +208,47 @@ impl Place {
         }
     }
 
-    /// The login took the request.
+    /// The login took the request. That counts only if it was sent after the last
+    /// refusal: what was on its way before says nothing about the limit.
     pub(crate) fn accepted(&self) {
         let mut lines = lines();
-        if let Some(line) = lines.get_mut(&self.login) {
-            let asked = line.asking.is_some_and(|(ticket, _)| ticket == self.ticket);
-            if asked && line.waiting.is_empty() {
-                lines.remove(&self.login);
+        let Some(line) = lines.get_mut(&self.line) else {
+            return;
+        };
+        if line.asking.remove(&self.ticket).is_some() {
+            line.at_once += 1;
+            if line.asking.len() + line.waiting.len() <= line.at_once {
+                lines.remove(&self.line);
             }
+            MOVED.notify_waiters();
         }
     }
 
     /// The login refused the request because of a limit, so nobody asks for `wait`. The
     /// request keeps its place, unless it was the last attempt: then `last` has the
-    /// refusal for those behind it.
+    /// refusal for the programs behind it.
     pub(crate) fn limited(&self, wait: Duration, last: Option<Refusal>) {
         let now = Instant::now();
         let opens_at = now + wait.min(MAX_STATED_WAIT);
         let mut lines = lines();
         lines.retain(|_, line| !line.is_over(now));
-        let line = lines.entry(self.login).or_insert(Line {
+        let line = lines.entry(self.line).or_insert(Line {
             opens_at,
-            asking: None,
+            at_once: 1,
+            asking: BTreeMap::new(),
             waiting: BTreeMap::new(),
         });
         line.opens_at = line.opens_at.max(opens_at);
-        line.asking.take_if(|(ticket, _)| *ticket == self.ticket);
+        line.at_once = 1;
+        line.asking.clear();
         if last.is_none() {
             line.waiting.insert(self.ticket, None);
         } else {
-            let first = Ticket {
+            let first_program = Ticket {
+                for_program: true,
                 number: 0,
-                ..self.ticket
             };
-            for (_, refusal) in line.waiting.range_mut(first..) {
+            for (_, refusal) in line.waiting.range_mut(first_program..) {
                 refusal.clone_from(&last);
             }
         }
@@ -237,8 +257,8 @@ impl Place {
 
     /// The request failed for another reason and holds up nobody while it waits.
     pub(crate) fn step_aside(&self) {
-        if let Some(line) = lines().get_mut(&self.login) {
-            line.asking.take_if(|(ticket, _)| *ticket == self.ticket);
+        if let Some(line) = lines().get_mut(&self.line) {
+            line.asking.remove(&self.ticket);
             line.waiting.remove(&self.ticket);
             MOVED.notify_waiters();
         }
@@ -267,13 +287,23 @@ mod tests {
     const PERSON: bool = true;
     const PROGRAM: bool = false;
 
-    /// A login that takes 100 milliseconds for an answer.
-    #[derive(Default)]
     struct Provider {
+        /// How long it takes for an answer.
+        takes: Duration,
         /// How many requests it still refuses, and what wait it states.
         refusals: Mutex<(u32, Option<Duration>)>,
         /// What it got, with the milliseconds since the start.
         got: Mutex<Vec<(&'static str, u128)>>,
+    }
+
+    impl Default for Provider {
+        fn default() -> Self {
+            Self {
+                takes: Duration::from_millis(100),
+                refusals: Mutex::default(),
+                got: Mutex::default(),
+            }
+        }
     }
 
     impl Provider {
@@ -288,7 +318,7 @@ mod tests {
         async fn answer(&self, name: &'static str, begin: Instant) -> Attempt<()> {
             let at = begin.elapsed().as_millis();
             self.got.lock().unwrap().push((name, at));
-            sleep(Duration::from_millis(100)).await;
+            sleep(self.takes).await;
             let (left, stated) = &mut *self.refusals.lock().unwrap();
             if *left == 0 {
                 return Attempt::Ok(());
@@ -302,8 +332,10 @@ mod tests {
         }
     }
 
-    fn model() -> Model {
-        Model::codex("fixture", 8_192, 1_024)
+    const MODEL: &str = "fixture";
+
+    fn model(id: &str) -> Model {
+        Model::codex(id, 8_192, 1_024)
     }
 
     fn options(key: &str, for_person: bool) -> StreamOptions {
@@ -335,6 +367,16 @@ mod tests {
         name: &'static str,
         for_person: bool,
     ) -> JoinHandle<Result<()>> {
+        ask_model(MODEL, provider, key, name, for_person)
+    }
+
+    fn ask_model(
+        id: &'static str,
+        provider: &Arc<Provider>,
+        key: &'static str,
+        name: &'static str,
+        for_person: bool,
+    ) -> JoinHandle<Result<()>> {
         let provider = provider.clone();
         let begin = Instant::now();
         tokio::spawn(async move {
@@ -343,7 +385,7 @@ mod tests {
                 let provider = provider.clone();
                 async move { provider.answer(name, begin).await }
             });
-            stand_in(&model(), &options(key, for_person), request).await
+            stand_in(&model(id), &options(key, for_person), request).await
         })
     }
 
@@ -355,12 +397,12 @@ mod tests {
     }
 
     fn has_line(key: &str) -> bool {
-        lines().contains_key(&login_of(&model(), key))
+        lines().contains_key(&line_of(&model(MODEL), key))
     }
 
     #[tokio::test(start_paused = true)]
-    async fn after_a_limit_requests_go_one_at_a_time_and_a_persons_first() {
-        const KEY: &str = "one at a time";
+    async fn after_a_limit_a_persons_request_goes_first_and_each_answer_lets_two_more_go() {
+        const KEY: &str = "one, then two";
         let provider = Provider::limited(1, 2);
         let mut requests = vec![ask(&provider, KEY, "refused", PROGRAM)];
         sleep(Duration::from_millis(500)).await;
@@ -380,8 +422,85 @@ mod tests {
         let started = [0, 1_000, 0, 500, 500];
         let at: Vec<u128> = got.iter().zip(started).map(|(got, t)| got.1 + t).collect();
         assert!(at[1] >= 2_100, "before the limit ended: {at:?}");
-        assert!(at[1..].windows(2).all(|two| two[1] >= two[0] + 100));
-        assert!(at[4] < 3_000, "{at:?}");
+        assert!(at[2] >= at[1] + 100, "before the first answer: {at:?}");
+        assert!(at[3] < at[2] + 100, "not together: {at:?}");
+        assert!(
+            at[4] >= at[2] + 100,
+            "before an answer to those two: {at:?}"
+        );
+        assert!(at[4] < 2_500, "{at:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_that_is_over_is_forgotten_while_twenty_jobs_go_on_asking() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        const WORK: Duration = Duration::from_secs(10);
+        // The second one takes longer than anybody waits for an answer.
+        for (key, takes) in [("busy", 4), ("busy and slow", 8)] {
+            let takes = Duration::from_secs(takes);
+            let provider = Arc::new(Provider {
+                takes,
+                ..Provider::default()
+            });
+            let jobs = (0..20).map(|job| {
+                let provider = provider.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(700) * job).await;
+                    loop {
+                        let _ = ask(&provider, key, "job", PROGRAM).await;
+                        sleep(WORK).await;
+                    }
+                })
+            });
+            let jobs: Vec<JoinHandle<()>> = jobs.collect();
+            sleep(5 * MINUTE).await;
+            *provider.refusals.lock().unwrap() = (3, Some(Duration::from_secs(5)));
+            sleep(2 * MINUTE).await;
+            assert_eq!(provider.refusals.lock().unwrap().0, 0);
+            assert!(!has_line(key), "{key}");
+            let before = provider.got().len() as f64;
+            sleep(10 * MINUTE).await;
+            let asked = provider.got().len() as f64 - before;
+            let without_limit = 20.0 * (10 * MINUTE).as_secs_f64() / (takes + WORK).as_secs_f64();
+            assert!(asked > 0.95 * without_limit, "{key}: {asked}");
+            for job in jobs {
+                job.abort();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_of_one_model_is_none_of_another() {
+        const KEY: &str = "two models";
+        let small = Provider::limited(3, 20);
+        let refused = ask_model("small", &small, KEY, "refused", PROGRAM);
+        sleep(Duration::from_secs(1)).await;
+        let big = Arc::new(Provider::default());
+        let requests = [PROGRAM, PERSON].map(|who| ask_model("big", &big, KEY, "other", who));
+        assert!(end(requests.into()).await.iter().all(Result::is_ok));
+        assert_eq!(big.got(), [("other", 0), ("other", 0)]);
+        assert!(end(vec![refused]).await[0].is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_with_another_way_to_go_does_not_wait_for_the_limit() {
+        const KEY: &str = "spare";
+        let provider = Provider::limited(2, 8);
+        let refused = ask(&provider, KEY, "refused", PROGRAM);
+        sleep(Duration::from_secs(1)).await;
+        let mut options = options(KEY, PERSON);
+        options.send_once();
+        options.skips_line = true;
+        let begin = Instant::now();
+        let config = options.effective_retry_config();
+        let request = with_retry_observed(config, None, None, |_| provider.answer("spare", begin));
+        let answer = stand_in(&model(MODEL), &options, request).await;
+        assert_eq!(
+            answer.unwrap_err().failure().class,
+            crate::FailureClass::RateLimited
+        );
+        assert!(begin.elapsed() < Duration::from_millis(200));
+        end(vec![refused]).await.remove(0).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -422,6 +541,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_persons_last_refusal_counts_for_programs_and_not_for_another_person() {
+        const KEY: &str = "two people";
+        let provider = Provider::limited(3, 1);
+        let mut requests = vec![ask(&provider, KEY, "first", PERSON)];
+        sleep(Duration::from_millis(500)).await;
+        requests.push(ask(&provider, KEY, "second", PERSON));
+        requests.push(ask(&provider, KEY, "program", PROGRAM));
+        let ended = end(requests).await;
+        let succeeded: Vec<_> = ended.iter().map(Result::is_ok).collect();
+        assert_eq!(succeeded, [false, true, false]);
+        let names: Vec<_> = provider.got().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["first", "first", "first", "second"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_limit_that_lasts_too_long_keeps_nobody_from_hearing_of_it() {
         const KEY: &str = "for hours";
         let provider = Provider::limited(2, 7_200);
@@ -442,7 +576,7 @@ mod tests {
             let config = RetryConfig::default();
             let request =
                 with_retry_observed::<(), _, _>(&config, None, None, |_| std::future::pending());
-            stand_in(&model(), &options(KEY, PERSON), request).await
+            stand_in(&model(MODEL), &options(KEY, PERSON), request).await
         });
         end(vec![refused]).await.remove(0).unwrap();
         let at = provider.got()[1].1;
@@ -467,7 +601,7 @@ mod tests {
                 let request = with_retry_observed(&config, Some(&cancel), Some(&observer), |_| {
                     std::future::ready(Attempt::Ok(()))
                 });
-                stand_in(&model(), &options(KEY, PERSON), request).await
+                stand_in(&model(MODEL), &options(KEY, PERSON), request).await
             })
         };
         sleep(Duration::from_secs(1)).await;

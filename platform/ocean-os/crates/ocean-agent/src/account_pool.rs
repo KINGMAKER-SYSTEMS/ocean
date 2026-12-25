@@ -368,6 +368,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             // It most likely refuses again, and another provider may be free.
             if ready > 0 && index == ready {
                 options.send_once();
+                options.skips_line = true;
             }
             let error = match self.ask(account, model, context, &options).await {
                 Ok(stream) => return Ok(stream),
@@ -901,7 +902,7 @@ mod tests {
     #[tokio::test]
     async fn a_resting_login_is_asked_after_the_ready_ones() {
         thread_local! {
-            static ATTEMPTS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+            static ASKED: std::cell::RefCell<Vec<(Option<u32>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
 
         fn backup_is_spent(
@@ -910,7 +911,7 @@ mod tests {
         ) -> ocean_protocol::Result<AssistantMessageEventStream> {
             record(options);
             let attempts = options.retry_config.as_ref().map(|c| c.max_attempts);
-            ATTEMPTS.with(|seen| seen.borrow_mut().push(attempts));
+            ASKED.with(|seen| seen.borrow_mut().push((attempts, options.skips_line)));
             if options.api_key.as_deref() == Some("main-token") {
                 ok_stream()
             } else {
@@ -949,7 +950,7 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(asked(), ["two-token", "main-token"]);
-        assert_eq!(ATTEMPTS.take(), [None, Some(1)]);
+        assert_eq!(ASKED.take(), [(None, false), (Some(1), true)]);
         assert!(matches!(
             switches(&mut rx).last().unwrap(),
             (from, to, _, Some(7_190..=7_200)) if from == "2" && to == "main"

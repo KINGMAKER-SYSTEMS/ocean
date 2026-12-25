@@ -437,7 +437,8 @@ so (`read_at_ms`). Ocean sends no request of its own for this. It reads:
 | Antigravity and Grok | `agy usage --json` and `grok usage --json`, when a client asks for the limits, at most every five minutes and for 15 seconds at most |
 
 So a login that has not answered lately has an old reading or none, and use outside
-Ocean shows with its next answer. A window is gone after its reset, because nobody has
+Ocean shows with its next answer. After you sign in with another account under the same
+label, the readings of the one before stay until the first answer of the new one. A window is gone after its reset, because nobody has
 said yet how the next one is used. A header that is missing or that Ocean does not
 understand is no reading. `problem` says why a program gave none.
 
@@ -457,10 +458,12 @@ do not wait for the jobs:
 - Of the 24 turns that can run at once, four are only for people. A job that would
   be the 21st is refused with 429, as before when all 24 were taken.
   [`OCEAN_MAX_CONCURRENT_TURNS`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) changes the limit.
-- When a login was rate limited, the requests that wait for it go out one at a time
-  as soon as the limit ends, those of people first. A request waits for that a minute
-  at most. If a program's request has used up its attempts at the limit, the
-  programs behind it are refused with it and move on to the next login or provider.
+- When a model of a login was rate limited, the requests that wait for it stand in a
+  line, those of people first. One goes when the limit ends, and each one that gets
+  through lets two more go, until nobody waits. A request stands there a minute at
+  most. If a request has used up its attempts at the limit, the programs behind it are
+  refused with it and move on to the next login or provider. A login that Ocean only
+  tries before it moves to another provider is asked at once.
 - Shell commands that the agents of programs run get a lower processor priority
   (10 steps of `nice`). On a computer with time to spare that changes nothing.
 
@@ -468,10 +471,18 @@ A client counts as a person's when its name does so in the table of clients
 (`ocean-core/src/clients.rs`) and the request proves whose it is. A name alone proves
 nothing, because every program can use any. Proof is what the owner's own routes
 accept: a connected device, or the owner's key in the header `X-Ocean-Operator`. The
-terminal and the editor bridge send the key to an Ocean on the same computer. A turn
-without proof runs like a program's and is refused nothing else. So do the turns that
-go on after a restart, unless a connected device sent them. A program that runs as
-the owner and reads the key out of its file on purpose is not stopped by this.
+terminal and the editor bridge send the key to an Ocean on the same computer, and the
+web server of Ocean Surface sends it for whoever is signed in there. A turn without
+proof runs like a program's and is refused nothing else. That is so for:
+
+- a terminal or an editor that is connected to an Ocean on another computer
+- a Surface web server with its login off, or one that cannot read the key
+- the Surface desktop app and the browser extension
+- AgentsWorld, also its chat, until it sends the key
+- turns that go on after a restart, unless a connected device sent them
+
+A program that runs as the owner and reads the key out of its file on purpose is not
+stopped by this.
 
 ## Permissions
 

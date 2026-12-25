@@ -28,10 +28,10 @@ struct Model {
     refusals: usize,
     /// The prompts of the turns in the order of their requests, refused ones too.
     asked: Vec<String>,
-    /// How many requests have no answer yet, and the most there were since the last
-    /// refusal.
+    /// How many requests have no answer yet.
     open: usize,
-    most_open: usize,
+    /// How many of `asked` came before the first answer after the last refusal.
+    asked_first: usize,
     /// The last result of a command that each turn sent back.
     results: Vec<(String, String)>,
 }
@@ -58,7 +58,6 @@ async fn answer(State(model): State<Shared>, Json(request): Json<Value>) -> Resp
             let mut model = model.lock().unwrap();
             model.asked.push(prompt.clone());
             model.open += 1;
-            model.most_open = model.most_open.max(model.open);
             let refused = model.refusals > 0;
             model.refusals = model.refusals.saturating_sub(1);
             refused
@@ -67,9 +66,12 @@ async fn answer(State(model): State<Shared>, Json(request): Json<Value>) -> Resp
         let mut model = model.lock().unwrap();
         model.open -= 1;
         if refused {
-            model.most_open = 0;
+            model.asked_first = 0;
             let headers = [("retry-after", "3")];
             return (StatusCode::TOO_MANY_REQUESTS, headers, "slow down").into_response();
+        }
+        if model.asked_first == 0 {
+            model.asked_first = model.asked.len();
         }
     }
     let command = model.lock().unwrap().command.filter(|_| is_turn);
@@ -227,7 +229,7 @@ async fn twenty_jobs_leave_a_person_a_turn_and_give_way_to_their_commands() {
 }
 
 #[tokio::test]
-async fn after_a_rate_limit_requests_go_one_at_a_time_and_a_persons_first() {
+async fn after_a_rate_limit_one_request_goes_first_and_it_is_a_persons() {
     let fixture = Fixture::new(Model {
         refusals: 1,
         ..Model::default()
@@ -260,6 +262,8 @@ async fn after_a_rate_limit_requests_go_one_at_a_time_and_a_persons_first() {
     let model = fixture.model.lock().unwrap();
     assert_eq!(model.asked.len(), 7, "{:?}", model.asked);
     assert!(model.asked[1].contains("person;"), "{:?}", model.asked);
-    assert!(model.asked[2].contains("job 0;"), "{:?}", model.asked);
-    assert_eq!(model.most_open, 1, "one at a time");
+    // Two go together then.
+    let next = &model.asked[2..4];
+    assert!(next.iter().any(|it| it.contains("job 0;")), "{next:?}");
+    assert_eq!(model.asked_first, 2, "the others wait for its answer");
 }
