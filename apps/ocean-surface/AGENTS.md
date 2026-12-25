@@ -502,6 +502,19 @@ outlines without a browser or canvas.
   connection is back, whatever chat is open; "Try again" takes a Stop back.
   `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
   by itself then. Over 1 MB it is saved without its pictures.
+- `daemon/update.rs` compares the file names in the head of this page with those in
+  `GET /`, when the page starts and when the person, the network or the stream comes
+  back. Trunk puts a hash of the contents into each name, so other names are another
+  version. Do not compare with `/health`: the proxy's app is not the daemon's. The page
+  loads the other version by itself only if nothing would be lost, and each tab gets a
+  version that way only once, so two Oceans behind one name cannot make a loop.
+  Otherwise `UpdateNotice` shows a line with "Reload". Nothing happens until all files
+  of the other version are here. Anything new on the page that a reload would end must
+  count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. Nothing else may
+  reload the page, also not a new `sw.js`.
+- `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
+  reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
+  too, before the one in `localStorage`, which another tab can change.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when
   the time is over. A forgotten request goes out once the network is back, after the
   person was told that it did not.

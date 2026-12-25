@@ -512,7 +512,7 @@ mod tests {
                 r#"{"type":"OPEN_QUESTION","chat":null,"title":""}"#,
                 Some(None),
             ),
-            (r#"{"type":"SW_ACTIVATED","cache":"x"}"#, None),
+            (r#"{"type":"SW_INTEGRITY_FAILURE","url":"x"}"#, None),
             ("", None),
         ] {
             assert_eq!(tapped_question(message), leads_to, "{message}");

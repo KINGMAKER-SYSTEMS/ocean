@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::access::access_allows_writes;
 use super::attachments::{upload_control_enabled, RoomAttachmentsState};
 use super::mentions::MentionState;
+use crate::daemon::kept;
 use crate::device::{Feature, ReadOnlyNote};
 use crate::rooms::{OutboxItemState, Rooms};
 
@@ -23,6 +24,25 @@ pub(super) fn should_clear_composer(current: &str, original_draft: &str) -> bool
 pub(super) struct RoomDraftIdentity {
     origin: String,
     room_key: String,
+}
+
+impl RoomDraftIdentity {
+    /// Where the draft is kept over a reload.
+    fn place(&self) -> String {
+        format!("{} {}", self.origin, self.room_key)
+    }
+
+    pub(super) fn kept_draft(&self) -> String {
+        kept::draft(&self.place())
+    }
+
+    pub(super) fn keep_draft(&self, draft: &str) {
+        kept::keep_draft(&self.place(), draft);
+    }
+
+    pub(super) fn thread(&self, root_seq: u64) -> String {
+        format!("{} {root_seq}", self.place())
+    }
 }
 
 pub(super) type RoomDrafts = HashMap<RoomDraftIdentity, String>;
@@ -66,7 +86,10 @@ pub(super) fn transition_room_draft(
     }
     *visible = next
         .as_ref()
-        .and_then(|identity| drafts.get(identity).cloned())
+        .map(|identity| {
+            let draft = drafts.get(identity).cloned();
+            draft.unwrap_or_else(|| identity.kept_draft())
+        })
         .unwrap_or_default();
     *current = next;
 }
@@ -262,6 +285,26 @@ pub(super) fn ChannelComposer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_comes_back_after_a_reload_in_its_room_only() {
+        let room = |key: &str| room_draft_identity("https://a".into(), Some(key.into()));
+        room("music").unwrap().keep_draft("the second verse");
+        let open = |key| {
+            let (mut current, mut visible) = (None, String::new());
+            transition_room_draft(
+                &mut RoomDrafts::new(),
+                &mut current,
+                &mut visible,
+                room(key),
+            );
+            visible
+        };
+        assert_eq!(open("music"), "the second verse");
+        assert_eq!(open("video"), "");
+        room("music").unwrap().keep_draft("");
+        assert_eq!(open("music"), "");
+    }
 
     #[test]
     fn failed_outbox_matching_discriminates_thread_parent_seq() {

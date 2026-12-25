@@ -16,8 +16,8 @@
 //     by stale cache — cache is only a last resort when the network is dead.
 //   • Hashed static assets are immutable (content-addressed), so cache-first is
 //     safe and fast for THOSE — they never change for a given hash.
-//   • On activation the new worker claims all clients and tells them to reload,
-//     so a deploy auto-updates the user with no manual cache-clear.
+//   • On activation the new worker claims all clients. The app itself loads a new
+//     version (src/daemon/update.rs), because only it knows what would be lost.
 //
 // NEVER touch /v1/* or /api/* — those are live daemon/proxy calls (turns, SSE,
 // STT, TTS, config, permissions) and must always go straight to the network.
@@ -69,8 +69,7 @@ self.addEventListener('install', (event) => {
       } catch (_) {}
     })
   );
-  // Take over immediately — don't wait for old tabs to close. Combined with the
-  // activate-time claim + reload message below, a new deploy heals on the spot.
+  // Take over immediately — don't wait for old tabs to close.
   self.skipWaiting();
 });
 
@@ -106,13 +105,6 @@ self.addEventListener('activate', (event) => {
         keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))
       );
       await self.clients.claim();
-      // Tell every controlled client a fresh worker is live so it can reload
-      // onto the new shell without a manual cache-clear. Pairs with the
-      // index.html controllerchange handler (belt-and-suspenders reload).
-      const clientList = await self.clients.matchAll({ type: 'window' });
-      for (const client of clientList) {
-        client.postMessage({ type: 'SW_ACTIVATED', cache: CACHE });
-      }
     })()
   );
 });
@@ -253,6 +245,10 @@ self.addEventListener('fetch', (event) => {
   // Ocean's Connect page is for a device that cannot use the app yet. Handled
   // below, it would become the shell that the app falls back to when offline.
   if (url.pathname === '/connect' || url.pathname === '/connect.js') return;
+
+  // The app reads its own page to see whether another version is served. A stored
+  // page would be an answer from the past.
+  if (url.pathname === '/' && event.request.mode !== 'navigate') return;
 
   // Only handle same-origin GETs; everything else passes through.
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) {

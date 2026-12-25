@@ -10,7 +10,9 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::alerts::{Alerts, AlertsDialog, AlertsOffer};
 use crate::components::{DeviceNotice, PermissionPrompts, PinnedRail};
-use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
+use crate::daemon::{
+    kept, requested_session, Daemon, ProjectInfo, TokenStats, TurnImage, UpdateNotice,
+};
 use crate::device::{DisconnectDialog, Feature, LostNotice, ReadOnlyNote};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
@@ -1656,6 +1658,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     let composer_attachments = RwSignal::new(Vec::<ComposerAttachment>::new());
     let attachment_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
     let textarea_ref: NodeRef<leptos::html::Textarea> = NodeRef::new();
+    kept::follow_chat(input, daemon.session_id, move || {
+        request_animation_frame(move || {
+            if let Some(el) = textarea_ref.get_untracked() {
+                fit_composer_textarea(&el);
+            }
+        });
+    });
     let daemon_council = daemon.clone();
     let daemon_for_floor = StoredValue::new(daemon.clone());
 
@@ -1815,6 +1824,21 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     }
                 }
             }
+        }
+    });
+    // After a reload the room that was open comes back, unless a link names a chat.
+    let room = kept::room().filter(|_| requested_session().is_none());
+    Effect::new(move |before: Option<bool>| {
+        let is_ready = endpoint_ready.get();
+        if let Some(key) = room.clone().filter(|_| is_ready && before != Some(true)) {
+            on_question.run(AskedIn::Room { key });
+        }
+        is_ready
+    });
+    Effect::new(move |_| {
+        let room = rooms.open_key.get().filter(|_| show_rooms.get());
+        if endpoint_ready.get() {
+            kept::keep_room(room.as_deref());
         }
     });
     crate::alerts::follow(alerts, &daemon, on_question, move || {
@@ -3037,6 +3061,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
 
             <LostNotice device=device />
             <DeviceNotice notice=device_notice />
+            <UpdateNotice daemon=daemon_for_perms.get_value() />
             <AlertsOffer alerts=alerts />
 
             <Show when=native_offline>

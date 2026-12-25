@@ -127,6 +127,10 @@ web-sys = { version = "0.3", features = [
   "ServiceWorkerRegistration",
   # A connected device that leaves clears what it saved (device.rs).
   "CacheStorage",
+  # The look for a newer version of the app (daemon/update.rs).
+  "HtmlHeadElement",
+  "RequestCache",
+  "Response",
 ] }
 js-sys = "0.3"
 # Satisfies on_cleanup's Send+Sync bound for the wave-badge rAF Rc state

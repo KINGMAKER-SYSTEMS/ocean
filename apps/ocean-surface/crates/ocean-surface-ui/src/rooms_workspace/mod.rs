@@ -38,6 +38,7 @@ mod workspace_binding;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::daemon::kept;
 use crate::device::Feature;
 use crate::older::ReadBack;
 use crate::room_messages;
@@ -201,13 +202,16 @@ pub fn RoomsWorkspace(
     });
 
     // ── Center-rail: composer signal + focus/scroll refs ────────────────
-    let composer = RwSignal::new(String::new());
+    let open_room = room_draft_identity(rooms.url.get_untracked(), rooms.open_key.get_untracked());
+    let composer = RwSignal::new(
+        open_room
+            .as_ref()
+            .map(RoomDraftIdentity::kept_draft)
+            .unwrap_or_default(),
+    );
     let room_drafts = RwSignal::new(RoomDrafts::new());
     let pending_room_sends = RwSignal::new(PendingRoomSends::new());
-    let active_draft_room = RwSignal::new(room_draft_identity(
-        rooms.url.get_untracked(),
-        rooms.open_key.get_untracked(),
-    ));
+    let active_draft_room = RwSignal::new(open_room);
     Effect::new(move |_| {
         let next = room_draft_identity(rooms.url.get(), rooms.open_key.get());
         let mut current = active_draft_room.get_untracked();
@@ -227,8 +231,20 @@ pub fn RoomsWorkspace(
             drafts.insert(identity, visible);
         });
     });
+    Effect::new(move |_| {
+        room_drafts.with(|drafts| {
+            for (room, draft) in drafts {
+                room.keep_draft(draft);
+            }
+        });
+    });
     let thread_composer = RwSignal::new(String::new());
     let selected_thread_root_seq = RwSignal::new(None::<u64>);
+    let open_thread_place = Signal::derive(move || {
+        let root = selected_thread_root_seq.get()?;
+        Some(active_draft_room.get()?.thread(root))
+    });
+    kept::follow(thread_composer, open_thread_place, || ());
     // Team-platform P6: the right rail shows search when no thread is open.
     let search_open = RwSignal::new(false);
     let members_open = RwSignal::new(false);
