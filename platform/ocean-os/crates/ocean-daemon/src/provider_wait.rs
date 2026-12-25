@@ -596,6 +596,21 @@ mod tests {
         assert_eq!(until, now + 1000);
     }
 
+    /// Ocean itself would start it after the wait, and then it would pass for a wake.
+    #[test]
+    fn a_turn_that_only_calls_itself_a_wake_does_not_wait_and_neither_does_a_helper() {
+        let waits = |client: &str, is_wake| {
+            let request = AgentTurnRequest {
+                client_type: Some(client.into()),
+                ..Default::default()
+            };
+            Draft::of(&request, None, None, false, is_wake).is_some()
+        };
+        assert!(waits("tui", false) && waits("ocean-wake", true));
+        assert!(!waits("ocean-wake", false));
+        assert!(!waits(clients::HELPER, false) && !waits(clients::HELPER, true));
+    }
+
     /// The day that a wait lasts at most must not outlive the time that the sender gave.
     #[test]
     fn a_deadline_of_the_message_holds_while_it_waits_and_is_kept() {

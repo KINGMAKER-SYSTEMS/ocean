@@ -36,16 +36,12 @@ async fn only_a_word_from_somebody_starts_the_count_of_wakes_again() {
     runtime.set_test_turn_provider(Arc::new(SaysDone));
     write_stop_hook(&runtime.config_dir, &hook, &[]);
     let id = SessionId::new_v4();
-    let wakes_after = async |origin: Option<&str>, control: PromptControl| {
+    let wakes_after = async |provenance: TurnProvenance, control: PromptControl| {
         let mut request = prompt_req("go on", Some(id));
         request.request_id = Some(RequestId::new_v4());
         request.cwd = dir.path().display().to_string();
         let lease = runtime.session_operation(id).await;
         if runtime.session_exists_with_lease(&lease).unwrap() {
-            let provenance = TurnProvenance {
-                origin: origin.map(Into::into),
-                ..Default::default()
-            };
             runtime
                 .record_provenanced_turn_started_with_lease(
                     &lease,
@@ -72,16 +68,28 @@ async fn only_a_word_from_somebody_starts_the_count_of_wakes_again() {
         control().with_steering(inbox)
     };
 
-    assert_eq!(wakes_after(None, control()).await, 0);
-    assert_eq!(wakes_after(Some(TURN_ORIGIN_WAKE), control()).await, 1);
-    assert_eq!(wakes_after(Some(TURN_ORIGIN_WAKE), control()).await, 2);
-    let continued = wakes_after(Some(TURN_ORIGIN_CONTINUATION), control()).await;
+    let of = |origin: &str| TurnProvenance {
+        origin: Some(origin.into()),
+        ..Default::default()
+    };
+    let wake = || of(TURN_ORIGIN_WAKE);
+
+    assert_eq!(wakes_after(Default::default(), control()).await, 0);
+    assert_eq!(wakes_after(wake(), control()).await, 1);
+    assert_eq!(wakes_after(wake(), control()).await, 2);
+    let continued = wakes_after(of(TURN_ORIGIN_CONTINUATION), control()).await;
     assert_eq!(continued, 2);
+    // A wake that waited for its provider goes on.
+    let same_wake = TurnProvenance {
+        goes_on: true,
+        ..wake()
+    };
+    assert_eq!(wakes_after(same_wake, control()).await, 2);
     let session = session::load(&runtime.config_dir, id).unwrap();
     let saved = serde_json::to_string(&session.messages).unwrap();
-    assert_eq!(saved.matches("run the tests").count(), 4, "{saved}");
+    assert_eq!(saved.matches("run the tests").count(), 5, "{saved}");
 
-    assert_eq!(wakes_after(Some(TURN_ORIGIN_WAKE), steered()).await, 0);
-    assert_eq!(wakes_after(Some(TURN_ORIGIN_WAKE), control()).await, 1);
-    assert_eq!(wakes_after(None, control()).await, 0);
+    assert_eq!(wakes_after(wake(), steered()).await, 0);
+    assert_eq!(wakes_after(wake(), control()).await, 1);
+    assert_eq!(wakes_after(Default::default(), control()).await, 0);
 }

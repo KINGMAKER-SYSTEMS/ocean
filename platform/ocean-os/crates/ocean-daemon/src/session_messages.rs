@@ -1750,15 +1750,17 @@ pub(crate) fn lookup_failed(error: &anyhow::Error) -> ReadError {
     read_error(StatusCode::SERVICE_UNAVAILABLE, LOOKUP_FAILED)
 }
 
-/// A row as a list shows it.
+/// A row as a list shows it. Why it waited is past once a wake goes on with it, but the row
+/// keeps that for the case that the wake comes to nothing.
 fn listed(row: &SessionMessage) -> Value {
+    let runs = row.state == SessionMessageState::Running;
     json!({
         "id": row.id,
         "kind": row.kind,
         "from_label": row.from_label,
         "session_id": row.to_session,
         "state": row.state.as_str(),
-        "reason": row.reason,
+        "reason": row.reason.as_ref().filter(|_| !runs),
         "turn_id": row.turn_id,
         "attempt": row.attempt,
         "created_ms": row.created_ms,
@@ -2969,6 +2971,21 @@ mod tests {
         let owed = fixture.restart().await;
         assert!(owed.messages.is_empty() && owed.continuations.is_empty());
         assert_eq!(fixture.message(id).await, message);
+    }
+
+    #[test]
+    fn a_message_that_runs_again_does_not_say_why_it_waited() {
+        let reason = |state| {
+            let row = SessionMessage {
+                state,
+                reason: Some(SessionMessage::REPLACED.into()),
+                ..SessionMessage::new(Uuid::nil(), None, 0)
+            };
+            listed(&row)["reason"].clone()
+        };
+        let waits = json!(SessionMessage::REPLACED);
+        assert_eq!(reason(SessionMessageState::Waiting), waits);
+        assert_eq!(reason(SessionMessageState::Running), Value::Null);
     }
 
     #[tokio::test]
