@@ -394,9 +394,14 @@ async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
         if goes_on {
             sleep(Duration::from_millis(300)).await;
             assert!(is_alive(&pid));
-        } else {
-            assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
+            // It can be stopped like any other.
+            let dispatcher = tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+            let chat = json!({"session_id": fixture.chat});
+            fixture.request("POST", "/v1/messages/cancel", chat).await;
+            wait_until_gone(&pid).await;
+            dispatcher.abort();
         }
+        assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
     }
 }
 
@@ -450,7 +455,7 @@ fn session_file(fixture: &Fixture) -> PathBuf {
 async fn a_job_whose_runner_was_killed_is_lost_once() {
     let mut fixture = Fixture::new().await;
     let turn = fixture.turn(fixture.chat, None);
-    let command = "echo $PPID > runner; echo $$ > pid; echo begun; sleep 5";
+    let command = "echo begun; echo $PPID > runner; echo $$ > pid; sleep 5";
     let number = fixture.start(&turn, command).await;
     let (runner, pid) = (fixture.line("runner").await, fixture.line("pid").await);
     // SAFETY: the runner is a child of this process, which has not reaped it.
