@@ -935,9 +935,9 @@ ships today and are updated slice by slice.
     on and the session gate has admitted the request; an unreadable key is a
     503 before forwarding, and with `OCEAN_SURFACE_AUTH=off` it attaches
     nothing, so the daemon keeps refusing. `POST /v1/agent/turns` gets the key
-    under the same terms, but goes on without it: the daemon reads it there only
-    as proof that a person waits, which puts the turn ahead of jobs and allows
-    nothing else (`people.rs` in the daemon).
+    under the same terms and only for a daemon on the same computer, but goes on
+    without it: the daemon reads it there only as proof that a person waits, which
+    puts the turn ahead of jobs and allows nothing else (`people.rs` in the daemon).
   - Tauri desktop: the page calls the `room_owner_mutation` command (main
     window only) with a fixed `kind` (`rename_owner`, `run_permission`,
     `agent_settings`, `browser_takeover`, `browser_takeover_refresh`,

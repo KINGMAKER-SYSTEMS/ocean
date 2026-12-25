@@ -29,8 +29,8 @@
 //! headers are never forwarded. Nothing here changes: the header is still the
 //! only credential, and every other operator-gated route still requires the
 //! operator's own key. With `POST /v1/agent/turns` the web proxy sends the key on
-//! the same terms, but it is no authority there: it only shows that a person waits
-//! for the turn (`people.rs`).
+//! the same terms and only to a daemon on its own computer, but it is no authority
+//! there: it only shows that a person waits for the turn (`people.rs`).
 //!
 //! A connected device from the device list may answer room approvals through the
 //! device door, "always allow" included (operator decision, 2026-12-23). The ban on
