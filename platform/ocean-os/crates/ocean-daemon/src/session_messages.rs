@@ -11,8 +11,8 @@
 //!   `message_writes_pending`.
 //! - A row that a dead daemon left `running` is compared with the session file
 //!   before the next daemon accepts requests ([`after_restart`]). It takes over
-//!   how the turn ended, the turn is resumed once if its caller asked for that,
-//!   or it is `interrupted`.
+//!   how the turn ended, the turn is resumed once if its caller asked for that
+//!   or a person wrote it ([`goes_on`]), or it is `interrupted`.
 //! - A cancel is saved before the turn is told, and only a saved one counts.
 //!   Shutdown stops its last turns the same way, but leaves their rows
 //!   `running` for the next daemon.
@@ -561,6 +561,7 @@ impl SessionMessages {
             id,
             turn_id: AgentTurnId::new_v4(),
             new: None,
+            unattended: request.request.on_restart.is_some(),
             _admission: admission,
         };
         Some((request, claim))
@@ -710,6 +711,7 @@ impl SessionMessages {
                     body_hash: submission.body_hash.clone(),
                     resumable: resumable(&submission.request),
                 }),
+                unattended: false,
                 _admission: admission,
             }),
         }
@@ -754,12 +756,21 @@ impl Claim {
     }
 }
 
-/// What is saved of a request whose caller asks Ocean to resume the turn. A
-/// caller that says nothing may continue the work itself, so it gets no second
-/// turn. Leaves out the caller's id, secret and client state, and its pictures:
-/// an empty list tells that there were some.
+/// Whether a restart resumes this turn. A program that says nothing may continue
+/// the work itself, so it gets no second turn. What a person wrote goes on, as it
+/// does without a `message_id`.
+fn goes_on(request: &AgentTurnRequest) -> bool {
+    match request.on_restart {
+        Some(OnRestart::Resume) => true,
+        Some(OnRestart::Stop) => false,
+        None => ocean_core::clients::client(request.client_type.as_deref()).person,
+    }
+}
+
+/// What is saved of a request that [`goes_on`]. Leaves out the caller's id, secret
+/// and client state, and its pictures: an empty list tells that there were some.
 fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
-    if request.on_restart != Some(OnRestart::Resume) {
+    if !goes_on(request) {
         return None;
     }
     let images = request.images.as_deref().unwrap_or_default();
@@ -780,6 +791,7 @@ pub(crate) struct MessageClaim {
     turn_id: AgentTurnId,
     /// `None` when the row is there, and the turn resumes it.
     new: Option<NewMessage>,
+    unattended: bool,
     _admission: OwnedMutexGuard<()>,
 }
 
@@ -794,9 +806,10 @@ impl MessageClaim {
         self.turn_id
     }
 
-    /// Whether Ocean starts the turn itself, with no caller to answer it.
-    pub(crate) fn resumes(&self) -> bool {
-        self.new.is_none()
+    /// Whether nobody answers the turn's questions: Ocean starts it itself, for a
+    /// program. A person still has the chat of the message.
+    pub(crate) fn unattended(&self) -> bool {
+        self.unattended
     }
 
     /// Write the row of the turn as it was `admitted`, sent by this connected
@@ -813,7 +826,7 @@ impl MessageClaim {
         let mut running = RunningMessage {
             messages: Arc::clone(&self.messages),
             id: self.id,
-            resumed: self.resumes(),
+            resumed: self.new.is_none(),
             // There is no row to settle yet.
             settled: true,
         };
@@ -3062,6 +3075,41 @@ mod tests {
             assert_eq!((row.state, row.reason.as_deref()), (end.0, Some(end.1)));
             assert_eq!((row.turn_id, row.attempt), (turn_id, 2));
         }
+    }
+
+    /// The web app sends an id with everything that a person types.
+    #[tokio::test]
+    async fn what_a_person_wrote_goes_on_after_a_restart_and_can_still_ask() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let person = json!({"client_type": "surface-web"});
+        let (id, stops) = (Uuid::new_v4(), Uuid::new_v4());
+        let body = with(fixture.body(id), person.clone());
+        let stopping = with(fixture.body(stops), person);
+        let stopping = with(stopping, json!({"on_restart": "stop"}));
+        for body in [&body, &stopping] {
+            fixture.start_waiting(body).await;
+        }
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        assert!(owed.continuations.is_empty());
+        let row = fixture.ended_row(stops).await;
+        assert_eq!(row.state, SessionMessageState::Interrupted);
+
+        let mode = PermissionMode::Automatic;
+        ocean_agent::persist_permission_mode(fixture.dir.path(), mode).unwrap();
+        take_up(fixture.state.clone(), owed).await;
+        let mut seen = fixture.message(id).await;
+        while seen["permissions"] == json!([]) {
+            assert_eq!(seen["state"], "running", "{seen}");
+            seen = answered(fixture.wait_after(&seen)).await;
+        }
+        assert_eq!(seen["attempt"], 2);
+        assert_eq!(fixture.turns_started(), 1);
+        // The page that never got an answer finds the turn that goes on.
+        let (_, repeat) = fixture.post(&body).await;
+        assert_eq!(repeat.status, AgentTurnStatus::Running);
+        assert_eq!(json!(repeat.turn_id), seen["turn_id"]);
     }
 
     #[tokio::test]

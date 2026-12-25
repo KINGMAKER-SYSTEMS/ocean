@@ -449,7 +449,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
@@ -742,8 +742,8 @@ set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
 unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
-resumes those of them that were sent with `on_restart: "resume"`, once. The others
-do not run again. See
+resumes those of them that a person wrote or that were sent with
+`on_restart: "resume"`, once. The others do not run again. See
 [When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
 `TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
 plugins and browsers.

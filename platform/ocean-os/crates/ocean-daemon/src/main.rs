@@ -8224,7 +8224,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        message.as_ref().is_some_and(|message| message.resumes()),
+        message.as_ref().is_some_and(|message| message.unattended()),
         lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,

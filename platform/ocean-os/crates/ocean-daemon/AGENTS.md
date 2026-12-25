@@ -385,12 +385,13 @@ target.
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
   a turn that was certainly cut off or never started. The saved request is the
-  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  right to do so: only a turn that `goes_on` has one (sent with `on_restart:
+  "resume"`, or without `on_restart` by a client where a person writes), and resuming
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
-  nothing. The resumed turn has no caller, so its permission policy is
-  `unattended` and denies what would raise a prompt, whatever was always allowed. A
-  cancel saves `cancel_ms`
+  nothing. A turn resumed for a program has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt, whatever was always allowed.
+  What a person wrote can still ask. A cancel saves `cancel_ms`
   before it signals the turn. A turn that ends cancelled without it while the
   daemon shuts down leaves its row `running` for the next start.
   The final state is saved in one update with the turn's result, which

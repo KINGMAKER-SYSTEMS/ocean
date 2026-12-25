@@ -747,8 +747,10 @@ async fn a_turn_that_goes_on_after_a_restart_is_still_the_devices() {
 async fn a_message_goes_on_after_a_restart_only_while_its_device_is_connected() {
     let resume = Some("resume");
     for (on_restart, recorded, removed) in [
-        (None, true, "never"),
         (Some("stop"), true, "never"),
+        // A person wrote it, so it goes on without a word about restarts.
+        (None, true, "before"),
+        (None, true, "after"),
         (resume, true, "before"),
         (resume, true, "during"),
         (resume, true, "after"),
@@ -773,7 +775,7 @@ async fn a_message_goes_on_after_a_restart_only_while_its_device_is_connected() 
         let gone = (removed == "before").then_some(device.id.as_str());
         let owed = fixture.restart(&script, gone).await;
         assert!(owed.continuations.is_empty(), "{case}");
-        assert_eq!(owed.messages.len(), (on_restart == resume) as usize);
+        assert_eq!(owed.messages.len(), (on_restart != Some("stop")) as usize);
         fixture.let_agent("");
         let state = fixture.ocean.state.clone();
         if removed == "during" {
