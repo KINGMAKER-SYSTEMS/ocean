@@ -3,8 +3,8 @@
 
 use ocean_protocol::{Content, Message};
 
-use super::goal::quoted;
-use super::Session;
+use super::goal::{quoted, strip_goal_block};
+use super::{strip_surface_flag, strip_surface_switch_notice, Session};
 
 const HEADER: &str = "[undone changes]\n";
 const FILES: &str = "\nFiles: ";
@@ -54,7 +54,10 @@ pub(crate) fn undone_files_in(message: &Message) -> Option<&str> {
         return None;
     };
     let text = content.iter().find_map(Content::as_text)?;
-    let (note, _) = text.split_once(HEADER)?.1.split_once(FOOTER)?;
+    let text = strip_surface_flag(strip_surface_switch_notice(text));
+    let (note, _) = strip_goal_block(text)
+        .strip_prefix(HEADER)?
+        .split_once(FOOTER)?;
     note.split_once(FILES).map(|(_, files)| files)
 }
 

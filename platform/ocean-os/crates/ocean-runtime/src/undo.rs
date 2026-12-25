@@ -199,6 +199,7 @@ impl UndoStore {
         let ending = TaskTracker::new();
         // `wait` on a closed tracker ends as soon as no task is left.
         ending.close();
+        let opened = now();
         Ok(Arc::new(Self {
             own: own.iter().chain([&root]).cloned().collect(),
             root,
@@ -206,8 +207,9 @@ impl UndoStore {
                 path: "git".into(),
                 home,
             },
-            opened: now(),
-            newest: AtomicU64::new(0),
+            opened,
+            // No call of this process is older, even if the clock is set back.
+            newest: AtomicU64::new(opened),
             folders: Mutex::default(),
             not_recorded: Mutex::default(),
             ending,

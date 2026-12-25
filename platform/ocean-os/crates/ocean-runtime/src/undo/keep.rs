@@ -210,7 +210,17 @@ async fn pack(repository: &Repository) -> Result<(), UndoError> {
     // A copy that is being made may already use something without a name.
     let pack = repository.git().setting("pack.threads=1");
     let pack = pack.args(["gc", "--quiet", "--prune=1.hour.ago"]);
-    pack.time_limit(PACK_TIME_LIMIT).run().await.map(drop)
+    pack.time_limit(PACK_TIME_LIMIT).run().await?;
+    // One that was killed can have left a pack without its index. No other removes it.
+    for entry in std::fs::read_dir(repository.path.join("objects/pack"))? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let unfinished = name.starts_with(".tmp-") && !path.with_extension("idx").exists();
+        if unfinished && changed(&path) < SystemTime::now() - DAY {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 async fn tree_of(repository: &Repository, index: &Path) -> Result<String, UndoError> {

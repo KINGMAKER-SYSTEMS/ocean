@@ -111,7 +111,8 @@ pub(crate) fn write(
         .filter(|goal| goal.status == SessionGoalStatus::Active)
         .map_or("", |goal| goal.text.as_str());
     // A request can have told the model already, but that answer does not know it.
-    let since = recent
+    let since = session
+        .messages
         .iter()
         .rev()
         .take_while(|message| !is_answer(message));
