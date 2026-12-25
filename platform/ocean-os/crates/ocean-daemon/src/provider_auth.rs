@@ -13,6 +13,8 @@
 //! | `DELETE /v1/auth/providers/{provider}/login/{attempt_id}` | cancels a pending attempt |
 //! | `POST /v1/auth/providers/{provider}/logout` | clears credentials and reports remote revocation status |
 //!
+//! `?account=<label>` on login and logout names a backup login of the provider.
+//!
 //! Every route is operator-authenticated through the same fail-closed
 //! principal as room authority mutations ([`crate::room_operator`]): a Cookie
 //! header or foreign Origin is refused on shape, a missing key file is 503.
@@ -32,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -195,6 +197,8 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
         "state_mismatch"
     } else if text.contains("token exchange failed") || text.contains("accountId") {
         "exchange_failed"
+    } else if text.contains("already signed in") {
+        "same_account"
     } else if text.contains("auth file") || text.contains("auth dir") {
         "write_failed"
     } else {
@@ -232,6 +236,16 @@ fn mint_attempt_id() -> String {
 
 fn provider_from_path(raw: &str) -> Result<OAuthProvider, ApiError> {
     OAuthProvider::from_label(raw).ok_or(ApiError::not_found("unknown_provider"))
+}
+
+/// `None` is the main login.
+fn check_account(account: Option<&str>) -> Result<(), ApiError> {
+    match account {
+        Some(label) if !ocean_oauth::valid_account_label(label) => {
+            Err(ApiError::bad_request("invalid_account"))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn provider_id(provider: OAuthProvider) -> ProviderId {
@@ -447,11 +461,7 @@ pub(crate) async fn start_inner(
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
     let provider = provider_from_path(raw_provider).map_err(ApiError::response)?;
-    if account.is_some_and(|label| {
-        !ocean_oauth::valid_account_label(label) || provider == OAuthProvider::ChatGptPlan
-    }) {
-        return Err(ApiError::bad_request("invalid_account").response());
-    }
+    check_account(account).map_err(ApiError::response)?;
     let _operation = logins.operation(provider).lock_owned().await;
 
     // A new login replaces a pending one: cancel it and wait for its task to
@@ -464,14 +474,8 @@ pub(crate) async fn start_inner(
     cancel_and_settle(logins, provider).await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let session = loop {
-        match ocean_oauth::begin(provider, logins.auth_file.clone()).await {
-            Ok(session) => match account {
-                Some(label) => match session.as_backup_account(label) {
-                    Ok(session) => break session,
-                    Err(_) => return Err(ApiError::bad_request("invalid_account").response()),
-                },
-                None => break session,
-            },
+        match ocean_oauth::begin(provider, account, logins.auth_file.clone()).await {
+            Ok(session) => break session,
             Err(_) if superseding && tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -596,15 +600,19 @@ pub(crate) async fn logout_inner(
     logins: &ProviderLogins,
     headers: &HeaderMap,
     raw_provider: &str,
+    account: Option<&str>,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
     let provider = provider_from_path(raw_provider).map_err(ApiError::response)?;
+    check_account(account).map_err(ApiError::response)?;
+    let account = account.map(str::to_owned);
     let operation = logins.operation(provider).lock_owned().await;
     // Settle a racing login FIRST, so tokens it was about to write land before
     // the removal below rather than after it.
     cancel_and_settle(logins, provider).await;
     let auth_file = logins.auth_file.clone();
-    let outcome = spawn_logout_with_custody(operation, ocean_oauth::logout(provider, auth_file))
+    let logout = async move { ocean_oauth::logout(provider, account.as_deref(), auth_file).await };
+    let outcome = spawn_logout_with_custody(operation, logout)
         .await
         .map_err(|_| ApiError::internal("logout_failed").response())?
         .map_err(|_| {
@@ -648,11 +656,10 @@ pub(crate) async fn list(
     flatten(list_inner(&state.room_operator, &state.provider_logins, &headers).await)
 }
 
-/// Optional query on the login route.
+/// Optional query on the login and logout routes.
 #[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct LoginQuery {
-    /// Save the login as a backup account with this label instead of
-    /// replacing the main login.
+pub(crate) struct AccountQuery {
+    /// The label of a backup login. Without it the main login is meant.
     account: Option<String>,
 }
 
@@ -660,7 +667,7 @@ pub(crate) struct LoginQuery {
 pub(crate) async fn start(
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<LoginQuery>,
+    Query(query): Query<AccountQuery>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     flatten(
@@ -708,10 +715,11 @@ pub(crate) async fn cancel(
     )
 }
 
-/// `POST /v1/auth/providers/{provider}/logout`.
+/// `POST /v1/auth/providers/{provider}/logout[?account=<label>]`.
 pub(crate) async fn logout(
     State(state): State<AppState>,
     Path(provider): Path<String>,
+    Query(query): Query<AccountQuery>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     flatten(
@@ -720,6 +728,7 @@ pub(crate) async fn logout(
             &state.provider_logins,
             &headers,
             &provider,
+            query.account.as_deref(),
         )
         .await,
     )
@@ -803,7 +812,7 @@ mod tests {
             r#"{"openai-chatgpt":{"client_id":"dynamic_agent_client","refresh":"synthetic-refresh","subject":"synthetic-account","ext_agent_host_id":"urn:uuid:synthetic"},"openai-codex":{"access":"synthetic-codex"}}"#,
         ));
         let (status, response) =
-            body(logout_inner(&operator(), &logins, &authed(), "chatgpt").await);
+            body(logout_inner(&operator(), &logins, &authed(), "chatgpt", None).await);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["remote_revocation"], "unconfirmed");
         assert_eq!(response["removed"], true);
@@ -849,7 +858,7 @@ mod tests {
             crate::room_operator::OPERATOR_HEADER,
             HeaderValue::from_static("nope"),
         );
-        let (status, _) = body(logout_inner(&operator, &logins, &wrong, "claude").await);
+        let (status, _) = body(logout_inner(&operator, &logins, &wrong, "claude", None).await);
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // A browser's ambient cookie is refused on shape, even with the key.
@@ -950,9 +959,9 @@ mod tests {
     #[tokio::test]
     async fn signed_out_when_the_file_is_absent_and_logout_is_idempotent() {
         let (_dir, logins) = logins(Some(r#"{"claude-code":{"type":"oauth","access":"a"}}"#));
-        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(value["removed"], true);
-        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(value["removed"], false);
         let (_, value) = body(list_inner(&operator(), &logins, &authed()).await);
         assert_eq!(value["providers"][0]["status"], "signed_out");
@@ -962,7 +971,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_providers_and_attempts_are_404() {
         let (_dir, logins) = logins(None);
-        let (status, value) = body(logout_inner(&operator(), &logins, &authed(), "gemini").await);
+        let (status, value) =
+            body(logout_inner(&operator(), &logins, &authed(), "gemini", None).await);
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(value["error"], "unknown_provider");
         let (status, value) = body(poll_inner(
@@ -1010,6 +1020,10 @@ mod tests {
                 anyhow::anyhow!("boom").context("failed to finalize auth file /Users/x/auth.json"),
                 "write_failed",
             ),
+            (
+                anyhow::anyhow!("this account is already signed in as `main`"),
+                "same_account",
+            ),
             (anyhow::anyhow!("something else"), "login_failed"),
         ];
         for (error, code) in cases {
@@ -1022,7 +1036,7 @@ mod tests {
         let (_dir, logins) = logins(Some(r#"{"claude-code":{"type":"oauth","access":"a"}}"#));
         let (_, started) = body(start_inner(&operator(), &logins, &authed(), "claude", None).await);
         let attempt = started["attempt_id"].as_str().unwrap().to_string();
-        let (_, out) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, out) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(out["removed"], true);
         let (_, polled) = body(poll_inner(
             &operator(),
@@ -1037,6 +1051,31 @@ mod tests {
             entry.get("claude").is_some_and(|a| a.task.is_none()),
             "the aborted task was taken and awaited, not left detached"
         );
+    }
+
+    #[tokio::test]
+    async fn a_label_names_one_backup_login() {
+        let (_dir, logins) = logins(Some(
+            r#"{"openai-chatgpt":{"type":"oauth","access":"a"},"openai-chatgpt#2":{"type":"oauth","access":"b"}}"#,
+        ));
+        let out = |account| {
+            let logins = logins.clone();
+            async move { body(logout_inner(&operator(), &logins, &authed(), "chatgpt", account).await) }
+        };
+        let (status, value) = out(Some("main")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let (status, value) = out(Some("2")).await;
+        assert_eq!((status, &value["removed"]), (StatusCode::OK, &json!(true)));
+        let saved = std::fs::read(logins.auth_file.as_ref().unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["openai-chatgpt"]["access"], "a");
+        assert!(saved.get("openai-chatgpt#2").is_none());
+
+        // The ChatGPT plan takes a backup login too.
+        let started = start_inner(&operator(), &logins, &authed(), "chatgpt", Some("2")).await;
+        let (status, value) = body(started);
+        assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+        cancel_and_settle(&logins, OAuthProvider::ChatGptPlan).await;
     }
 
     #[tokio::test]
@@ -1160,7 +1199,7 @@ mod tests {
             assert!(poll_once(cancel.as_mut()).await.is_pending());
         }
         assert!(logins.attempts().get("claude").unwrap().task.is_none());
-        let logout = logout_inner(&op, &logins, &headers, "claude");
+        let logout = logout_inner(&op, &logins, &headers, "claude", None);
         tokio::pin!(logout);
         assert!(poll_once(logout.as_mut()).await.is_pending());
         release.send(()).unwrap();
@@ -1216,7 +1255,7 @@ mod tests {
             .persist(|| -> anyhow::Result<()> { panic!("superseded writer") })
             .await
             .is_err());
-        body(logout_inner(&op, &logins, &headers, "claude").await);
+        body(logout_inner(&op, &logins, &headers, "claude", None).await);
     }
 
     #[tokio::test]
@@ -1237,7 +1276,7 @@ mod tests {
             "status must not block the executor on custody"
         );
         {
-            let logout = logout_inner(&op, &logins, &headers, "claude");
+            let logout = logout_inner(&op, &logins, &headers, "claude", None);
             tokio::pin!(logout);
             assert!(poll_once(logout.as_mut()).await.is_pending());
         }

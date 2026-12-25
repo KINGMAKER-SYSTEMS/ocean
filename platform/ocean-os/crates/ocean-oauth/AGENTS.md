@@ -16,6 +16,15 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 - Claude binds port 54545 with ephemeral fallback; Codex is pinned to `http://localhost:1455/auth/callback` — no fallback, since OpenAI validates the registered redirect URI.
 - ChatGPT-plan login is a separate Sign in with ChatGPT public-client flow for the public Responses API. First registration uses `dynamic_agent_client`; retain the callback-issued client id, stable `ext_agent_host_id`, validated OIDC subject/id token, and granted scopes in `openai-chatgpt`. Use loopback `127.0.0.1`, PKCE/state/nonce, request `chatgpt.tokens.use.direct`, and fail closed if that scope is absent. Returning sign-in reuses the issued client id and must match the saved verified subject. See [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
 - Written blocks (`claude-code`, `openai-codex`, `openai-chatgpt`) must stay consumable by `ocean-providers` credential resolution AND `ocean-agent::oauth_refresh` (`type:"oauth"`, `access`, `refresh`, `expires` in epoch ms; `accountId` for Codex; issued registration/account metadata for ChatGPT plan).
+- `begin` and `logout` take the label of a backup login, stored as
+  `<block>#<label>`; every provider has them. `src/account.rs` refuses a backup of an
+  account that is signed in already, because it would share the limits: the same
+  account id, or `subject` for the ChatGPT plan. Two people in one ChatGPT workspace
+  (`chatgpt_user_id` in the token) and two organizations of one Claude account
+  (`organizationId`) have limits of their own and are allowed. For Codex the login
+  file of the Codex CLI counts too, while it is in use. The main login may be any
+  account. A ChatGPT backup registers on its own with the host identity of the main
+  block, and its logout removes the whole block.
 - Persist the ChatGPT host identity under auth-file custody before exposing the first authorization URL, including cancelled/failed attempts. Logout retains only host/client/issuer/subject/email registration metadata. It first detaches local credential usability to fence in-flight refresh publication, then retains the detached refresh token only in the bounded in-memory revocation task. Discover the trusted OpenAI revocation endpoint, send the issued client id and refresh token without redirects, retry transport/5xx failures at most three times with backoff and three-second request timeouts, and report confirmed versus unconfirmed remote revocation. Never retain access, refresh, or ID tokens in the signed-out registration.
 - This crate performs fresh logins and sign-out. Token refresh lives in `ocean-agent::oauth_refresh` / `ocean-protocol::oauth` — never duplicate it here.
 - Token endpoints honor the same env overrides as the refresh pass: `OCEAN_OAUTH_ANTHROPIC_TOKEN_URL`, `OCEAN_OAUTH_OPENAI_TOKEN_URL`, `OCEAN_OAUTH_CHATGPT_TOKEN_URL`.

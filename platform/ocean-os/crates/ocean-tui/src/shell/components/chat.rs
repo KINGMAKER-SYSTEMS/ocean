@@ -3382,7 +3382,7 @@ impl ChatComponent {
         match provider.as_str() {
             "claude" | "claude-code" | "anthropic" => Ok(LoginTarget::Claude(account)),
             "codex" | "openai-codex" | "openai" => Ok(LoginTarget::Codex(account)),
-            "chatgpt" | "openai-chatgpt" if account.is_none() => Ok(LoginTarget::ChatGptPlan),
+            "chatgpt" | "openai-chatgpt" => Ok(LoginTarget::ChatGptPlan(account)),
             _ => Err(USAGE.into()),
         }
     }
@@ -8489,6 +8489,13 @@ mod tests {
             claude_action,
             Some(Action::Login(LoginTarget::Claude(Some(label)))) if label == "work"
         ));
+
+        let mut plan = chat_with("/login chatgpt work");
+        let plan_action = plan.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            plan_action,
+            Some(Action::Login(LoginTarget::ChatGptPlan(Some(label)))) if label == "work"
+        ));
     }
 
     #[test]
@@ -8505,23 +8512,15 @@ mod tests {
     }
 
     #[test]
-    fn typed_login_rejects_chatgpt_backup_label() {
-        let mut chat = chat_with("/login chatgpt work");
-        let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            act,
-            Some(Action::Status(message))
-                if message == "usage: /login [claude|codex|chatgpt] [label]"
-        ));
-    }
-
-    #[test]
     fn typed_login_chatgpt_routes_to_plan_oauth_not_codex() {
         let mut chat = chat_with("/login chatgpt");
 
         let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(matches!(act, Some(Action::Login(LoginTarget::ChatGptPlan))));
+        assert!(matches!(
+            act,
+            Some(Action::Login(LoginTarget::ChatGptPlan(None)))
+        ));
         assert!(chat.turns.is_empty());
     }
 

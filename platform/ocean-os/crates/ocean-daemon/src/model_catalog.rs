@@ -32,7 +32,7 @@ pub(super) async fn models_list(
     let env = state.provider_logins.models_provider_env();
     // A client may require readiness before sending the turn that would renew
     // an expired borrowed login. Refresh before resolving the catalog rows.
-    ocean_agent::ensure_native_claude_fresh(env.clone()).await;
+    ocean_agent::ensure_login_fresh(&env, &ocean_providers::ProviderId::ClaudeCode).await;
     // Per-model readiness (credential visible to THIS daemon process) so a
     // picker can tell the menu apart from what's actually selectable. Additive:
     // entries keep id/provider/label top-level and gain ready/credential_source.
@@ -112,7 +112,7 @@ pub(super) async fn models_list(
     // The normal turn path refreshes OAuth before resolving a credential.
     // Model discovery has its own request path, so refresh this block first
     // or an expired token would hide the model choices that could renew it.
-    ocean_agent::ensure_oauth_provider_fresh(&login_env, "openai-chatgpt").await;
+    ocean_agent::ensure_login_fresh(&login_env, &ocean_providers::ProviderId::OpenAiChatGpt).await;
     // ChatGPT-plan availability is account-specific. A configured OAuth
     // credential alone must not make every bundled GPT route appear usable.
     // Refresh this list whenever the picker is opened, including after account

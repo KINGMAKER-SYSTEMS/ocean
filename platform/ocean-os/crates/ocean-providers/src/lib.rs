@@ -1731,28 +1731,36 @@ fn select_alias(env: &ProviderEnv, alias: &str) -> ProviderEnv {
     env
 }
 
-/// Whether [`turn_fallback_candidates`] may name a Claude subscription, even if
-/// its renewable login is currently expired.
-pub fn has_claude_fallback(
+/// The providers that [`turn_fallback_candidates`] may name, also those whose
+/// login has expired: a renewal can bring it back.
+pub fn stand_in_providers(
     env: &ProviderEnv,
     tried: &[ProviderConfig],
     chat_route: Option<&str>,
     permits: impl Fn(&ModelSelection) -> bool,
-) -> bool {
-    let claude = |route: &ModelSelection| route.provider == ProviderId::ClaudeCode;
-    let Some(asked) = tried.first() else {
-        return false;
-    };
-    if is_local_selection(&asked.selection) || tried.iter().any(|it| claude(&it.selection)) {
-        return false;
+) -> Vec<ProviderId> {
+    let mut providers = Vec::new();
+    if tried
+        .first()
+        .is_none_or(|asked| is_local_selection(&asked.selection))
+    {
+        return providers;
     }
     let mut routes = fallback_order(env);
     routes.extend(chat_route.map(str::to_string));
     routes.extend(HealthStore::for_env(env).table().proven_routes());
-    routes.iter().any(|alias| {
-        resolve_model_selection(&select_alias(env, alias))
-            .is_ok_and(|route| claude(&route) && permits(&route))
-    })
+    for alias in routes {
+        let Ok(route) = resolve_model_selection(&select_alias(env, &alias)) else {
+            continue;
+        };
+        let asked = tried
+            .iter()
+            .any(|it| it.selection.provider == route.provider);
+        if !asked && !providers.contains(&route.provider) && permits(&route) {
+            providers.push(route.provider);
+        }
+    }
+    providers
 }
 
 /// The ready routes that a turn can go on with when none of `tried` can serve it,

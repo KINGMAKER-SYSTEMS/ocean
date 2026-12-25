@@ -272,14 +272,20 @@ server and a count of at least 1; anything else sets no cap.
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
-  `POST /v1/auth/providers/codex/login?account=2` (also `claude`). Use a
-  browser profile signed in to the second account. The login is stored as
-  `openai-codex#2` next to `openai-codex` in Ocean's `auth.json`, refreshed like
-  the main login, and never replaces it.
+  `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
+  with `/login codex 2` in the TUI. Use a browser profile signed in to the second
+  account: an account that is signed in already is refused (`same_account`), because
+  it would share the limits. The login is stored as `openai-codex#2` next to
+  `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
+  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
   for example `"glm#2"`.
+
+Ocean renews a plan's login before a model round when its token ends within five
+minutes. When a provider refuses a token, Ocean renews it once and asks that round
+again; only a second refusal moves on to the next login.
 
 Logins are tried as main, then labels in order (`2` before `10`, numbers before
 names). Each switch is a visible `account_switched` turn event naming the

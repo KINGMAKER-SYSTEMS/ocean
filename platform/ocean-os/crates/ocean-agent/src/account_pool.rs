@@ -13,6 +13,10 @@
 //! of the login that is back first: a turn that can wait then waits for the right
 //! one. A login that the provider rejected is not asked while it rests.
 //!
+//! A plan's login has a token that ends, so it goes through here even when it is
+//! the only one: before each request a token that ends soon is renewed, and one that
+//! the provider refuses is renewed once and the request sent again.
+//!
 //! By default each turn starts in priority order. With `OCEAN_ACCOUNT_SPREAD=1`,
 //! a turn instead reserves the next ready login in a daemon-wide per-provider
 //! rotation and keeps that starting login across rounds. Each switch emits an
@@ -20,15 +24,20 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_protocol::types::AuthMethod;
 use ocean_protocol::{AssistantMessageEventStream, Context, FailureClass, Model, StreamOptions};
-use ocean_providers::{HealthStore, LoginKey, ProviderAccount, ProviderId, Refusal, UnreadyReason};
+use ocean_providers::{
+    CredentialKind, CredentialSource, HealthStore, LoginKey, ProviderAccount, ProviderEnv,
+    ProviderId, Refusal, UnreadyReason,
+};
 use ocean_runtime::types::AgentEvent;
 use tokio::sync::mpsc::WeakUnboundedSender;
+
+use crate::oauth_refresh;
 
 /// Request header carrying the ChatGPT account id for Codex logins.
 const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
@@ -44,13 +53,35 @@ struct PoolAccount {
     login: LoginKey,
     auth: AuthMethod,
     account_id: Option<String>,
+    /// Whether the token ends and Ocean can renew it.
+    renewable: bool,
+}
+
+impl PoolAccount {
+    fn new(provider: &ProviderId, account: ProviderAccount) -> Arc<Self> {
+        let credential = &account.credential;
+        let from_a_file = matches!(
+            credential.source,
+            CredentialSource::OceanAuthFile { .. } | CredentialSource::ClaudeCodeCliAuthFile { .. }
+        );
+        Arc::new(Self {
+            login: LoginKey::new(provider, &credential.secret),
+            secret: credential.secret.expose().to_owned(),
+            auth: AuthMethod::of(Some(credential)),
+            renewable: from_a_file && credential.kind == CredentialKind::OAuthBearer,
+            label: account.label,
+            account_id: account.account_id,
+        })
+    }
 }
 
 /// Provider wrapper for one turn: every request walks the logins from the
 /// turn's fixed start, skipping the resting ones.
 pub(crate) struct AccountPoolProvider {
+    env: ProviderEnv,
     provider: ProviderId,
-    accounts: Vec<PoolAccount>,
+    /// The logins of the turn stay the same. A renewal replaces the token of one.
+    accounts: Mutex<Vec<Arc<PoolAccount>>>,
     health: HealthStore,
     events: Option<WeakUnboundedSender<AgentEvent>>,
     session_id: Option<String>,
@@ -65,9 +96,10 @@ fn unix_secs() -> i64 {
 }
 
 impl AccountPoolProvider {
-    /// `None` unless there is more than one login: a single login keeps the
-    /// unwrapped route byte for byte.
+    /// `None` for a single login that has nothing to renew, such as an API key: it
+    /// keeps the unwrapped route.
     pub(crate) fn for_turn(
+        env: ProviderEnv,
         provider: &ProviderId,
         model: &str,
         accounts: Vec<ProviderAccount>,
@@ -75,22 +107,15 @@ impl AccountPoolProvider {
         events: Option<WeakUnboundedSender<AgentEvent>>,
         session_id: Option<String>,
     ) -> Option<Self> {
-        if accounts.len() < 2 {
+        if accounts.is_empty() || (accounts.len() < 2 && !oauth_refresh::renews(provider)) {
             return None;
         }
-        let accounts = accounts
-            .into_iter()
-            .map(|account| PoolAccount {
-                login: LoginKey::new(provider, &account.credential.secret),
-                label: account.label,
-                secret: account.credential.secret.expose().to_owned(),
-                auth: AuthMethod::of(Some(&account.credential)),
-                account_id: account.account_id,
-            })
-            .collect();
+        let accounts = accounts.into_iter();
+        let accounts = accounts.map(|account| PoolAccount::new(provider, account));
         let pool = Self {
+            env,
             provider: provider.clone(),
-            accounts,
+            accounts: Mutex::new(accounts.collect()),
             health,
             events,
             session_id,
@@ -107,17 +132,15 @@ impl AccountPoolProvider {
     /// Start this turn at the next login that can answer with `model`.
     fn start_at_next(mut self, rotation: &Rotation, model: &str) -> Self {
         let health = self.health.at((self.now)());
+        let accounts = self.accounts();
         let mut starts = rotation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let next = starts.entry(self.provider.as_str()).or_default();
-        let count = self.accounts.len();
+        let count = accounts.len();
         self.start_index = (0..count)
             .map(|offset| (*next + offset) % count)
-            .find(|&index| {
-                let login = &self.accounts[index].login;
-                health.resting(login, model).is_none()
-            })
+            .find(|&index| health.resting(&accounts[index].login, model).is_none())
             .unwrap_or(0);
         *next = (self.start_index + 1) % count;
         self
@@ -127,11 +150,42 @@ impl AccountPoolProvider {
     /// must not move on to another one. `None` when all of them rest.
     pub(crate) fn first_ready(mut self, model: &str) -> Option<Self> {
         let health = self.health.at((self.now)());
-        self.accounts
-            .retain(|account| health.resting(&account.login, model).is_none());
-        self.accounts.truncate(1);
+        let mut accounts = self.accounts();
+        accounts.retain(|account| health.resting(&account.login, model).is_none());
+        accounts.truncate(1);
         self.start_index = 0;
-        (!self.accounts.is_empty()).then_some(self)
+        let ready = !accounts.is_empty();
+        self.accounts = Mutex::new(accounts);
+        ready.then_some(self)
+    }
+
+    /// The logins of the turn with the tokens they have now.
+    fn accounts(&self) -> Vec<Arc<PoolAccount>> {
+        let accounts = self.accounts.lock();
+        accounts.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn account(&self, label: &str) -> Option<Arc<PoolAccount>> {
+        let mut accounts = self.accounts().into_iter();
+        accounts.find(|account| account.label == label)
+    }
+
+    /// Take over the tokens that the login files hold now.
+    async fn reload(&self) {
+        let (env, provider) = (self.env.clone(), self.provider.clone());
+        let listed = tokio::task::spawn_blocking(move || {
+            let accounts = ocean_providers::provider_accounts(&env, &provider);
+            let accounts = accounts.into_iter();
+            let accounts = accounts.map(|account| PoolAccount::new(&provider, account));
+            accounts.collect::<Vec<_>>()
+        });
+        let listed = listed.await.unwrap_or_default();
+        let accounts = self.accounts.lock();
+        for account in accounts.unwrap_or_else(PoisonError::into_inner).iter_mut() {
+            if let Some(now) = listed.iter().find(|it| it.label == account.label) {
+                *account = now.clone();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -201,6 +255,30 @@ impl AccountPoolProvider {
         }
         ocean_protocol::stream_simple(model, context, options).await
     }
+
+    /// Send the request with `account`. When the provider refuses its token, renew
+    /// that and send the request once more.
+    async fn ask(
+        &self,
+        account: &PoolAccount,
+        model: &Model,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let refused = match self.open(model, context, options).await {
+            Err(error) if error.failure().class == FailureClass::LoginRejected => error,
+            reply => return reply,
+        };
+        oauth_refresh::renew_refused(&self.env, &self.provider, &account.secret).await;
+        self.reload().await;
+        match self.account(&account.label) {
+            Some(now) if now.secret != account.secret => {
+                let options = self.options_for(options, &now);
+                self.open(model, context, &options).await
+            }
+            _ => Err(refused),
+        }
+    }
 }
 
 const REJECTED_REASON: &str = "login rejected";
@@ -237,20 +315,28 @@ impl ocean_protocol::Provider for AccountPoolProvider {
         context: &Context,
         options: &StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        if self.accounts().iter().any(|account| account.renewable) {
+            oauth_refresh::ensure_login_fresh(&self.env, &self.provider).await;
+            self.reload().await;
+        }
+        let accounts = self.accounts();
+        if let [only] = &accounts[..] {
+            let options = self.options_for(options, only);
+            return self.ask(only, model, context, &options).await;
+        }
         let health = self.health.at((self.now)());
         let resting = |account: &PoolAccount| health.resting(&account.login, &model.id);
-        let mut order: Vec<&PoolAccount> = (0..self.accounts.len())
-            .map(|offset| &self.accounts[(self.start_index + offset) % self.accounts.len()])
+        let mut order: Vec<&PoolAccount> = (0..accounts.len())
+            .map(|offset| &*accounts[(self.start_index + offset) % accounts.len()])
             .filter(|account| resting(account).is_none())
             .collect();
         let ready = order.len();
         // The resting login that is back first comes last, so that a rate limit
         // can reach cross-provider failover, or a turn that waits for this login.
         // A login whose plan lacks the model is asked only when there is no other.
-        let spare = self
-            .accounts
+        let spare = accounts
             .iter()
-            .filter_map(|account| Some((account, resting(account)?)))
+            .filter_map(|account| Some((&**account, resting(account)?)))
             .filter(|(_, refusal)| refusal.reason != UnreadyReason::Unauthenticated)
             .min_by_key(|(_, refusal)| (lacks_model(refusal), refusal.ready_again_at))
             .filter(|(_, refusal)| ready == 0 || !lacks_model(refusal));
@@ -259,7 +345,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             return Err(rejected_error());
         }
 
-        let preferred = &self.accounts[self.start_index];
+        let preferred = &*accounts[self.start_index];
         if let Some(refusal) = resting(preferred).filter(|_| !std::ptr::eq(order[0], preferred)) {
             if !self.announced_skip.swap(true, Ordering::Relaxed) {
                 let (reason, resets_in) = match refusal.reason {
@@ -279,7 +365,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             if ready > 0 && index == ready {
                 options.send_once();
             }
-            let error = match self.open(model, context, &options).await {
+            let error = match self.ask(account, model, context, &options).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => error,
             };
@@ -295,7 +381,10 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                 }
                 _ => {
                     let health = self.health.at((self.now)());
-                    let refusal = health.resting(&account.login, &model.id);
+                    let now = self.account(&account.label);
+                    let refusal = now
+                        .as_ref()
+                        .and_then(|now| health.resting(&now.login, &model.id));
                     let rest = refusal.map(|refusal| health.left(refusal));
                     (rest.or(failure.resets_in), error)
                 }
@@ -510,6 +599,7 @@ mod tests {
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let pool = AccountPoolProvider::for_turn(
+            ProviderEnv::default(),
             &ProviderId::OpenAiCodex,
             "gpt-test",
             vec![account("main", "main-token"), account("2", "two-token")],
@@ -523,6 +613,7 @@ mod tests {
 
     fn three_account_pool(memory: &Memory) -> AccountPoolProvider {
         AccountPoolProvider::for_turn(
+            ProviderEnv::default(),
             &ProviderId::OpenAiCodex,
             "gpt-test",
             vec![
@@ -979,6 +1070,7 @@ mod tests {
         assert!(take_seen().is_empty());
 
         let replacement = AccountPoolProvider::for_turn(
+            ProviderEnv::default(),
             &ProviderId::OpenAiCodex,
             "gpt-test",
             vec![account("main", "new-token"), account("2", "two-token")],
@@ -1124,8 +1216,9 @@ mod tests {
         let ready = || {
             let (pool, _rx, _tx) = pool(&memory);
             let ready = pool.first_ready("gpt-test")?;
-            assert_eq!(ready.accounts.len(), 1);
-            Some(ready.accounts[0].secret.clone())
+            let accounts = ready.accounts();
+            assert_eq!(accounts.len(), 1);
+            Some(accounts[0].secret.clone())
         };
         assert_eq!(ready().as_deref(), Some("main-token"));
         memory.limit("main-token", 9_000);
@@ -1135,15 +1228,20 @@ mod tests {
     }
 
     #[test]
-    fn one_login_keeps_the_plain_route() {
-        assert!(AccountPoolProvider::for_turn(
-            &ProviderId::OpenAiCodex,
-            "gpt-test",
-            vec![account("main", "main-token")],
-            Memory::new().health(),
-            None,
-            None,
-        )
-        .is_none());
+    fn one_api_key_keeps_the_plain_route() {
+        let wraps = |provider| {
+            AccountPoolProvider::for_turn(
+                ProviderEnv::default(),
+                &provider,
+                "gpt-test",
+                vec![account("main", "main-token")],
+                Memory::new().health(),
+                None,
+                None,
+            )
+            .is_some()
+        };
+        assert!(!wraps(ProviderId::Glm));
+        assert!(wraps(ProviderId::OpenAiCodex), "its token can be renewed");
     }
 }

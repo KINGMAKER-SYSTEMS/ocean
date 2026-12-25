@@ -1813,8 +1813,8 @@ async fn main() -> anyhow::Result<()> {
     // manager's exit window. Then close every per-session browser and give
     // leased browser computers back to the pool (bounded; see
     // `shutdown_browsers`), so nothing outlives the daemon. The hooks of the
-    // turns that have just ended run beside that, and so does a login renewal
-    // that a readiness check began.
+    // turns that have just ended run beside that, and so do the login renewals
+    // under way.
     let release = async {
         let plugins = plugin_shutdown.shutdown_plugins().await;
         tokio::join!(
@@ -1826,7 +1826,7 @@ async fn main() -> anyhow::Result<()> {
     let (plugins, (), ()) = tokio::join!(
         release,
         plugin_shutdown.finish_turn_hooks(),
-        plugin_shutdown.finish_login_renewal(SHUTDOWN_LOGIN_WAIT)
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     plugins?;
     Ok(())
@@ -18933,7 +18933,7 @@ mod tests {
             .renew_login_for_readiness(std::time::Duration::from_millis(50))
             .await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "valid-refresh");
-        runtime.finish_login_renewal(SHUTDOWN_LOGIN_WAIT).await;
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "rotated");
         assert_eq!(issuer.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

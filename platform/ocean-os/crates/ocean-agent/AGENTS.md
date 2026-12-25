@@ -218,29 +218,28 @@ transcripts by session id.
 - In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
   provider or exact `provider/model`; exact routes win. Missing fields fall back
   to the process-wide `OCEAN_RETRY_*` policy and then protocol defaults.
-- `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
-  for the daemon model catalog and for turns with a resolved Claude primary
-  or eligible fallback after primary failure.
-  Bounded exchange/publication tasks survive cancelled waiters; singleflight and
-  60s failure cooldowns are scoped to the resolved credential file. Publish via
-  compare-before-write snapshots off async workers, leaving Ocean auth.json and
-  keychain logins untouched. Report published-but-not-durable results as success.
-  Selection logs identify the login source without paths or secrets.
-- Ocean auth-file OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
-- Turn-time OAuth refresh performs network work without auth-file custody, then
-  fresh-reads under `ocean-providers::lock_auth_file` and merges only the exact
-  original provider block/token identity. Removed or changed blocks/files are
-  never resurrected; unrelated latest provider edits survive. Blocking custody
-  runs off the async worker and retains existing refresh singleflight/cooldowns.
-- Provider-owned catalog requests may call `ensure_oauth_provider_fresh` for
-  only the provider block they need; this uses the same expiry checks,
-  singleflight, cooldown and compare-before-publish refresh path as turns.
+- `src/oauth_refresh.rs` is the one place that renews a login: a block of Ocean's
+  auth file, its backups, or the borrowed file login of the Claude CLI. There are
+  two reasons: the token ends within five minutes, or a provider refused it.
+  - `ensure_login_fresh(env, provider)` is the only entry for the first reason: turns,
+    the advisor, compaction, the model list, the hub relay and `/ready` call it before
+    they resolve a credential. It waits for a renewal that another caller began, and
+    never for the login of another provider. A turn begins the other renewals and
+    waits for a stand-in's login only when it needs one (`failover::renew_stand_ins`).
+  - Each login has one renewal at a time, in a task of its own, so a caller that stops
+    waiting never loses a rotated refresh token. The daemon calls
+    `finish_login_renewals` at shutdown for the same reason. A failed one rests for
+    60 seconds.
+  - Network work holds no auth-file custody. A response is merged after a fresh read
+    under `ocean-providers::lock_auth_file`, only into the exact block that it renews.
+    Removed or changed blocks are never resurrected. Blocking work stays off the
+    async workers. Keychain logins are never written. A borrowed login that is
+    published but not durable counts as renewed.
+  Verify with `cargo test --locked -p ocean-agent --lib -- logins oauth_refresh`.
 - `/ready` calls `AgentRuntime::renew_login_for_readiness`: a selected model
   without a credential gets its own provider's login renewed through the same
-  paths as a turn, then its snapshot is resolved again. It does nothing while
-  the model has a credential. The renewal is one shared task, so a caller that
-  stops waiting never loses a rotated refresh token; the daemon calls
-  `finish_login_renewal` at shutdown for the same reason.
+  path as a turn, then its snapshot is resolved again. It does nothing while
+  the model has a credential.
 - `openai-chatgpt` refresh uses the issued `client_id` in its OAuth block and a
   form-encoded grant with `resource=https://api.openai.com/v1`; it preserves
   account metadata and persists rotated access/refresh/id tokens under the
@@ -754,8 +753,12 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
 - `src/account_pool.rs` wraps the HTTP provider route of a turn, and of a
-  `complete_once` call such as the advisor, when
-  `ocean_providers::provider_accounts` returns more than one login. A request
+  request of its own (the advisor, a title, a compaction), when
+  `ocean_providers::provider_accounts` returns more than one login, or one whose
+  token can be renewed. Before each request it renews a token that ends soon. When
+  a provider refuses a token, it takes the one that the login files hold now, after
+  a renewal if they still hold the refused one, and sends the request once more. The
+  logins of a turn stay the same; only their tokens change. A request
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
   moves to the next login with the same model and context. The pool holds no
@@ -772,11 +775,9 @@ transcripts by session id.
   refuses too, the refusal of the login that is back first reaches the turn and
   cross-provider failover applies as before, so a turn that waits for a limit to
   lift waits for the right login. The title of a chat asks only the first ready
-  login (`first_ready`). Native CLI routes and single logins are untouched. Verify
+  login (`first_ready`). Native CLI routes and a single API key are untouched. Verify
   with
   `cargo test --locked -p ocean-agent --lib account_pool`.
-- Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
-  expiry, single-flight, cooldown and compare-before-publish rules.
 
 ## Work Guidance
 
@@ -837,7 +838,6 @@ transcripts by session id.
 - `cargo test -p ocean-agent provider_refusal --locked` — synthetic primary and
   alternate 401 sequences, later availability failures and recovery, without
   sleeps or provider calls.
-- `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon -- tests::ready_ a_renewal_that_ready_began` — `/ready` of an idle daemon with an expired login: renewed, slow, refused, and cut off by shutdown.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
 - `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,

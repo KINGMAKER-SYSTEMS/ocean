@@ -92,9 +92,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Slash command names are case-insensitive. The palette claims Tab only while
   a command matches the query; with no match Tab cycles focus as usual.
 - `/login <provider> [label]` keeps an omitted label on the provider's primary
-  credential and stores a valid optional label as a backup account. ChatGPT
-  plan OAuth does not accept backup labels; reject invalid requests before
-  starting the browser flow.
+  credential and stores a valid optional label as a backup account. Reject
+  invalid requests before starting the browser flow.
 - While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
   (passing the known active turn ID in `expected_turn_id`, and falling back to
   the follow-up queue before an active turn ID is known so a late request cannot

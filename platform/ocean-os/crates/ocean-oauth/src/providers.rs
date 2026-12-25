@@ -426,13 +426,14 @@ async fn exchange_anthropic(
     let expires_ms =
         now_millis() + parsed.expires_in.saturating_mul(1000) - ANTHROPIC_EXPIRY_MARGIN_MS;
     let account_id = parsed.account.map(|a| a.uuid);
+    let organization = parsed.organization;
 
     Ok(ExchangedToken {
         access: parsed.access_token,
         refresh: parsed.refresh_token,
         expires_ms,
         account_id,
-        metadata: None,
+        metadata: organization.map(|it| serde_json::json!({ "organizationId": it.uuid })),
     })
 }
 
@@ -498,6 +499,13 @@ struct AnthropicTokenResponse {
     expires_in: i64,
     #[serde(default)]
     account: Option<AnthropicAccount>,
+    #[serde(default)]
+    organization: Option<AnthropicOrganization>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicOrganization {
+    uuid: String,
 }
 
 #[derive(Deserialize)]
@@ -534,18 +542,19 @@ fn split_code_fragment(code: &str, state: &str) -> (String, String) {
 
 /// Decode the unsigned Codex access token and read the ChatGPT account id.
 fn extract_account_id(access_token: &str) -> Result<String> {
-    let payload = decode_jwt_payload(access_token);
-    let account_id = payload
-        .as_ref()
-        .and_then(|v| v.get(JWT_CLAIM_PATH))
-        .and_then(|auth| auth.get("chatgpt_account_id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
-    match account_id {
-        Some(id) => Ok(id),
-        None => Err(anyhow!("failed to extract accountId from token")),
-    }
+    codex_claim(access_token, "chatgpt_account_id")
+        .ok_or_else(|| anyhow!("failed to extract accountId from token"))
+}
+
+/// Whose login a Codex access token is, within its ChatGPT account.
+pub(crate) fn codex_member(access_token: &str) -> Option<String> {
+    codex_claim(access_token, "chatgpt_user_id")
+}
+
+fn codex_claim(access_token: &str, name: &str) -> Option<String> {
+    let claims = decode_jwt_payload(access_token)?;
+    let value = claims.get(JWT_CLAIM_PATH)?.get(name)?.as_str()?;
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Best-effort decode of an unsigned JWT payload (base64url, padding-tolerant).
@@ -561,51 +570,17 @@ fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
 
 /// Build the Ocean auth-file block for a provider's exchanged token.
 pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> serde_json::Value {
-    match provider {
-        OAuthProvider::Claude => {
-            if let Some(id) = &token.account_id {
-                serde_json::json!({
-                    "type": "oauth",
-                    "access": token.access,
-                    "refresh": token.refresh,
-                    "expires": token.expires_ms,
-                    "accountId": id,
-                })
-            } else {
-                serde_json::json!({
-                    "type": "oauth",
-                    "access": token.access,
-                    "refresh": token.refresh,
-                    "expires": token.expires_ms,
-                })
-            }
-        }
-        OAuthProvider::Codex => {
-            // Codex always carries an accountId (required at exchange time).
-            let id = token
-                .account_id
-                .clone()
-                .expect("codex tokens always carry an accountId");
-            serde_json::json!({
-                "type": "oauth",
-                "access": token.access,
-                "refresh": token.refresh,
-                "expires": token.expires_ms,
-                "accountId": id,
-            })
-        }
-        OAuthProvider::ChatGptPlan => {
-            let mut block = token.metadata.clone().unwrap_or_default();
-            let object = block
-                .as_object_mut()
-                .expect("ChatGPT metadata is an object");
-            object.insert("type".into(), serde_json::json!("oauth"));
-            object.insert("access".into(), serde_json::json!(token.access));
-            object.insert("refresh".into(), serde_json::json!(token.refresh));
-            object.insert("expires".into(), serde_json::json!(token.expires_ms));
-            block
-        }
+    let metadata = token.metadata.clone();
+    let mut block = metadata.unwrap_or_else(|| serde_json::json!({}));
+    block["type"] = "oauth".into();
+    block["access"] = token.access.as_str().into();
+    block["refresh"] = token.refresh.as_str().into();
+    block["expires"] = token.expires_ms.into();
+    // The ChatGPT plan names its account in `subject`.
+    if let (true, Some(id)) = (provider != OAuthProvider::ChatGptPlan, &token.account_id) {
+        block["accountId"] = id.as_str().into();
     }
+    block
 }
 
 #[cfg(test)]

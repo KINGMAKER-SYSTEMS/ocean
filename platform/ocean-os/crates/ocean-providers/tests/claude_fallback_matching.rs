@@ -28,7 +28,8 @@ fn has_claude_fallback(
         hub: None,
         account_id: None,
     };
-    ocean_providers::has_claude_fallback(env, &[primary], None, permits)
+    ocean_providers::stand_in_providers(env, &[primary], None, permits)
+        .contains(&ProviderId::ClaudeCode)
 }
 
 fn selection(provider: ProviderId, base_url: &str) -> ModelSelection {
@@ -66,6 +67,21 @@ fn claude_code_local_and_mesh_primaries_cannot_use_claude_fallback() {
 fn hosted_primary_can_use_a_claude_fallback_without_credentials() {
     let env = hosted_env("deepseek-flash, claude-sonnet-5-5");
     assert!(has_claude_fallback(&env, &hosted(), |_| true));
+}
+
+#[test]
+fn each_stand_in_provider_is_named_once_and_never_the_one_that_was_asked() {
+    let order = "gpt-6-astra, openai/gpt-6-astra, claude-sonnet-5-5, openai-codex/gpt-6-astra";
+    let primary = ProviderConfig {
+        selection: hosted(),
+        credential: None,
+        hub: None,
+        account_id: None,
+    };
+    assert_eq!(
+        ocean_providers::stand_in_providers(&hosted_env(order), &[primary], None, |_| true),
+        [ProviderId::OpenAiCodex, ProviderId::ClaudeCode]
+    );
 }
 
 #[test]

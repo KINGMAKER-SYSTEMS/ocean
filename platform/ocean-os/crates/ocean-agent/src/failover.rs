@@ -121,12 +121,7 @@ impl AgentRuntime {
             tried.push(state.provider_config);
             refusals.push((from.model.clone(), reason.to_string()));
             let chat_route = self.chat_route(lease.id);
-            // A ready unrelated primary never waits on Claude's issuer.
-            if ocean_providers::has_claude_fallback(env, &tried, chat_route.as_deref(), |it| {
-                control.permits_fallback(it)
-            }) {
-                oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-            }
+            renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
                 let error = first_error.unwrap_or(error);
                 return Err(all_refused(&control, &tried[0].selection, &refusals, error));
@@ -193,6 +188,22 @@ impl PromptControl {
         self.requested_provider = Some(provider);
         self.reroute_reason = Some(reason.to_string());
     }
+}
+
+/// Renew the logins of the routes that may go on with the turn. Only a turn that
+/// needs one of them waits for its issuer.
+pub(crate) async fn renew_stand_ins(
+    env: &ProviderEnv,
+    tried: &[ProviderConfig],
+    control: &PromptControl,
+    chat_route: Option<&str>,
+) {
+    let permits = |it: &ocean_providers::ModelSelection| control.permits_fallback(it);
+    let providers = ocean_providers::stand_in_providers(env, tried, chat_route, permits);
+    let renewals = providers
+        .iter()
+        .map(|provider| oauth_refresh::ensure_login_fresh(env, provider));
+    futures::future::join_all(renewals).await;
 }
 
 /// The best route that is not in `tried` and that this turn allows.

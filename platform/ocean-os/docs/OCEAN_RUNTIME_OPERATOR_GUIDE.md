@@ -1122,7 +1122,7 @@ GET    /v1/auth/providers                 OAuth status of every provider (never 
 POST   /v1/auth/providers/{provider}/login start a login: attempt id + authorize URL
 GET    /v1/auth/providers/{provider}/login/{attempt_id} poll login state
 DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
-POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
+POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block (?account=<label>: a backup login)
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Connected devices (X-Ocean-Operator)

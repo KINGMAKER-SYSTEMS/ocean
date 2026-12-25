@@ -79,13 +79,8 @@ pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERS
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;
-pub use oauth_refresh::ensure_native_claude_fresh;
-/// Refresh an expiring provider OAuth block before a provider-specific
-/// operation that does not run through the normal turn lifecycle.
-pub async fn ensure_oauth_provider_fresh(env: &ProviderEnv, provider_block: &str) {
-    oauth_refresh::ensure_provider_fresh(env, provider_block).await;
-}
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
+pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
@@ -662,8 +657,6 @@ impl OwnedPlugins {
     }
 }
 
-type LoginRenewal = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
-
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
@@ -712,9 +705,6 @@ pub struct AgentRuntime {
     /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
-    /// The latest login renewal that a readiness check began (see
-    /// [`Self::renew_login_for_readiness`]).
-    login_renewal: Arc<std::sync::Mutex<Option<LoginRenewal>>>,
     /// Test-only override for the per-turn environment snapshot used by provider
     /// failover (OCEAN-275). Production always reads the real process env via
     /// [`AgentRuntime::turn_env`]; tests inject a deterministic [`ProviderEnv`]
@@ -811,7 +801,6 @@ impl AgentRuntime {
             titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
-            login_renewal: Arc::default(),
             #[cfg(test)]
             test_env: None,
             #[cfg(test)]
@@ -1220,66 +1209,28 @@ impl AgentRuntime {
     /// the updater would refuse every new version.
     ///
     /// Does nothing while the model has a credential, when a login hub serves
-    /// it, or when its provider has no login to renew. Requests share one
-    /// renewal and wait for at most `wait`; a longer one goes on, because
-    /// dropping it after the issuer has answered would lose a rotated refresh
-    /// token.
+    /// it, or when its provider has no login to renew. Waits for at most
+    /// `wait`; a longer renewal goes on, and a later call sees its result.
     pub async fn renew_login_for_readiness(&self, wait: std::time::Duration) {
-        use futures::FutureExt;
         let config = self.snapshot().provider_config;
         if config.hub.is_some() || config.readiness().ok {
             return;
         }
         let provider = config.selection.provider;
-        let blocks = oauth_refresh::login_blocks(&provider);
-        if blocks.is_empty() {
+        if !oauth_refresh::renews(&provider) {
             return;
         }
-        let renewal = {
-            let mut latest = self.login_renewal.lock().unwrap_or_else(|e| e.into_inner());
-            match latest.as_ref().filter(|renewal| renewal.peek().is_none()) {
-                Some(running) => running.clone(),
-                None => {
-                    let renewal = tokio::spawn(self.clone().renew_login(provider, blocks))
-                        .map(|_| ())
-                        .boxed()
-                        .shared();
-                    *latest = Some(renewal.clone());
-                    renewal
-                }
-            }
+        let renewal = async {
+            let env = self.turn_env();
+            oauth_refresh::ensure_login_fresh(&env, &provider).await;
+            let this = self.clone();
+            // Reads the auth file and the keychain.
+            let _ = tokio::task::spawn_blocking(move || {
+                this.refreshed_global_snapshot(&env);
+            })
+            .await;
         };
         let _ = tokio::time::timeout(wait, renewal).await;
-    }
-
-    async fn renew_login(self, provider: ProviderId, blocks: &'static [&'static str]) {
-        let env = self.turn_env();
-        for block in blocks {
-            oauth_refresh::ensure_provider_fresh(&env, block).await;
-        }
-        if provider == ProviderId::ClaudeCode {
-            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-        }
-        // Reads the auth file and the keychain.
-        let _ = tokio::task::spawn_blocking(move || {
-            self.refreshed_global_snapshot(&env);
-        })
-        .await;
-    }
-
-    /// At shutdown, let a login renewal that is under way save its result, for
-    /// at most `wait`.
-    pub async fn finish_login_renewal(&self, wait: std::time::Duration) {
-        let latest = self
-            .login_renewal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(renewal) = latest {
-            if tokio::time::timeout(wait, renewal).await.is_err() {
-                tracing::warn!("exiting while a login renewal still runs");
-            }
-        }
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -1381,6 +1332,30 @@ impl AgentRuntime {
         Ok(state_from_provider_config(provider_config))
     }
 
+    /// The state for `model_spec`, or for the current model, with a login that does
+    /// not end during the next request. A renewal of this login that another caller
+    /// began is waited for: the old token may not work any more.
+    async fn state_with_fresh_login(
+        &self,
+        model_spec: Option<&str>,
+        env: &ProviderEnv,
+    ) -> anyhow::Result<RuntimeState> {
+        let state = match model_spec {
+            Some(spec) => self.resolve_state_for_model(spec)?,
+            None => self.snapshot(),
+        };
+        let provider = &state.provider_config.selection.provider;
+        oauth_refresh::ensure_login_fresh(env, provider).await;
+        // `/ready` and later turns see the stored state, so it learns of a renewal
+        // also when this turn runs on another model.
+        let global = self.refreshed_global_snapshot(env);
+        match model_spec {
+            Some(spec) if oauth_refresh::renews(provider) => self.resolve_state_for_model(spec),
+            Some(_) => Ok(state),
+            None => Ok(global),
+        }
+    }
+
     /// Whether the current turn resolver can construct this model's wire route.
     /// This does not mutate selection, contact the provider, or prove readiness
     /// or entitlement. Callers must leave actual turn resolution to `prompt`.
@@ -1398,7 +1373,7 @@ impl AgentRuntime {
             .then(|| format!("{}/{}", selection.provider.as_str(), selection.model))
     }
 
-    /// The logins of a direct route, when there are several.
+    /// The logins of a direct route, when there are several or a token can end.
     fn account_pool(
         &self,
         snapshot: &RuntimeState,
@@ -1409,10 +1384,13 @@ impl AgentRuntime {
             return None;
         }
         let provider = &snapshot.provider_config.selection.provider;
+        let env = self.turn_env();
+        let accounts = ocean_providers::provider_accounts(&env, provider);
         account_pool::AccountPoolProvider::for_turn(
+            env,
             provider,
             &snapshot.model.id,
-            ocean_providers::provider_accounts(&self.turn_env(), provider),
+            accounts,
             HealthStore::in_config_dir(&self.config_dir),
             events,
             session_id,
@@ -1437,9 +1415,9 @@ impl AgentRuntime {
         system_prompt: &str,
         user_text: &str,
     ) -> anyhow::Result<(String, String)> {
-        use ocean_protocol::Provider as _;
-
-        let state = self.resolve_state_for_model(model_spec)?;
+        let state = self
+            .state_with_fresh_login(Some(model_spec), &self.turn_env())
+            .await?;
         if state.provider_config.hub.is_some() {
             if let Some(reason) = Self::preflight_error_for(&state) {
                 anyhow::bail!("{reason}");
@@ -1453,12 +1431,24 @@ impl AgentRuntime {
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
         let options = self.request_options(&state);
-        let stream = match self.account_pool(&state, None, None) {
-            Some(pool) => pool.stream(&state.model, &ctx, &options).await?,
-            None => ocean_protocol::stream_simple(&state.model, &ctx, &options).await?,
-        };
+        let stream = self.stream_once(&state, &ctx, &options).await?;
         let (text, _usage) = read_reply(stream).await?;
         Ok((text, state.model.id))
+    }
+
+    /// Send one request outside the agent loop, with the login that can answer.
+    async fn stream_once(
+        &self,
+        state: &RuntimeState,
+        ctx: &ocean_protocol::Context,
+        options: &ocean_protocol::StreamOptions,
+    ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+        use ocean_protocol::Provider as _;
+
+        match self.account_pool(state, None, None) {
+            Some(pool) => pool.stream(&state.model, ctx, options).await,
+            None => ocean_protocol::stream_simple(&state.model, ctx, options).await,
+        }
     }
 
     /// The address and credentials of a request outside the agent loop.
@@ -1582,12 +1572,10 @@ impl AgentRuntime {
             tool_activity: String::new(),
         };
 
-        // Keep OAuth subscription tokens fresh BEFORE credential resolution
-        // reads auth.json — an expired claude-code/codex block used to
-        // hard-fail the turn as "missing credential" until the user re-ran the
-        // vendor CLI's login. Cheap no-op when everything is fresh;
-        // single-flight + per-block cooldown inside; never errors the turn.
-        oauth_refresh::ensure_fresh(&self.turn_env()).await;
+        // One environment for the whole failover decision (selection and
+        // connect-failure), read once per turn.
+        let env = self.turn_env();
+        oauth_refresh::begin_all(&env).await;
 
         // Resolve the EFFECTIVE turn state before any readiness/dispatch check
         // (OCEAN-36 + Codex). When the turn pins a per-session `model_id`, the
@@ -1597,67 +1585,38 @@ impl AgentRuntime {
         // model is no longer rejected because the *global* model is degraded, and
         // an ACP turn pinned to a real model is never silently routed through a
         // global `fake-ok`. A bad alias fails the turn cleanly, without accepting a user message.
-        let turn_state = match control.model_id.as_deref() {
+        // An agent runs on its own model or says why it cannot.
+        let pinned = control.model_id.as_deref();
+        let model_spec = pinned.or(control.agent_model.as_deref());
+        let turn_snapshot = match self.state_with_fresh_login(model_spec, &env).await {
+            Ok(state) => state,
             // Explicit per-request model: fail HARD on a bad alias — the operator
             // pinned it, so surface the error rather than silently substituting.
-            Some(model_spec) => match self.resolve_state_for_model(model_spec) {
-                Ok(state) => Some(state),
-                Err(e) => {
-                    return PromptResponse {
-                        request_id: Some(request_id),
-                        ok: false,
-                        session_id: req.session_id,
-                        code: Some(400),
-                        stop_reason: "invalid_request".into(),
-                        model_rounds: 0,
-                        wall_ms: start.elapsed().as_millis() as u64,
-                        stdout: String::new(),
-                        terminal_error: None,
-                        stderr: e.to_string(),
-                        cwd,
-                        usage: TokenUsage::default(),
-                        tool_activity: String::new(),
-                    };
-                }
-            },
-            // An agent runs on its own model or says why it cannot.
-            None => match control.agent_model.as_deref() {
-                Some(model_spec) => match self.resolve_state_for_model(model_spec) {
-                    Ok(state) => Some(state),
-                    Err(e) => return provider_unavailable(e.to_string()),
-                },
-                None => None,
-            },
+            Err(e) if pinned.is_some() => {
+                return PromptResponse {
+                    request_id: Some(request_id),
+                    ok: false,
+                    session_id: req.session_id,
+                    code: Some(400),
+                    stop_reason: "invalid_request".into(),
+                    model_rounds: 0,
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    terminal_error: None,
+                    stderr: e.to_string(),
+                    cwd,
+                    usage: TokenUsage::default(),
+                    tool_activity: String::new(),
+                };
+            }
+            Err(e) => return provider_unavailable(e.to_string()),
         };
-        // Resolve the environment ONCE for the whole failover decision (selection
-        // + connect-failure), so the fallback list is computed against a single
-        // consistent snapshot and the process env is read once per turn.
-        let env = self.turn_env();
-
-        // The global model's credential is re-read from `env` here rather than
-        // taken from the stored snapshot: `ensure_fresh` above may have just
-        // rewritten auth.json, and the snapshot is what the stream would
-        // otherwise send (see `refreshed_global_snapshot`).
-        let global_snapshot = self.refreshed_global_snapshot(&env);
-        let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
         let primary = &turn_snapshot.provider_config;
         let ready = primary.readiness().ok;
         let chat_route = (!ready).then(|| self.chat_route(lease.id)).flatten();
-        if primary.selection.provider == ProviderId::ClaudeCode
-            || (!ready
-                && ocean_providers::has_claude_fallback(
-                    &env,
-                    std::slice::from_ref(primary),
-                    chat_route.as_deref(),
-                    |selection| control.permits_fallback(selection),
-                ))
-        {
-            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-            // Re-resolve this exact route, including request/agent overrides.
-            if let Ok(fresh) = self.resolve_state_for_model(&turn_snapshot.backend_name) {
-                turn_snapshot = fresh;
-            }
-            self.refreshed_global_snapshot(&env);
+        if !ready {
+            let tried = std::slice::from_ref(primary);
+            failover::renew_stand_ins(&env, tried, &control, chat_route.as_deref()).await;
         }
 
         // Selection-time failover (OCEAN-275): a provider that is not ready is
@@ -2938,7 +2897,7 @@ impl AgentRuntime {
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
-        use ocean_protocol::{stream_simple, AssistantMessageEvent, Context};
+        use ocean_protocol::{AssistantMessageEvent, Context};
         let start = std::time::Instant::now();
         let fail = |stderr: String, start: &std::time::Instant| ocean_core::CompactResponse {
             ok: false,
@@ -2954,15 +2913,15 @@ impl AgentRuntime {
             return Ok(fail("session not found".into(), &start));
         };
 
-        let mut snapshot = self.snapshot();
         let config = SessionModelConfig::from_session(session.clone());
-        if config.is_session_pinned(&snapshot.model.id) {
-            snapshot = match self.resolve_state_for_model(&config.model_spec()) {
-                Ok(state) => state,
-                Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
-            };
-        }
+        let pinned = config.is_session_pinned(&self.snapshot().model.id);
+        let model_spec = pinned.then(|| config.model_spec());
         let env = self.turn_env();
+        let snapshot = self.state_with_fresh_login(model_spec.as_deref(), &env);
+        let mut snapshot = match snapshot.await {
+            Ok(state) => state,
+            Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
+        };
         snapshot.refresh_model_facts(&env, WindowLookup::Ask).await;
 
         // Protected window FIRST: if a summary would stand for nothing but an
@@ -3100,10 +3059,10 @@ impl AgentRuntime {
             #[cfg(test)]
             let stream_res = match self.test_compact_provider.as_ref() {
                 Some(provider) => provider.0.stream(&model, &ctx, &options).await,
-                None => stream_simple(&model, &ctx, &options).await,
+                None => self.stream_once(&snapshot, &ctx, &options).await,
             };
             #[cfg(not(test))]
-            let stream_res = stream_simple(&model, &ctx, &options).await;
+            let stream_res = self.stream_once(&snapshot, &ctx, &options).await;
 
             let mut stream = match stream_res {
                 Ok(stream) => stream,
@@ -6453,6 +6412,7 @@ mod tests {
     mod compact_session;
     mod context_checkpoint;
     mod failover;
+    mod logins;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
@@ -11981,7 +11941,6 @@ done
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             settings,
-            login_renewal: Arc::default(),
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
@@ -13741,7 +13700,11 @@ done
         health
             .refused(&login("expired"), None, weekly, now)
             .unwrap();
-        let waiter = tokio::spawn(oauth_refresh::ensure_native_claude_fresh(env.clone()));
+        let claude = ProviderId::ClaudeCode;
+        let early = env.clone();
+        let waiter = tokio::spawn(async move {
+            ensure_login_fresh(&early, &ProviderId::ClaudeCode).await;
+        });
         received.await.unwrap(); // Issuer consumed the rotating refresh token.
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
@@ -13755,17 +13718,10 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        let local = provider_config(ProviderId::Ollama, "local", false);
-        assert!(!ocean_providers::has_claude_fallback(
-            &env,
-            &[local],
-            None,
-            |_| true
-        ));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
-            oauth_refresh::ensure_native_claude_fresh(env.clone()),
+            ensure_login_fresh(&env, &claude),
         );
         assert!(response.ok, "{}", response.stderr);
         let detail = runtime
@@ -13784,7 +13740,7 @@ done
         assert!(health.table().login_refusal(&login("renewed")).is_some());
         server.await.unwrap();
         // A subsequent pass uses the renewed login without another exchange.
-        oauth_refresh::ensure_native_claude_fresh(env).await;
+        ensure_login_fresh(&env, &claude).await;
     }
 
     // OCEAN-36 / Codex: the per-turn readiness preflight must evaluate the
