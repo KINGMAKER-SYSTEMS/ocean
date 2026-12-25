@@ -16229,6 +16229,7 @@ env = { FIXTURE = "1" }
         // ocean-store module is caught by the file-count check below.
         let sources = [
             include_str!("../../ocean-store/src/database_version.rs"),
+            include_str!("../../ocean-store/src/helpers.rs"),
             include_str!("../../ocean-store/src/jobs.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/places.rs"),

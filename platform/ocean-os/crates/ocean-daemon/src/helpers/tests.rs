@@ -758,12 +758,14 @@ async fn a_restart_loses_no_helper_and_no_result() {
     // While the wake is at work.
     fixture.next_chat();
     fixture.sends(vec![send("reader", "four")], |asked| {
-        match asked.begins(ocean_core::wake::MARKER) {
+        match asked.helper || asked.begins(ocean_core::wake::MARKER) {
             true => Answer::waits(),
             false => Answer::Says("done"),
         }
     });
     let turn = fixture.say(json!({})).await;
+    fixture.is(turn, Waiting).await;
+    fixture.goes_on(1);
     let wakes = |asked: &Asked| asked.begins(ocean_core::wake::MARKER);
     wait_for("the wake", async || {
         let _ = fixture.is(turn, Running).await;
