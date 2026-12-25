@@ -956,8 +956,8 @@ pub async fn run_agent_with_history(
         && !tool_index.contains_key(CHECKPOINT)
         && !tool_index.contains_key(REWIND);
     let first_row = first_row_of(&messages, rounds_done);
-    let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row);
     let mut context_history = config.context_history.clone();
+    let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row, &context_history);
     if config.model.supports_dynamic_tools() && reserved_search_collision {
         return Err(AgentError::Other(format!(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"

@@ -305,15 +305,19 @@ impl ContextHistory {
 pub(crate) struct OpenCheckpoint(Option<(Uuid, usize)>);
 
 impl OpenCheckpoint {
-    /// The checkpoint that the rows from `first` on have left open.
-    pub(crate) fn left_open(messages: &[Message], first: usize) -> Self {
+    /// The checkpoint that the rows from `first` on have left open. One that is
+    /// hidden is not: the model does not see its id, so it could never close it.
+    pub(crate) fn left_open(messages: &[Message], first: usize, history: &ContextHistory) -> Self {
         let last = (first..messages.len()).rev().find_map(|index| {
             if singleton_result(messages, index, REWIND).is_some() {
                 return Some(None);
             }
             Some(Some((marked_id(messages, index)?, index)))
         });
-        Self(last.flatten())
+        Self(last.flatten().filter(|(_, row)| {
+            let sent = history.project_with(messages, |index| messages[index].clone());
+            sent.rows.contains(&Some(*row))
+        }))
     }
 
     pub(crate) fn execute(
@@ -581,6 +585,27 @@ mod tests {
             json!(history.project(&rows)),
             json!([updated, rows[3], rows[4]])
         );
+    }
+
+    #[test]
+    fn a_checkpoint_that_is_hidden_is_not_open_any_more() {
+        let id = Uuid::new_v4();
+        let mut rows = vec![
+            Message::user_text("look around"),
+            request(CHECKPOINT, json!({ "goal": "look" })),
+            result(CHECKPOINT, &id.to_string()),
+            assistant_text("looked"),
+        ];
+        let mut history = ContextHistory::default();
+        let open = OpenCheckpoint::left_open(&rows, 0, &history);
+        assert_eq!(open.0, Some((id, 1)));
+
+        summarize(&mut history, 3, "");
+        let mut open = OpenCheckpoint::left_open(&rows, 0, &history);
+        rows.push(request(CHECKPOINT, json!({ "goal": "again" })));
+        assert!(open
+            .execute(CHECKPOINT, &json!({ "goal": "again" }), &rows)
+            .is_ok());
     }
 
     #[test]
