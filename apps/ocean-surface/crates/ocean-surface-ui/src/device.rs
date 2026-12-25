@@ -398,15 +398,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const DOOR: &str =
-        include_str!("../../../../../platform/ocean-os/crates/ocean-daemon/src/devices/door.rs");
-
-    const DAEMON: &str =
-        include_str!("../../../../../platform/ocean-os/crates/ocean-daemon/src/main.rs");
+    fn daemon_source(file: &str) -> String {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../platform/ocean-os/crates/ocean-daemon/src/"
+        );
+        std::fs::read_to_string(format!("{folder}{file}")).unwrap()
+    }
 
     /// The routes in one of the door's two lists.
-    fn routes(list: &str) -> Vec<&'static str> {
-        let (_, rest) = DOOR
+    fn routes<'a>(door: &'a str, list: &str) -> Vec<&'a str> {
+        let (_, rest) = door
             .split_once(&format!("const {list}: &[&str] = &["))
             .unwrap();
         let (routes, _) = rest.split_once("];").unwrap();
@@ -426,7 +428,8 @@ mod tests {
     /// A control is drawn exactly when the door lets through what it asks for.
     #[test]
     fn a_device_is_offered_what_the_door_lets_through() {
-        let (always, sending) = (routes("RULES"), routes("SEND"));
+        let (daemon, door) = (daemon_source("main.rs"), daemon_source("devices/door.rs"));
+        let (always, sending) = (routes(&door, "RULES"), routes(&door, "SEND"));
         assert!(always.contains(&"POST /v1/permissions/{id}/decision"));
         for (feature, needs) in [
             (
@@ -481,7 +484,7 @@ mod tests {
         ] {
             for route in needs {
                 let named = format!("\"{route}\"");
-                assert!(DAEMON.contains(&named) || DOOR.contains(&named), "{route}");
+                assert!(daemon.contains(&named) || door.contains(&named), "{route}");
                 for send in [false, true] {
                     let open = always.contains(route) || send && sending.contains(route);
                     assert_eq!(device(send).offers(feature), open, "{feature:?}: {route}");
