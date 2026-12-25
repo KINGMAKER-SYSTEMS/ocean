@@ -395,7 +395,10 @@ where
                 // A single attempt says too little about the others.
                 let last = given_up && (attempt > 1 || too_long);
                 let last = last.then(|| Refusal::new(&error, retry_after)).flatten();
-                place.limited(delay, last);
+                // Nobody waits for a limit that lasts too long: whoever asks next hears
+                // of it at once and can go somewhere else.
+                let closed_for = if too_long { Duration::ZERO } else { delay };
+                place.limited(closed_for, last);
             } else {
                 place.step_aside();
             }

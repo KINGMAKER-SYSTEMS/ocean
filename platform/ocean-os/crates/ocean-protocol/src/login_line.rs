@@ -206,7 +206,7 @@ impl Place {
         }
     }
 
-    /// The login refused the request because of a limit that lasts for `wait`. The
+    /// The login refused the request because of a limit, so nobody asks for `wait`. The
     /// request keeps its place, unless it was the last attempt: then `last` has the
     /// refusal for those behind it.
     pub(crate) fn limited(&self, wait: Duration, last: Option<Refusal>) {
@@ -419,6 +419,17 @@ mod tests {
             };
             assert_eq!(attempts, own_attempts);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_that_lasts_too_long_keeps_nobody_from_hearing_of_it() {
+        const KEY: &str = "for hours";
+        let provider = Provider::limited(2, 7_200);
+        let first = end(vec![ask(&provider, KEY, "program", PROGRAM)]).await;
+        assert!(first[0].is_err());
+        let person = end(vec![ask(&provider, KEY, "person", PERSON)]).await;
+        assert!(person[0].is_err());
+        assert_eq!(provider.got(), [("program", 0), ("person", 0)]);
     }
 
     #[tokio::test(start_paused = true)]
