@@ -153,6 +153,24 @@ impl Turn {
     }
 }
 
+/// The first message goes along to the next provider, with its code.
+#[tokio::test]
+async fn a_moved_turn_has_its_starting_code_once() {
+    let mut turn = Turn::new(vec![
+        wrote("deepseek", "First.", "one.txt"),
+        refused("deepseek", 429, SPENT),
+        said("glm", "Done."),
+    ]);
+    turn.request.prompt = "Let may_pass say why.".into();
+    let project = PathBuf::from(&turn.request.cwd);
+    super::starting_pack::turn_on(&mut turn.runtime, &project);
+    let (response, moves) = turn.run(PromptControl::yolo(true)).await;
+    assert!(response.ok && moves.len() == 1, "{}", response.stderr);
+    let seen = turn.script.seen.lock().unwrap();
+    let packs: Vec<_> = seen.iter().map(super::starting_pack::packs_in).collect();
+    assert_eq!(packs, [1, 1, 1]);
+}
+
 /// Round 3 is refused by two providers and answered by the third. Every record of
 /// the turn reads as if one provider had done all of it.
 #[tokio::test]

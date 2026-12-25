@@ -451,6 +451,50 @@ sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, val
   datetime(at_ms / 1000, 'unixepoch') FROM limits"
 ```
 
+## Starting code
+
+An agent begins with words and looks for the code itself. Ocean can do the first part
+of that. In front of the first message of a chat it then puts the code that the task
+names: functions whole, files as outlines, the tests that mention them and the files
+that usually change with them, about 5,000 tokens and never more than 10,000. This is
+off, because nobody has shown yet that it saves more than it costs. To change that,
+write this into `<config_dir>/ocean.toml` and restart the daemon:
+
+```toml
+[code]
+starting_pack = "trial"  # or "on" for every chat, or "off"
+```
+
+- Only files that Git tracks are looked at, and none that can hold a credential. A
+  task that names nothing known gets no code. Nor does an agent without `read`, a
+  turn of a room, a chat on the Grok, Cursor or Antigravity CLI, or a model with a
+  window under 64,000 tokens.
+- A message waits 0.3 seconds at most. The first chat in a repository has no code,
+  because Ocean then learns behind it what the repository defines. In a very large
+  one the tests and the related files can be missing.
+- The code goes to the model and is saved with the chat. No client shows it, and it
+  is no part of a title or a search. The daemon log has a line `starting pack` or
+  `the first message has the code` for each chat that could get some.
+- What Ocean has learned is in `code/` in its state folder, one file for each
+  repository, for you only. It holds names, lines and signatures, no function bodies.
+  Delete it when you like. What nobody uses for 30 days goes by itself.
+
+`trial` gives code to half of the factory's jobs: those whose chat id ends with 0, 2,
+4, 6, 8, a, c or e. The [usage rows](#what-requests-use) then compare the halves. Wait
+for about 200 jobs in each, and put the start of the trial in place of the date:
+
+```bash
+sqlite3 -readonly -header ~/.config/ocean-rs/usage.db "
+  SELECT has_code, count(*) AS jobs, avg(rounds) AS rounds, avg(usd) AS usd FROM (
+    SELECT substr(session, -1) IN ('0','2','4','6','8','a','c','e') AS has_code,
+      count(*) AS rounds, sum(nano_usd) / 1e9 AS usd
+    FROM requests
+    WHERE client = 'factory' AND purpose = 'turn' AND failure IS NULL
+      AND at_ms >= unixepoch('2027-01-01') * 1000
+    GROUP BY session)
+  GROUP BY has_code"
+```
+
 ## People first
 
 Jobs and people share one Ocean. When there is not enough for everybody, people
@@ -778,8 +822,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-undo record, the output of jobs, the log and the reports of the watchdog stay where
-they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+undo record, the output of jobs, the log, the reports of the watchdog and what Ocean
+learned of your [code](#starting-code) stay where they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
 start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key

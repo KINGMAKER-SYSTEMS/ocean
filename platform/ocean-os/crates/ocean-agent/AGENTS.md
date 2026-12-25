@@ -374,6 +374,17 @@ transcripts by session id.
 - `src/session/saved_job.rs` reads a factory job from its session file for
   `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
+- `src/starting_pack.rs` puts the code that a task names in front of the first message
+  of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
+  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
+  and it never changes. The work runs in a thread of its own and goes on when the
+  message stops waiting, so a slow repository is ready for the next chat. A request that
+  a summary repeats is without it, and it does not count where a trim asks how long the
+  request is. The trial goes by the last digit of the chat's id, which
+  `docs/OPERATIONS.md` counts by, so keep the two together. A pack must not show code to
+  an agent that may not `read` it. Verify with
+  `cargo test --locked -p ocean-agent --lib starting` and
+  `cargo test --locked -p ocean-daemon --test starting_code`.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,

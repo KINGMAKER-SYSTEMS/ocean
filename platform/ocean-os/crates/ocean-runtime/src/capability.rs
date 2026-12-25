@@ -376,6 +376,11 @@ pub trait CapabilityProvider: Send + Sync {
     fn artifacts_store(&self, _session_id: &str) -> Option<SharedArtifacts> {
         None
     }
+
+    /// The store of what `read` has shown this session, if this provider owns one.
+    fn snapshots_store(&self, _session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
+        None
+    }
 }
 
 /// The built-in toolset, wrapped as a [`CapabilityProvider`].
@@ -501,6 +506,10 @@ impl CapabilityProvider for BuiltinProvider {
     /// wraps the merged toolset in a spill decorator sharing this exact store.
     fn artifacts_store(&self, session_id: &str) -> Option<SharedArtifacts> {
         Some(self.artifacts_for(session_id))
+    }
+
+    fn snapshots_store(&self, session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
+        Some(self.snapshots_for(session_id))
     }
 
     async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
@@ -726,6 +735,14 @@ impl CapabilityRegistry {
         self.providers
             .iter()
             .find_map(|provider| provider.artifacts_store(session_id))
+    }
+
+    /// Where `read` notes the lines that it shows this session. Lines that a model
+    /// gets in another way belong there too, so that a hashline edit accepts them.
+    pub fn snapshots_for(&self, session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.snapshots_store(session_id))
     }
 
     /// Flatten all providers' tools for this session, deduped by name

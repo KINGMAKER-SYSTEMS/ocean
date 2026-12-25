@@ -373,6 +373,20 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
 }
 
 #[tokio::test]
+async fn a_turn_that_a_hook_sends_back_has_its_starting_code_once() {
+    let settings =
+        "[[hooks.Stop]]\ncommand = '/bin/sh'\nargs = ['-c', 'echo test it >&2; exit 2']\n";
+    let mut fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
+    let project = fixture.project();
+    super::starting_pack::turn_on(&mut fixture.runtime, &project);
+    let response = fixture.prompt("Let may_pass say why.", None).await;
+    assert_eq!(response.model_rounds, 5, "{}", response.stderr);
+    let seen = fixture.script.seen.lock().unwrap();
+    let packs: Vec<_> = seen.iter().map(super::starting_pack::packs_in).collect();
+    assert_eq!(packs, [1; 5]);
+}
+
+#[tokio::test]
 async fn the_chat_keeps_a_line_that_comes_after_its_last_message() {
     let settings = "[[hooks.Stop]]\ncommand = 'false'\n";
     let fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);

@@ -1343,7 +1343,8 @@ async fn serve() -> anyhow::Result<()> {
             .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
-            .with_undo(undo_store.clone()),
+            .with_undo(undo_store.clone())
+            .with_code_indexes(ocean_providers::default_state_dir().map(|dir| dir.join("code"))),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
