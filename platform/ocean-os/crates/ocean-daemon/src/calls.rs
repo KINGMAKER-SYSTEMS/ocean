@@ -308,16 +308,14 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .session_operation_soon(session_id)
             .await
             .map_err(|_| anyhow::anyhow!("call session already has an active operation"))?;
-        let origin = Some(ocean_core::TURN_ORIGIN_CALL.to_owned());
         let mut durable = DurableTurnGuard::admit_with_provenance(
             &self.state.runtime,
             &session_lease,
             &prompt_req,
-            origin,
-            None,
-            false,
-            None,
-            None,
+            ocean_agent::TurnProvenance {
+                origin: Some(ocean_core::TURN_ORIGIN_CALL.to_owned()),
+                ..Default::default()
+            },
         )
         .map_err(anyhow::Error::msg)?;
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
