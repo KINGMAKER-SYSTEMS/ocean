@@ -18,12 +18,12 @@ use crate::shell::client::{Device, Devices, OwnerError};
 #[derive(Debug, Clone)]
 pub enum DevicesAction {
     Open,
-    Answered(Uuid, Option<OwnerError>, Result<Devices, OwnerError>),
+    Answered(Uuid, Option<OwnerError>, Result<Box<Devices>, OwnerError>),
 }
 
 /// The open card.
 pub(super) struct DevicesView {
-    now: Option<Devices>,
+    now: Option<Box<Devices>>,
     selected: usize,
     step: Step,
     busy: Option<(Uuid, Change)>,
@@ -103,7 +103,7 @@ impl App {
                 Change::TurnOff => client.set_access(false).await.map(drop),
             };
             let now = client.devices().await;
-            let answer = DevicesAction::Answered(id, done.err(), now);
+            let answer = DevicesAction::Answered(id, done.err(), now.map(Box::new));
             let _ = tx.send(Action::Devices(answer));
         });
     }
@@ -202,7 +202,7 @@ impl DevicesView {
         &mut self,
         change: Change,
         failed: Option<&OwnerError>,
-        now: &Result<Devices, OwnerError>,
+        now: &Result<Box<Devices>, OwnerError>,
     ) {
         let before = self.device().map(|device| device.id.clone());
         match now {
@@ -218,7 +218,9 @@ impl DevicesView {
         let step = match (&change, failed) {
             (Change::None, _) => self.step,
             (Change::Send(..), _) | (Change::Remove(_), Some(_)) => Step::Device,
-            (Change::Remove(_), None) if now.as_ref().is_ok_and(last_one_left) => Step::TurnOff,
+            (Change::Remove(_), None) if now.as_ref().is_ok_and(|now| none_left(now)) => {
+                Step::TurnOff
+            }
             (Change::Remove(_) | Change::TurnOff, _) => Step::List,
         };
         let about_device = matches!(step, Step::Device | Step::LetSend | Step::Remove);
@@ -324,7 +326,7 @@ impl DevicesView {
     }
 }
 
-fn last_one_left(now: &Devices) -> bool {
+fn none_left(now: &Devices) -> bool {
     now.devices.is_empty() && now.access.on
 }
 

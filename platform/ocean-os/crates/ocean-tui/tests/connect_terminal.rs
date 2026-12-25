@@ -63,7 +63,7 @@ impl Daemon {
                 let device = json!({
                     "id": DEVICE, "name": body["name"], "send": body["send"],
                     "sign_in": "ana@example.com", "last_seen_at": chrono::Utc::now(),
-                    "ends_at": "2027-03-24T12:00:00Z",
+                    "ends_at": "2027-03-24T10:30:00Z",
                 });
                 self.device = Some(device.clone());
                 json!({ "ok": true, "device": device })

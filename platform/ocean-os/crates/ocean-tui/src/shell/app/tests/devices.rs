@@ -11,7 +11,7 @@ fn device(id: &str, name: &str, send: bool, hours: i64) -> Value {
     json!({
         "id": id, "name": name, "send": send, "sign_in": "ana@example.com",
         "last_seen_at": now - chrono::TimeDelta::hours(hours),
-        "ends_at": "2027-03-24T12:00:00Z",
+        "ends_at": "2027-03-24T10:30:00Z",
     })
 }
 

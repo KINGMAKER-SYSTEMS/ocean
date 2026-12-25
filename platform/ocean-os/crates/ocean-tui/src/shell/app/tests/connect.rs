@@ -571,9 +571,18 @@ async fn no_and_esc_keep_the_device_out() {
         fixture.type_in(typed);
         fixture.press(KeyCode::Esc);
         assert!(fixture.app.connect.is_none());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let asked = fixture.daemon.asked();
-        assert_eq!(asked, [(CANCEL.to_string(), Value::Null)], "{typed:?}");
+        let cancelled = async {
+            loop {
+                let asked = fixture.daemon.asked();
+                if !asked.is_empty() {
+                    return asked;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(20), cancelled).await;
+        let expected = [(CANCEL.to_string(), Value::Null)];
+        assert_eq!(asked.expect("the code is ended"), expected, "{typed:?}");
     }
 }
 
