@@ -468,6 +468,15 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
+  that a stopped daemon left open, cleans the store once a day and gives the last
+  calls time to be written at shutdown. Without a store, turns run unrecorded.
+  It also owns `GET /v1/sessions/{id}/changes` and `POST /v1/sessions/{id}/undo`
+  (`{turns, digest?}`). An undo needs the session's lease, which a turn gives
+  back a moment after its client sees it end. So it waits `TURN_END` for it before
+  a chat that works gets 409. It goes on when the client hangs up. A 500 never
+  carries the cause. Verify with
+  `cargo test --locked -p ocean-daemon --test undo_recording` and `--bin ocean-daemon undo`.
 - `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
   `ocean_store::snapshot`. `claim_data` runs before anything is written, the
   daemon's own log too: it takes the lock on the data and refuses a newer database
@@ -1671,7 +1680,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   credential names and folders, among them the daemon's own config and state
   folders, that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`, `PrivateFolders`).
+  (`ocean_runtime::private_files`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

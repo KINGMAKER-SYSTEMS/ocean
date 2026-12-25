@@ -25,7 +25,7 @@ use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, ToolSideEffect, WaitPhase,
+    RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -905,6 +905,7 @@ pub async fn run_agent_with_history(
 
         turn += 1;
         approve_native_relaunch(config, turn).await?;
+        let _outside_program = record_outside_program(config).await;
         // Per-round span (OCEAN-274): one `round` under the `agent_loop` span per
         // provider→tools iteration of the turn. The provider call and each tool
         // execution below are entered as children of this span, so the logs read
@@ -1898,12 +1899,20 @@ pub async fn run_agent_with_history(
                         );
                     },
                 );
+                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                let undo = config.undo.clone().filter(|_| may_write);
+                let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
+                    // Dropped after the tool, however the tool ends.
+                    let recorded = match undo {
+                        Some(undo) => undo.before(&name, &id).await,
+                        None => None,
+                    };
                     let mut outcome = run.await;
                     if let Some(hint) = hint {
                         outcome.content.push(Content::text(hint));
                     }
-                    outcome
+                    (outcome, recorded)
                 });
             }
             // Run the segment with LIVE completion events: each member's End
@@ -1930,7 +1939,9 @@ pub async fn run_agent_with_history(
                     },
                     next = futures::StreamExt::next(&mut in_flight) => next,
                 };
-                let Some((k, outcome)) = next else { break };
+                let Some((k, (outcome, recorded))) = next else {
+                    break;
+                };
                 let Gated::Run { id, name, .. } = &segment[k] else {
                     unreachable!("segment holds only Run entries");
                 };
@@ -1939,6 +1950,7 @@ pub async fn run_agent_with_history(
                 // sink the moment its tool finishes (completion order), before
                 // its transcript row exists.
                 record_mutations(config, &outcome);
+                drop(recorded);
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
@@ -2188,6 +2200,20 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
+    }
+}
+
+/// An outside program changes files with tools of its own, so everything that
+/// one launch does is recorded as one call. The call ends with the round.
+async fn record_outside_program(config: &AgentConfig) -> Option<crate::undo::OpenCall> {
+    let undo = config.undo.as_ref()?;
+    if config.model.api != "native-cli" {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = cancelled(config) => None,
+        call = undo.before(&config.model.provider, "native-cli") => call,
     }
 }
 
@@ -2449,13 +2475,13 @@ fn emit_outcome_events(
 }
 
 /// Hand every committed code-tool mutation in `outcome` to the turn's
-/// [`MutationSink`](crate::types::MutationSink), in tool completion order.
-/// No-op without a sink.
+/// [`MutationSink`](crate::types::MutationSink) and to its undo recorder, in
+/// tool completion order. No-op without either.
 fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
-    let Some(sink) = config.mutation_sink.as_ref() else {
-        return;
-    };
-    crate::types::forward_mutations(Some(sink), &outcome.side_effects);
+    let undo = config.undo.clone().map(|undo| undo as SharedMutationSink);
+    for sink in [&config.mutation_sink, &undo] {
+        crate::types::forward_mutations(sink.as_ref(), &outcome.side_effects);
+    }
 }
 
 /// Drain the turn's mutation sink once a batch's results are in the

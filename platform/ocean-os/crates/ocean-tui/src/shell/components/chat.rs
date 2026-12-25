@@ -35,6 +35,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
+    app::rewind::RewindAction,
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -3570,6 +3571,7 @@ impl ChatComponent {
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
             "/memory" => Some(Action::OpenMemory),
+            "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),

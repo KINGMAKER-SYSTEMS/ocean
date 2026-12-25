@@ -109,11 +109,19 @@ pub(crate) fn write(
         .as_ref()
         .filter(|goal| goal.status == SessionGoalStatus::Active)
         .map_or("", |goal| goal.text.as_str());
+    let mut undone = session.undone_files();
+    if !undone.is_empty() {
+        undone.push_str(
+            "\n\nThe user took changes back with Ocean's undo, or put them back again. Do not \
+             redo what was taken back unless they ask for it.",
+        );
+    }
     for (title, body) in [
         ("Next", note.unwrap_or_default()),
         ("Goal", goal),
         ("Open tasks", &open_tasks(&session.messages)),
         ("Changed files", &changed_files(changes)),
+        ("Changed by an undo since the last answer", &undone),
         ("What the user asked for", &requests),
         (
             "Summary of the earlier part",

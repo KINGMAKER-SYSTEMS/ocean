@@ -394,6 +394,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// Whether a call may write files of the project itself. The undo record takes
+    /// what changes there during such a call for its work, so a tool that only
+    /// waits or keeps its data elsewhere says no.
+    fn writes_files(&self) -> bool {
+        self.concurrency() == Concurrency::Exclusive
+    }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         default_tool_timeout()
@@ -580,6 +586,12 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// Records what each tool that may write files, and each launch of an outside
+    /// program, changes in the project. The edit tools name their files
+    /// only when it is also their [`SessionContext::mutation_sink`].
+    ///
+    /// [`SessionContext::mutation_sink`]: crate::SessionContext::mutation_sink
+    pub undo: Option<Arc<crate::undo::Recorder>>,
 }
 
 impl AgentConfig {
@@ -606,6 +618,7 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            undo: None,
         }
     }
 

@@ -1,5 +1,6 @@
 use super::query_flag_truthy;
 use axum::{extract::Query, http::StatusCode, Json};
+use ocean_runtime::private_files::{is_private_path, PrivateFolders};
 use serde_json::json;
 
 /// Expand a leading `~` to `$HOME`. Returns the literal path unchanged when
@@ -21,215 +22,12 @@ fn expand_tilde_in(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
-/// Folders under home whose whole contents are private.
-const PRIVATE_FOLDERS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".config/gcloud",
-    ".config/gh",
-    ".config/anthropic",
-    ".codex",
-    ".claude",
-    ".kube",
-    ".docker",
-    ".local/state/ocean",
-    "Library/Keychains",
-];
-
 /// The daemon's own folders, wherever they are: its configuration, and its
 /// state with the devices' keys.
-fn own_folders() -> Vec<std::path::PathBuf> {
+pub(super) fn own_folders() -> Vec<std::path::PathBuf> {
     std::iter::once(ocean_agent::config_dir_from_env())
         .chain(ocean_providers::default_state_dir())
         .collect()
-}
-
-fn fold_case(name: &std::ffi::OsStr) -> String {
-    // Upper then lower also folds characters such as `ſ` that a
-    // case-insensitive filesystem treats as ASCII letters.
-    name.to_string_lossy().to_uppercase().to_lowercase()
-}
-
-/// Resolve `path` one component at a time like `canonicalize`, but carry on
-/// past components that are missing, including a dangling symlink's target.
-/// `visit` sees every location passed through, symlinks before following them.
-fn resolve_lossy(
-    path: &std::path::Path,
-    mut visit: impl FnMut(&std::path::Path),
-) -> std::path::PathBuf {
-    let owned = |p: &std::path::Path| -> Vec<std::ffi::OsString> {
-        p.components().map(|c| c.as_os_str().to_owned()).collect()
-    };
-    let mut pending = std::collections::VecDeque::from(owned(path));
-    let mut resolved = std::path::PathBuf::new();
-    // Bounds symlink loops.
-    let mut links_left = 40;
-    while let Some(part) = pending.pop_front() {
-        if part == ".." {
-            resolved.pop();
-        } else if part != "." {
-            resolved.push(&part);
-            visit(&resolved);
-            if links_left == 0 {
-                continue;
-            }
-            if let Ok(dest) = std::fs::read_link(&resolved) {
-                links_left -= 1;
-                resolved.pop();
-                for part in owned(&dest).into_iter().rev() {
-                    pending.push_front(part);
-                }
-            }
-        }
-    }
-    resolved
-}
-
-/// True when `path` starts with every component of `folder`, ignoring case.
-fn is_within(path: &std::path::Path, folder: &std::path::Path) -> bool {
-    let mut parts = path.components();
-    folder.components().all(|expected| {
-        parts
-            .next()
-            .is_some_and(|part| fold_case(part.as_os_str()) == fold_case(expected.as_os_str()))
-    })
-}
-
-/// [`PRIVATE_FOLDERS`] under one home plus the daemon's own folders, all as
-/// listed and as resolved, so a folder that is itself a symlink is covered.
-struct PrivateFolders {
-    folders: Vec<std::path::PathBuf>,
-    #[cfg(unix)]
-    own: Vec<std::path::PathBuf>,
-    /// `(device, inode)` of every file in `own`, read on first need. `None`
-    /// when part of a folder could not be read.
-    #[cfg(unix)]
-    own_files: std::cell::OnceCell<Option<std::collections::HashSet<(u64, u64)>>>,
-}
-
-impl PrivateFolders {
-    fn under(home: Option<&str>, own: &[std::path::PathBuf]) -> Self {
-        let mut folders: Vec<_> = own
-            .iter()
-            .map(|folder| std::path::absolute(folder).unwrap_or_else(|_| folder.clone()))
-            .collect();
-        let own: Vec<_> = folders
-            .iter()
-            .map(|folder| resolve_lossy(folder, |_| {}))
-            .collect();
-        folders.extend_from_slice(&own);
-        // An unusable home is reported by `resolve_under_home`.
-        if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok()) {
-            folders.extend(PRIVATE_FOLDERS.iter().flat_map(|name| {
-                let listed = home.join(name);
-                let resolved = resolve_lossy(&listed, |_| {});
-                [listed, resolved]
-            }));
-        }
-        Self {
-            folders,
-            #[cfg(unix)]
-            own,
-            #[cfg(unix)]
-            own_files: Default::default(),
-        }
-    }
-
-    /// True when `path` is another name for a file in one of the daemon's own
-    /// folders. They are only walked for a file with more than one link, and
-    /// such a file is refused if the walk fails.
-    #[cfg(unix)]
-    fn is_own_hard_link(&self, path: &std::path::Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        if !meta.is_file() || meta.nlink() < 2 {
-            return false;
-        }
-        self.own_files
-            .get_or_init(|| file_ids(&self.own).ok())
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&(meta.dev(), meta.ino())))
-    }
-
-    #[cfg(not(unix))]
-    fn is_own_hard_link(&self, _path: &std::path::Path) -> bool {
-        false
-    }
-
-    /// True when `path`, present or not, resolves to a private folder or into
-    /// one. Passing through the inside of one and back out (`..`, or a symlink)
-    /// counts too, as the answer would otherwise reveal what exists there.
-    fn refuses(&self, path: &std::path::Path) -> bool {
-        let Ok(path) = std::path::absolute(path) else {
-            return false;
-        };
-        let mut entered = false;
-        let resolved = resolve_lossy(&path, |step| {
-            entered |= self.folders.iter().any(|folder| {
-                is_within(step, folder) && step.components().count() > folder.components().count()
-            });
-        });
-        entered
-            || self
-                .folders
-                .iter()
-                .any(|folder| is_within(&resolved, folder))
-    }
-}
-
-/// `(device, inode)` of every non-folder under `folders`, never following a
-/// symlink. A missing entry is skipped.
-#[cfg(unix)]
-fn file_ids(
-    folders: &[std::path::PathBuf],
-) -> std::io::Result<std::collections::HashSet<(u64, u64)>> {
-    use std::os::unix::fs::MetadataExt;
-    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let mut ids = std::collections::HashSet::new();
-    let mut pending = folders.to_vec();
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if missing(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            let entry = entry?;
-            // `DirEntry::metadata` does not follow symlinks.
-            match entry.metadata() {
-                Ok(meta) if meta.is_dir() => pending.push(entry.path()),
-                Ok(meta) => {
-                    ids.insert((meta.dev(), meta.ino()));
-                }
-                Err(e) if missing(&e) => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(ids)
-}
-
-/// True when the file name of `path` is one that conventionally holds
-/// credentials, so the fs endpoints must neither serve nor list it, and a
-/// session diff names it without its content. Matching is case-insensitive.
-pub(super) fn is_private_path(path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let name = fold_case(name);
-    match name.as_str() {
-        ".env.example" | ".env.sample" | ".env.template" => false,
-        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" => true,
-        _ => {
-            name.starts_with(".env.")
-                || [".pem", ".key", ".p12", ".pfx"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-        }
-    }
 }
 
 /// True when `child` is exactly `parent` or a direct descendant
@@ -351,7 +149,7 @@ pub(super) struct FsDirsQuery {
 /// entirely when the flag is unset, so callers that never ask for it see the
 /// same body they always have. Private credential files (`is_private_path`),
 /// by entry name or symlink target, and anything in or pointing into a
-/// [`PRIVATE_FOLDERS`] folder or one of the daemon's own, are left out of
+/// `PRIVATE_FOLDERS` folder or one of the daemon's own, are left out of
 /// `files[]`, as are hard links to files in the daemon's own.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
     fs_dirs_in(std::env::var("HOME").ok().as_deref(), &own_folders(), q)
@@ -395,7 +193,7 @@ fn fs_dirs_in(
         })
     };
 
-    let private_folders = PrivateFolders::under(home, own);
+    let private_folders = PrivateFolders::under(home.map(std::path::Path::new), own);
     let mut dirs: Vec<serde_json::Value> = Vec::new();
     let mut files: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&target) {
@@ -494,7 +292,7 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// binary, size, error}` — `error` is `null` on success and the consumer's
 /// success predicate is `error.is_none()` (the daemon does NOT send an `ok`
 /// field on this route). Errors map to 403 (outside `$HOME`, a private
-/// credential file name, anything in a [`PRIVATE_FOLDERS`] folder or one of the
+/// credential file name, anything in a `PRIVATE_FOLDERS` folder or one of the
 /// daemon's own, present or not, or a hard link to a file in the daemon's own)
 /// or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
@@ -516,7 +314,7 @@ fn fs_file_in(
             Json(fs_file_error_body("access denied: file is private")),
         )
     };
-    let private_folders = PrivateFolders::under(home, own);
+    let private_folders = PrivateFolders::under(home.map(std::path::Path::new), own);
     // The requested name and folder are checked before resolving, so a missing
     // private file answers exactly like a present one.
     if is_private_path(std::path::Path::new(raw))
@@ -613,6 +411,7 @@ fn fs_file_error_body(message: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_runtime::private_files::PRIVATE_FOLDERS;
 
     #[test]
     fn resolve_errors_preserve_messages_and_endpoint_statuses() {

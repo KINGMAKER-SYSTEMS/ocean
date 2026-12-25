@@ -189,6 +189,10 @@ impl AgentTool for GithubReadTool {
         "Read GitHub issues, pull requests and commits for the approved repository. Supply number or sha to get one, or omit it to list."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({"type": "object", "required": ["kind"], "additionalProperties": false, "properties": {
             "kind": {"type": "string", "enum": ["issue", "pull_request", "commit"]},
