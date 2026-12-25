@@ -144,20 +144,22 @@ pub(super) fn search(
     let root_is_file = request.root.is_file();
     let found = visit_path_matches(request, &|| check().map_err(Interruption), |event| {
         let (PathEvent::Match { file, .. } | PathEvent::FileDone { file, .. }) = event;
-        let path = if root_is_file {
-            Cow::Borrowed(root)
-        } else {
-            Cow::Owned(root.join(&file.native_relative))
+        let path = || {
+            if root_is_file {
+                Cow::Borrowed(root)
+            } else {
+                Cow::Owned(root.join(&file.native_relative))
+            }
         };
         match event {
-            PathEvent::Match { matched, .. } => push_match(&mut window, &path, &matched),
+            PathEvent::Match { matched, .. } => push_match(&mut window, path, &matched),
             PathEvent::FileDone { matches, .. } => {
                 let row = match request.search.output_mode {
                     OutputMode::Content => return,
-                    OutputMode::FilesWithMatches => format!("{}\n", path.display()),
-                    OutputMode::Count => format!("{}:{matches}\n", path.display()),
+                    OutputMode::FilesWithMatches => format!("{}\n", path().display()),
+                    OutputMode::Count => format!("{}:{matches}\n", path().display()),
                 };
-                window.push(&row, || &row);
+                window.push(|| &row, || &row);
             }
         }
     });
@@ -235,9 +237,14 @@ fn shown_path<'a>(path: &'a Path, cwd: Option<&Path>) -> &'a Path {
 
 /// Record a match with its context, whole for recovery. The page gets clipped
 /// lines, and of a record that is still too large only those nearest the match.
-fn push_match(window: &mut ResultWindow, path: &Path, matched: &ContentMatch) {
-    let path = path.display();
+fn push_match<'a>(
+    window: &mut ResultWindow,
+    path: impl Fn() -> Cow<'a, Path>,
+    matched: &ContentMatch,
+) {
     let record = |before: &[TextLine], after: &[TextLine], text: fn(&str) -> Cow<'_, str>| {
+        let path = path();
+        let path = path.display();
         let mut record = String::new();
         let mut row = |mark: char, line: &TextLine| {
             let (number, text) = (line.line_number, text(&line.text));
@@ -249,7 +256,12 @@ fn push_match(window: &mut ResultWindow, path: &Path, matched: &ContentMatch) {
         record
     };
     let (mut before, mut after) = (&matched.context_before[..], &matched.context_after[..]);
-    window.push(&record(before, after, |text| text.into()), || {
+    let whole = || {
+        record(&matched.context_before, &matched.context_after, |text| {
+            text.into()
+        })
+    };
+    window.push(whole, || {
         let mut preview = record(before, after, clip_line);
         while preview.len() > MAX_RECORD_BYTES && !(before.is_empty() && after.is_empty()) {
             if before.len() >= after.len() {

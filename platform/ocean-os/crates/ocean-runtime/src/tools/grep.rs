@@ -223,9 +223,10 @@ fn classic_search(
             control.check()?;
             if matches_line(line) {
                 let number = i + 1;
-                window.push(&format!("{}:{number}:{line}\n", p.display()), || {
-                    format!("{}:{number}:{}\n", p.display(), clip_line(line))
-                });
+                window.push(
+                    || format!("{}:{number}:{line}\n", p.display()),
+                    || format!("{}:{number}:{}\n", p.display(), clip_line(line)),
+                );
             }
         }
     }

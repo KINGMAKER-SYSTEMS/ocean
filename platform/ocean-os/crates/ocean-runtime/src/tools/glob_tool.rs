@@ -184,7 +184,7 @@ fn expand_pattern(
             && (!directories_only || is_dir)
         {
             let row = format!("{}\n", path.display());
-            window.push(&row, || &row);
+            window.push(|| &row, || &row);
         }
         if is_dir && (recursive || depth < remaining) {
             let Ok(entries) = std::fs::read_dir(lookup) else {
