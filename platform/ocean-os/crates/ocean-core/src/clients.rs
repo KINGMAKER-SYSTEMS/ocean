@@ -287,7 +287,7 @@ mod tests {
             "surface-extension",
         ];
         assert_eq!(with_jobs, expected);
-        assert!(!UNKNOWN.jobs && !UNNAMED.jobs);
+        assert!(!client(Some("somebody-else")).jobs && !client(None).jobs);
     }
 
     #[test]

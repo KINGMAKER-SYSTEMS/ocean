@@ -7,6 +7,9 @@
 //! - `shell` tells how the shell ended when something that it started goes on.
 //! - `exit` tells how the job ended. A runner that is gone without it was killed.
 
+// Without Unix sessions no folder can be created, so nobody uses the rest.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
