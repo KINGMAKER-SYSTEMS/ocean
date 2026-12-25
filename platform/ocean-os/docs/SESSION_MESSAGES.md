@@ -338,18 +338,34 @@ where Ocean does not ask before commands (`skip-all`), because nobody could answ
 one place that says so is [`reading.rs`](../crates/ocean-runtime/src/reading.rs), which
 holds every turn of a helper to it.
 
-- The tools exist only while an agent is installed that can be a helper. Its `agent.toml`
-  needs a list of `tools` with at least one that a helper may have, and no tools from programs of its
-  own (`subprocess_capability`).
+Ocean brings two agents for this. Neither has a shell, so neither can run a command yet, not
+even `git diff`: a build, a test or a diff stays with the sender.
+
+| Agent | What it is for | What it needs from the sender |
+| --- | --- | --- |
+| `researcher` | Finds out how something works or where it is | The question |
+| `reviewer` | Looks for mistakes in a change or a plan | The diff or the paths, and what the change is for |
+
+They are ordinary folders in the agents folder. The program of the daemon has them inside
+and writes them there when it starts, so each way to install or update Ocean brings them. It
+keeps them up to date until somebody changes one. A copy that was changed or deleted stays
+so, and so does an agent of yours with the same name. `ocean agents install` brings back
+what was deleted. `.ocean-agents.json` in that folder is how Ocean knows what it wrote.
+
+- Any agent can be a helper whose `agent.toml` has a list of `tools` with at least one that a
+  helper may have, and no tools from programs of its own (`subprocess_capability`). The
+  description of `session_send` names them all, so a model needs no search for them. Where
+  there is none, it says so and how to get Ocean's own.
 - A helper gets the tools that its agent and its sender both have. The list is saved with
   the task. It holds for the first turn, a resume, every wake and every later task, and
   what the agent or the sender has lost since is lost.
 - It works in the folder of its sender, or in one inside it (`cwd`).
-- It runs on the model of its agent, or on that of its sender if the agent names none. A
+- It runs on the model of its agent. If the agent names none, as Ocean's own two, it runs on
+  the model of the role `helper` in `ocean.toml`, and without one on that of its sender. A
   model that runs in the command line tool of its vendor is refused.
 - The helper of a chat that stays on its owner's own computers stays there too, from its
   first request on, whatever its agent says. If the model of the agent runs elsewhere, no
-  task is sent. An agent whose `agent.toml` says `local_only`, or a helper that stays there
+  task is sent. A role `helper` that runs elsewhere does not count for such a chat. An agent whose `agent.toml` says `local_only`, or a helper that stays there
   already, works only for such a chat, because its report becomes a part of the chat. When
   the person lets the chat leave while such a helper is at work, the chat hears that it has
   ended or asks, and not what it says. An answer from a chat that stays there goes to no

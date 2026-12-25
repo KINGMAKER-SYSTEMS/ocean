@@ -78,7 +78,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   and checks activation, operator gating and replacement refusal. No real
   service is contacted or joined. It does not establish Windows ACLs, provider
   inference, shared membership or installation.
-- `test-room-package.py` owns the disposable actual-daemon package-preview
+- `test-room-package.py` owns the check that a daemon brings Ocean's own agents
+  and the disposable actual-daemon package-preview
   fixture. It verifies child identity before creating fixture Rooms, uses only
   fixture state/auth paths, and stops only its own process. It performs no
   provider inference or live daemon mutation.

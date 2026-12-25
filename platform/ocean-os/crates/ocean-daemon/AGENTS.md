@@ -604,6 +604,9 @@ target.
   - `TurnMessage` holds the row of the running turn. A turn without one gets it in the
     transaction that saves its first task, and `take` at its end waits for a send in
     progress, so no task is saved that a stop does not find.
+  - `session_send` is one of the tools that a model has from the start, and its description
+    names the installed agents. Every request of a chat pays for it, so keep it short.
+  - `receiver` chooses the model: of the agent, of the role `helper`, of the sender.
   - `tools_for` is the only place that makes the list of a helper. `MessageClaim::helper`
     makes `agent_turn_admission` call `PromptControl::reading_only` for its first turn, a
     resume and a wake alike. A saved list names the shell `READING_SHELL`, which an Ocean

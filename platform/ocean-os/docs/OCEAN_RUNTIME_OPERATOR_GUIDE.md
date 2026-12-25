@@ -1516,8 +1516,13 @@ A command that is still running when the computer shuts down is `lost`.
 
 In the terminal, Zed and the Surface clients an agent can give a task to a helper: a
 session of its own that works beside the chat and reports back. Ocean then goes on with
-the chat by itself, except in Zed, where the result comes with your next message. The
-tool for it, `session_send`, exists only while an agent is installed that can be one:
+the chat by itself, except in Zed, where the result comes with your next message.
+
+Every Ocean has two agents for this: `researcher` finds things out, and `reviewer` looks for
+mistakes in a change or a plan. The daemon puts them into the agents folder when it starts and
+keeps them up to date until you change them. What you change or delete stays so;
+`ocean agents install` brings back what you have deleted. An agent of your own can be a
+helper too:
 
 ```toml
 # <agents root>/reader/agent.toml
@@ -1528,10 +1533,22 @@ tools = ["read", "ls", "glob", "grep", "bash"]
 **A helper only reads**, whatever its agent lists: no tool that writes, sends something
 out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
 commands that read. It never has a tool that the chat lacks, and nobody is asked for a
-permission while it works. Each helper is an ordinary use of its model, so it costs like a
-chat, and `/spend` says how much helpers used. The helper of a chat that [stays on your own
+permission while it works. Ocean's own two have no `bash`, so they cannot run a command at
+all: the chat runs the build or the test and gives the reviewer the diff.
+
+Each helper is an ordinary use of its model, so it costs like a chat, and `/spend` says how
+much helpers used. It runs on the model of the chat, unless its `agent.toml` has a `model`.
+To give all others a cheaper one, name it in `ocean.toml` and restart the daemon:
+
+```toml
+[roles]
+helper = "deepseek/deepseek-v4-flash"
+```
+
+The helper of a chat that [stays on your own
 computers](OPERATIONS.md#chats-that-stay-on-your-own-computers) stays there too, so it needs
-a local model, and an agent with `local_only = true` helps only such a chat.
+a local model: it takes that of the chat if the one in `[roles]` runs elsewhere. An agent with
+`local_only = true` helps only such a chat.
 
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper

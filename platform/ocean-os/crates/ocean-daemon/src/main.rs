@@ -1328,6 +1328,7 @@ async fn serve() -> anyhow::Result<()> {
     let session_config_dir = ocean_agent::config_dir_from_env();
     let settings = startup::load_settings(&session_config_dir);
     startup::install_delete_guard(&settings, &session_config_dir, short_revision());
+    startup::install_own_agents(&agents_root());
 
     // Before this process starts its first browser.
     #[cfg(all(

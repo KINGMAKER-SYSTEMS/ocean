@@ -89,6 +89,11 @@ with (root / "daemon.log").open("wb") as log:
         assert health["rev"] and args.revision.startswith(health["rev"])
         status, identity = request("/v1/identity")
         assert status == 200 and identity["member_id"] == member
+        # The program itself brings Ocean's own agents, whatever installed it.
+        status, listed = request("/v1/agents")
+        assert status == 200 and [agent["name"] for agent in listed["agents"]] == [
+            "fixture", "researcher", "reviewer"], listed
+        assert all("error" not in agent for agent in listed["agents"]), listed
         # Never create even fixture data until this exact child profile is proven.
         status, created = request("/v1/rooms/persistent", {"key": "package-probe", "name": "Package probe"})
         assert status == 201 and created["ok"] is True
@@ -117,7 +122,7 @@ with (root / "daemon.log").open("wb") as log:
         status, bounded = request(preview)
         assert status == 409 and bounded["error"] == "agent_package_limit_exceeded"
         print(json.dumps({"result": "PASS", "revision": health["rev"],
-                          "checks": ["isolated identity", "real Room package preview", "complete-map digest",
+                          "checks": ["isolated identity", "own agents", "real Room package preview", "complete-map digest",
                                      "nested byte change", "missing package", "symlink refusal", "file size limit"],
                           "provider_reply": "not tested", "profile": str(root)}))
     finally:

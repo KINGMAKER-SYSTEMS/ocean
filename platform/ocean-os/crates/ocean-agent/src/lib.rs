@@ -87,6 +87,7 @@ pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod meter;
 mod notes;
+pub mod own_agents;
 mod own_notes;
 mod provenance;
 pub use provenance::TurnProvenance;

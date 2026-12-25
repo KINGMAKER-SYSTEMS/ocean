@@ -22,10 +22,11 @@ Identity comes from the path — you never write a `name`/`id` field. The nested
 ## Use it
 
 1. Copy `researcher/` into your agents root — `$OCEAN_AGENTS_DIR`, else
-   `<ocean-config>/agents/` (sibling of `assistants/`).
+   `<ocean-config>/agents/` (sibling of `assistants/`) — under a name of your own,
+   such as `my-researcher`: Ocean brings a `researcher` itself.
 2. `GET /v1/agents` — the daemon discovers it (returns name, description, model,
    skill count, subagents).
-3. Run it on a turn: `POST /v1/agent/turns` with `"agent": "researcher"` — the
+3. Run it on a turn: `POST /v1/agent/turns` with `"agent": "my-researcher"` — the
    agent's `instructions.md` drives the turn. A wrong name is refused. Omit
    `agent` for the default surface profile (unchanged).
 

@@ -30,7 +30,10 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use ocean_agent::Settings;
+use ocean_agent::{
+    own_agents::{self, Outcome},
+    Settings,
+};
 use ocean_longhouse::LonghouseMode;
 use ocean_runtime::tools::delete_guard::{self, GuardConfig, GuardState};
 
@@ -492,6 +495,23 @@ pub fn install_delete_guard(settings: &Settings, config_dir: &Path, revision: &s
     }
     if let Some(reason) = status.reason {
         tracing::warn!(state = ?status.state, %reason, "delete guard");
+    }
+}
+
+/// Put Ocean's own agents into the agents folder. A daemon that cannot do that still runs.
+pub fn install_own_agents(agents: &Path) {
+    match own_agents::install(agents, false) {
+        Ok(done) => {
+            let written = done
+                .iter()
+                .filter(|(_, outcome)| *outcome == Outcome::Written);
+            for (agent, _) in written {
+                tracing::info!(agent, folder = %agents.display(), "installed one of Ocean's own agents");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, folder = %agents.display(), "Ocean's own agents are not installed");
+        }
     }
 }
 

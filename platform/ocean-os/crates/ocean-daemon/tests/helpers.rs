@@ -11,7 +11,11 @@ use std::{
 };
 
 use axum::{
-    extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router,
+    extract::State,
+    http::header::CONTENT_TYPE,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
 };
 use fixture_daemon::{fixture_root, start, Daemon};
 use serde_json::{json, Value};
@@ -301,4 +305,189 @@ async fn a_question_and_its_answer_outlive_the_daemon() {
         assert_eq!(asked.helper.matches("the second one").count(), 1);
         assert_eq!(asked.chat.matches("41-report").count(), 1);
     }
+}
+
+/// What the model was asked while [`both_own_agents_work_in_a_new_home_without_any_setup`].
+#[derive(Default)]
+struct Own {
+    /// The reviewer, and the chat once it has the question, get no answer.
+    held: bool,
+    /// How many requests got none.
+    ignored: usize,
+    /// The first request of the chat, and the last one of the chat and of each helper.
+    first: Value,
+    chat: Value,
+    researcher: Value,
+    reviewer: Value,
+}
+
+/// The id of the newest question in what a chat was told.
+fn question_in(messages: &str) -> Option<&str> {
+    let before = messages.rsplit_once(" kind=\"question\"")?.0;
+    before
+        .strip_suffix('"')?
+        .rsplit_once("id=\"")
+        .map(|found| found.1)
+}
+
+async fn plays_own(State(own): State<Arc<Mutex<Own>>>, Json(request): Json<Value>) -> Response {
+    let says = |text: &str| json!({"delta": {"content": text}, "finish_reason": "stop"});
+    let calls = |calls: &[(&str, Value)]| {
+        let calls = calls.iter().enumerate().map(|(index, (name, arguments))| {
+            json!({
+                "index": index, "id": uuid::Uuid::new_v4(), "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            })
+        });
+        json!({"delta": {"tool_calls": calls.collect::<Vec<_>>()}, "finish_reason": "tool_calls"})
+    };
+    let all = request.to_string();
+    let messages = request["messages"].to_string().replace("\\\"", "\"");
+    let choice = {
+        let mut own = own.lock().unwrap();
+        let held = own.held;
+        let choice = if !request["tools"].is_array() {
+            Some(says("a title"))
+        } else if all.contains("You find something out and report it.") {
+            own.researcher = request;
+            Some(match messages.contains("the second one") {
+                true => says("41-report"),
+                false => calls(&[("session_ask", json!({"text": "which one?"}))]),
+            })
+        } else if all.contains("You look for mistakes in what somebody else has made.") {
+            own.reviewer = request;
+            (!held).then(|| says("42-report"))
+        } else {
+            let question = question_in(&messages);
+            let choice = match question {
+                None if !messages.contains("Sent to researcher") => {
+                    own.first = request.clone();
+                    Some(calls(&[
+                        (
+                            "session_send",
+                            json!({"agent": "researcher", "text": "look"}),
+                        ),
+                        (
+                            "session_send",
+                            json!({"agent": "reviewer", "text": "check"}),
+                        ),
+                    ]))
+                }
+                Some(_) if held => None,
+                Some(id) if !messages.contains("the second one") => {
+                    let answer = json!({"reply_to": id, "text": "the second one"});
+                    Some(calls(&[("session_send", answer)]))
+                }
+                _ => Some(says("done")),
+            };
+            own.chat = request;
+            choice
+        };
+        own.ignored += usize::from(choice.is_none());
+        choice
+    };
+    let Some(choice) = choice else {
+        return std::future::pending().await;
+    };
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({ "choices": [choice] })
+    );
+    ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+/// Nobody has installed an agent. The daemon is killed while one helper waits for an answer
+/// and the other one works.
+#[tokio::test]
+async fn both_own_agents_work_in_a_new_home_without_any_setup() {
+    let own = Arc::new(Mutex::new(Own {
+        held: true,
+        ..Own::default()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(plays_own))
+        .with_state(own.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let root: PathBuf = fixture_root(&dir);
+    let settings = "[roles]\nhelper = 'glm/glm-5-turbo'\n";
+    std::fs::write(root.join("config/ocean.toml"), settings).unwrap();
+
+    let first = daemon(&root, &upstream).await;
+    let agents = first.get("/v1/agents").await.unwrap();
+    let names: Vec<_> = agents["agents"].as_array().unwrap().iter().collect();
+    assert_eq!(names.len(), 2, "{agents}");
+    assert_eq!(
+        (&names[0]["name"], &names[1]["name"]),
+        (&json!("researcher"), &json!("reviewer"))
+    );
+    let turn = json!({"prompt": "BEGIN", "cwd": root, "client_type": "tui"});
+    let turn = first
+        .client
+        .post(format!("{}/v1/agent/turns", first.base))
+        .json(&turn);
+    let turn: Value = turn.send().await.unwrap().json().await.unwrap();
+    assert_eq!(turn["ok"], true, "{turn}");
+    let row_of = |all: &[Value], request: &Value| {
+        let messages = request["messages"].to_string();
+        let is_its = |row: &&Value| messages.contains(row["id"].as_str().unwrap());
+        all.iter().find(is_its).cloned().unwrap()
+    };
+    let helpers_only = |mut all: Vec<Value>| {
+        all.retain(|row| !row["parent_id"].is_null());
+        all
+    };
+    let before = wait_for("an open question and a helper at work", async || {
+        let all = helpers_only(messages(&first).await);
+        let is_held = own.lock().unwrap().ignored == 2;
+        let asks = all.iter().any(|row| row["reason"] == "question");
+        (is_held && asks).then_some(all)
+    })
+    .await;
+    // SIGKILL.
+    drop(first);
+    own.lock().unwrap().held = false;
+
+    let second = daemon(&root, &upstream).await;
+    let after = wait_for("the end of everything", async || {
+        let all = messages(&second).await;
+        let is_over = all.iter().all(|row| row["state"] == "done");
+        is_over.then(|| helpers_only(all))
+    })
+    .await;
+    let own = own.lock().unwrap();
+    for (agent, request, was) in [
+        ("researcher", &own.researcher, "waiting"),
+        ("reviewer", &own.reviewer, "running"),
+    ] {
+        let row = row_of(&after, request);
+        let id = &row["id"];
+        let earlier = before.iter().find(|row| row["id"] == *id).unwrap();
+        assert_eq!(earlier["state"], was, "{agent}");
+        println!(
+            "{agent}: task {id}, {was} before the restart, then {}",
+            row["state"]
+        );
+        assert_eq!(request["model"], "glm-5-turbo", "{agent}");
+        let mut offered: Vec<_> = request["tools"].as_array().unwrap().iter().collect();
+        offered.retain(|tool| tool["function"]["name"] == "read");
+        assert_eq!(offered.len(), 1, "{agent}: {request}");
+    }
+    assert_eq!(own.chat["model"], "glm-5.4");
+    let told = own.chat["messages"].to_string();
+    for report in ["41-report", "42-report"] {
+        assert_eq!(told.matches(report).count(), 1, "{told}");
+    }
+
+    // The chat knew of both without a search, for a price that stays small.
+    let tools = own.first["tools"].as_array().unwrap().iter();
+    let mut tools = tools.filter(|tool| tool["function"]["name"] == "session_send");
+    let send = tools.next().unwrap().to_string();
+    for agent in ["- researcher: Finds out", "- reviewer: Looks for mistakes"] {
+        assert!(send.contains(agent), "{send}");
+    }
+    println!("session_send: {} bytes in every request", send.len());
+    assert!(send.len() < 3_000, "{send}");
 }
