@@ -1445,25 +1445,28 @@ fn is_hashed_asset(path: &str) -> bool {
 /// Health check. STT/TTS routes are always available — per-request errors
 /// carry the daemon's credential state (the proxy no longer holds the xAI key).
 ///
-/// `session_messages` is the daemon's own: the web app sends a message again only
-/// to an Ocean that starts it once. It is 0 for a daemon that does not know the
-/// field, and null as long as no daemon answers.
+/// `session_messages` and `room_messages` are the daemon's own: the web app sends a
+/// message again only to an Ocean that takes it once. They are 0 for a daemon that does
+/// not know the field, and null as long as no daemon answers.
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let daemon = async {
         let url = format!("{}/health", state.daemon_url.trim_end_matches('/'));
         let answer = state.http_json.get(url).send().await.ok()?;
         let health = answer.error_for_status().ok()?.json::<Value>().await.ok()?;
-        let known = health.as_object()?.get("session_messages");
-        Some(known.cloned().unwrap_or(json!(0)))
+        let health = health.as_object()?;
+        let level = |of: &str| health.get(of).cloned().unwrap_or(json!(0));
+        Some((level("session_messages"), level("room_messages")))
     };
     // Whoever looks after this proxy waits only two seconds.
-    let session_messages = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
+    let levels = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
+    let (session_messages, room_messages) = levels.ok().flatten().unzip();
     Json(json!({
         "ok": true,
         "service": "ocean-surface-proxy",
         "stt": true,
         "tts": true,
-        "session_messages": session_messages.ok().flatten(),
+        "session_messages": session_messages,
+        "room_messages": room_messages,
         "release_revision": std::env::var("OCEAN_SURFACE_RELEASE_REVISION").ok(),
         "proxy_sha256": std::env::var("OCEAN_SURFACE_RELEASE_PROXY_SHA256").ok(),
     }))

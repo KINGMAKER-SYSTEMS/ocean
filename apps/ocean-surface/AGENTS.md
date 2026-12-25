@@ -584,6 +584,13 @@ outlines without a browser or canvas.
   count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. A closed dialog
   that stays on the page needs `hidden`, or no update loads by itself. Nothing else may
   reload the page, also not a new `sw.js`.
+- `rooms_workspace/sent.rs` keeps what went out from a room or a thread until the room
+  shows it, over a reload too. The box keeps the text so long. When the row is there, or
+  Ocean says that it has the message, both go. Until then the same words go out under the
+  same `message_id`, if `room_messages` in `/health` is 1 or more, so they are in the room
+  once. `rooms/posting.rs` turns a refusal into words; whether it was one is in
+  `Rooms::posted`, never read from the status line. Verify with
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- sent posting`.
 - `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
   reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
   too, before the one in `localStorage`, which another tab can change.

@@ -8,6 +8,8 @@ use super::unsent::storage;
 
 /// Before the chat, the room or the thread that a message was typed in.
 const DRAFT: &str = "ocean.draft.";
+/// Before the room or the thread that a message went out from.
+const SENT: &str = "ocean.sent.";
 const ROOM: &str = "ocean.room";
 
 fn kept(key: &str) -> Option<String> {
@@ -37,6 +39,15 @@ pub(crate) fn drop_sent_draft(place: &str, text: &str) {
     if draft(place) == text {
         keep_draft(place, "");
     }
+}
+
+/// The message that went out from `place` last, until the room shows it.
+pub(crate) fn sent(place: &str) -> String {
+    kept(&format!("{SENT}{place}")).unwrap_or_default()
+}
+
+pub(crate) fn keep_sent(place: &str, message: &str) {
+    keep(&format!("{SENT}{place}"), message);
 }
 
 /// The room that this tab showed.

@@ -8172,6 +8172,11 @@ fn apply_permission_decision_completion(
     true
 }
 
+/// An id for a message that Ocean takes once.
+pub(crate) fn new_message_id() -> String {
+    unsent::new_id()
+}
+
 /// Mint a per-turn CSPRNG decision token using `window.crypto.getRandomValues`
 /// (OCEAN-185 / OCEAN-314). Generates 32 random bytes and encodes them as 64
 /// lowercase hex chars — matching the entropy level of
