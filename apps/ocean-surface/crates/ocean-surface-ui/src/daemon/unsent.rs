@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    clear_persisted_session, surface_turn_failure, take_echoed_user_turn,
+    clear_persisted_session, mint_decision_token, surface_turn_failure, take_echoed_user_turn,
     AgentSessionCreateResponse, AgentTurnResponse, Daemon, DecisionGrant, RequestCancelResponse,
     TurnImage, SESSION_BUSY_MARKER, VOICE_CLIENT_TYPE,
 };
@@ -66,6 +66,9 @@ pub(super) struct Unsent {
     /// The message has opened a new chat because Ocean did not have its own.
     #[serde(skip)]
     is_retry: bool,
+    /// The person has stopped it and then tried again.
+    #[serde(default)]
+    wanted_again: bool,
     /// Ocean may have it.
     #[serde(skip, default = "yes")]
     sent: bool,
@@ -107,6 +110,7 @@ impl Unsent {
             is_retry,
             pictures_lost: false,
             stand: Stand::Held,
+            wanted_again: false,
             sent: false,
             round: 0,
             trying: false,
@@ -160,6 +164,11 @@ impl Unsent {
             message.stand = Stand::Held;
         }
         Some(message)
+    }
+
+    /// The person has tried it again after a stop, and that try has not ended.
+    fn is_tried_again(&self) -> bool {
+        self.wanted_again && self.stand == Stand::Sending
     }
 
     /// The person has stopped or removed it.
@@ -223,8 +232,13 @@ fn without_id(body: &str) -> String {
     request.to_string()
 }
 
+/// Every message has an id of its own, even with the words of an older one.
+pub(super) fn new_id() -> String {
+    uuid(&mint_decision_token()).unwrap_or_default()
+}
+
 /// A random version 4 UUID out of 32 random hex digits.
-pub(super) fn uuid(digits: &str) -> Option<String> {
+fn uuid(digits: &str) -> Option<String> {
     let digits = digits.get(..32)?;
     let hex = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
     hex.then(|| {
@@ -376,6 +390,7 @@ impl Outbox {
     fn start(self, id: &str) -> Option<u32> {
         self.change(id, |message| {
             (message.stand != Stand::Sending).then(|| {
+                message.wanted_again |= message.stand == Stand::Stopped;
                 message.stand = Stand::Sending;
                 message.trying = true;
                 message.round += 1;
@@ -384,6 +399,28 @@ impl Outbox {
             })
         })
         .flatten()
+    }
+
+    /// If Ocean had stopped this message before the person tried it again, the same
+    /// words as a new message: Ocean never runs one id twice.
+    fn renew(self, id: &str, answer: &Reply, new_id: impl Fn() -> String) -> Option<Unsent> {
+        let stopped = matches!(answer, Reply::Ocean(turn) if turn.ok && turn.status == "cancelled");
+        if !stopped || !self.is(id, Unsent::is_tried_again) {
+            return None;
+        }
+        let old = self.take(id)?;
+        let id = new_id();
+        let mut request: Value =
+            serde_json::from_str(&old.body).expect("this app wrote the request");
+        request["message_id"] = json!(id);
+        let body = request.to_string();
+        Some(Unsent::new(
+            id,
+            old.session_id,
+            body,
+            old.display,
+            old.is_retry,
+        ))
     }
 
     fn goes_on(self, id: &str, round: u32) -> bool {
@@ -561,7 +598,16 @@ impl Daemon {
 
     async fn deliver(&self, id: &str, round: u32) {
         match self.outbox.deliver(self, id, round).await {
-            Some(answer) => self.answered(id, answer),
+            Some(answer) => {
+                let Some(message) = self.outbox.renew(id, &answer, new_id) else {
+                    return self.answered(id, answer);
+                };
+                let chat = message.session_id.clone();
+                self.send_new(message, false);
+                if self.session_id.get_untracked().as_deref() == Some(&chat) {
+                    self.load_again(chat);
+                }
+            }
             None => {
                 let here = self.unsent_untracked();
                 if here.is_some_and(|here| here.id == id && here.stand == Stand::Waiting) {
@@ -673,7 +719,11 @@ impl Daemon {
     /// Ocean named these turns, so it has the messages with their ids.
     pub(super) fn hears_of(&self, turns: &[String], runs: bool) {
         for turn in turns {
-            self.arrived(turn, turn, runs);
+            // This may be the end that a stop has made. The answer to the new try
+            // tells, and `renew` needs the message then.
+            if runs || !self.outbox.is(turn, Unsent::is_tried_again) {
+                self.arrived(turn, turn, runs);
+            }
         }
     }
 
@@ -1279,6 +1329,57 @@ mod tests {
         let daemon = reloaded();
         assert_eq!(stand(&daemon), Some(Stand::Held));
         assert_eq!(daemon.settle(ID, ID, true), None);
+    }
+
+    #[test]
+    fn a_message_that_ocean_has_stopped_goes_again_as_a_new_one() {
+        let images = [picture(8)];
+        let cancelled = || {
+            Fake::new(|_| {
+                let fields = json!({ "status": "cancelled", "repeated": true });
+                read_answer(200, &turn(fields))
+            })
+        };
+        let new_id = || "new".to_string();
+        let daemon = app(message(body(&images)));
+        let person = daemon.clone();
+        let lost_after = Fake::new(move |_| {
+            person.stop_unsent();
+            lost()
+        });
+        assert!(round(&daemon, &lost_after).is_none());
+
+        // The chat names the stopped turn before the new try has its answer.
+        let person = daemon.clone();
+        let mut wire = cancelled();
+        let ocean = wire.ocean;
+        wire.ocean = Box::new(move |request| {
+            person.hears_of(&[ID.into()], false);
+            ocean(request)
+        });
+        let answer = round(&daemon, &wire).unwrap();
+        let new = daemon.outbox.renew(ID, &answer, new_id).unwrap();
+        assert_eq!((&*new.id, &*new.session_id), ("new", "s1"));
+        assert_eq!(new.display, "ship it");
+        let mut request: Value = serde_json::from_str(&new.body).unwrap();
+        assert_eq!(request["message_id"], "new");
+        request["message_id"] = json!(ID);
+        let old: Value = serde_json::from_str(&body(&images)).unwrap();
+        assert_eq!(request, old, "nothing else is new");
+        assert_eq!(daemon.unsent_untracked(), None);
+
+        // Somebody has stopped it elsewhere, and nobody here has tried it again.
+        let daemon = app(message(body(&[])));
+        let answer = round(&daemon, &cancelled()).unwrap();
+        assert!(daemon.outbox.renew(ID, &answer, new_id).is_none());
+
+        // The person has stopped it once more meanwhile.
+        let daemon = app(message(body(&[])));
+        daemon.outbox.start(ID);
+        daemon.stop_unsent();
+        let answer = round(&daemon, &cancelled()).unwrap();
+        daemon.stop_unsent();
+        assert!(daemon.outbox.renew(ID, &answer, new_id).is_none());
     }
 
     #[test]

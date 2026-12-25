@@ -161,6 +161,22 @@ async fn removing_the_last_device_offers_to_turn_access_off() {
         card.contains("Turn phone access off as well? One moment, then press the key again."),
         "{card}"
     );
+    let ticks = |fixture: &mut Fixture| {
+        let epoch = chrono::DateTime::UNIX_EPOCH;
+        fixture.app.on_tick(Instant::now(), epoch)
+    };
+    assert!(!ticks(&mut fixture));
+    // The keys come back by themselves.
+    fixture
+        .app
+        .devices
+        .as_mut()
+        .unwrap()
+        .attention
+        .resting_since = Instant::now().checked_sub(Duration::from_secs(1));
+    assert!(ticks(&mut fixture));
+    let card = fixture.card();
+    assert!(card.contains("as well? y yes · n no"), "{card}");
     list(&fixture.daemon, access(false), json!([]));
     fixture.type_in("y");
     let card = fixture.until("Phone access: off.").await;

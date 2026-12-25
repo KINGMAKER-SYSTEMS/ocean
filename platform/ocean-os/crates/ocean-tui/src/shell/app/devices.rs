@@ -258,11 +258,11 @@ impl DevicesView {
             title: "CONNECTED DEVICES",
             widest: 76,
             lines: Vec::new(),
-            keys: hint(match &self.busy {
+            keys: match &self.busy {
                 Some((_, Change::None)) if self.now.is_none() => "reading the list…",
                 Some((_, Change::Send(..) | Change::Remove(_) | Change::TurnOff)) => "one moment…",
                 _ => self.keys(),
-            }),
+            },
         };
         let news = self.news.iter().flat_map(|(news, is_error)| {
             let color = if *is_error { theme::RED } else { theme::GREEN };
@@ -310,7 +310,7 @@ impl DevicesView {
             ]),
             _ => {}
         }
-        self.attention.shown = card.draw(frame, self.attention.hurried) && self.busy.is_none();
+        self.attention.shown = card.draw(frame, &self.attention) && self.busy.is_none();
     }
 
     fn keys(&self) -> &'static str {

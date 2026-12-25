@@ -308,7 +308,11 @@ async fn a_phone_is_connected_step_by_step() {
 
     let ends_at = fixture.makes_codes();
     fixture.type_in("y");
-    let card = fixture.until("K7QF-2MXD").await;
+    fixture.until("K7QF-2MXD").await;
+    // No key does anything here, so none is asked for again.
+    fixture.at_once(KeyCode::Char('y'));
+    let card = fixture.card();
+    assert!(card.contains("esc cancel"), "{card}");
     for text in [
         "sign in there as ana@example.com",
         "scan this with the camera",
@@ -446,12 +450,12 @@ async fn some_oceans_cannot_connect_a_device_at_all() {
     fixture.daemon.answers("GET /health", health.clone());
     fixture.daemon.says(LOOK, 405, Value::Null);
     fixture.open();
-    fixture.until("Update Ocean first with ocean-update.").await;
+    fixture.until("This Ocean is too old for that.").await;
 
     let mut fixture = Fixture::new().await;
     fixture.daemon.says("GET /v1/devices", 404, Value::Null);
     fixture.open();
-    fixture.until("Update Ocean first with ocean-update.").await;
+    fixture.until("This Ocean is too old for that.").await;
 
     health["web_app"] = false.into();
     let mut fixture = Fixture::new().await;
