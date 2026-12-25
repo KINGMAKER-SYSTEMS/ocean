@@ -25,7 +25,9 @@ const HOUR: i64 = 3600;
 
 #[derive(Default)]
 struct Provider {
-    /// Until when GLM is spent, in Unix seconds.
+    /// How long GLM is spent from its first refusal on, in seconds.
+    spent_for: i64,
+    /// Until when that is, in Unix seconds.
     spent_until: i64,
     /// Who was asked, with how many tool results and requests of a person.
     asked: Vec<(String, usize, usize)>,
@@ -50,6 +52,9 @@ async fn provider(
     let spent_until = {
         let mut shared = shared.lock().unwrap();
         shared.asked.push((name.clone(), results, requests));
+        if name == "glm" && results == 1 && shared.spent_until == 0 {
+            shared.spent_until = Utc::now().timestamp() + shared.spent_for;
+        }
         shared.spent_until
     };
     if name == "glm" && results == 1 && spent_until > Utc::now().timestamp() {
@@ -80,10 +85,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// GLM is spent for so many seconds.
-    async fn new(spent: i64) -> Self {
+    async fn new(spent_for: i64) -> Self {
         let provider = Shared::default();
-        provider.lock().unwrap().spent_until = Utc::now().timestamp() + spent;
+        provider.lock().unwrap().spent_for = spent_for;
         let routes = Router::new()
             .route("/{provider}/chat/completions", post(self::provider))
             .with_state(provider.clone());
@@ -217,7 +221,7 @@ fn asked(expected: &[(&str, usize, usize)]) -> Vec<(String, usize, usize)> {
 
 #[tokio::test]
 async fn a_chat_goes_on_by_itself_when_its_provider_is_back() {
-    let mut fixture = Fixture::new(5).await;
+    let mut fixture = Fixture::new(10).await;
     let (chat, turn) = fixture.send(json!({"client_type": "tui"})).await;
     let shown = fixture.waits().await;
     assert_eq!(shown["chat"], json!(chat));

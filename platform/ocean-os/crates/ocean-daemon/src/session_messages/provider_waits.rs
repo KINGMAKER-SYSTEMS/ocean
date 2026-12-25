@@ -72,6 +72,11 @@ impl SessionMessages {
         let messages = Arc::clone(self);
         let now = Utc::now().timestamp_millis();
         let replaced = self.with_store(move |store| {
+            // Every turn comes here, and most need not wait for the write lock.
+            let in_chat = |row: &SessionMessage| row.to_session == Some(session_id);
+            if !store.provider_waits()?.iter().any(in_chat) {
+                return Ok(());
+            }
             let replaced = store.replace_wait(session_id, now)?;
             messages.pass_on(&replaced);
             Ok(())
