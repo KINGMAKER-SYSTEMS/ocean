@@ -22,9 +22,9 @@
 // NEVER touch /v1/* or /api/* — those are live daemon/proxy calls (turns, SSE,
 // STT, TTS, config, permissions) and must always go straight to the network.
 
-// Bump on every deploy to evict the prior shell. `activate` deletes every cache
-// that isn't this one, so a version bump guarantees the wedged v3 cache (and
-// any older shell) is dropped the instant this worker activates.
+// `activate` deletes every cache that isn't this one. Give it a new name only if
+// what older workers have stored must go, like the wedged v3 cache. A new app needs
+// none: `dropOldFiles` deletes the files of the one before it.
 const CACHE = 'ocean-shell-v4';
 
 function isLoopbackHostname(hostname) {
@@ -129,6 +129,20 @@ function isImmutableAsset(url) {
   return /-[0-9a-f]{8,}(?:_bg)?\.(?:js|wasm|css)$/i.test(url.pathname);
 }
 
+// The page names the files of its own app, so nobody asks for the others any more.
+// Every update of Ocean is a new app of some megabytes.
+async function dropOldFiles(page) {
+  const names = (await page.text()).match(/[\w-]+-[0-9a-f]{8,}(?:_bg)?\.(?:js|wasm|css)/gi);
+  if (!names) return; // not a page of the app
+  const cache = await caches.open(CACHE);
+  for (const request of await cache.keys()) {
+    const url = new URL(request.url);
+    if (isImmutableAsset(url) && !names.includes(url.pathname.split('/').pop())) {
+      await cache.delete(request);
+    }
+  }
+}
+
 function isWasm(url) {
   return /\.wasm$/i.test(url.pathname);
 }
@@ -230,8 +244,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
   // Bypass the SW entirely for live endpoints — let them hit the network
-  // directly so SSE streaming and POSTs are never intercepted or cached.
-  if (url.pathname.startsWith('/v1/') || url.pathname.startsWith('/api/')) {
+  // directly so SSE streaming and POSTs are never intercepted or cached. An old
+  // /health would speak for an Ocean that no longer runs.
+  if (/^\/(v1\/|api\/|health$)/.test(url.pathname)) {
     return;
   }
 
@@ -266,6 +281,7 @@ self.addEventListener('fetch', (event) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
             caches.open(CACHE).then((c) => c.put(OFFLINE_KEY, copy)).catch(() => {});
+            dropOldFiles(resp.clone()).catch(() => {});
           }
           return resp;
         })

@@ -128,6 +128,7 @@ async fn agent_turn(
         reason: "write /proj/out.txt".into(),
         args: serde_json::json!({ "path": "/proj/out.txt" }),
         person_required: true,
+        can_always_allow: false,
     });
     env.session_id = Some(state.session_id);
     env.request_id = Some(state.turn_id);

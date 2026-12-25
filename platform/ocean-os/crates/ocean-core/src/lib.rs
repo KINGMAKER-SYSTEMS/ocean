@@ -1892,6 +1892,13 @@ pub struct PermissionStatus {
     /// refuses an Allow that does not say [`PermissionDecisionRequest::by_person`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person_required: bool,
+    /// [`PermissionDecision::AllowSession`] would cover later calls of this tool.
+    /// Without it that answer counts for this one call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_always_allow: bool,
+    /// The key of the room whose agent asks. None for a chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
 }
 
 /// Response payload for `GET /v1/permissions`.
@@ -2182,6 +2189,9 @@ pub enum OceanEvent {
         /// See [`PermissionStatus::person_required`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         person_required: bool,
+        /// See [`PermissionStatus::can_always_allow`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_always_allow: bool,
     },
     PermissionDecision {
         allowed: bool,

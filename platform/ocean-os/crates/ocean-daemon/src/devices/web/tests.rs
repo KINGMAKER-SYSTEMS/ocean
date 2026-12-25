@@ -1,4 +1,4 @@
-use std::io::Read as _;
+use std::fs;
 
 use http_body_util::BodyExt as _;
 use tempfile::TempDir;
@@ -23,7 +23,6 @@ pub(in crate::devices) fn write_app(folder: &Path) {
         ("dist/app_bg.wasm", "\0asm"),
         ("dist/icon-192.png", "PNG"),
         ("dist/manifest.webmanifest", "{}"),
-        ("dist/notes.json", "not for a browser"),
         ("dist/snippets/ui-0123456789abcdef/events.mjs", "export {};"),
         ("dist/sw.js", "self;"),
         ("dist/tokens-FEDCBA98.css", "body {}"),
@@ -163,23 +162,93 @@ async fn a_path_names_a_file_of_the_app_or_its_page_and_nothing_on_the_disk() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn a_link_out_of_the_folder_is_not_followed() {
+fn the_same_folder_is_packed_into_the_same_bytes() {
+    let [first, second] = [(); 2].map(|()| {
+        let folder = tempfile::tempdir().unwrap();
+        write_app(folder.path());
+        pack(&folder.path().join("dist")).unwrap()
+    });
+    assert!(first == second);
+    // Neither depends on the order in which a folder lists its files.
+    assert!(first.is_sorted());
+    // The header of the format has room for a time: it stays empty.
+    assert!(first.iter().all(|(_, gzip)| gzip[4..8] == [0; 4]));
+
     let folder = tempfile::tempdir().unwrap();
     write_app(folder.path());
     let dist = folder.path().join("dist");
-    std::os::unix::fs::symlink(folder.path().join("devices.json"), dist.join("a.txt")).unwrap();
-    std::os::unix::fs::symlink(folder.path(), dist.join("all")).unwrap();
-    let web = Web::load(Some(&dist), "studio");
-    for path in ["/a.txt", "/all/dist/sw.js"] {
-        let answer = web.answer(path, &HeaderMap::new());
-        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{path}");
+    assert_eq!(first.len(), 9);
+    for (path, gzip) in first {
+        let packed = File::new(&path, gzip.into()).unwrap().unpack();
+        assert!(packed == fs::read(dist.join(&path[1..])).unwrap(), "{path}");
+    }
+}
+
+#[test]
+fn an_app_with_anything_wrong_in_it_is_not_packed() {
+    type Spoil = fn(&Path);
+    let cases: &[(Spoil, &str)] = &[
+        (
+            |dist| fs::remove_file(dist.join("index.html")).unwrap(),
+            "it has no index.html",
+        ),
+        (
+            |dist| fs::write(dist.join("snippets/notes.json"), "{}").unwrap(),
+            "/snippets/notes.json is of a type that Ocean does not serve",
+        ),
+        (
+            |dist| fs::write(dist.join("app_bg.wasm"), [0; 64]).unwrap(),
+            "/app_bg.wasm is not WebAssembly",
+        ),
+        (
+            |dist| {
+                let big = fs::File::create(dist.join("big.txt")).unwrap();
+                big.set_len(bundle::MOST).unwrap();
+            },
+            "does not fit: the app has more than 40 MB",
+        ),
+        #[cfg(unix)]
+        (
+            |dist| std::os::unix::fs::symlink("sw.js", dist.join("a.js")).unwrap(),
+            "/a.js is a link",
+        ),
+        #[cfg(unix)]
+        (
+            |dist| std::os::unix::fs::symlink("..", dist.join("all")).unwrap(),
+            "/all is a link",
+        ),
+    ];
+    for (spoil, message) in cases {
+        let folder = tempfile::tempdir().unwrap();
+        write_app(folder.path());
+        let dist = folder.path().join("dist");
+        spoil(&dist);
+        let error = pack(&dist).unwrap_err().to_string();
+        assert!(error.ends_with(message), "{error}");
+        let web = Web::load(Some(&dist), "studio");
+        assert!(!web.has_app(), "{message}");
+        assert_eq!(web.files.len(), 2, "only the Connect page: {message}");
+    }
+}
+
+/// With `OCEAN_WEB_BUNDLE` this looks at the whole app.
+#[tokio::test]
+async fn the_app_inside_this_program_is_served() {
+    let web = Web::load(None, "studio");
+    assert_eq!(web.has_app(), !BUILT_IN.is_empty());
+    assert_eq!(has_app(None), !BUILT_IN.is_empty());
+    assert_eq!(web.files.len(), BUILT_IN.len() + 2);
+    for (path, gzip) in BUILT_IN {
+        let answer = web.answer(path, &asking(header::ACCEPT_ENCODING, "gzip"));
+        assert_eq!(answer.status(), StatusCode::OK, "{path}");
+        assert_eq!(header(&answer, header::CONTENT_TYPE), kind(path).unwrap());
+        assert!(body(answer).await == *gzip, "{path}");
     }
 }
 
 #[tokio::test]
-async fn text_and_wasm_are_compressed_for_a_browser_that_says_so() {
+async fn files_are_sent_compressed_to_a_browser_that_takes_it() {
     let (_folder, web) = app();
     for (path, offer, is_packed) in [
         ("/", "gzip, deflate, br", true),
@@ -190,7 +259,7 @@ async fn text_and_wasm_are_compressed_for_a_browser_that_says_so() {
         ("/", "gzip; q=0.0", false),
         ("/app-0123456789abcdef_bg.wasm", "gzip", true),
         ("/connect.js", "gzip", true),
-        ("/icon-192.png", "gzip", false),
+        ("/icon-192.png", "gzip", true),
     ] {
         let plain = web.answer(path, &HeaderMap::new());
         assert_eq!(header(&plain, header::CONTENT_ENCODING), "");
@@ -203,7 +272,7 @@ async fn text_and_wasm_are_compressed_for_a_browser_that_says_so() {
         let (mut sent, plain) = (body(answer).await, body(plain).await);
         if is_packed {
             let packed = std::mem::take(&mut sent);
-            let mut unpacked = flate2::read::GzDecoder::new(packed.as_slice());
+            let mut unpacked = GzDecoder::new(packed.as_slice());
             unpacked.read_to_end(&mut sent).unwrap();
         }
         assert_eq!(sent, plain, "{path} {offer}");
@@ -235,9 +304,10 @@ async fn devices_can_connect_without_the_app() {
     let folder = tempfile::tempdir().unwrap();
     // Not an app, so none of it is read.
     fs::write(folder.path().join("notes.txt"), "private").unwrap();
-    for app in [None, Some(folder.path()), Some(Path::new("/nowhere"))] {
-        let web = Web::load(app, "studio");
+    for app in [folder.path(), Path::new("/nowhere")] {
+        let web = Web::load(Some(app), "studio");
         assert!(!web.has_app());
+        assert!(!has_app(Some(app)));
         for path in ["/", "/rooms", "/notes.txt"] {
             let answer = web.answer(path, &HeaderMap::new());
             assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{path}");

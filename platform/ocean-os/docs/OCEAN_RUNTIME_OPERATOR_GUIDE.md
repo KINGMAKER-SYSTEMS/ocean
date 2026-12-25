@@ -417,18 +417,39 @@ name = "tracker"                                  # ASCII letters, digits and "-
 url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
 headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 # env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# client_id = "1234.5678"                         # instead of `headers`, for a sign-in in the browser:
+# callback_port = 3118                            #   http://localhost:3118/callback is registered with the id
+# scopes = ["search:read"]                        #   ask for these rights, not for those the server suggests
 # timeout_secs = 1800                             # one call; default 600
 # tools = ["get_*"]                               # offer only these
 # deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
 # enabled = false
 ```
 
+Most entries need no editor. `ocean mcp` changes `ocean.toml` and keeps the rest of the file, and `/mcp` in the terminal takes the same words:
+
+```bash
+ocean mcp add tracker https://tools.example.com/mcp --header 'Authorization: Bearer ${TRACKER_TOKEN}'
+ocean mcp add notes --env NOTES_KEY -- npx -y notes-server
+ocean mcp list                # how each one is doing
+ocean mcp login tracker       # sign in with a browser
+ocean mcp logout tracker      # forget that login
+ocean mcp test tracker        # connect now and show the tools
+ocean mcp remove tracker      # take the entry and its login out
+ocean mcp import              # take over the servers of Claude Code
+```
+
+- `add` and `import` say which variables have no value in `tools.env` yet. `import` reads `~/.claude.json`, or the file you name: the servers for all folders and those of the folder you are in. It leaves out the values of `env` and `headers`. Arguments and addresses are copied as they are; it names the entries where one may hold a key, so look at those in `ocean.toml`. A header becomes a variable such as `TRACKER_AUTHORIZATION` that has to hold the whole value. What it cannot take over is listed with the reason.
+- If the browser runs on another machine, it ends at an address on `localhost` that shows nothing. Paste that address where `login` waits, or run `ocean mcp login NAME 'ADDRESS'`.
+- The commands need the daemon on the same machine for everything but the entries: they send it the owner's key, `<config_dir>/operator.key`. Without a daemon, `add`, `remove` and `import` still change the file. For a daemon on another machine they refuse, since it has a file of its own.
 - Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- A server without `headers` that wants a login is `needs_sign_in`, also if it lists its tools for everybody and refuses only a call. A sign-in in the browser gives Ocean a login for exactly this address, with the sign-in server that the tool server names. Most sign-in servers take up Ocean by themselves; `client_id` and `callback_port` are for the others. The logins are in `<config_dir>/mcp-logins.json`, readable only by the daemon's user. A login goes only to its own server, over HTTPS (HTTP only on this machine) and never along a redirect. Ocean renews it when it expires. If the sign-in server refuses that, the login is removed and the server needs a sign-in again; if it only fails, the login stays. An entry whose `url` changes needs its own.
 - An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run. `settings_problems` in `/health` and in the list of servers says what is wrong and in which line, and a refused server with a usable name is listed as `down`.
 - Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
 - A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.
 - A changed `ocean.toml` counts from the next turn. A changed entry for the same server keeps its tools until the server lists them anew. While the file is not TOML, the servers stay as they were. The `[web_search]` table itself is read at the start of the daemon only.
 - `GET /v1/mcp/servers` answers `{"servers":[{"name","state","reason","next_try_in_secs","tools"}],"settings_problems":[{"section","line","reason","refuses_turns"}]}`. `state` is `starting`, `ready`, `needs_sign_in`, `down` or `off`. A `reason` never holds a command or the path of an address.
+- The other routes need `X-Ocean-Operator`. `POST /v1/mcp/servers/{name}/login` answers `{"ok":true,"authorize_url","host"}`; show the host, since the tool server chose it. Ask `GET` on the same path until `state` is `succeeded` or `failed` (with a `message`); `succeeded` comes when the server was connected to with the login, or after 10 seconds; nobody agreeing within 5 minutes is a failure, and a new sign-in ends the one before. `PUT` takes `{"address"}` from a browser elsewhere. `POST /v1/mcp/servers/{name}/test` answers `{"ok":true,"server":{..}}` in the form of the list, `POST /v1/mcp/reload` the list itself. Errors are `{"ok":false,"error","message"}`: 404 `unknown_tool_server` or `no_sign_in`, 409 `sign_in_unavailable` or `sign_out_failed`, 400 `address_refused` or `invalid_request`.
 
 ### Session/config directory
 
@@ -449,7 +470,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While a turn runs that was sent with `on_restart: "resume"`, it holds the request too, so that a restart can resume it.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.
@@ -574,12 +595,15 @@ ocean prompt [--yolo] [--max-turns N] <prompt...>
 ocean sessions
 ocean extension list [--project-id UUID]
 ocean extension status ID
+ocean extension install|trust|enable|disable|update|remove ...
+ocean extension init|validate|inspect|doctor ...
 ocean hooks add tell-me
 ocean hooks remove <name>
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
-[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`,
+[Changing extensions](#changing-extensions) for the commands that change one, and
 [Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
@@ -640,6 +664,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
+- `web_app` is true if this Ocean has the web app for connected devices.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -744,8 +769,8 @@ set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
 unwind, and then exits, so a stuck turn can't hang shutdown. The next daemon
-resumes those of them that were sent with `on_restart: "resume"`, once. The others
-do not run again. See
+resumes those of them that a person wrote or that were sent with
+`on_restart: "resume"`, once. The others do not run again. See
 [When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
 `TurnEnd` hooks that still run at shutdown get up to 5s while the daemon closes its
 plugins and browsers.
@@ -833,14 +858,16 @@ A service that you acknowledge runs with every right of the daemon's user; what
 its package declares does not confine it. Where the package is already enabled, a
 confirmed trust takes effect at once: services start, restart or stop.
 
-Disable a package in every scope before you update or remove it. Until its
-processes are gone both are refused with `extension_active`, and while the daemon
-is still starting or stopping services with `reconciliation_in_progress`, which
-only needs another try. An update that fails before it is saved
-(`mutation.committed` is `false`) leaves the old version installed and trusted, with
-its data; enable it to go on with it. An update that was saved is never undone by
-itself. If the new version does not run, disable it, update to the old folder, then
-trust and enable that.
+Disable a package in every scope before you update or remove it. Until its processes
+are gone both are refused with `extension_active`, and while the daemon is still
+starting or stopping services with `reconciliation_in_progress`, which only needs
+another try. After the daemon was killed, or its watchdog restarted it, a service
+that does not end with its input can still run. Ocean does not know it any more and
+starts a second one, so end the old one by hand. An update that fails before it is
+saved (`mutation.committed` is `false`) leaves the old version installed and
+trusted, with its data; enable it to go on with it. An update that was saved is
+never undone by itself. If the new version does not run, disable it, update to the
+old folder, then trust and enable that.
 
 Each command reads the present `state_revision` with `GET /v1/extensions`, names it
 in the change and sends that once; it never tries again by itself. After any other
@@ -996,7 +1023,7 @@ POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled 
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
 GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
-GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it)
+GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it; ?interactive=true for chats only; ?newest_first=true for the latest change first instead of workspace by workspace)
 GET    /v1/agent/sessions/{id}            agent session detail
 GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
 PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
@@ -1138,7 +1165,7 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
 # Sessions (legacy view)
-GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
+GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
@@ -1162,9 +1189,10 @@ POST   /v1/hub/model-stream           relay one model stream through this daemon
 
 # Connected devices (X-Ocean-Operator)
 GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
 POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
-DELETE /v1/devices/codes                  end the code or the waiting request
+DELETE /v1/devices/codes                  end your code { ends_at } or its waiting request, not a newer one
 POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
 PATCH  /v1/devices/{device}               change { send?, name? }
 DELETE /v1/devices/{device}               remove a device
@@ -1211,6 +1239,12 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
+POST   /v1/mcp/reload                     read ocean.toml, try the servers that are not ready, answer the list (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/test        have a tool server list its tools now (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/login       begin a sign-in in the browser (X-Ocean-Operator)
+GET    /v1/mcp/servers/{name}/login       how the last sign-in goes (X-Ocean-Operator)
+PUT    /v1/mcp/servers/{name}/login       hand over the address the browser ended at { address } (X-Ocean-Operator)
+POST   /v1/mcp/servers/{name}/logout      forget the login of a tool server (X-Ocean-Operator)
 
 # Debug adapter snapshots
 POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required
@@ -1347,9 +1381,48 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
 
-`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it.
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. With `"can_always_allow": true` the decision `allow_session` also covers later calls of the tool until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
 
 ### Connected devices
+
+#### Connect a phone or laptop
+
+You can use Ocean on this computer from your phone or from another laptop. Both
+need [Tailscale](https://tailscale.com/download), a private network between your own
+devices, signed in with the same account as on this computer.
+
+1. Type `/connect` in the terminal of the computer Ocean runs on, also over ssh. The
+   first time Ocean asks whether it may turn phone access on. The computer's name in
+   Tailscale then appears in a public list of certificates. If you do not want that
+   name there, say no and rename the computer in Tailscale first.
+2. Scan the QR code with the phone's camera. On a laptop open the address and type the
+   code. A code works once, for ten minutes, and a new one ends it. A small window has
+   no room for the QR code; make it taller or type the address.
+3. The device shows a number. Type it on the computer, choose what the device may do
+   and give it a name. The device then opens the chat that you typed `/connect` in.
+
+There are two choices. With "read and approve" the device sees all chats and rooms,
+answers approvals and can stop work. With "read, approve and send" it can also write to
+agents, and whoever can do that can have any command run on this computer. Give that
+only to a device that nobody else uses.
+
+`/devices` shows every connected device, what it may do, its last use and its end.
+There you let one send or stop it from sending, remove it, or turn phone access off for
+all. Turning access off keeps the list, so the devices work again after the next
+`/connect`.
+
+If you lose a device, remove it in `/devices`. It is cut off at once, and the chat turns
+that it started stop. Then remove it from your network in Tailscale as well, which you
+can do in any browser. Removing it does not take back what it approved or wrote before.
+[Below](#what-ends-with-a-device) is exactly what stops and what goes on.
+
+The computer has to be on, with Ocean and Tailscale running. If nothing starts Ocean
+after a restart of the computer, open it once; `/connect` says so when that is the case.
+
+`/beam` opens `/connect`. If `OCEAN_SURFACE_URL` names a web proxy that you publish
+yourself, it copies the chat's address there and shows its QR code instead.
+
+#### The door
 
 Connected devices reach Ocean through a door of their own: port 4783 of this
 computer, over your private Tailscale network. The door is closed until you open
@@ -1388,11 +1461,17 @@ If the computer is signed in by tag, everyone in the network may try a code, and
 you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
-The door serves the Ocean web app itself, at `https://<address>:4783/`. So far Ocean
-does not come with the app's files. `OCEAN_WEB_DIR` names the folder that
-`trunk build --release` makes in `apps/ocean-surface` (`dist`). Ocean reads it when the
-door opens, so after a new build turn access off and on again. Without the files
-`web_app` is false: devices can connect, but there is no app to open.
+The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
+inside the program `ocean-daemon`, so an update brings both. An app that stays open is
+the old one until it is loaded again. `web_app` in `GET /health` says whether the app
+is there. The npm package has it, and an Ocean that was built from source if the
+computer had Trunk ([how](../ops/README.md#the-web-app-inside-the-daemon)). The daemon inside the desktop
+app does not have it yet. Without it devices can connect, but there is no app to open.
+
+To work on the app, let `OCEAN_WEB_DIR` name the folder that `trunk build --release`
+makes in `apps/ocean-surface` (`dist`). Ocean then takes that one. It reads the folder
+when the door opens, so after a new build turn access off and on again. If anything in
+the folder does not belong to an app, Ocean serves none of it and its log says why.
 
 These files are public code, and everyone who gets to the door gets them, connected
 or not. The browser runs only Ocean's own scripts in them, and tells no other site the
@@ -1400,8 +1479,14 @@ address of this computer. Therefore a TikTok or Instagram card is only a link on
 connected device, YouTube offers a link in place of its player, and there are no maps
 or calls.
 
+`GET /v1/devices/access` answers with the address and the sign-in that opening the door
+would give, or with what is in the way, and changes nothing. Its `on` is true only if the
+door is open under that name.
+
+#### Joining
+
 Ocean keeps a list of the devices that may come in. A device joins with a
-one-time code and a yes from the owner:
+one-time code and a yes from the owner. `/connect` does this for you:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
@@ -1412,7 +1497,16 @@ one-time code and a yes from the owner:
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
 
+`code_ends_at` in `GET /v1/devices` belongs to the code that is open or has a device
+waiting. It is a different one for each code, so a window sees when its own is over, and
+`DELETE /v1/devices/codes` ends only the code that has the `ends_at` in the request.
+
 A device that is not connected gets to `/connect` from every page of the app.
+
+On a device the app shows only what the device may do. Tap the middle of the header for
+the chats, with every question that waits for you on top. If Ocean does not answer, what
+is on screen stays, and a line says so until Ocean answers again. "Disconnect this
+device" in the menu ends the connection from the device's side.
 
 Every connected device can read chats, rooms, projects, models, waiting approvals
 and live events, mark a room as read, stop work and answer approvals. It answers
@@ -1429,6 +1523,8 @@ change a chat's model, title or goal, upload files to rooms and use speech
 run on this computer. A device without `send` gets `403` with
 `"error": "device_may_not_send"`, and the reason it gives with a deny does not
 reach the agent. Everything else is refused, the owner's routes above all.
+
+#### What ends with a device
 
 A device ends 90 days after it joined, or after 30 days without use.
 `DELETE /v1/devices/{device}` ends it at once:

@@ -283,6 +283,26 @@ pub fn launchd_job_installed() -> bool {
     }
 }
 
+/// Whether this user's computer starts the daemon by itself after a restart: as the
+/// LaunchAgent, or as one of the systemd units that Ocean's updater knows.
+pub fn login_service_installed() -> bool {
+    launchd_job_installed()
+        || (cfg!(target_os = "linux") && systemd_unit_installed(&home_dir(), Path::new("/")))
+}
+
+fn systemd_unit_installed(home: &Path, root: &Path) -> bool {
+    let folders = [
+        home.join(".config/systemd/user"),
+        root.join("etc/systemd/user"),
+        root.join("etc/systemd/system"),
+    ];
+    folders.iter().any(|folder| {
+        ["ocean-daemon.service", "ocean-rs.service"]
+            .iter()
+            .any(|unit| folder.join(unit).is_file())
+    })
+}
+
 /// Neutral daemon cwd and log home. Windows uses its native user profile.
 fn home_dir() -> PathBuf {
     #[cfg(windows)]
@@ -914,6 +934,23 @@ mod tests {
             windows_home_with(Some(OsStr::new("relative")), temporary.clone()),
             temporary
         );
+    }
+
+    #[test]
+    fn a_systemd_unit_of_ocean_counts_wherever_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, root) = (folder.path().join("home"), folder.path().join("root"));
+        for unit in [
+            home.join(".config/systemd/user/ocean-daemon.service"),
+            root.join("etc/systemd/user/ocean-rs.service"),
+            root.join("etc/systemd/system/ocean-daemon.service"),
+        ] {
+            assert!(!super::systemd_unit_installed(&home, &root));
+            std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+            std::fs::write(&unit, "").unwrap();
+            assert!(super::systemd_unit_installed(&home, &root), "{unit:?}");
+            std::fs::remove_file(unit).unwrap();
+        }
     }
 
     // ── rate-limit guard ───────────────────────────────────────────────────

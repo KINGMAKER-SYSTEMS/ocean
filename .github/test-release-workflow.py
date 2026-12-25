@@ -198,6 +198,14 @@ require("tar -czf release-staging/ocean-linux-x86_64.tar.gz" in linux_job, "Linu
 require("shasum -a 256 ocean-linux-x86_64.tar.gz > ocean-linux-x86_64.tar.gz.sha256" in linux_job, "Linux tarball ships a companion sha256")
 require("OCEAN_LICENSE_TARGET: x86_64-unknown-linux-gnu" in linux_job, "Linux license inventory names its dependency target")
 require("x86_64-unknown-linux-musl.tar.gz" in linux_job, "Linux leg uses the x86_64 cargo-about build")
+mac_job = source[source.index("  validate:") : source.index("  validate-linux:")]
+for system, job in (("macOS", mac_job), ("Linux", linux_job)):
+    steps = ("--profile minimal --target wasm32-unknown-unknown", "tool: trunk@",
+             'packaging/build-web-bundle.sh "$RUNNER_TEMP/web-app"',
+             'echo "OCEAN_WEB_BUNDLE=$RUNNER_TEMP/web-app" >> "$GITHUB_ENV"',
+             "cargo build --locked --release -p ocean-tui -p ocean-daemon")
+    places = [job.find(step) for step in steps]
+    require(-1 not in places and places == sorted(places), f"the {system} daemon is built with the web app inside")
 publish_job = source[source.index("  publish:") :]
 require("if: github.ref_type == 'tag'" in publish_job, "only tag refs can publish")
 require("if: github.ref_type == 'tag'" in validate_job, "tag dispatch validates tag ancestry")
